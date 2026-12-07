@@ -49,6 +49,7 @@ structure SvmMeta where
   callerProgramId     : List UInt8 := List.replicate 32 0
   txDataAllocated     : UInt64 := 0
   cpiHandler          : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
+  cpiReturn           : (UInt64 → UInt8) → CpiInvocation → List UInt8 × List UInt8 := defaultCpiReturn
 
 def _root_.LeanSVM.SvmState.toMeta (s : SvmState) : SvmMeta where
   logs                := s.logs
@@ -64,6 +65,7 @@ def _root_.LeanSVM.SvmState.toMeta (s : SvmState) : SvmMeta where
   callerProgramId     := s.callerProgramId
   txDataAllocated     := s.txDataAllocated
   cpiHandler          := s.cpiHandler
+  cpiReturn           := s.cpiReturn
 
 def _root_.LeanSVM.SvmState.ofMemMeta (mem : UInt64 → UInt8) (md : SvmMeta) : SvmState where
   mem                 := mem
@@ -80,6 +82,7 @@ def _root_.LeanSVM.SvmState.ofMemMeta (mem : UInt64 → UInt8) (md : SvmMeta) : 
   callerProgramId     := md.callerProgramId
   txDataAllocated     := md.txDataAllocated
   cpiHandler          := md.cpiHandler
+  cpiReturn           := md.cpiReturn
 
 theorem _root_.LeanSVM.SvmState.ofMemMeta_toMeta (s : SvmState) :
     SvmState.ofMemMeta s.mem s.toMeta = s := by

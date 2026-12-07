@@ -1306,6 +1306,97 @@ def calleeLinkedProgramCpiHandler (calleeProgId : Pubkey) (calleeProg : SvmProgr
     (fallback : VerifyCpiHandler) : VerifyCpiHandler :=
   calleeLinkedCpiHandler calleeProgId (calleeEntryOfProgram calleeProg) fallback
 
+/-- Callee return-data model of a CPI, as stored in `SvmState.cpiReturn`: `(program id, data)`. -/
+abbrev VerifyCpiReturn := (UInt64 → UInt8) → CpiInvocation → List UInt8 × List UInt8
+
+/-- Return-data counterpart of `calleeLinkedCpiHandler`. When the CPI targets `calleeProgId` and the real
+    `calleeEntry` succeeds on the marshaled callee state (the very run `calleeLinkedCpiHandler` commits),
+    the caller's return-data slot becomes the callee's own slot as its `sol_set_return_data` calls left it
+    (the marshaled callee runs as `calleeProgId`, so that is the program id recorded); a callee that sets
+    none leaves `(calleeProgId, [])`. Every other CPI delegates to `fallback` (typically
+    `defaultCpiReturn`). Install both halves of the callee model together:
+    `{ s with cpiHandler := calleeLinkedCpiHandler p e h, cpiReturn := calleeLinkedCpiReturn p e r }`. -/
+def calleeLinkedCpiReturn (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64)
+    (fallback : VerifyCpiReturn) : VerifyCpiReturn :=
+  fun mem inv =>
+    if isProgInvBool calleeProgId mem inv then
+      if !cpiMetasMatchInfos mem inv then fallback mem inv
+      else
+        match marshalCpiCalleeState calleeProgId mem inv with
+        | none => fallback mem inv
+        | some cs =>
+          match calleeEntry cs with
+          | .ok rc cs' =>
+            if rc == 0 then
+              if cs'.returnData.isEmpty then (pubkeyToBytes calleeProgId, [])
+              else (cs'.returnDataProgramId, cs'.returnData)
+            else fallback mem inv
+          | .err _ _ => fallback mem inv
+    else
+      fallback mem inv
+
+/-- When `inv` does NOT target `calleeProgId`, `calleeLinkedCpiReturn` delegates to `fallback`. -/
+theorem calleeLinkedCpiReturn_fallback
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiReturn)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hNot : ¬ isProgInv calleeProgId mem inv) :
+    calleeLinkedCpiReturn calleeProgId calleeEntry fallback mem inv = fallback mem inv := by
+  unfold calleeLinkedCpiReturn
+  rw [(isProgInvBool_eq_false_iff calleeProgId mem inv).mpr hNot]
+  rfl
+
+/-- When the callee runs to success on the marshaled callee state, `calleeLinkedCpiReturn` is the
+    callee's own return-data slot: its data and the program id that set it (an empty slot is tagged
+    with `calleeProgId`). -/
+theorem calleeLinkedCpiReturn_callee_ok
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiReturn)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation) (cs cs' : SvmState)
+    (hProg : isProgInv calleeProgId mem inv)
+    (hMatch : cpiMetasMatchInfos mem inv = true)
+    (hM : marshalCpiCalleeState calleeProgId mem inv = some cs)
+    (hRun : calleeEntry cs = .ok 0 cs') :
+    calleeLinkedCpiReturn calleeProgId calleeEntry fallback mem inv =
+      (if cs'.returnData.isEmpty then (pubkeyToBytes calleeProgId, [])
+       else (cs'.returnDataProgramId, cs'.returnData)) := by
+  unfold calleeLinkedCpiReturn
+  rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg]
+  simp [hMatch, hM, hRun]
+
+/-- **THEOREM (`sysInvokeSignedC_calleeLinked_return_data` — the callee's return data reaches the caller)**:
+    With the callee-linked return model installed (`s.cpiReturn = calleeLinkedCpiReturn ..`), a successful
+    `sysInvokeSignedC` into `calleeProgId` whose callee run succeeded as `calleeEntry cs = .ok 0 cs'`
+    leaves the caller's return-data slot equal to the callee's own: the same data and, when the callee set
+    any, the program id it recorded. The caller then reads it with `sol_get_return_data`
+    (`sysInvokeSignedC_then_getReturnData`). -/
+theorem sysInvokeSignedC_calleeLinked_return_data
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiReturn)
+    (hR : s.cpiReturn = calleeLinkedCpiReturn calleeProgId calleeEntry fallback)
+    (cs cs' : SvmState)
+    (hProg : isProgInv calleeProgId s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated))
+    (hMatch : cpiMetasMatchInfos s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated) = true)
+    (hM : marshalCpiCalleeState calleeProgId s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr
+      seedsLen s.callerProgramId s.txDataAllocated) = some cs)
+    (hRun : calleeEntry cs = .ok 0 cs')
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    s'.returnData = cs'.returnData ∧
+    (cs'.returnData ≠ [] → s'.returnDataProgramId = cs'.returnDataProgramId) := by
+  obtain ⟨hD, hP, _⟩ :=
+    (sysInvokeSignedC_return_data ixPtr infosPtr infosLen seedsPtr seedsLen s s' 0 hstep).1 rfl
+  have hRet := calleeLinkedCpiReturn_callee_ok calleeProgId calleeEntry fallback s.mem
+    (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated)
+    cs cs' hProg hMatch hM hRun
+  rw [hR, hRet] at hD hP
+  by_cases hE : cs'.returnData.isEmpty = true
+  · have hNil : cs'.returnData = [] := List.isEmpty_iff.mp hE
+    simp only [hE, ↓reduceIte] at hD
+    exact ⟨by rw [hD, hNil], fun hne => absurd hNil hne⟩
+  · have hF : cs'.returnData.isEmpty = false := by simpa using hE
+    simp only [hF, Bool.false_eq_true, ↓reduceIte] at hD hP
+    exact ⟨hD, fun _ => hP⟩
+
 /-- **THEOREM 1 (`calleeLinkedCpiHandler_fallback`)**:
     When `inv` does NOT target `calleeProgId`, `calleeLinkedCpiHandler` delegates identically to `fallback`. -/
 theorem calleeLinkedCpiHandler_fallback

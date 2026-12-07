@@ -645,6 +645,18 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else (1, mem)
   else (1, mem)
 
+/-- The 32-byte program id of a CPI callee (`inv.progKeyPtr`). -/
+def cpiCalleeProgramId (mem : UInt64 → UInt8) (inv : CpiInvocation) : List UInt8 :=
+  (List.range 32).map fun i => mem (inv.progKeyPtr + UInt64.ofNat i)
+
+/-- Default callee return data of a CPI `(mem, inv) ↦ (program id, data)`: the callee sets none.
+    Agave resets the return-data slot to `(program id of the invoked program, [])` whenever an
+    instruction starts (`InvokeContext::process_executable_chain`, so also for every CPI), hence a
+    callee that never calls `sol_set_return_data` leaves the slot EMPTY, and any return data the
+    caller set before the CPI does not survive it. -/
+def defaultCpiReturn (mem : UInt64 → UInt8) (inv : CpiInvocation) : List UInt8 × List UInt8 :=
+  (cpiCalleeProgramId mem inv, [])
+
 /-- Solana `#[repr(C)]` 24-byte `Rent` sysvar fields (mainnet defaults: `3480`, `2.0`, `50`). -/
 structure RentSysvar where
   /-- Rental rate in lamports per byte-year (default `3480`). -/
@@ -713,6 +725,12 @@ structure SvmState where
   /-- Pluggable CPI callee semantics `(mem, inv) ↦ (rc, proposedMem)` constrained by
       Agave's writable-account writeback boundary in `sysInvokeSignedC`. -/
   cpiHandler : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
+  /-- Pluggable CPI callee return data `(mem, inv) ↦ (program id, data)`: the callee's final
+      return-data slot once `sysInvokeSignedC` succeeds, i.e. what `sol_set_return_data` inside the
+      callee (or its own callees) left behind. The default, `defaultCpiReturn`, is a callee that sets
+      none (empty data). `sysInvokeSignedC` fails the CPI (`rc = 1`) when `data` is longer than
+      `MAX_RETURN_DATA`, because the callee's own `sol_set_return_data` would already have trapped. -/
+  cpiReturn : (UInt64 → UInt8) → CpiInvocation → List UInt8 × List UInt8 := defaultCpiReturn
 
 namespace SvmState
 
@@ -2232,7 +2250,17 @@ theorem sysTryFindProgramAddress_spec
     enforces Agave's CPI privilege-escalation guard (`cpiPrivilegesValid`),
     invokes `s.cpiHandler`, enforces Agave's 20 MiB per-transaction data-allocation budget
     (`MAX_TX_DATA_ALLOC`), and commits memory updates strictly within Agave's
-    writable-account writeback boundary (`cpiAddrWritable`). -/
+    writable-account writeback boundary (`cpiAddrWritable`).
+
+    **Return data**: a successful CPI replaces the caller's return-data slot with the callee's final
+    slot `s.cpiReturn s.mem inv` (`defaultCpiReturn`: empty), exactly as Agave resets the slot when
+    the callee instruction starts and lets the callee overwrite it with `sol_set_return_data`; the
+    caller then reads it with `sol_get_return_data`. Data longer than `MAX_RETURN_DATA` fails the CPI.
+
+    **Model divergence (failure)**: a failing CPI returns a non-zero `rc` to the caller with the state
+    unchanged, whereas on Agave a failing callee (or any invalid CPI argument) makes the whole caller
+    abort with the callee's `InstructionError`. Programs must therefore check `rc`, as every
+    `LeanSVM.CPI` helper does with `SolanaM.require (rc == 0) rc`. -/
 @[noinline] def sysInvokeSignedC (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64)
     (s : SvmState) : SvmStep UInt64 :=
   if ixPtr == 0 || (infosLen != 0 && infosPtr == 0) || infosLen > 255 then
@@ -2249,14 +2277,17 @@ theorem sysTryFindProgramAddress_spec
       else
         let growth := cpiTotalDataIncrease s.mem proposedMem inv inv.infos
         let newTxAlloc := s.txDataAllocated + growth
-        if newTxAlloc < s.txDataAllocated || newTxAlloc > MAX_TX_DATA_ALLOC then
+        if newTxAlloc < s.txDataAllocated || newTxAlloc > MAX_TX_DATA_ALLOC ||
+            (s.cpiReturn s.mem inv).2.length > MAX_RETURN_DATA.toNat then
           .ok 1 s
         else
           let windows := inv.infos.filterMap (cpiWriteWindowOf s.mem proposedMem inv)
           .ok 0 { s with
             mem := fun a =>
               if windows.any (·.contains a) then proposedMem a else s.mem a,
-            txDataAllocated := newTxAlloc }
+            txDataAllocated := newTxAlloc,
+            returnData := (s.cpiReturn s.mem inv).2,
+            returnDataProgramId := (s.cpiReturn s.mem inv).1 }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
@@ -2371,6 +2402,102 @@ theorem sysInvokeSignedC_preserves_caller_meta
       · split at hstep
         · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
         · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **THEOREM (`sysInvokeSignedC_return_data` — Callee Return Data Reaches the Caller)**:
+    For ANY `s` (any `cpiHandler`, any `cpiReturn`): a failed CPI (`rc ≠ 0`) leaves the state, hence
+    the return-data slot, untouched; a successful one (`rc = 0`) leaves the caller's return-data slot
+    equal to the callee's final slot `s.cpiReturn s.mem inv`, which is at most `MAX_RETURN_DATA` bytes. -/
+theorem sysInvokeSignedC_return_data
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
+    (rc = 0 →
+      let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated
+      s'.returnData = (s.cpiReturn s.mem inv).2 ∧
+      s'.returnDataProgramId = (s.cpiReturn s.mem inv).1 ∧
+      s'.returnData.length ≤ MAX_RETURN_DATA.toNat) ∧
+    (rc ≠ 0 → s' = s) := by
+  refine ⟨fun hrc => ?_,
+    (sysInvokeSignedC_preserves_non_writable ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hstep).1⟩
+  unfold sysInvokeSignedC at hstep
+  split at hstep
+  · cases hstep; exact absurd hrc (by decide)
+  · dsimp only at hstep
+    split at hstep
+    · cases hstep; exact absurd hrc (by decide)
+    · split at hstep
+      · rename_i hne
+        cases hstep
+        exact absurd hrc (by simpa using hne)
+      · split at hstep
+        · cases hstep; exact absurd hrc (by decide)
+        · rename_i hok
+          cases hstep
+          dsimp only
+          refine ⟨rfl, rfl, ?_⟩
+          have hle : ¬ ((s.cpiReturn s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+              s.callerProgramId s.txDataAllocated)).2.length > MAX_RETURN_DATA.toNat) := by
+            intro hgt; exact hok (by simp [hgt])
+          exact Nat.le_of_not_lt hle
+
+/-- **THEOREM (`sysInvokeSignedC_preserves_cpiReturn`)**: `sysInvokeSignedC` never replaces the pluggable
+    callee return-data function, so nested CPIs keep the same callee model. -/
+theorem sysInvokeSignedC_preserves_cpiReturn
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
+    s'.cpiReturn = s.cpiReturn := by
+  unfold sysInvokeSignedC at hstep
+  split at hstep
+  · cases hstep; rfl
+  · dsimp only at hstep
+    split at hstep
+    · cases hstep; rfl
+    · split at hstep
+      · cases hstep; rfl
+      · split at hstep
+        · cases hstep; rfl
+        · cases hstep; rfl
+
+/-- **THEOREM (`sysInvokeSignedC_then_getReturnData` — a successful CPI's return data is readable)**:
+    After `sysInvokeSignedC` succeeds, `sysGetReturnData` on the resulting state copies exactly the
+    callee's data (truncated to `len`) to `dataOutPtr` and the callee's program id (32 bytes) to
+    `programIdOutPtr`, and returns the callee's FULL data length. -/
+theorem sysInvokeSignedC_then_getReturnData
+    (ixPtr infosPtr infosLen seedsPtr seedsLen dataOutPtr len programIdOutPtr : UInt64)
+    (s s' : SvmState)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s')
+    (hPos : 0 < min len.toNat s'.returnData.length)
+    (hD : dataOutPtr ≠ 0) (hP : programIdOutPtr ≠ 0)
+    (hDisj : dataOutPtr.toNat + min len.toNat s'.returnData.length ≤ programIdOutPtr.toNat ∨
+      programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat)
+    (hNW1 : dataOutPtr.toNat + min len.toNat s'.returnData.length ≤ 2 ^ 64)
+    (hNW2 : programIdOutPtr.toNat + 32 ≤ 2 ^ 64) :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    let ret := s.cpiReturn s.mem inv
+    ∃ s'', sysGetReturnData dataOutPtr len programIdOutPtr s' = .ok (UInt64.ofNat ret.2.length) s'' ∧
+      s''.readBytes dataOutPtr (min len.toNat ret.2.length) = ret.2.take (min len.toNat ret.2.length) ∧
+      s''.readBytes programIdOutPtr 32 = pad32 ret.1 := by
+  intro inv ret
+  obtain ⟨hData, hPid, _⟩ := (sysInvokeSignedC_return_data ixPtr infosPtr infosLen seedsPtr seedsLen s s' 0 hstep).1 rfl
+  obtain ⟨s'', hOk, hRd, hRp, _⟩ := (sysGetReturnData_spec dataOutPtr len programIdOutPtr s').2.2.2 hPos hD hP hDisj hNW1 hNW2
+  have hData' : ret.2 = s'.returnData := hData.symm
+  have hPid' : ret.1 = s'.returnDataProgramId := hPid.symm
+  rw [hData', hPid']
+  exact ⟨s'', hOk, hRd, hRp⟩
+
+/-- **THEOREM (`sysInvokeSignedC_default_return_empty`)**: with the default callee model (`defaultCpiReturn`:
+    the callee sets no return data) every successful CPI leaves the caller's return-data slot EMPTY:
+    return data the caller set before the CPI does not survive it, as on Agave. -/
+theorem sysInvokeSignedC_default_return_empty
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (hRet : s.cpiReturn = defaultCpiReturn)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    s'.returnData = [] := by
+  obtain ⟨hData, _, _⟩ :=
+    (sysInvokeSignedC_return_data ixPtr infosPtr infosLen seedsPtr seedsLen s s' 0 hstep).1 rfl
+  rw [hData, hRet]
+  rfl
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_foreign_account_data` — Universal Agave Ownership Isolation, A3/C10)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees!), any memory address

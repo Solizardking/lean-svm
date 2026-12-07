@@ -231,6 +231,47 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       AccountView.writeDataU64 outAcc 0  (Err.custom x.toUInt32)
       AccountView.writeDataU64 outAcc 8  (Err.custom y.toUInt32)
       AccountView.writeDataU64 outAcc 16 (Err.custom 0)
+    else if tag == 15 then
+      -- Callee return data (lean-svm issue #30, gap 1): self-CPI invoking `tag = 6` (the callee calls
+      -- `sol_set_return_data` with the first `y ≤ 8` bytes of `x`), then the caller reads it back with
+      -- `sol_get_return_data` (`outAcc[0..8)` = full length, `[8..16)` = data, `[16..48)` = program id).
+      let ixBuf ← stackAlloc 40
+      let metaBuf ← stackAlloc 16
+      let infoBuf ← stackAlloc 56
+      let dataBuf ← stackAlloc 17
+      storeU8  dataBuf 0 6
+      storeU64 dataBuf 1 x
+      storeU64 dataBuf 9 y
+      LeanSVM.CPI.writeMeta metaBuf outAcc 1 0
+      LeanSVM.CPI.writeAccountInfo infoBuf outAcc
+      LeanSVM.CPI.writeInstruction ixBuf progId metaBuf 1 dataBuf 17
+      let rc ← sysInvokeSignedC ixBuf infoBuf 1 0 0
+      SolanaM.require (rc == 0) rc
+      let retLen ← getReturnData (AccountView.dataPtr outAcc + 8) 8 (AccountView.dataPtr outAcc + 16)
+      AccountView.writeDataU64 outAcc 0 retLen
+    else if tag == 16 then
+      -- Return data is cleared when a CPI starts: the caller sets 8 bytes, invokes `tag = 7` (which sets
+      -- no return data), and `sol_get_return_data` then reports length 0 (`outAcc[8..16)` = length
+      -- before the CPI, `outAcc[16..24)` = length after it).
+      let retBuf ← stackAlloc 8
+      storeU64 retBuf 0 x
+      setReturnData retBuf 8
+      let before ← getReturnData 0 0 0
+      let ixBuf ← stackAlloc 40
+      let metaBuf ← stackAlloc 16
+      let infoBuf ← stackAlloc 56
+      let dataBuf ← stackAlloc 17
+      storeU8  dataBuf 0 7
+      storeU64 dataBuf 1 x
+      storeU64 dataBuf 9 y
+      LeanSVM.CPI.writeMeta metaBuf outAcc 1 0
+      LeanSVM.CPI.writeAccountInfo infoBuf outAcc
+      LeanSVM.CPI.writeInstruction ixBuf progId metaBuf 1 dataBuf 17
+      let rc ← sysInvokeSignedC ixBuf infoBuf 1 0 0
+      SolanaM.require (rc == 0) rc
+      let after ← getReturnData 0 0 0
+      AccountView.writeDataU64 outAcc 8 before
+      AccountView.writeDataU64 outAcc 16 after
     else
       SolanaM.fail Err.invalidInstructionData
   else

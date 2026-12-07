@@ -729,7 +729,8 @@ theorem sysInvokeSignedC_ok0_elim
             · exact absurd (by simp [bne_iff_ne, hr]) hRcNe
           subst hRc0
           by_cases hOv : (s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-              s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos > MAX_TX_DATA_ALLOC) = true
+              s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos > MAX_TX_DATA_ALLOC ||
+              (s.cpiReturn s.mem inv).2.length > MAX_RETURN_DATA.toNat) = true
           · simp only [inv, hOv, ↓reduceIte] at h; cases h
           · simp only [inv, hOv, Bool.false_eq_true, ↓reduceIte] at h
             injection h with _ hs'
@@ -783,7 +784,8 @@ theorem sysInvokeSignedC_swap_handler
         · simp only [hRcNe, ↓reduceIte] at h ⊢; cases h; rfl
         · simp only [hRcNe, Bool.false_eq_true, ↓reduceIte] at h ⊢
           by_cases hOv : (s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-              s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos > MAX_TX_DATA_ALLOC) = true
+              s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos > MAX_TX_DATA_ALLOC ||
+              (s.cpiReturn s.mem inv).2.length > MAX_RETURN_DATA.toNat) = true
           · simp only [inv, hOv, ↓reduceIte] at h ⊢; cases h; rfl
           · simp only [inv, hOv, Bool.false_eq_true, ↓reduceIte] at h ⊢; cases h; rfl
 

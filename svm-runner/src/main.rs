@@ -1373,8 +1373,48 @@ fn test_compiler_optimizations() {
         assert_eq!(u64::from_le_bytes(cd[16..24].try_into().unwrap()), 1u64 << 32, "Err.custom 0 must be Err.customBase, not success");
     }
 
+    // 20. CPI callee return data (`tag = 15`, lean-svm issue #30 gap 1): the self-CPI callee (`tag = 6`)
+    //     sets `y` bytes of return data; the caller's `sol_get_return_data` must see exactly them, tagged
+    //     with the callee's program id (= this program). Matches `sysInvokeSignedC_then_getReturnData`.
+    let reset_out = |svm: &mut LiteSVM| {
+        svm.set_account(out_addr, Account {
+            lamports: 1_000_000,
+            data: vec![0x55u8; 256],
+            owner: program_id,
+            ..Default::default()
+        }).unwrap();
+    };
+    let with_prog = |mut ix: Instruction| -> Instruction {
+        ix.accounts.push(AccountMeta::new_readonly(program_id, false));
+        ix
+    };
+    for (x, y) in [(0x1122_3344_5566_7788u64, 8u64), (0xAABB_CCDD_EEFF_0011, 3), (0x0102_0304_0506_0708, 1), (0xFFFF_FFFF_FFFF_FFFF, 0)] {
+        reset_out(&mut svm);
+        send_ix(&mut svm, &payer, &[], with_prog(mk_nat_ix(15, x, y)))
+            .expect("self-CPI callee return data (tag = 15) must succeed");
+        let rd = svm.get_account(&out_addr).unwrap().data;
+        let yl = y as usize;
+        assert_eq!(u64::from_le_bytes(rd[0..8].try_into().unwrap()), y, "get_return_data must report the callee's full length {y}");
+        assert_eq!(&rd[8..8 + yl], &x.to_le_bytes()[..yl], "caller must read the callee's {y} return-data bytes");
+        assert!(rd[8 + yl..16].iter().all(|&b| b == 0x55), "get_return_data must not write past the callee's data");
+        if y > 0 {
+            assert_eq!(&rd[16..48], program_id.as_ref(), "return data must be tagged with the callee's program id");
+        } else {
+            assert!(rd[16..48].iter().all(|&b| b == 0x55), "empty return data must not write the program id");
+        }
+    }
+
+    // 21. Return data is cleared by a CPI whose callee sets none (`tag = 16`): the caller's own earlier
+    //     return data (8 bytes) is gone afterwards. Matches `sysInvokeSignedC_default_return_empty`.
+    reset_out(&mut svm);
+    send_ix(&mut svm, &payer, &[], with_prog(mk_nat_ix(16, 7, 7)))
+        .expect("return-data-clear regression (tag = 16) must succeed");
+    let cd = svm.get_account(&out_addr).unwrap().data;
+    assert_eq!(u64::from_le_bytes(cd[8..16].try_into().unwrap()), 8, "caller's own return data must be 8 bytes before the CPI");
+    assert_eq!(u64::from_le_bytes(cd[16..24].try_into().unwrap()), 0, "a CPI whose callee sets no return data must leave the slot empty");
+
     println!(
-        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + UInt8/16 shifts + Err.custom + validator!)",
+        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + UInt8/16 shifts + Err.custom + CPI return data + validator!)",
         so.len(), meta.compute_units_consumed
     );
 }

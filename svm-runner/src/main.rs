@@ -314,7 +314,7 @@ fn test_hashcheck() {
     );
 }
 
-// Feed the same fixed vectors to the certified program that Lean's Keccak256.lean checks.
+// Feed vectors that Lean's Keccak256.lean kernel-checks to the certified program.
 fn test_keccak256() {
     let so = load_so("keccak256.so");
     let mut svm = LiteSVM::new();
@@ -324,7 +324,7 @@ fn test_keccak256() {
     svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
 
     // Original Keccak-256 (not SHA3-256), including both sides of the 136-byte rate.
-    let vectors: [(Vec<u8>, [u8; 32]); 5] = [
+    let vectors: [(Vec<u8>, [u8; 32]); 7] = [
         (Vec::new(), [
             0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
             0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
@@ -355,6 +355,20 @@ fn test_keccak256() {
             0x2c, 0x55, 0xfb, 0xad, 0xb8, 0x02, 0xc0, 0xc6,
             0x6e, 0xbc, 0xd4, 0x84, 0xf1, 0x91, 0x5f, 0x39,
         ]),
+        // Non-constant bytes 0x00..0x86: catches byte-order bugs a run of 'a' cannot (keccak_rate_135_seq).
+        ((0u8..135).collect(), [
+            0xcb, 0xdf, 0xd9, 0xde, 0xe5, 0xfa, 0xad, 0x38,
+            0x18, 0xd6, 0xb0, 0x6f, 0x95, 0xa2, 0x19, 0xfd,
+            0x29, 0x0b, 0x0e, 0x17, 0x06, 0xf6, 0xa8, 0x2e,
+            0x5a, 0x59, 0x5b, 0x9c, 0xe9, 0xfa, 0xca, 0x62,
+        ]),
+        // Two full data blocks plus a full padding block (keccak_rate_272).
+        (vec![b'a'; 272], [
+            0xcf, 0x7f, 0xcd, 0x4f, 0x70, 0x5e, 0xe7, 0x49,
+            0x93, 0x0d, 0x19, 0xca, 0x84, 0x56, 0x1a, 0x9b,
+            0xf6, 0x25, 0x16, 0xbd, 0x90, 0xa4, 0x71, 0x54,
+            0x5f, 0xa2, 0xf4, 0x9f, 0xdc, 0x7e, 0x63, 0xc8,
+        ]),
     ];
     for (payload, expected) in vectors {
         let len = payload.len();
@@ -374,7 +388,7 @@ fn test_keccak256() {
         assert_eq!(&got[..32], &expected, "Keccak mismatch for len={len}");
         assert_eq!(&got[32..], &[0xa5; 8], "Keccak modified the output tail for len={len}");
     }
-    println!("[PASS] Keccak256    | .so = {:>6} B | 5 Lean/LiteSVM vectors", so.len());
+    println!("[PASS] Keccak256    | .so = {:>6} B | 7 Lean/LiteSVM vectors", so.len());
 }
 
 /// Test Multi-SPL Token (Token A) + SPL Token-2022 (Token B) Constant-Product AMM!

@@ -32,6 +32,15 @@ for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so" \
   sha=$(sha256sum "build/$outf" | awk '{print $1}')
   echo "  [REPRO OK] build/$outf  sha256=$sha"
 done
+# Also cover the --certify path, which the non-certified builds above do not exercise.
+lake exe lean-svm build Examples.PdaReturnData Examples.PdaReturnData.entrypoint \
+  -o "$REPRO_DIR/pda_return_data.so" --certify >/dev/null
+cmp -s build/pda_return_data.so "$REPRO_DIR/pda_return_data.so" || {
+  echo "FAIL: non-deterministic certified output for pda_return_data.so!" >&2
+  exit 1
+}
+sha=$(sha256sum build/pda_return_data.so | awk '{print $1}')
+echo "  [REPRO OK] build/pda_return_data.so (certified)  sha256=$sha"
 
 echo "=== 3. Compile hand-rolled #![no_std] Rust baselines (if Solana platform-tools installed) ==="
 SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.cache/solana/v1.58/platform-tools}"

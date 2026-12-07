@@ -4,7 +4,7 @@ set -euo pipefail
 echo "=== 1. Build Lean 4 SDK, compiler, and kernel-check all formal proofs ==="
 lake build
 
-echo "=== 2. Compile all 8 Lean 4 programs directly to Solana sBPF ELF64 (.so) ==="
+echo "=== 2. Compile Lean 4 programs directly to Solana sBPF ELF64 (.so) ==="
 mkdir -p build
 lake exe lean-svm build Examples.Noop         Examples.Noop.entrypoint         -o build/noop.so
 lake exe lean-svm build Examples.Counter      Examples.Counter.entrypoint      -o build/counter.so
@@ -33,6 +33,16 @@ for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so" \
   sha=$(sha256sum "build/$outf" | awk '{print $1}')
   echo "  [REPRO OK] build/$outf  sha256=$sha"
 done
+
+echo "=== 2b+. Verify certified keccak256.so is bit-for-bit reproducible ==="
+lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.keccak256Entry \
+  -o "$REPRO_DIR/keccak256.so" --certify >/dev/null
+cmp -s build/keccak256.so "$REPRO_DIR/keccak256.so" || {
+  echo "FAIL: non-deterministic certified compiler output for keccak256.so!" >&2
+  exit 1
+}
+sha=$(sha256sum build/keccak256.so | awk '{print $1}')
+echo "  [REPRO OK] build/keccak256.so  sha256=$sha  (certified)"
 
 echo "=== 2c. Emit Lean Keccak-256 model vectors for the LiteSVM differential test ==="
 lake env lean --run scripts/KeccakModelVectors.lean > build/keccak_model_vectors.txt

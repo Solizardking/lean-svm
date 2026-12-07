@@ -355,6 +355,18 @@ theorem getClockSlot_stack_frame (slotOut : UInt64) (s s' : SvmState)
     rw [u64_sub_toNat_noWrap (by rw [h40]; exact hSpLo), h40]
   omega
 
+/-- Native move writes only its destination span, even with overlapping inputs. -/
+theorem sysMemmove (dst src len : UInt64) :
+    WritesWithin (inSpan dst len) (LeanSVM.sysMemmove dst src len) := by
+  intro s a s' hok x hx
+  cases a
+  rw [(sysMemmove_ok_iff dst src len s s').mp hok]
+  exact sysMemmove_preserves_outside_dst dst src len x s hx
+
+theorem memmove (dst src len : UInt64) :
+    WritesWithin (inSpan dst len) (LeanSVM.memmove dst src len) :=
+  sysMemmove dst src len
+
 /-- Exact 32-byte write footprint for `sysKeccak256`: never mutates any byte outside `[resultPtr, resultPtr + 32)`. -/
 theorem sysKeccak256 (valsPtr valsLen resultPtr : UInt64)
     (h : resultPtr.toNat + 32 ≤ 2 ^ 64) :
@@ -513,6 +525,28 @@ theorem sysKeccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
 theorem keccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
     PreservesStackSp (LeanSVM.keccak256 valsPtr valsLen resultPtr) :=
   sysKeccak256_preservesStackSp valsPtr valsLen resultPtr
+
+theorem sysMemmove_preservesMeta (dst src len : UInt64) :
+    PreservesMeta (LeanSVM.sysMemmove dst src len) := by
+  intro s a s' hok
+  cases a
+  rw [(sysMemmove_ok_iff dst src len s s').mp hok]
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem memmove_preservesMeta (dst src len : UInt64) :
+    PreservesMeta (LeanSVM.memmove dst src len) :=
+  sysMemmove_preservesMeta dst src len
+
+theorem sysMemmove_preservesStackSp (dst src len : UInt64) :
+    PreservesStackSp (LeanSVM.sysMemmove dst src len) := by
+  intro s a s' hok
+  cases a
+  rw [(sysMemmove_ok_iff dst src len s s').mp hok]
+  rfl
+
+theorem memmove_preservesStackSp (dst src len : UInt64) :
+    PreservesStackSp (LeanSVM.memmove dst src len) :=
+  sysMemmove_preservesStackSp dst src len
 
 /-! ### 2. Read-Footprint & Non-Interference (`ReadsWithin`, C2) -/
 

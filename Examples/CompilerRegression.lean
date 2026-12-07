@@ -391,6 +391,37 @@ def keccak256Entry (input : Ptr) : SolanaM Unit := do
   let rc ← keccak256 sliceDesc 1 (AccountView.dataPtr outAcc)
   SolanaM.require (rc == 0) Err.invalidArgument
 
+/-- Native overlap regression. The three instruction bytes give destination offset,
+    source offset and length within a 16-byte output account. A one-byte instruction
+    deliberately exercises Agave's invalid source pointer check, outside the flat model. -/
+def memmoveEntry (input : Ptr) : SolanaM Unit := do
+  let (outAcc, ix, _) ← Input.parse1 input
+  let writable ← AccountView.isWritable outAcc
+  SolanaM.require writable Err.invalidAccountData
+  let dlen ← AccountView.dataLen outAcc
+  SolanaM.require (dlen == 16) Err.invalidAccountData
+  let p := AccountView.dataPtr outAcc
+  if ix.len == 1 then
+    memmove p 0 1
+  else
+    SolanaM.require (ix.len == 3) Err.invalidInstructionData
+    let dst ← loadU8 ix.ptr 0
+    let src ← loadU8 ix.ptr 1
+    let len ← loadU8 ix.ptr 2
+    let d := dst.toUInt64
+    let s := src.toUInt64
+    let n := len.toUInt64
+    SolanaM.require (d + n ≤ 16) Err.invalidInstructionData
+    SolanaM.require (s + n ≤ 16) Err.invalidInstructionData
+    memmove (p + d) (p + s) n
+
+/-- Kernel-evaluable overlap witness, independent of the compiler check below. -/
+theorem memmove_overlap_examples :
+    let s := SvmState.empty.writeBytes 100 [1, 2, 3, 4, 5, 6]
+    (s.moveBytes 101 100 4).readBytes 100 6 = [1, 1, 2, 3, 4, 6] ∧
+    (s.moveBytes 100 101 4).readBytes 100 6 = [2, 3, 4, 5, 5, 6] := by
+  decide +kernel
+
 section SoundnessChecks
 open Lean Elab Command in
 run_cmd do
@@ -454,6 +485,19 @@ run_cmd do
       throwError "REGRESSION: keccak256Entry did not emit .callSyscall \"sol_keccak256\"!"
     if LeanSVM.SBPF.hashSyscallName "sol_keccak256" != 0xd7793abb then
       throwError "REGRESSION: unexpected Murmur3-32 syscall hash for sol_keccak256!"
+  -- 7. Require certified compilation and the real static syscall instruction.
+  match LeanSVM.Compiler.compileEntrypointCertified env ``memmoveEntry with
+  | .error e =>
+    throwError s!"REGRESSION: memmoveEntry failed --certify: {e}"
+  | .ok certMove =>
+    if !certMove.lowerValid || !certMove.optValid || !certMove.refinementValid then
+      throwError "REGRESSION: memmoveEntry did not satisfy all certificate gates!"
+    let hasMoveCall := certMove.insns.any fun i =>
+      match i with
+      | .callSyscall "sol_memmove_" => true
+      | _ => false
+    if !hasMoveCall then
+      throwError "REGRESSION: memmoveEntry did not emit sol_memmove_!"
 end SoundnessChecks
 
 /-- Kernel-decided regressions for `Validate` & `ISA.assemble` TCB hardening:

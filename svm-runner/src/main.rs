@@ -1677,6 +1677,48 @@ fn bench_vs_rust() {
     println!("==================================================================================");
 }
 
+fn test_memmove() {
+    let so = load_so("memmove.so");
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+    let prog_id = Address::new_unique();
+    svm.add_program(prog_id, &so).unwrap();
+    let original: Vec<u8> = (0u8..16).map(|i| i.wrapping_mul(17)).collect();
+    // Both overlap directions, self, zero, disjoint, unaligned, last-byte boundary.
+    let cases: [(u8, u8, u8); 8] = [
+        (3, 1, 9), (1, 3, 9), (2, 2, 10), (3, 1, 0),
+        (10, 1, 4), (1, 10, 4), (7, 3, 9), (15, 0, 1),
+    ];
+    for (dst, src, len) in cases {
+        let out = Address::new_unique();
+        svm.set_account(out, Account {
+            lamports: 10_000_000, data: original.clone(), owner: prog_id,
+            ..Default::default()
+        }).unwrap();
+        let mut expected = original.clone();
+        // Independent Rust memmove oracle, not another copy of the Lean formula.
+        expected.copy_within(src as usize..(src + len) as usize, dst as usize);
+        let ix = Instruction { program_id: prog_id,
+            accounts: vec![AccountMeta::new(out, false)], data: vec![dst, src, len] };
+        send_ix(&mut svm, &payer, &[], ix).expect("native memmove must succeed");
+        assert_eq!(svm.get_account(&out).unwrap().data, expected,
+            "memmove mismatch: dst={dst}, src={src}, len={len}");
+    }
+    // The pure flat memory model does not check memory translation. This case
+    // checks the actual VM fault and transaction rollback instead.
+    let out = Address::new_unique();
+    svm.set_account(out, Account {
+        lamports: 10_000_000, data: original.clone(), owner: prog_id,
+        ..Default::default()
+    }).unwrap();
+    let ix = Instruction { program_id: prog_id,
+        accounts: vec![AccountMeta::new(out, false)], data: vec![255] };
+    assert!(send_ix(&mut svm, &payer, &[], ix).is_err(), "unmapped source must fault");
+    assert_eq!(svm.get_account(&out).unwrap().data, original);
+    println!("[PASS] sol_memmove_ overlap, frame, zero, self, disjoint and invalid pointer");
+}
+
 fn test_pda_return_data() {
     let so = load_so("pda_return_data.so");
     let mut svm = LiteSVM::new();
@@ -1846,6 +1888,7 @@ fn main() {
     test_vault();
     test_hashcheck();
     test_pda_return_data();
+    test_memmove();
     test_amm();
     test_lending();
     test_dutch_auction();

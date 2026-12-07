@@ -472,7 +472,7 @@ def vaultProgram : Svm.Program :=
       isCalldest := fun _ => false, isSyscall := fun _ => false, vasAdjust := false }
 
 private def knownSyscallNames : List String :=
-  [ "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_memcpy_",
+  [ "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_memcpy_", "sol_memmove_",
     "sol_memset_", "sol_memcmp_", "sol_sha256", "sol_keccak256", "sol_get_clock_sysvar",
     "sol_get_rent_sysvar", "sol_set_return_data", "sol_invoke_signed_c", "sol_get_return_data",
     "sol_create_program_address", "sol_try_find_program_address" ]
@@ -1247,14 +1247,16 @@ private theorem mem_knownSyscallNames_of_solanaSyscallSem {sym : String}
                       · subst h11; decide
                       · by_cases h12 : sym = "sol_keccak256"
                         · subst h12; decide
-                        · by_cases h13 : sym = "sol_get_return_data"
+                        · by_cases h13 : sym = "sol_memmove_"
                           · subst h13; decide
-                          · by_cases h14 : sym = "sol_create_program_address"
+                          · by_cases h14 : sym = "sol_get_return_data"
                             · subst h14; decide
-                            · by_cases h15 : sym = "sol_try_find_program_address"
+                            · by_cases h15 : sym = "sol_create_program_address"
                               · subst h15; decide
-                              · exfalso
-                                split at hCall <;> first | contradiction | cases hCall
+                              · by_cases h16 : sym = "sol_try_find_program_address"
+                                · subst h16; decide
+                                · exfalso
+                                  split at hCall <;> first | contradiction | cases hCall
 
 theorem vaultSyscallHandler_refines :
     SyscallHandlerRefinesStatic vaultProgram vaultSyscallHandler solanaSyscallSem where

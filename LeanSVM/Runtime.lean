@@ -1124,6 +1124,61 @@ theorem sysMemcpy_overlap_traps (dst src len : UInt64) (s : SvmState)
   have h2 : ¬(src.toNat + len.toNat ≤ dst.toNat) := by omega
   simp [hBne, h1, h2]
 
+/-- Snapshot move on the flat memory model. All reads use the pre-call state,
+    including when source and destination overlap. The real syscall additionally
+    checks mapped/readable/writable spans and charges CUs; those are not modeled here.
+    Correspondence to real execution assumes valid, non-wrapping spans. -/
+def SvmState.moveBytes (s : SvmState) (dst src len : UInt64) : SvmState :=
+  { s with mem := fun x =>
+      if dst.toNat ≤ x.toNat ∧ x.toNat < dst.toNat + len.toNat then
+        s.mem (src + (x - dst))
+      else s.mem x }
+
+/-- Move bytes using `sol_memmove_`, which permits overlapping spans. -/
+@[noinline] def sysMemmove (dst src len : UInt64) (s : SvmState) : SvmStep Unit :=
+  .ok () (s.moveBytes dst src len)
+
+/-- Every in-range destination byte comes from the original source state. -/
+theorem sysMemmove_snapshot_correct (dst src len x : UInt64) (s : SvmState)
+    (h : dst.toNat ≤ x.toNat ∧ x.toNat < dst.toNat + len.toNat) :
+    (s.moveBytes dst src len).mem x = s.mem (src + (x - dst)) := by
+  simp [SvmState.moveBytes, h]
+
+/-- The destination frame is preserved exactly outside the half-open span. -/
+theorem sysMemmove_preserves_outside_dst (dst src len x : UInt64) (s : SvmState)
+    (h : ¬ (dst.toNat ≤ x.toNat ∧ x.toNat < dst.toNat + len.toNat)) :
+    (s.moveBytes dst src len).mem x = s.mem x := by
+  simp [SvmState.moveBytes, h]
+
+/-- Zero-length moves do not change the modeled state. -/
+theorem sysMemmove_zero_length (dst src : UInt64) (s : SvmState) :
+    sysMemmove dst src 0 s = .ok () s := by
+  have hm : (fun x : UInt64 =>
+      if dst.toNat ≤ x.toNat ∧ x.toNat < dst.toNat + (0 : UInt64).toNat then
+        s.mem (src + (x - dst)) else s.mem x) = s.mem := by
+    funext x
+    have hz : (0 : UInt64).toNat = 0 := rfl
+    have h : ¬ (dst.toNat ≤ x.toNat ∧ x.toNat < dst.toNat + (0 : UInt64).toNat) := by
+      rw [hz]; omega
+    exact ite_eq_right h
+  unfold sysMemmove SvmState.moveBytes
+  rw [hm]
+
+/-- Moving a span onto itself preserves all modeled state. -/
+theorem sysMemmove_self_copy (dst len : UInt64) (s : SvmState) :
+    sysMemmove dst dst len s = .ok () s := by
+  have hm : (fun x : UInt64 =>
+      if dst.toNat ≤ x.toNat ∧ x.toNat < dst.toNat + len.toNat then
+        s.mem (dst + (x - dst)) else s.mem x) = s.mem := by
+    funext x
+    have he : dst + (x - dst) = x := by
+      apply UInt64.toBitVec_inj.mp
+      change dst.toBitVec + (x.toBitVec - dst.toBitVec) = x.toBitVec
+      rw [BitVec.add_comm, BitVec.sub_add_cancel]
+    simp [he]
+  unfold sysMemmove SvmState.moveBytes
+  rw [hm]
+
 /-- Fill `len` bytes at `dst` with `val` via `sol_memset_(dst, val, len)`. -/
 @[noinline] def sysMemset (dst val len : UInt64) (s : SvmState) : SvmStep Unit :=
   let rec loop (i : Nat) (st : SvmState) : SvmState :=
@@ -3044,6 +3099,7 @@ theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
 @[inline] def log64 (a b c d e : UInt64) : SolanaM Unit := sysLog64 a b c d e
 @[inline] def logComputeUnits : SolanaM Unit := sysLogComputeUnits
 @[inline] def memcpy (dst src len : UInt64) : SolanaM Unit := sysMemcpy dst src len
+@[inline] def memmove (dst src len : UInt64) : SolanaM Unit := sysMemmove dst src len
 @[inline] def memset (dst val len : UInt64) : SolanaM Unit := sysMemset dst val len
 @[inline] def sha256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysSha256 valsPtr valsLen resultPtr
 @[inline] def keccak256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysKeccak256 valsPtr valsLen resultPtr

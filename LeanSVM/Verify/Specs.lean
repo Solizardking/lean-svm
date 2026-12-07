@@ -548,6 +548,35 @@ theorem getClockSlot_succeeds (s : SvmState)
   subst hEq
   exact ⟨s', hok, hSp', hFrame⟩
 
+/-- Exact one-step specification for the modeled native move. -/
+theorem sysMemmove_ok_iff (dst src len : UInt64) (s s' : SvmState) :
+    sysMemmove dst src len s = .ok () s' ↔ s' = s.moveBytes dst src len := by
+  constructor
+  · intro h
+    unfold sysMemmove at h
+    cases h
+    rfl
+  · intro h
+    subst s'
+    rfl
+
+/-- Byte-index form of the snapshot specification, under a non-wrapping
+    destination span. Real syscall correspondence also needs a valid source span. -/
+theorem sysMemmove_byte (dst src len off : UInt64) (s s' : SvmState)
+    (hbound : dst.toNat + len.toNat ≤ 2 ^ 64)
+    (hoff : off.toNat < len.toNat)
+    (hok : sysMemmove dst src len s = .ok () s') :
+    s'.mem (dst + off) = s.mem (src + off) := by
+  rw [(sysMemmove_ok_iff dst src len s s').mp hok]
+  have hsum : (dst + off).toNat = dst.toNat + off.toNat :=
+    u64_add_toNat_noWrap (by omega)
+  have hle : dst.toNat ≤ (dst + off).toNat := by omega
+  have hdiff : dst + off - dst = off := by
+    apply UInt64.toNat_inj.mp
+    rw [u64_sub_toNat_noWrap hle, hsum]
+    omega
+  rw [sysMemmove_snapshot_correct dst src len (dst + off) s (by omega), hdiff]
+
 theorem sysKeccak256_ok_iff (valsPtr valsLen resultPtr rc : UInt64) (s s' : SvmState) :
     sysKeccak256 valsPtr valsLen resultPtr s = .ok rc s' ↔
       if resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000 then

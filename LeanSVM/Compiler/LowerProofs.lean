@@ -787,6 +787,10 @@ theorem hardwareIntrinsicRuntimeArity_complete :
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysInvokeSignedC = some 5 := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Arity certificate for the overlap-safe native memory move intrinsic. -/
+theorem hardwareIntrinsicRuntimeArity_memmove :
+    hardwareIntrinsicRuntimeArity? ``LeanSVM.sysMemmove = some 3 := rfl
+
 /-- **THEOREM (`stripRedArg_sound`)**:
     Exact characterization of `Lower.stripRedArg` on both `._redArg` and non-`_redArg` names. -/
 theorem stripRedArg_sound (n : Lean.Name) :

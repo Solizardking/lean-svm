@@ -844,7 +844,7 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.rawStoreU8 | ``LeanSVM.rawStoreU16 | ``LeanSVM.rawStoreU32 | ``LeanSVM.rawStoreU64
   | ``LeanSVM.sysSetReturnData => some 2
   | ``LeanSVM.sysLogComputeUnits => some 0
-  | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 | ``LeanSVM.sysKeccak256
+  | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemmove | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 | ``LeanSVM.sysKeccak256
   | ``LeanSVM.sysGetReturnData => some 3
   | ``LeanSVM.sysMemcmp | ``LeanSVM.sysCreateProgramAddress => some 4
   | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC
@@ -1025,6 +1025,12 @@ private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonE
     let r1 ← valToReg (vals.getD 1 .erased)
     let r2 ← valToReg (vals.getD 2 .erased)
     emit (.syscall none "sol_memcpy_" #[r0, r1, r2])
+    return some (.ctorVal 0 #[.erased, .erased])
+  | ``LeanSVM.sysMemmove =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    emit (.syscall none "sol_memmove_" #[r0, r1, r2])
     return some (.ctorVal 0 #[.erased, .erased])
   | ``LeanSVM.sysMemset =>
     let r0 ← valToReg (vals.getD 0 .erased)
@@ -1453,6 +1459,7 @@ private def isNonPointerPropagatingPrim (baseName : Name) : Bool :=
   baseName == ``LeanSVM.rawStoreU32 || baseName == ``LeanSVM.rawStoreU64 ||
   baseName == ``LeanSVM.sysLog || baseName == ``LeanSVM.sysLog64 ||
   baseName == ``LeanSVM.sysLogComputeUnits || baseName == ``LeanSVM.sysMemcpy ||
+  baseName == ``LeanSVM.sysMemmove ||
   baseName == ``LeanSVM.sysMemset || baseName == ``LeanSVM.sysMemcmp ||
   baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysKeccak256 ||
   baseName == ``LeanSVM.sysGetClock ||

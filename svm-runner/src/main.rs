@@ -1336,8 +1336,33 @@ fn test_compiler_optimizations() {
         assert_eq!(got, i, "counting-loop slot {i} must equal {i}");
     }
 
+    // 18. `UInt8` / `UInt16` `<<<` and `>>>` (`tag = 13`, lean-svm issue #30 gap 2): Lean reduces the
+    //     shift amount modulo the bit width and truncates left shifts to the type; sBPF's 64-bit shifts
+    //     reduce the amount modulo 64 and keep the high bits. `wrapping_shl` / `wrapping_shr` mask the
+    //     amount with `BITS - 1` exactly like Lean's `% 8` / `% 16`.
+    for (x, y) in [
+        (0x81u64, 1u64), (0xFF, 0), (0xFF, 7), (0xFF, 8), (0xFF, 9), (0x80, 255), (0x1234, 4),
+        (0xFFFF, 15), (0xFFFF, 16), (0xFFFF, 17), (0x8001, 0x1F01), (0x0001_0001, 3),
+        (0xDEAD_BEEF_CAFE_F00D, 0xABCD_0003), (u64::MAX, u64::MAX),
+    ] {
+        send_ix(&mut svm, &payer, &[], mk_nat_ix(13, x, y))
+            .expect("narrow shift regression (tag = 13) must succeed");
+        let sd = svm.get_account(&out_addr).unwrap().data;
+        let (a8, s8, a16, s16) = (x as u8, (y as u8) as u32, x as u16, (y as u16) as u32);
+        let expected = [
+            ("UInt8 <<<", a8.wrapping_shl(s8) as u64),
+            ("UInt8 >>>", a8.wrapping_shr(s8) as u64),
+            ("UInt16 <<<", a16.wrapping_shl(s16) as u64),
+            ("UInt16 >>>", a16.wrapping_shr(s16) as u64),
+        ];
+        for (i, (name, want)) in expected.iter().enumerate() {
+            let got = u64::from_le_bytes(sd[i * 8..i * 8 + 8].try_into().unwrap());
+            assert_eq!(got, *want, "{name} with x = {x:#x}, y = {y:#x}: got {got:#x}, want {want:#x}");
+        }
+    }
+
     println!(
-        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + validator!)",
+        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + UInt8/16 shifts + validator!)",
         so.len(), meta.compute_units_consumed
     );
 }

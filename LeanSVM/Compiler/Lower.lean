@@ -677,6 +677,19 @@ def lowerBinScalar (op : BinOp) (mask? : Option UInt64) (a b : Val) : LowerM Val
     return .reg masked
   | none => return .reg dst
 
+/-- Lower a narrow (`UInt8` / `UInt16`) shift `a <<< b` or `a >>> b`.
+    Lean reduces the shift amount modulo the bit width `w` (`UInt8.shiftLeft a b = a <<< (b % 8)`,
+    likewise `% 16`), whereas an sBPF 64-bit shift reduces it modulo 64, so the amount is first
+    masked with `w - 1` (`amtMask`; `w` is a power of two). Narrow values live zero-extended in
+    their register, so a right shift needs no result mask, while a left shift must truncate its
+    result back to `w` bits (`mask? = some (2^w - 1)`). -/
+def lowerNarrowShift (op : BinOp) (mask? : Option UInt64) (amtMask : Int32) (a b : Val) :
+    LowerM Val := do
+  let rb ← valToReg b
+  let amt ← freshVReg
+  emit (.binImm .and64 amt rb amtMask)
+  lowerBinScalar op mask? a (.reg amt)
+
 /-- Lower Lean's unbounded `Nat.add` with checked unsigned 64-bit overflow trapping:
     - Constant path: folds `x + y` at compile time when `< 2^64`, or emits immediate
       `Err.arithmeticOverflow` exit when `x + y ≥ 2^64`.
@@ -1141,6 +1154,10 @@ private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonE
   | ``UInt16.land => some <$> lowerBinScalar .and64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt16.lor  => some <$> lowerBinScalar .or64  none (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt16.xor  => some <$> lowerBinScalar .xor64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``UInt16.shiftLeft  =>
+    some <$> lowerNarrowShift .lsh64 (some 0xFFFF) 15 (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``UInt16.shiftRight =>
+    some <$> lowerNarrowShift .rsh64 none 15 (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt16.decEq | `UInt16.beq => some <$> lowerCmpScalar .eq  (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt16.decLt | `UInt16.blt => some <$> lowerCmpScalar .ult (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt16.decLe | `UInt16.ble => some <$> lowerCmpScalar .ule (vals.getD 0 .erased) (vals.getD 1 .erased)
@@ -1154,6 +1171,10 @@ private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonE
   | ``UInt8.land => some <$> lowerBinScalar .and64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt8.lor  => some <$> lowerBinScalar .or64  none (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt8.xor  => some <$> lowerBinScalar .xor64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``UInt8.shiftLeft  =>
+    some <$> lowerNarrowShift .lsh64 (some 0xFF) 7 (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``UInt8.shiftRight =>
+    some <$> lowerNarrowShift .rsh64 none 7 (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt8.decEq | `UInt8.beq => some <$> lowerCmpScalar .eq  (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt8.decLt | `UInt8.blt => some <$> lowerCmpScalar .ult (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt8.decLe | `UInt8.ble => some <$> lowerCmpScalar .ule (vals.getD 0 .erased) (vals.getD 1 .erased)

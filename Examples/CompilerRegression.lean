@@ -213,6 +213,18 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       -- Ascending counting-loop regression (`i := 0; while i < 8: writeSlotZero(base, i); i += 1`):
       -- exercises `computeForwardFactCert` Phase 2 `VRange` widening under `lean-svm build --certify`!
       fillCountingLoop (AccountView.dataPtr outAcc) 0
+    else if tag == 13 then
+      -- Narrow (`UInt8` / `UInt16`) shifts (lean-svm issue #30, gap 2). Lean reduces the shift amount
+      -- modulo the bit width (8 / 16) and truncates left shifts to the type, whereas sBPF's 64-bit
+      -- shifts reduce the amount modulo 64 and keep the high bits: the lowering must fix up both.
+      let a8  : UInt8  := x.toUInt8
+      let s8  : UInt8  := y.toUInt8
+      let a16 : UInt16 := x.toUInt16
+      let s16 : UInt16 := y.toUInt16
+      AccountView.writeDataU64 outAcc 0  (a8  <<< s8 ).toUInt64
+      AccountView.writeDataU64 outAcc 8  (a8  >>> s8 ).toUInt64
+      AccountView.writeDataU64 outAcc 16 (a16 <<< s16).toUInt64
+      AccountView.writeDataU64 outAcc 24 (a16 >>> s16).toUInt64
     else
       SolanaM.fail Err.invalidInstructionData
   else

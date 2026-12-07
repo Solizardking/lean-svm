@@ -12,7 +12,8 @@ abbrev Ptr := UInt64
 /- Standard Solana ProgramError codes encoded in `r0` (0 = success). -/
 namespace Err
   abbrev success                  : UInt64 := 0
-  abbrev customBase               : UInt64 := 0x0000000100000000 -- fallback if needed
+  /-- Agave `CUSTOM_ZERO`: `ProgramError::Custom(0)` is encoded as `1 <<< 32`, because a raw `0` is success. -/
+  abbrev customBase               : UInt64 := 0x0000000100000000
   abbrev invalidArgument          : UInt64 := 0x0000000200000000
   abbrev invalidInstructionData   : UInt64 := 0x0000000300000000
   abbrev invalidAccountData       : UInt64 := 0x0000000400000000
@@ -34,8 +35,28 @@ namespace Err
   abbrev invalidRealloc           : UInt64 := 0x0000001400000000
   abbrev arithmeticOverflow       : UInt64 := 0x0000001800000000
 
-  /-- Custom program error code `c` (non-zero `UInt32`, encoded in lower 32 bits of `r0`). -/
-  @[inline] def custom (code : UInt32) : UInt64 := code.toUInt64
+  /-- Agave's `ProgramError::Custom(code)` as an sBPF exit code. `Custom(n)` for `n ≠ 0` is `n` itself
+      (the lower 32 bits of `r0`); `Custom(0)` is `customBase` (`1 <<< 32`, Agave's `CUSTOM_ZERO`),
+      because a raw `0` means success. -/
+  @[inline] def custom (code : UInt32) : UInt64 :=
+    if code == 0 then customBase else code.toUInt64
+
+  theorem custom_zero : custom 0 = customBase := rfl
+
+  theorem custom_of_ne_zero (code : UInt32) (h : code ≠ 0) : custom code = code.toUInt64 := by
+    have hb : (code == 0) = false := beq_false_of_ne h
+    simp [custom, hb]
+
+  /-- `Err.custom` never encodes success: every custom error code is a non-zero exit code. -/
+  theorem custom_ne_success (code : UInt32) : custom code ≠ success := by
+    by_cases h : code = 0
+    · subst h; decide
+    · rw [custom_of_ne_zero code h]
+      intro h0
+      apply h
+      have := congrArg UInt64.toNat h0
+      simp at this
+      exact UInt32.toNat_inj.mp (by simpa using this)
 end Err
 
 /- Exact Solana SVM ABI v1 serialized input buffer layout offsets. -/

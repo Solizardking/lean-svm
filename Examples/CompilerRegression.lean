@@ -225,6 +225,12 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       AccountView.writeDataU64 outAcc 8  (a8  >>> s8 ).toUInt64
       AccountView.writeDataU64 outAcc 16 (a16 <<< s16).toUInt64
       AccountView.writeDataU64 outAcc 24 (a16 >>> s16).toUInt64
+    else if tag == 14 then
+      -- `Err.custom` is Agave's `ProgramError::Custom(n)`: `Custom(0)` is `1 <<< 32` (`Err.customBase`,
+      -- never the success code `0`) and `Custom(n)` is `n` otherwise (lean-svm issue #30, gap 4).
+      AccountView.writeDataU64 outAcc 0  (Err.custom x.toUInt32)
+      AccountView.writeDataU64 outAcc 8  (Err.custom y.toUInt32)
+      AccountView.writeDataU64 outAcc 16 (Err.custom 0)
     else
       SolanaM.fail Err.invalidInstructionData
   else

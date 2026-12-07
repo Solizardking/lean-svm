@@ -1361,8 +1361,20 @@ fn test_compiler_optimizations() {
         }
     }
 
+    // 19. `Err.custom` (`tag = 14`, lean-svm issue #30 gap 4): Agave encodes `ProgramError::Custom(0)` as
+    //     `1 << 32` (`Err.customBase`) because a raw `0` is success; `Custom(n)` is `n` for `n != 0`.
+    let custom = |n: u32| -> u64 { if n == 0 { 1u64 << 32 } else { n as u64 } };
+    for (x, y) in [(0u64, 7u64), (7, 0), (0xFFFF_FFFF, 1), (0x1_0000_0000, 0x1_0000_0001)] {
+        send_ix(&mut svm, &payer, &[], mk_nat_ix(14, x, y))
+            .expect("Err.custom regression (tag = 14) must succeed");
+        let cd = svm.get_account(&out_addr).unwrap().data;
+        assert_eq!(u64::from_le_bytes(cd[0..8].try_into().unwrap()), custom(x as u32), "Err.custom ({x:#x} as u32)");
+        assert_eq!(u64::from_le_bytes(cd[8..16].try_into().unwrap()), custom(y as u32), "Err.custom ({y:#x} as u32)");
+        assert_eq!(u64::from_le_bytes(cd[16..24].try_into().unwrap()), 1u64 << 32, "Err.custom 0 must be Err.customBase, not success");
+    }
+
     println!(
-        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + UInt8/16 shifts + validator!)",
+        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + UInt8/16 shifts + Err.custom + validator!)",
         so.len(), meta.compute_units_consumed
     );
 }

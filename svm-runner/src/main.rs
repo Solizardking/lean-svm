@@ -314,14 +314,11 @@ fn test_hashcheck() {
     );
 }
 
-// Feed every vector LeanSVM/Keccak256.lean kernel-checks to the certified program.
-fn test_keccak256() {
-    let so = load_so("keccak256.so");
-    let mut svm = LiteSVM::new();
-    let payer = Keypair::new();
-    let program_id = Address::new_unique();
-    svm.add_program(program_id, &so).unwrap();
-    svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+/// Every known-answer vector `LeanSVM/Keccak256.lean` kernel-checks, run through the certified
+/// `keccak256Entry` on LiteSVM: the digest must land in `data[0..32]` and the 8 bytes after it
+/// must stay untouched.
+fn test_keccak256_known_answers() {
+    let (mut svm, payer, program_id, so) = keccak_program();
 
     // Original Keccak-256 (not SHA3-256), including both sides of the 136-byte rate.
     let vectors: [(Vec<u8>, [u8; 32]); 8] = [
@@ -337,7 +334,7 @@ fn test_keccak256() {
             0xc0, 0xd1, 0xe6, 0xe3, 0x3a, 0x64, 0xa0, 0x36,
             0xec, 0x44, 0xf5, 0x8f, 0xa1, 0x2d, 0x6c, 0x45,
         ]),
-        // keccak_fox — only kernel-checked vector the LiteSVM suite was missing.
+        // keccak_fox
         (b"The quick brown fox jumps over the lazy dog".to_vec(), [
             0x4d, 0x74, 0x1b, 0x6f, 0x1e, 0xb2, 0x9c, 0xb2,
             0xa9, 0xb9, 0x91, 0x1c, 0x82, 0xf5, 0x6f, 0xa8,
@@ -377,15 +374,10 @@ fn test_keccak256() {
             0x5f, 0xa2, 0xf4, 0x9f, 0xdc, 0x7e, 0x63, 0xc8,
         ]),
     ];
+    let count = vectors.len();
     for (payload, expected) in vectors {
         let len = payload.len();
-        let output = Address::new_unique();
-        svm.set_account(output, Account {
-            lamports: 1_000_000,
-            data: vec![0xa5; 40],
-            owner: program_id,
-            ..Default::default()
-        }).unwrap();
+        let output = keccak_output(&mut svm, program_id, 40);
         send_ix(&mut svm, &payer, &[], Instruction {
             program_id,
             accounts: vec![AccountMeta::new(output, false)],
@@ -395,7 +387,7 @@ fn test_keccak256() {
         assert_eq!(&got[..32], &expected, "Keccak mismatch for len={len}");
         assert_eq!(&got[32..], &[0xa5; 8], "Keccak modified the output tail for len={len}");
     }
-    println!("[PASS] Keccak256    | .so = {:>6} B | 8 Lean/LiteSVM vectors", so.len());
+    println!("[PASS] Keccak256    | .so = {:>6} B | {count} kernel-checked vectors", so.len());
 }
 
 /// `solana_packet::PACKET_DATA_SIZE`: the largest serialized transaction the network accepts.
@@ -2095,7 +2087,7 @@ fn main() {
     test_counter();
     test_vault();
     test_hashcheck();
-    test_keccak256();
+    test_keccak256_known_answers();
     test_keccak256_guards();
     test_keccak256_model_parity();
     test_pda_return_data();

@@ -391,6 +391,172 @@ fn test_keccak256() {
     println!("[PASS] Keccak256    | .so = {:>6} B | 7 Lean/LiteSVM vectors", so.len());
 }
 
+/// `solana_packet::PACKET_DATA_SIZE`: the largest serialized transaction the network accepts.
+/// LiteSVM does not enforce it, so the Keccak tests check it themselves.
+const PACKET_DATA_SIZE: usize = 1232;
+
+/// Wire size of a legacy transaction: short_vec signature count + signatures + message.
+fn legacy_tx_wire_size(tx: &Transaction) -> usize {
+    assert!(tx.signatures.len() < 128, "short_vec length prefix assumed to be one byte");
+    1 + 64 * tx.signatures.len() + tx.message_data().len()
+}
+
+/// CU Agave charges for `sol_keccak256` over one slice of `len` bytes: `sha256_base_cost` (85)
+/// plus `max(mem_op_base_cost (10), sha256_byte_cost (1) * len / 2)`.
+fn keccak_syscall_cu(len: u64) -> u64 {
+    85 + std::cmp::max(10, len / 2)
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    assert!(s.len() % 2 == 0, "odd-length hex string");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("bad hex digit"))
+        .collect()
+}
+
+fn keccak_program() -> (LiteSVM, Keypair, Address, Vec<u8>) {
+    let so = load_so("keccak256.so");
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+    (svm, payer, program_id, so)
+}
+
+/// A fresh output account owned by the Keccak program, filled with 0xa5.
+fn keccak_output(svm: &mut LiteSVM, program_id: Address, data_len: usize) -> Address {
+    let output = Address::new_unique();
+    svm.set_account(output, Account {
+        lamports: 1_000_000,
+        data: vec![0xa5; data_len],
+        owner: program_id,
+        ..Default::default()
+    }).unwrap();
+    output
+}
+
+/// Lean model vs Agave, for every instruction-data length a legacy transaction can carry.
+///
+/// `build/keccak_model_vectors.txt` comes from `scripts/KeccakModelVectors.lean`, which evaluates
+/// `LeanSVM.Keccak256.hash`, the function `sysKeccak256` uses to model `sol_keccak256` and so the
+/// one every Verify SDK statement about Keccak depends on. Each vector goes through the certified
+/// program, where Agave's native syscall does the hashing, and the bytes must match.
+fn test_keccak256_model_parity() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("build")
+        .join("keccak_model_vectors.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("failed to read {}: {e} (scripts/build-and-test.sh step 2c writes it)", path.display())
+    });
+    let (mut svm, payer, program_id, so) = keccak_program();
+    let mut overhead: Option<u64> = None;
+    let mut largest_tx = 0;
+    let mut count = 0;
+    for (i, line) in text.lines().enumerate() {
+        let mut fields = line.split(':');
+        let (Some(len), Some(input), Some(digest), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            panic!("malformed vector line {i}: {line:?}");
+        };
+        let len: usize = len.parse().expect("bad vector length");
+        assert_eq!(len, i, "vector lengths must run 0, 1, 2, ... without gaps");
+        let (input, digest) = (hex_decode(input), hex_decode(digest));
+        assert_eq!((input.len(), digest.len()), (len, 32), "malformed vector for len={len}");
+
+        let output = keccak_output(&mut svm, program_id, 40);
+        let ix = Instruction { program_id, accounts: vec![AccountMeta::new(output, false)], data: input };
+        let tx = Transaction::new(&[&payer], Message::new(&[ix], Some(&payer.pubkey())), svm.latest_blockhash());
+        let wire = legacy_tx_wire_size(&tx);
+        assert!(wire <= PACKET_DATA_SIZE, "len={len}: {wire}-byte transaction exceeds PACKET_DATA_SIZE");
+        largest_tx = largest_tx.max(wire);
+        let meta = svm
+            .send_transaction(tx)
+            .unwrap_or_else(|e| panic!("certified Keccak failed for len={len}: {e:?}"));
+        let got = svm.get_account(&output).unwrap().data;
+        assert_eq!(&got[..32], &digest[..], "Lean model and Agave sol_keccak256 disagree for len={len}");
+        assert_eq!(&got[32..], &[0xa5; 8], "Keccak modified the output tail for len={len}");
+        let o = meta
+            .compute_units_consumed
+            .checked_sub(keccak_syscall_cu(len as u64))
+            .unwrap_or_else(|| panic!("len={len}: {} CU is below the syscall's own cost", meta.compute_units_consumed));
+        assert_eq!(*overhead.get_or_insert(o), o, "program CU overhead changed with input length at len={len}");
+        count += 1;
+    }
+    assert!(count > 0, "no vectors in {}", path.display());
+    // The sweep is exhaustive: one more byte of instruction data no longer fits in a packet.
+    let next = Instruction {
+        program_id,
+        accounts: vec![AccountMeta::new(Address::new_unique(), false)],
+        data: vec![0; count],
+    };
+    let next_tx = Transaction::new(&[&payer], Message::new(&[next], Some(&payer.pubkey())), svm.latest_blockhash());
+    assert!(
+        legacy_tx_wire_size(&next_tx) > PACKET_DATA_SIZE,
+        "vectors stop at len={} but len={count} still fits in a packet",
+        count - 1
+    );
+    println!(
+        "[PASS] Keccak256    | .so = {:>6} B | Lean model == Agave for every len 0..={} (tx <= {} B) | CU = {} + 85 + max(10, len/2)",
+        so.len(), count - 1, largest_tx, overhead.unwrap()
+    );
+}
+
+/// The certified program's guards, on-chain: a readonly or short output account fails with
+/// `InvalidAccountData`, no accounts fails with `NotEnoughAccountKeys`, and exactly 32 bytes is enough.
+fn test_keccak256_guards() {
+    let (mut svm, payer, program_id, _) = keccak_program();
+    let expect_err = |res: litesvm::types::TransactionResult, want: &str, what: &str| match res {
+        Ok(_) => panic!("{what}: expected {want}, but the transaction succeeded"),
+        Err(e) => assert_eq!(format!("{:?}", e.err), want, "{what}"),
+    };
+
+    let readonly = keccak_output(&mut svm, program_id, 40);
+    expect_err(
+        send_ix(&mut svm, &payer, &[], Instruction {
+            program_id,
+            accounts: vec![AccountMeta::new_readonly(readonly, false)],
+            data: b"abc".to_vec(),
+        }),
+        "InstructionError(0, InvalidAccountData)",
+        "readonly output account",
+    );
+    assert_eq!(svm.get_account(&readonly).unwrap().data, vec![0xa5; 40]);
+
+    let short = keccak_output(&mut svm, program_id, 31);
+    expect_err(
+        send_ix(&mut svm, &payer, &[], Instruction {
+            program_id,
+            accounts: vec![AccountMeta::new(short, false)],
+            data: b"abc".to_vec(),
+        }),
+        "InstructionError(0, InvalidAccountData)",
+        "31-byte output account",
+    );
+    assert_eq!(svm.get_account(&short).unwrap().data, vec![0xa5; 31]);
+
+    expect_err(
+        send_ix(&mut svm, &payer, &[], Instruction { program_id, accounts: vec![], data: b"abc".to_vec() }),
+        "InstructionError(0, NotEnoughAccountKeys)",
+        "no output account",
+    );
+
+    let exact = keccak_output(&mut svm, program_id, 32);
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id,
+        accounts: vec![AccountMeta::new(exact, false)],
+        data: b"abc".to_vec(),
+    }).expect("32-byte output account must be accepted");
+    assert_eq!(
+        svm.get_account(&exact).unwrap().data,
+        hex_decode("4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"),
+    );
+    println!("[PASS] Keccak256    | guards: readonly / 31 B / no account rejected; exactly 32 B accepted");
+}
+
 /// Test Multi-SPL Token (Token A) + SPL Token-2022 (Token B) Constant-Product AMM!
 fn test_amm() {
     let so = load_so("amm.so");
@@ -1923,6 +2089,8 @@ fn main() {
     test_vault();
     test_hashcheck();
     test_keccak256();
+    test_keccak256_guards();
+    test_keccak256_model_parity();
     test_pda_return_data();
     test_amm();
     test_lending();

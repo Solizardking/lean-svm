@@ -34,6 +34,10 @@ for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so" \
   echo "  [REPRO OK] build/$outf  sha256=$sha"
 done
 
+echo "=== 2c. Emit Lean Keccak-256 model vectors for the LiteSVM differential test ==="
+lake env lean --run scripts/KeccakModelVectors.lean > build/keccak_model_vectors.txt
+echo "  [MODEL OK] build/keccak_model_vectors.txt  $(wc -l < build/keccak_model_vectors.txt) vectors from LeanSVM.Keccak256.hash"
+
 echo "=== 3. Compile hand-rolled #![no_std] Rust baselines (if Solana platform-tools installed) ==="
 SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.cache/solana/v1.58/platform-tools}"
 if [ -x "$SOLANA_TOOLS/rust/bin/rustc" ]; then

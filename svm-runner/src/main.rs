@@ -1837,7 +1837,90 @@ fn test_pda_return_data() {
     );
 }
 
+/// Falcon-512 (round-3) on-chain verifier: every vector in `tests/falcon512/vectors.json`
+/// (12 official reference KATs in padded + compressed form, tampered variants, synthetic
+/// multi-block messages) must be accepted / rejected exactly as `expect` says, which the
+/// Lean `falcon-vectors` runner checks against `LeanSVM.Falcon512.verify` and `verifySpec`.
+fn test_falcon512() {
+    let so = load_so("falcon512_verify.so");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/falcon512/vectors.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("vectors.json")).expect("json");
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    };
+    const SCRATCH_LEN: usize = 27904;
+    let compute_budget: Address = address!("ComputeBudget111111111111111111111111111111");
+    let mut cu_limit = vec![2u8];
+    cu_limit.extend_from_slice(&1_400_000u32.to_le_bytes());
+
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    let (mut ok, mut oversize, mut max_cu, mut kat_cu) = (0usize, 0usize, 0u64, 0u64);
+    let vectors = json["vectors"].as_array().unwrap();
+    for v in vectors {
+        let name = v["name"].as_str().unwrap();
+        let expect = v["expect"].as_bool().unwrap();
+        let (pk, msg, sig) = (hex(v["pk"].as_str().unwrap()), hex(v["msg"].as_str().unwrap()), hex(v["sig"].as_str().unwrap()));
+        let pk_addr = Address::new_unique();
+        let scr_addr = Address::new_unique();
+        svm.set_account(pk_addr, Account { lamports: 1_000_000_000, data: pk.clone(), owner: SYSTEM_PROGRAM_ID, ..Default::default() }).unwrap();
+        svm.set_account(scr_addr, Account { lamports: 1_000_000_000, data: vec![0u8; SCRATCH_LEN], owner: program_id, ..Default::default() }).unwrap();
+        let mut data = (sig.len() as u16).to_le_bytes().to_vec();
+        data.extend_from_slice(&sig);
+        data.extend_from_slice(&msg);
+        let ixs = [
+            Instruction { program_id: compute_budget, accounts: vec![], data: cu_limit.clone() },
+            Instruction {
+                program_id,
+                accounts: vec![AccountMeta::new_readonly(pk_addr, false), AccountMeta::new(scr_addr, false)],
+                data,
+            },
+        ];
+        let message = Message::new(&ixs, Some(&payer.pubkey()));
+        let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+        // legacy wire size: shortvec(1) + 64-byte signature + message
+        let wire = 1 + 64 + tx.message.serialize().len();
+        if wire > 1232 {
+            oversize += 1;
+        }
+        let res = svm.send_transaction(tx);
+        svm.expire_blockhash();
+        let accepted = match &res {
+            Ok(meta) => {
+                if std::env::var("FALCON_VERBOSE").is_ok() { println!("  {name:<28} ok   CU={} wire={wire}", meta.compute_units_consumed); }
+                max_cu = max_cu.max(meta.compute_units_consumed);
+                if name == "kat0-compressed" { kat_cu = meta.compute_units_consumed; }
+                assert_eq!(svm.get_account(&scr_addr).unwrap().data[21544], 1, "{name}: verdict byte");
+                true
+            }
+            Err(e) => {
+                if std::env::var("FALCON_VERBOSE").is_ok() { println!("  {name:<28} err  CU={} wire={wire} {:?}", e.meta.compute_units_consumed, e.err); }
+                let logs = e.meta.logs.join(" | ");
+                assert!(!logs.contains("exceeded CUs") && !logs.contains("Access violation"),
+                        "{name}: verifier crashed instead of rejecting: {logs}");
+                false
+            }
+        };
+        assert_eq!(accepted, expect, "Falcon-512 vector {name}: on-chain {accepted}, expected {expect} ({:?})",
+                   res.as_ref().err().map(|e| e.err.clone()));
+        ok += 1;
+    }
+    println!(
+        "[PASS] Falcon512    | .so = {:>6} B | {ok}/{} vectors match (incl. 12 reference KATs) | CUs: KAT={kat_cu}, max={max_cu} | {oversize} vectors exceed a 1232-byte tx (LiteSVM only)",
+        so.len(), vectors.len()
+    );
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "falcon512") {
+        test_falcon512();
+        return;
+    }
     println!("==================================================================================");
     println!("  lean-svm Full LiteSVM Verification & CU Benchmarks (SPL Token + Token-2022)");
     println!("==================================================================================");
@@ -1853,6 +1936,7 @@ fn main() {
     test_security_regressions();
     test_compiler_optimizations();
     test_spl_token_v1_parity();
+    test_falcon512();
     bench_vs_rust();
     println!("  ALL 8 FORMALLY VERIFIED LEAN 4 PROGRAMS + HEAD-TO-HEAD RUST BENCHMARKS PASSED!");
     println!("==================================================================================");

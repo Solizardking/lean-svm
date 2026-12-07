@@ -166,6 +166,37 @@ Every single theorem across **both** core `lean-svm` and `equiv-asymmetric-svm` 
 
 ---
 
+## Falcon-512 Post-Quantum Signature Verification
+
+A zero-heap, on-chain verifier for **Falcon-512** (NIST round-3 format, the same wire format as the reference `falcon_verify`), written in Lean 4 and compiled by `lean-svm`, with a pure Lean reference to test it against.
+
+| Piece | What it is |
+|---|---|
+| `LeanSVM/Shake256.lean` | FIPS 202 SHAKE256 on `Keccak256.permute` (domain `0x1F`, multi-block squeeze), with kernel-checked FIPS 202 vectors. |
+| `LeanSVM/Falcon512.lean` | Pure verifier: public-key decoding, compressed and padded `s₂` decoding (rejects `-0`, \|s₂ᵢ\| > 2047, nonzero padding and trailing bytes), `HashToPoint`, and the norm bound `‖s₁‖² + ‖s₂‖² ≤ 34034726`. `verifySpec` uses the schoolbook negacyclic product (the definition *is* the spec); `verify` uses an NTT with `ψ = 10302`. |
+| `Examples/Falcon512Verify.lean` | On-chain program. Account 0 holds the 897-byte public key; account 1 is a program-owned scratch account (27,904 bytes); instruction data is `sigLen:u16 ‖ sig ‖ msg`. It succeeds iff the signature verifies, and otherwise fails with custom errors 1–7. Twiddle tables are computed in-program, so no table is trusted. Builds with `--certify` (lowering, optimisation and refinement all CERTIFIED, 0 unverified peephole rewrites). |
+| `tests/falcon512/` | 50 vectors: the **12 official round-3 reference KATs** (Falcon-512, padded and compressed), 13 tampered variants, and 13 synthetic multi-block and exact-norm-bound vectors. `falcon-vectors` checks `verify = verifySpec = expected`, NTT against schoolbook, and SHAKE256 and `HashToPoint` against `hashlib`. |
+
+**On LiteSVM (`svm-runner`):** all 50 vectors match. A reference KAT verifies in **≈ 502k CU** (certified ELF, 11,176 B), well inside the 1.4M per-transaction limit. The rough costs are about 13k CU per Keccak-f permutation, about 62k CU for decoding, and the rest for the twiddle tables and three NTTs. A 666-byte padded signature plus a short message fits in one 1,232-byte transaction when the key lives in an account.
+
+**Proved** (zero `sorry`; axioms ⊆ `propext`, `Classical.choice`, `Quot.sound`):
+- `ψ⁵¹² ≡ −1` and `ψ¹⁰²⁴ ≡ 1`; the inverse tables are pointwise inverses; `n·n⁻¹ ≡ 1`.
+- Every intermediate fits in `u64`, and the norm accumulator cannot overflow.
+- A decoded key has 512 coefficients, all `< q`; a decoded `s₂` coefficient lies in `[−2047, 2047]`, and a set sign bit means it is strictly negative.
+- The program's constants equal the spec's.
+
+**Not proved yet:**
+- `verify = verifySpec` for all inputs (NTT ≡ schoolbook). It is differential-tested.
+- Refinement of the on-chain program against `LeanSVM.Falcon512.verify`. It is differential-tested on LiteSVM.
+
+Both are the natural next proof obligations. This code verifies signatures only. It has no key generation or signing, and it has not been audited.
+
+```bash
+lake build falcon-vectors && .lake/build/bin/falcon-vectors tests/falcon512/vectors.json
+lake exe lean-svm build Examples.Falcon512Verify Examples.Falcon512Verify.entrypoint -o build/falcon512_verify.so --certify
+cargo run --manifest-path svm-runner/Cargo.toml --release -- falcon512
+```
+
 ## Quick Start
 
 ```bash

@@ -208,8 +208,9 @@ namespace LeanSVM.CPI
   SolanaM.require (rc == 0) rc
 
 /-- Shared helper: write a 3-seed PDA `SolSignerSeedsC` (`[tag(4B), keySeed(32B), bump(1B)]`)
-    into a 72-byte buffer `sbuf` (`seedBuf:8 + seedsArr:48 + signersArr:16`) and return `signersArr`. -/
-@[inline] private def writePdaSigner3 (sbuf : Ptr) (tagU32 : UInt32) (keySeedPtr : Ptr) (bump : UInt8) :
+    into a 72-byte buffer `sbuf` (`seedBuf:8 + seedsArr:48 + signersArr:16`) and return `signersArr`.
+    For any other seed count build the signer with `writeSignerSeed` / `writeSignerSeeds` instead. -/
+@[inline] def writePdaSigner3 (sbuf : Ptr) (tagU32 : UInt32) (keySeedPtr : Ptr) (bump : UInt8) :
     SolanaM Ptr := do
   let seedsArr   := sbuf + 8
   let signersArr := sbuf + 56
@@ -263,6 +264,74 @@ namespace LeanSVM.CPI
   writeInstruction buf (AccountView.keyPtr sysProg) metas 1 data 36
   let signersArr ← writePdaSigner3 sbuf tagU32 keySeedPtr bump
   let rc ← sysInvokeSignedC buf infos 1 signersArr 1
+  SolanaM.require (rc == 0) rc
+
+/-! ### PDA signers with any number of seeds (`SolSignerSeedsC` built by the caller)
+
+  `systemAllocateSigned` / `systemAssignSigned` hard-wire the 3-seed layout
+  `[tag(4B), keySeed(32B), bump(1B)]`. A PDA derived from any other seed list (for example four
+  seeds `["bunker", authority, nonce, bump]`) builds its own signer on the caller's stack with
+  `writeSignerSeed` / `writeSignerSeeds` (up to Agave's `MAX_SEEDS = 16`, each seed at most
+  `MAX_SEED_LEN = 32` bytes, the bump included as the last seed) and passes it to the
+  `*WithSigners` CPIs below:
+
+  ```
+  let sbuf ← stackAlloc 80                       -- 4 × SolSignerSeedC + 1 × SolSignerSeedsC
+  writeSignerSeed sbuf 0  seed0Ptr seed0Len
+  writeSignerSeed sbuf 16 seed1Ptr seed1Len
+  writeSignerSeed sbuf 32 seed2Ptr seed2Len
+  writeSignerSeed sbuf 48 bumpPtr  1
+  writeSignerSeeds (sbuf + 64) sbuf 4
+  systemAllocateWithSigners sysProg pdaAcc space (sbuf + 64) 1
+  ```
+-/
+
+/-- Write one 16-byte `SolSignerSeedC` `[addr, len]` at `seedsArr + off` (`off = 16 * seedIndex`). -/
+@[inline] def writeSignerSeed (seedsArr : Ptr) (off : UInt64) (addr len : UInt64) : SolanaM Unit := do
+  storeU64 seedsArr off addr
+  storeU64 seedsArr (off + 8) len
+
+/-- Write one 16-byte `SolSignerSeedsC` `[seeds_addr, seeds_len]` (a single signer of `numSeeds`
+    seeds) at `signersArr`. Pass `signersArr` as `seedsPtr` (with `seedsLen = 1`) to `sysInvokeSignedC`
+    or to the `*WithSigners` CPIs; several signers are consecutive 16-byte records. -/
+@[inline] def writeSignerSeeds (signersArr seedsArr : Ptr) (numSeeds : UInt64) : SolanaM Unit := do
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 numSeeds
+
+/-- Invoke Solana `SystemProgram::Allocate` (opcode 8u32) for `pdaAcc`, signed by the caller-built
+    `SolSignerSeedsC` array `signersPtr` of `signersLen` signers (see `writeSignerSeed`).
+    Same wire format as `systemAllocateSigned`, for PDAs with any seed list. -/
+@[noinline] def systemAllocateWithSigners (sysProg pdaAcc : AccountView) (space : UInt64)
+    (signersPtr signersLen : UInt64) : SolanaM Unit := do
+  -- 40B ix + 16B meta + 56B info + 16B data = 128 bytes
+  let buf ← stackAlloc 128
+  let metas := buf + 40
+  let infos := buf + 56
+  let data  := buf + 112
+  storeU32 data 0 8
+  storeU64 data 4 space
+  writeMeta metas pdaAcc 1 1
+  writeAccountInfo infos pdaAcc
+  writeInstruction buf (AccountView.keyPtr sysProg) metas 1 data 12
+  let rc ← sysInvokeSignedC buf infos 1 signersPtr signersLen
+  SolanaM.require (rc == 0) rc
+
+/-- Invoke Solana `SystemProgram::Assign` (opcode 1u32) giving `pdaAcc` to `newOwnerKeyPtr`, signed by
+    the caller-built `SolSignerSeedsC` array `signersPtr` of `signersLen` signers (see
+    `writeSignerSeed`). Same wire format as `systemAssignSigned`, for PDAs with any seed list. -/
+@[noinline] def systemAssignWithSigners (sysProg pdaAcc : AccountView) (newOwnerKeyPtr : Ptr)
+    (signersPtr signersLen : UInt64) : SolanaM Unit := do
+  -- 40B ix + 16B meta + 56B info + 40B data = 152 bytes
+  let buf ← stackAlloc 152
+  let metas := buf + 40
+  let infos := buf + 56
+  let data  := buf + 112
+  storeU32 data 0 1
+  pubkeyCopy (data + 4) newOwnerKeyPtr
+  writeMeta metas pdaAcc 1 1
+  writeAccountInfo infos pdaAcc
+  writeInstruction buf (AccountView.keyPtr sysProg) metas 1 data 36
+  let rc ← sysInvokeSignedC buf infos 1 signersPtr signersLen
   SolanaM.require (rc == 0) rc
 
 /-- Invoke SPL Token OR SPL Token-2022 `InitializeAccount3` (opcode 18u8) to initialize

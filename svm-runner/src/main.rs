@@ -1874,6 +1874,75 @@ fn test_pda_return_data() {
     );
 }
 
+/// `Examples.PdaSigner4` (lean-svm issue #30, gap 3): a PDA derived from FOUR seeds
+/// `["bunker", payer, nonce, bump]` is funded, allocated and assigned through
+/// `CPI.systemAllocateWithSigners` / `CPI.systemAssignWithSigners` with a caller-built 4-seed signer
+/// (the stock `systemAllocateSigned` / `systemAssignSigned` helpers only sign 3 seeds).
+fn test_pda_signer4() {
+    let so = load_so("pda_signer4.so");
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    let space = 64usize;
+    let rent = svm.minimum_balance_for_rent_exemption(space);
+    let mk_ix = |pda: Address, nonce: u64| -> Instruction {
+        let mut data = Vec::with_capacity(16);
+        data.extend_from_slice(&nonce.to_le_bytes());
+        data.extend_from_slice(&rent.to_le_bytes());
+        Instruction {
+            program_id,
+            accounts: vec![
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new(pda, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            ],
+            data,
+        }
+    };
+    let derive = |nonce: u64| -> (Address, u8) {
+        Address::find_program_address(
+            &[b"bunker", payer.pubkey().as_ref(), &nonce.to_le_bytes()],
+            &program_id,
+        )
+    };
+
+    // 1. Positive: 4-seed signer `["bunker", payer, nonce, bump]` creates the PDA account.
+    let nonce = 0x0123_4567_89AB_CDEFu64;
+    let (pda, _bump) = derive(nonce);
+    let meta = send_ix(&mut svm, &payer, &[], mk_ix(pda, nonce))
+        .expect("4-seed PDA creation (fund + allocate + assign) must succeed");
+    let acc = svm.get_account(&pda).expect("PDA account must exist");
+    assert_eq!(acc.owner, program_id, "PDA must be assigned to the program");
+    assert_eq!(acc.data.len(), space, "PDA must be allocated to {space} bytes");
+    assert_eq!(acc.lamports, rent, "PDA must hold exactly the rent-exempt minimum");
+
+    // 2. A second nonce creates an independent PDA (the third seed really is part of the signer).
+    let nonce2 = 7u64;
+    let (pda2, _) = derive(nonce2);
+    assert_ne!(pda, pda2, "different nonces must derive different PDAs");
+    send_ix(&mut svm, &payer, &[], mk_ix(pda2, nonce2))
+        .expect("second 4-seed PDA creation must succeed");
+    assert_eq!(svm.get_account(&pda2).unwrap().owner, program_id);
+
+    // 3. Negative: passing the PDA of another nonce is rejected and creates nothing.
+    let (pda3, _) = derive(99);
+    let err = send_ix(&mut svm, &payer, &[], mk_ix(pda3, 100))
+        .expect_err("a PDA that does not match the instruction nonce must be rejected");
+    assert!(
+        format!("{:?}", err.err).contains("InvalidSeeds"),
+        "expected InvalidSeeds, got {:?}", err.err
+    );
+    assert!(svm.get_account(&pda3).is_none(), "rejected creation must leave no account");
+
+    println!(
+        "  [PASS] PdaSigner4 (certified): {:>5} B ELF | 4-seed PDA fund+allocate+assign via writeSignerSeed/*WithSigners, 2 nonces + wrong-PDA reject | create={} CU",
+        so.len(), meta.compute_units_consumed
+    );
+}
+
 fn main() {
     println!("==================================================================================");
     println!("  lean-svm Full LiteSVM Verification & CU Benchmarks (SPL Token + Token-2022)");
@@ -1883,6 +1952,7 @@ fn main() {
     test_vault();
     test_hashcheck();
     test_pda_return_data();
+    test_pda_signer4();
     test_amm();
     test_lending();
     test_dutch_auction();

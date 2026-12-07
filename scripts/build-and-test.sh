@@ -16,6 +16,11 @@ lake exe lean-svm build Examples.DutchAuction Examples.DutchAuction.entrypoint -
 lake exe lean-svm build Examples.BondingCurve Examples.BondingCurve.entrypoint -o build/bonding_curve.so
 lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.entrypoint -o build/compiler_regression.so
 lake exe lean-svm build Examples.PdaReturnData Examples.PdaReturnData.entrypoint -o build/pda_return_data.so --certify
+lake exe lean-svm build Examples.Falcon512Verify Examples.Falcon512Verify.entrypoint -o build/falcon512_verify.so --certify
+
+echo "=== 2a. Falcon-512: pure Lean verifiers (NTT + schoolbook spec) vs reference KATs ==="
+lake build falcon-vectors
+.lake/build/bin/falcon-vectors tests/falcon512/vectors.json
 
 echo "=== 2b. Verify bit-for-bit reproducible compiler builds (independent invocations) ==="
 REPRO_DIR=$(mktemp -d)

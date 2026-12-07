@@ -12,3 +12,9 @@ name = "Examples"
 name = "lean-svm"
 root = "Main"
 supportInterpreter = true
+
+[[lean_exe]]
+name = "falcon-vectors"
+srcDir = "tests/falcon512"
+root = "FalconVectors"
+supportInterpreter = true

@@ -118,30 +118,408 @@ def cpiCalleeAccSpec (mem : UInt64 → UInt8) (inv : CpiInvocation)
     lamports     := memReadU64 mem info.lamportsPtr
     dataLen      := info.dataLen }
 
-/-- Full list of marshaled callee `SerializedAccSpec`s for `inv.infos`. -/
+/-! #### Canonical public-key account resolution (Agave `translate_accounts_common`)
+
+    Agave does NOT pair instruction metas with supplied infos positionally: for each
+    instruction account (in meta order) it locates the caller's account BY PUBLIC KEY
+    (first match in the supplied `AccountInfo` array), later occurrences of an already
+    translated instruction account are skipped and serialize as 8-byte duplicate slots
+    pointing at the first occurrence, and a key with no matching info fails with
+    `MissingAccount`. The definitions below model exactly that single resolution,
+    shared by marshaling, callee invocation, and writeback. -/
+
+/-- Resolve one instruction meta to the FIRST supplied info whose key matches
+    (Agave: `account_info_keys.iter().position(key)`). -/
+def resolveCpiInfo (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (m : CpiAccountMeta) : Option CpiAccountInfo :=
+  inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr)
+
+theorem find?_eq_some_mem_and_pred {α : Type} {p : α → Bool} :
+    ∀ {l : List α} {a : α}, l.find? p = some a → a ∈ l ∧ p a = true := by
+  intro l
+  induction l with
+  | nil => intro a h; simp at h
+  | cons x xs ih =>
+    intro a h
+    by_cases hx : p x = true
+    · simp only [List.find?_cons, hx] at h
+      have hxa : x = a := by simpa using h
+      subst hxa
+      exact ⟨List.mem_cons_self, hx⟩
+    · have hxf : p x = false := by
+        cases hpx : p x with
+        | false => rfl
+        | true => exact absurd hpx hx
+      simp only [List.find?_cons, hxf] at h
+      have h' := ih h
+      exact ⟨List.mem_cons_of_mem x h'.1, h'.2⟩
+
+theorem resolveCpiInfo_eq_some {mem : UInt64 → UInt8} {inv : CpiInvocation}
+    {m : CpiAccountMeta} {info : CpiAccountInfo}
+    (h : resolveCpiInfo mem inv m = some info) :
+    info ∈ inv.infos ∧ memEq32 mem info.keyPtr m.pubkeyPtr = true :=
+  find?_eq_some_mem_and_pred h
+
+/-- A `find?` over a list whose matching elements are all equal to `a` finds `a`
+    whenever `a` is a matching member. -/
+theorem find?_eq_some_of_unique {α : Type} {p : α → Bool} {a : α} :
+    ∀ {l : List α}, (∀ x ∈ l, p x = true → x = a) → p a = true → a ∈ l →
+      l.find? p = some a := by
+  intro l
+  induction l with
+  | nil => intro _ _ hmem; simp at hmem
+  | cons x xs ih =>
+    intro huniq ha hmem
+    rw [List.find?_cons]
+    by_cases hx : p x = true
+    · simp only [hx]
+      exact congrArg some (huniq x (List.mem_cons_self) hx)
+    · have hxf : p x = false := by
+        cases hpx : p x with
+        | false => rfl
+        | true => exact absurd hpx hx
+      simp only [hxf]
+      apply ih
+      · intro y hy hpy; exact huniq y (List.mem_cons_of_mem x hy) hpy
+      · exact ha
+      · rcases List.mem_cons.mp hmem with rfl | hmem'
+        · exact absurd ha hx
+        · exact hmem'
+
+/-- Resolve every decoded meta, in meta order, against `inv.infos` by key.
+    Returns `none` iff some meta's key is absent (Agave `MissingAccount`). -/
+def resolveCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    List CpiAccountMeta → Option (List CpiAccountInfo)
+  | [] => some []
+  | m :: ms =>
+    match resolveCpiInfo mem inv m, resolveCpiInfos mem inv ms with
+    | some info, some rest => some (info :: rest)
+    | _, _ => none
+
+/-- Every decoded meta of `inv` resolved by key against `inv.infos`. -/
+def cpiResolvedInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    Option (List CpiAccountInfo) :=
+  resolveCpiInfos mem inv (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+
+/-- One-step unfolding of `resolveCpiInfos` on a cons list (bind/map form). -/
+theorem resolveCpiInfos_cons (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (m : CpiAccountMeta) (ms : List CpiAccountMeta) :
+    resolveCpiInfos mem inv (m :: ms) =
+      (resolveCpiInfo mem inv m).bind fun info =>
+        (resolveCpiInfos mem inv ms).map (info :: ·) := by
+  have hstep : resolveCpiInfos mem inv (m :: ms) =
+      match resolveCpiInfo mem inv m, resolveCpiInfos mem inv ms with
+      | some info, some rest => some (info :: rest)
+      | _, _ => none := rfl
+  rw [hstep]
+  generalize resolveCpiInfo mem inv m = a
+  generalize resolveCpiInfos mem inv ms = b
+  cases a <;> cases b <;>
+    simp only [Option.bind_some, Option.bind_none, Option.map_some, Option.map_none]
+
+/-- Every element of a successful key resolution is one of the supplied `inv.infos`. -/
+theorem mem_inv_of_mem_resolveCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    ∀ (ms : List CpiAccountMeta) (resolved : List CpiAccountInfo),
+      resolveCpiInfos mem inv ms = some resolved →
+      ∀ info ∈ resolved, info ∈ inv.infos := by
+  intro ms
+  induction ms with
+  | nil =>
+    intro resolved hres info hi
+    simp only [resolveCpiInfos, Option.some.injEq] at hres
+    subst hres
+    simp at hi
+  | cons m ms ih =>
+    intro resolved hres info hi
+    rw [resolveCpiInfos_cons] at hres
+    cases h1 : resolveCpiInfo mem inv m with
+    | none => rw [h1] at hres; cases hres
+    | some i0 =>
+      cases h2 : resolveCpiInfos mem inv ms with
+      | none => rw [h1, h2] at hres; cases hres
+      | some rest =>
+        rw [h1, h2] at hres
+        have hEq : i0 :: rest = resolved := Option.some.inj hres
+        subst hEq
+        cases List.mem_cons.mp hi with
+        | inl he => subst he; exact (resolveCpiInfo_eq_some h1).1
+        | inr hm => exact ih rest h2 info hm
+
+/-- Membership in the writeback iteration list (resolved infos, falling back to
+    `inv.infos` when resolution failed) always lands in `inv.infos`. -/
+theorem mem_inv_of_mem_getD_resolved (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    {info : CpiAccountInfo}
+    (hmem : info ∈ (cpiResolvedInfos mem inv).getD inv.infos) : info ∈ inv.infos := by
+  cases hres : cpiResolvedInfos mem inv with
+  | none =>
+    rw [hres] at hmem
+    exact hmem
+  | some resolved =>
+    rw [hres] at hmem
+    exact mem_inv_of_mem_resolveCpiInfos mem inv _ resolved hres info hmem
+
+/-- If every meta has at least one key-matching info, key resolution succeeds, and
+    every resolved info key-matches its meta (and comes from `inv.infos`). -/
+theorem resolveCpiInfos_of_forall_exists (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    ∀ (ms : List CpiAccountMeta),
+      (∀ m ∈ ms, ∃ info ∈ inv.infos, memEq32 mem info.keyPtr m.pubkeyPtr = true) →
+      ∃ resolved, resolveCpiInfos mem inv ms = some resolved ∧
+        resolved.length = ms.length ∧
+        ∀ (i : Nat) (hi : i < ms.length),
+          ∃ hi' : i < resolved.length,
+            (resolved[i]'hi') ∈ inv.infos ∧
+            memEq32 mem (resolved[i]'hi').keyPtr (ms[i]'hi).pubkeyPtr = true := by
+  intro ms
+  induction ms with
+  | nil =>
+    intro _
+    exact ⟨[], rfl, rfl, fun i hi => (Nat.not_lt_zero i hi).elim⟩
+  | cons m ms ih =>
+    intro hAll
+    obtain ⟨info0, hmem0, hkey0⟩ := hAll m List.mem_cons_self
+    have hfind : ∃ i0, resolveCpiInfo mem inv m = some i0 := by
+      cases h1 : resolveCpiInfo mem inv m with
+      | some i0 => exact ⟨i0, rfl⟩
+      | none =>
+        exfalso
+        have h2 : inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) = none := h1
+        have hnone := List.find?_eq_none.mp h2
+        exact hnone info0 hmem0 hkey0
+    obtain ⟨i0, h1⟩ := hfind
+    obtain ⟨rest, hrest, hlen, hspec⟩ :=
+      ih (fun m' hm' => hAll m' (List.mem_cons_of_mem m hm'))
+    refine ⟨i0 :: rest, ?_, by simp [hlen], ?_⟩
+    · rw [resolveCpiInfos_cons, h1, hrest]; rfl
+    · intro i hi
+      cases i with
+      | zero =>
+        exact ⟨Nat.succ_pos _, (resolveCpiInfo_eq_some h1).1, (resolveCpiInfo_eq_some h1).2⟩
+      | succ i' =>
+        obtain ⟨hi'', hmem, hkey⟩ := hspec i' (by simpa using hi)
+        exact ⟨Nat.succ_lt_succ hi'', hmem, hkey⟩
+
+theorem decodeCpiMetas_length_aux (mem : UInt64 → UInt8) (metasPtr : UInt64) :
+    ∀ n : Nat, (decodeCpiMetas mem metasPtr n).length = n
+  | 0 => rfl
+  | k + 1 => by simp [decodeCpiMetas, decodeCpiMetas_length_aux mem (metasPtr + 16) k]
+
+/-- Metas paired with their key-resolved infos, in meta order. -/
+def cpiResolvedPairs (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    Option (List (CpiAccountMeta × CpiAccountInfo)) :=
+  (cpiResolvedInfos mem inv).map
+    (fun infos => (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip infos)
+
+theorem resolveCpiInfos_length {mem : UInt64 → UInt8} {inv : CpiInvocation} :
+    ∀ {ms : List CpiAccountMeta} {infos : List CpiAccountInfo},
+      resolveCpiInfos mem inv ms = some infos → infos.length = ms.length
+  | [], infos, h => by simp [resolveCpiInfos] at h; subst h; rfl
+  | m :: ms, infos, h => by
+    have ih : ∀ rest : List CpiAccountInfo,
+        resolveCpiInfos mem inv ms = some rest → rest.length = ms.length :=
+      fun rest hr => resolveCpiInfos_length hr
+    unfold resolveCpiInfos at h
+    cases h1 : resolveCpiInfo mem inv m <;> cases h2 : resolveCpiInfos mem inv ms <;>
+      simp only [h1, h2] at h
+    · cases h
+    · cases h
+    · cases h
+    · rw [← Option.some.inj h]; simp [ih _ h2]
+
+/-- The 8-byte duplicate `SerializedAccSpec` for a repeated instruction account:
+    only the duplicate marker byte (index of the FIRST occurrence) is serialized. -/
+def cpiDupAccSpec (key : Pubkey) (firstIdx : Nat) : SerializedAccSpec :=
+  { isDup        := true
+    dupIdx       := UInt8.ofNat firstIdx
+    isSigner     := 0
+    isWritable   := 0
+    isExecutable := 0
+    key          := key
+    owner        := Pubkey.zero
+    lamports     := 0
+    dataLen      := 0 }
+
+/-- Build callee specs from key-resolved `(meta, info)` pairs in meta order: the first
+    occurrence of each key gets the full `cpiCalleeAccSpec` of its resolved info; every
+    later occurrence becomes a `cpiDupAccSpec` alias of the first occurrence's index. -/
+def cpiResolvedAccSpecsGo (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    Nat → List (Pubkey × Nat) → List (CpiAccountMeta × CpiAccountInfo) →
+      List SerializedAccSpec
+  | _, _, [] => []
+  | idx, seen, (_, info) :: rest =>
+    let key := memReadPubkey mem info.keyPtr
+    match seen.find? (fun e => decide (e.1 = key)) with
+    | some (_, j) =>
+      cpiDupAccSpec key j :: cpiResolvedAccSpecsGo mem inv (idx + 1) seen rest
+    | none =>
+      cpiCalleeAccSpec mem inv info ::
+        cpiResolvedAccSpecsGo mem inv (idx + 1) (seen ++ [(key, idx)]) rest
+
+theorem cpiResolvedAccSpecsGo_length (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    ∀ (idx : Nat) (seen : List (Pubkey × Nat))
+      (pairs : List (CpiAccountMeta × CpiAccountInfo)),
+      (cpiResolvedAccSpecsGo mem inv idx seen pairs).length = pairs.length
+  | _, _, [] => rfl
+  | idx, seen, (_, info) :: rest => by
+    unfold cpiResolvedAccSpecsGo
+    cases h : seen.find? (fun e => decide (e.1 = memReadPubkey mem info.keyPtr)) with
+    | none => simp [h, cpiResolvedAccSpecsGo_length]
+    | some e =>
+      obtain ⟨k, j⟩ := e
+      simp [h, cpiResolvedAccSpecsGo_length]
+
+/-- Full list of marshaled callee `SerializedAccSpec`s for `inv`: one spec per decoded
+    instruction meta, built from the key-resolved infos (`[]` when some meta's key is
+    absent from `inv.infos`; marshaling is only reachable when resolution succeeds). -/
 def cpiCalleeAccSpecs (mem : UInt64 → UInt8) (inv : CpiInvocation) : List SerializedAccSpec :=
-  inv.infos.map (cpiCalleeAccSpec mem inv)
+  match cpiResolvedPairs mem inv with
+  | some pairs => cpiResolvedAccSpecsGo mem inv 0 [] pairs
+  | none => []
 
-theorem cpiCalleeAccSpecs_length (mem : UInt64 → UInt8) (inv : CpiInvocation) :
-    (cpiCalleeAccSpecs mem inv).length = inv.infos.length :=
-  List.length_map _
+theorem cpiCalleeAccSpecs_length_of_resolved {mem : UInt64 → UInt8} {inv : CpiInvocation}
+    {infos : List CpiAccountInfo} (h : cpiResolvedInfos mem inv = some infos) :
+    (cpiCalleeAccSpecs mem inv).length =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
+  unfold cpiCalleeAccSpecs cpiResolvedPairs
+  rw [h]
+  simp only [Option.map_some]
+  rw [cpiResolvedAccSpecsGo_length, List.length_zip, resolveCpiInfos_length h,
+    Nat.min_self]
 
-theorem cpiCalleeAccSpecs_getElem (mem : UInt64 → UInt8) (inv : CpiInvocation)
-    {k : Nat} (hk : k < inv.infos.length) :
-    (cpiCalleeAccSpecs mem inv)[k]'(by rw [cpiCalleeAccSpecs_length]; exact hk) =
-      cpiCalleeAccSpec mem inv (inv.infos[k]'hk) := by
-  simp [cpiCalleeAccSpecs]
+/-- Characterization of the specs built by `cpiResolvedAccSpecsGo`: slot `k` is either
+    the full spec of the `k`-th resolved info (first occurrence of its key), or a
+    duplicate alias `cpiDupAccSpec key j` whose first-occurrence index `j` is strictly
+    before the running position `idx + k`. -/
+theorem cpiResolvedInfos_length {mem : UInt64 → UInt8} {inv : CpiInvocation}
+    {infos : List CpiAccountInfo} (h : cpiResolvedInfos mem inv = some infos) :
+    infos.length = inv.metasLen.toNat := by
+  have h1 : infos.length =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length :=
+    resolveCpiInfos_length h
+  rw [h1, decodeCpiMetas_length_aux]
 
-theorem cpiCalleeAccSpecs_nonDup (mem : UInt64 → UInt8) (inv : CpiInvocation)
+theorem cpiResolvedAccSpecsGo_getElem (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    ∀ (idx : Nat) (seen : List (Pubkey × Nat)) (pairs : List (CpiAccountMeta × CpiAccountInfo))
+      (hseen : ∀ e ∈ seen, e.2 < idx) (k : Nat) (hk : k < pairs.length),
+      ((cpiResolvedAccSpecsGo mem inv idx seen pairs)[k]'
+          (by rw [cpiResolvedAccSpecsGo_length]; exact hk)) =
+          cpiCalleeAccSpec mem inv (pairs[k]'hk).2 ∨
+        ∃ j, ((cpiResolvedAccSpecsGo mem inv idx seen pairs)[k]'
+          (by rw [cpiResolvedAccSpecsGo_length]; exact hk)) =
+          cpiDupAccSpec (memReadPubkey mem (pairs[k]'hk).2.keyPtr) j ∧ j < idx + k := by
+  intro idx seen pairs
+  induction pairs generalizing idx seen with
+  | nil => intro _ k hk; simp at hk
+  | cons pair rest ih =>
+    obtain ⟨m, info⟩ := pair
+    intro hseen k hk
+    cases k with
+    | zero =>
+      unfold cpiResolvedAccSpecsGo
+      cases h : seen.find? (fun e => decide (e.1 = memReadPubkey mem info.keyPtr)) with
+      | some e =>
+        obtain ⟨k', j⟩ := e
+        right
+        refine ⟨j, ?_, ?_⟩
+        · simp [h]
+        · have hmem : (k', j) ∈ seen := (find?_eq_some_mem_and_pred h).1
+          have hj := hseen (k', j) hmem
+          simpa using hj
+      | none =>
+        left
+        simp [h]
+    | succ k' =>
+      have hk' : k' < rest.length := by simpa using hk
+      unfold cpiResolvedAccSpecsGo
+      cases h : seen.find? (fun e => decide (e.1 = memReadPubkey mem info.keyPtr)) with
+      | some e =>
+        have hseen' : ∀ e ∈ seen, e.2 < idx + 1 :=
+          fun e he => Nat.lt.step (hseen e he)
+        have hih := ih (idx + 1) seen hseen' k' hk'
+        simp only [h, List.getElem_cons_succ] at hih ⊢
+        rcases hih with h1 | ⟨j, h1, hj⟩
+        · exact Or.inl h1
+        · exact Or.inr ⟨j, h1, by omega⟩
+      | none =>
+        have hseen' : ∀ e ∈ seen ++ [(memReadPubkey mem info.keyPtr, idx)], e.2 < idx + 1 := by
+          intro e he
+          rcases List.mem_append.mp he with he | he
+          · exact Nat.lt.step (hseen e he)
+          · simp only [List.mem_singleton] at he
+            subst he
+            exact Nat.lt_succ_self idx
+        have hih := ih (idx + 1) (seen ++ [(memReadPubkey mem info.keyPtr, idx)]) hseen' k' hk'
+        simp only [h, List.getElem_cons_succ] at hih ⊢
+        rcases hih with h1 | ⟨j, h1, hj⟩
+        · exact Or.inl h1
+        · exact Or.inr ⟨j, h1, by omega⟩
+
+private theorem getElem_congr_list {α : Type} {l₁ l₂ : List α} (h : l₁ = l₂)
+    {k : Nat} (hk : k < l₁.length) :
+    l₁[k]'hk = l₂[k]'(h ▸ hk) := by
+  subst h
+  rfl
+
+/-- The `(spec, resolved info)` pairs the marshaler serializes, in meta order:
+    `cpiCalleeAccSpecs` zipped with the key-resolved infos. -/
+def cpiCalleePairs (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    List (SerializedAccSpec × CpiAccountInfo) :=
+  match cpiResolvedPairs mem inv with
+  | some pairs => (cpiCalleeAccSpecs mem inv).zip (pairs.map Prod.snd)
+  | none => []
+
+theorem cpiCalleePairs_map_fst (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    (cpiCalleePairs mem inv).map Prod.fst = cpiCalleeAccSpecs mem inv := by
+  unfold cpiCalleePairs cpiCalleeAccSpecs
+  cases h : cpiResolvedPairs mem inv with
+  | none => simp [h]
+  | some pairs =>
+    simp only [h]
+    apply List.map_fst_zip
+    have hlen : (cpiResolvedAccSpecsGo mem inv 0 [] pairs).length = pairs.length :=
+      cpiResolvedAccSpecsGo_length mem inv 0 [] pairs
+    simp [hlen]
+
+theorem cpiCalleePairs_length (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    (cpiCalleePairs mem inv).length = (cpiCalleeAccSpecs mem inv).length := by
+  rw [← cpiCalleePairs_map_fst mem inv, List.length_map]
+
+theorem cpiCalleePairs_eq_of_resolved {mem : UInt64 → UInt8} {inv : CpiInvocation}
+    {resolved : List CpiAccountInfo} (hres : cpiResolvedInfos mem inv = some resolved) :
+    cpiCalleePairs mem inv = (cpiCalleeAccSpecs mem inv).zip resolved := by
+  have hPairs : cpiResolvedPairs mem inv =
+      some ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved) := by
+    unfold cpiResolvedPairs; rw [hres]; rfl
+  have hSnd : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved).map
+      Prod.snd = resolved :=
+    List.map_snd_zip (by
+      have e1 := cpiResolvedInfos_length hres
+      have e2 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+      omega)
+  unfold cpiCalleePairs
+  rw [hPairs]
+  dsimp only
+  rw [hSnd]
+
+theorem cpiCalleePairs_getElem {mem : UInt64 → UInt8} {inv : CpiInvocation}
+    {resolved : List CpiAccountInfo} (hres : cpiResolvedInfos mem inv = some resolved)
     {k : Nat} (hk : k < (cpiCalleeAccSpecs mem inv).length) :
-    ((cpiCalleeAccSpecs mem inv)[k]'hk).isDup = false := by
-  have hk' : k < inv.infos.length := by simpa [cpiCalleeAccSpecs_length] using hk
-  rw [cpiCalleeAccSpecs_getElem mem inv hk']; rfl
+    (cpiCalleePairs mem inv)[k]'(by rw [cpiCalleePairs_length]; exact hk) =
+      ((cpiCalleeAccSpecs mem inv)[k]'hk, resolved[k]'
+        (by
+          have e1 := cpiResolvedInfos_length hres
+          have e2 := cpiCalleeAccSpecs_length_of_resolved hres
+          have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+          omega)) := by
+  have hkPairs : k < (cpiCalleePairs mem inv).length :=
+    cpiCalleePairs_length mem inv ▸ hk
+  have h1 := getElem_congr_list (cpiCalleePairs_eq_of_resolved hres) hkPairs
+  rw [List.getElem_zip] at h1
+  exact h1
 
 /-- Byte value at relative offset `off` inside one marshaled callee account slot. -/
 def cpiSlotByte (mem : UInt64 → UInt8) (spec : SerializedAccSpec) (info : CpiAccountInfo)
     (off : Nat) : UInt8 :=
-  if off == 0 then ABI.nonDupMarker
+  if off == 0 then (if spec.isDup then spec.dupIdx else ABI.nonDupMarker)
   else if off == 1 then spec.isSigner
   else if off == 2 then spec.isWritable
   else if off == 3 then spec.isExecutable
@@ -153,12 +531,12 @@ def cpiSlotByte (mem : UInt64 → UInt8) (spec : SerializedAccSpec) (info : CpiA
   else if off < 88 + info.dataLen.toNat then mem (info.dataPtr + UInt64.ofNat (off - 88))
   else 0
 
-/-- Piecewise byte reader across marshaled callee account slots at relative byte offset `rel`. -/
+/-- Piecewise byte reader across marshaled callee account slots at relative byte offset
+    `rel`, walking `(spec, resolved info)` pairs in meta order. -/
 def readCpiAccsMem (mem : UInt64 → UInt8) (inv : CpiInvocation) (rel : Nat) :
-    List CpiAccountInfo → UInt8
+    List (SerializedAccSpec × CpiAccountInfo) → UInt8
   | [] => 0
-  | info :: rest =>
-    let spec := cpiCalleeAccSpec mem inv info
+  | (spec, info) :: rest =>
     if rel < spec.stride.toNat then
       cpiSlotByte mem spec info rel
     else
@@ -177,7 +555,7 @@ def marshalCpiCalleeMem (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
       if r < 8 then
         u64Byte (UInt64.ofNat specs.length) r
       else if r < 8 + totalAccs then
-        readCpiAccsMem mem inv (r - 8) inv.infos
+        readCpiAccsMem mem inv (r - 8) (cpiCalleePairs mem inv)
       else if r < 8 + totalAccs + 8 then
         u64Byte inv.dataLen (r - (8 + totalAccs))
       else if r < 8 + totalAccs + 8 + ixLen then
@@ -186,22 +564,39 @@ def marshalCpiCalleeMem (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
         pubkeyByte calleeProgId (r - (8 + totalAccs + 8 + ixLen))
       else 0
 
-/-- Exact Agave serialization bounds required for `marshalCpiCalleeState` to succeed. -/
+/-- Exact Agave serialization bounds required for `marshalCpiCalleeState` to succeed:
+    every decoded meta resolves by key, the instruction account count fits the u8
+    account-count field, every resolved account's data length fits the stride bound,
+    and the whole serialized image fits below `2^64`. -/
 def CpiCalleeMarshalBounds (mem : UInt64 → UInt8) (inv : CpiInvocation) : Prop :=
-  inv.infos.length ≤ 255 ∧
-  (∀ info ∈ inv.infos, info.dataLen.toNat + ABI.accStrideRoundAdd.toNat < 2 ^ 64) ∧
+  inv.metasLen.toNat ≤ 255 ∧
+  (∃ infos, cpiResolvedInfos mem inv = some infos ∧
+    ∀ info ∈ infos, info.dataLen.toNat + ABI.accStrideRoundAdd.toNat < 2 ^ 64) ∧
   ACC_MEM_LO.toNat + 8 + totalAccsBytes (cpiCalleeAccSpecs mem inv) + 8 + inv.dataLen.toNat + 32 < 2 ^ 64
 
 /-- Computable `Bool` check for `CpiCalleeMarshalBounds`. -/
 def cpiCalleeMarshalBoundsBool (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
-  decide (inv.infos.length ≤ 255) &&
-  inv.infos.all (fun info => decide (info.dataLen.toNat + ABI.accStrideRoundAdd.toNat < 2 ^ 64)) &&
+  decide (inv.metasLen.toNat ≤ 255) &&
+  (cpiResolvedInfos mem inv).elim false
+    (fun infos => infos.all
+      (fun info => decide (info.dataLen.toNat + ABI.accStrideRoundAdd.toNat < 2 ^ 64))) &&
   decide (ACC_MEM_LO.toNat + 8 + totalAccsBytes (cpiCalleeAccSpecs mem inv) + 8 + inv.dataLen.toNat + 32 < 2 ^ 64)
 
 theorem cpiCalleeMarshalBoundsBool_eq_true_iff (mem : UInt64 → UInt8) (inv : CpiInvocation) :
     cpiCalleeMarshalBoundsBool mem inv = true ↔ CpiCalleeMarshalBounds mem inv := by
   unfold cpiCalleeMarshalBoundsBool CpiCalleeMarshalBounds
-  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, and_assoc]
+  cases hres : cpiResolvedInfos mem inv with
+  | none => simp [hres]
+  | some infos =>
+    simp only [hres, Option.elim_some, Bool.and_eq_true, decide_eq_true_eq,
+      List.all_eq_true, and_assoc]
+    constructor
+    · rintro ⟨h1, h2, h3⟩
+      exact ⟨h1, ⟨infos, rfl, h2⟩, h3⟩
+    · rintro ⟨h1, ⟨infos', hEq, h2⟩, h3⟩
+      have hEq3 : infos' = infos := (Option.some.inj hEq).symm
+      subst hEq3
+      exact ⟨h1, h2, h3⟩
 
 /-- Concrete Agave CPI callee state marshaler with configurable nested `innerCpi` handler. -/
 def marshalCpiCalleeStateWith (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
@@ -303,30 +698,31 @@ private theorem cpi_readPubkey_of_pubkeyByte (s : SvmState) (p : Ptr) (pk : Pubk
       unfold pubkeyByte; simp [show ¬ (24 + i < 8) by omega, show ¬ (24 + i < 16) by omega, show ¬ (24 + i < 24) by omega]
 
 private theorem readCpiAccsMem_at (mem : UInt64 → UInt8) (inv : CpiInvocation) :
-    ∀ (infos : List CpiAccountInfo) (k : Nat) (hk : k < infos.length) (off : Nat),
-      off < (cpiCalleeAccSpec mem inv (infos[k]'hk)).stride.toNat →
-      readCpiAccsMem mem inv (accOffsetNat (infos.map (cpiCalleeAccSpec mem inv)) k + off) infos =
-        cpiSlotByte mem (cpiCalleeAccSpec mem inv (infos[k]'hk)) (infos[k]'hk) off := by
-  intro infos
-  induction infos with
+    ∀ (pairs : List (SerializedAccSpec × CpiAccountInfo)) (k : Nat) (hk : k < pairs.length)
+      (off : Nat),
+      off < (pairs[k]'hk).1.stride.toNat →
+      readCpiAccsMem mem inv (accOffsetNat (pairs.map Prod.fst) k + off) pairs =
+        cpiSlotByte mem (pairs[k]'hk).1 (pairs[k]'hk).2 off := by
+  intro pairs
+  induction pairs with
   | nil => intro k hk; simp at hk
-  | cons info rest ih =>
+  | cons pair rest ih =>
+    obtain ⟨spec, info⟩ := pair
     intro k hk off hoff
     cases k with
     | zero =>
-      simp only [List.map_cons, accOffsetNat, Nat.zero_add, List.getElem_cons_zero, readCpiAccsMem] at hoff ⊢
+      simp only [List.map_cons, accOffsetNat, Nat.zero_add, List.getElem_cons_zero,
+        readCpiAccsMem] at hoff ⊢
       simp [hoff]
     | succ k' =>
       have hk' : k' < rest.length := by simpa using hk
       simp only [List.map_cons, accOffsetNat, List.getElem_cons_succ, readCpiAccsMem] at hoff ⊢
-      have hNotLt : ¬ ((cpiCalleeAccSpec mem inv info).stride.toNat +
-          accOffsetNat (rest.map (cpiCalleeAccSpec mem inv)) k' + off <
-          (cpiCalleeAccSpec mem inv info).stride.toNat) := by omega
+      have hNotLt : ¬ (spec.stride.toNat +
+          accOffsetNat (rest.map Prod.fst) k' + off < spec.stride.toNat) := by omega
       simp only [hNotLt, ↓reduceIte]
-      have hSub : (cpiCalleeAccSpec mem inv info).stride.toNat +
-          accOffsetNat (rest.map (cpiCalleeAccSpec mem inv)) k' + off -
-          (cpiCalleeAccSpec mem inv info).stride.toNat =
-          accOffsetNat (rest.map (cpiCalleeAccSpec mem inv)) k' + off := by omega
+      have hSub : spec.stride.toNat +
+          accOffsetNat (rest.map Prod.fst) k' + off - spec.stride.toNat =
+          accOffsetNat (rest.map Prod.fst) k' + off := by omega
       rw [hSub]
       exact ih k' hk' off hoff
 
@@ -362,14 +758,21 @@ theorem marshalCpiCalleeState_fields {calleeProgId : Pubkey} {mem : UInt64 → U
 
 private theorem marshalCpiCalleeMem_slot_byte (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
     (inv : CpiInvocation) (hB : CpiCalleeMarshalBounds mem inv)
-    {k : Nat} (hk : k < inv.infos.length) {off : Nat}
-    (hoff : off < (cpiCalleeAccSpec mem inv (inv.infos[k]'hk)).stride.toNat) :
+    {k : Nat} (hk : k < (cpiCalleePairs mem inv).length) {off : Nat}
+    (hoff : off < ((cpiCalleePairs mem inv)[k]'hk).1.stride.toNat) :
     marshalCpiCalleeMem calleeProgId mem inv
       (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat off) =
-      cpiSlotByte mem (cpiCalleeAccSpec mem inv (inv.infos[k]'hk)) (inv.infos[k]'hk) off := by
-  have hk' : k < (cpiCalleeAccSpecs mem inv).length := by rw [cpiCalleeAccSpecs_length]; exact hk
+      cpiSlotByte mem ((cpiCalleePairs mem inv)[k]'hk).1
+        ((cpiCalleePairs mem inv)[k]'hk).2 off := by
+  have hk' : k < (cpiCalleeAccSpecs mem inv).length := by
+    rw [← cpiCalleePairs_length]; exact hk
+  have hFst : ((cpiCalleePairs mem inv)[k]'hk).1 = (cpiCalleeAccSpecs mem inv)[k]'hk' := by
+    have h1 := getElem_congr_list (cpiCalleePairs_map_fst mem inv) (k := k)
+      (by rw [List.length_map]; exact hk)
+    rw [List.getElem_map] at h1
+    exact h1
   have hTot := accOffsetNat_add_stride_le_total hk'
-  rw [cpiCalleeAccSpecs_getElem mem inv hk] at hTot
+  have hoffSpec : off < ((cpiCalleeAccSpecs mem inv)[k]'hk').stride.toNat := hFst ▸ hoff
   have hNoWrap := hB.2.2
   have h8 : (8 : UInt64).toNat = 8 := rfl
   have hLo8 : (ACC_MEM_LO + 8).toNat = ACC_MEM_LO.toNat + 8 := by
@@ -393,7 +796,8 @@ private theorem marshalCpiCalleeMem_slot_byte (calleeProgId : Pubkey) (mem : UIn
   have hSub8 : 8 + (accOffsetNat (cpiCalleeAccSpecs mem inv) k + off) - 8 =
       accOffsetNat (cpiCalleeAccSpecs mem inv) k + off := by omega
   simp only [h1, hSubLo, h2, h3, hSub8, ↓reduceIte]
-  exact readCpiAccsMem_at mem inv inv.infos k hk off hoff
+  rw [← cpiCalleePairs_map_fst mem inv]
+  exact readCpiAccsMem_at mem inv (cpiCalleePairs mem inv) k hk off hoff
 
 /-- **THEOREM (`marshalCpiCalleeState_valid_input`)**:
     Whenever `marshalCpiCalleeState calleeProgId mem inv = some cs`, the marshaled callee state `cs`
@@ -405,9 +809,11 @@ theorem marshalCpiCalleeState_valid_input {calleeProgId : Pubkey} {mem : UInt64 
     ValidSerializedInput cs ACC_MEM_LO (cpiCalleeAccSpecs mem inv) inv.dataLen := by
   obtain ⟨hB, hMem, _, _, _, _⟩ := marshalCpiCalleeStateWith_elim h
   have hMaxAccs := hB.1
-  have hDataSmall := hB.2.1
+  obtain ⟨resolved, hres, hDataSmall⟩ := hB.2.1
   have hNoWrap := hB.2.2
-  have hLenEq : (cpiCalleeAccSpecs mem inv).length = inv.infos.length := cpiCalleeAccSpecs_length mem inv
+  have hSpecsLen : (cpiCalleeAccSpecs mem inv).length = inv.metasLen.toNat := by
+    rw [cpiCalleeAccSpecs_length_of_resolved hres, decodeCpiMetas_length_aux]
+  have hResLen : resolved.length = inv.metasLen.toNat := cpiResolvedInfos_length hres
   have h8 : (8 : UInt64).toNat = 8 := rfl
   have hLo8 : (ACC_MEM_LO + 8).toNat = ACC_MEM_LO.toNat + 8 := by
     rw [u64_add_toNat_noWrap (by rw [h8]; omega), h8]
@@ -429,89 +835,151 @@ theorem marshalCpiCalleeState_valid_input {calleeProgId : Pubkey} {mem : UInt64 
       simp [h1, h2, hi]
   · -- slotsValid
     intro k hk
-    have hki : k < inv.infos.length := by omega
-    have hSpecEq : (cpiCalleeAccSpecs mem inv)[k]'hk = cpiCalleeAccSpec mem inv (inv.infos[k]'hki) :=
-      cpiCalleeAccSpecs_getElem mem inv hki
-    have hDsz : (inv.infos[k]'hki).dataLen.toNat + ABI.accStrideRoundAdd.toNat < 2 ^ 64 :=
-      hDataSmall (inv.infos[k]'hki) (List.getElem_mem hki)
-    have hStrBd := accStride_bounds (inv.infos[k]'hki).dataLen hDsz
-    have hStrEq : (cpiCalleeAccSpec mem inv (inv.infos[k]'hki)).stride =
-        ((inv.infos[k]'hki).dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask := rfl
-    have hStrGe88 : 88 ≤ (cpiCalleeAccSpec mem inv (inv.infos[k]'hki)).stride.toNat := by
-      rw [hStrEq]; omega
-    have hTot := accOffsetNat_add_stride_le_total hk
-    rw [hSpecEq] at hTot
+    have hkPairs : k < (cpiCalleePairs mem inv).length := by
+      rwa [cpiCalleePairs_length]
+    have hkRes : k < resolved.length := by omega
+    have hPairEq := cpiCalleePairs_getElem hres hk
+    have hGo : (cpiCalleeAccSpecs mem inv)[k]'hk =
+        cpiCalleeAccSpec mem inv (resolved[k]'hkRes) ∨
+        ∃ j, (cpiCalleeAccSpecs mem inv)[k]'hk =
+          cpiDupAccSpec (memReadPubkey mem (resolved[k]'hkRes).keyPtr) j ∧ j < k := by
+      have hPairs : cpiResolvedPairs mem inv =
+          some ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved) := by
+        unfold cpiResolvedPairs; rw [hres]; rfl
+      have hSpecDef : cpiCalleeAccSpecs mem inv =
+          cpiResolvedAccSpecsGo mem inv 0 []
+            ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved) := by
+        unfold cpiCalleeAccSpecs; rw [hPairs]
+      have hkZip : k < ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip
+          resolved).length := by
+        rw [List.length_zip]
+        have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+        omega
+      have hChar := cpiResolvedAccSpecsGo_getElem mem inv 0 []
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved)
+        (fun e he => by simp at he) k hkZip
+      have hSndK : (((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip
+          resolved)[k]'hkZip).2 = resolved[k]'hkRes := by
+        rw [List.getElem_zip]
+      rw [hSndK] at hChar
+      have hEq := getElem_congr_list hSpecDef hk
+      rcases hChar with h1 | ⟨j, h1, hj⟩
+      · exact Or.inl (hEq.trans h1)
+      · exact Or.inr ⟨j, hEq.trans h1, by simpa using hj⟩
+    have hTot0 := accOffsetNat_add_stride_le_total hk
     have hPk : (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k).toNat =
         ACC_MEM_LO.toNat + 8 + accOffsetNat (cpiCalleeAccSpecs mem inv) k := by
       unfold accPtr; rw [u64_add_ofNat_toNat_noWrap (by rw [hLo8]; omega), hLo8]
-    have hOffAdd : ∀ c0 i : Nat, c0 + i < 88 →
-        accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat c0 + UInt64.ofNat i =
-        accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat (c0 + i) := by
-      intro c0 i hci
-      apply UInt64.toNat_inj.mp
-      rw [u64_add_ofNat_toNat_noWrap (by rw [u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega), hPk]; omega),
-          u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega),
-          u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega), hPk]
-      omega
-    have hSlotAt : ∀ off : Nat, off < 88 →
-        cs.mem (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat off) =
-          cpiSlotByte mem (cpiCalleeAccSpec mem inv (inv.infos[k]'hki)) (inv.infos[k]'hki) off := by
-      intro off hoff
-      rw [hMem]
-      exact marshalCpiCalleeMem_slot_byte calleeProgId mem inv hB hki (by omega)
-    rw [hSpecEq]
-    unfold ValidAccSlot
-    simp only [cpiCalleeAccSpec, Bool.false_eq_true, ↓reduceIte]
-    have hKeyOff : ABI.accKeyOffset.toNat = 8 := rfl
-    have hOwnOff : ABI.accOwnerOffset.toNat = 40 := rfl
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hDsz⟩
-    · simpa [SvmState.readU8, u64_add_0, cpiSlotByte] using hSlotAt 0 (by decide)
-    · simpa [SvmState.readU8, ABI.accIsSignerOffset, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 1 (by decide)
-    · simpa [SvmState.readU8, ABI.accIsWritableOffset, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 2 (by decide)
-    · simpa [SvmState.readU8, ABI.accIsExecutableOffset, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 3 (by decide)
-    · unfold AccountView.keyPtr
-      exact cpi_readPubkey_of_pubkeyByte cs
-        (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accKeyOffset)
-        (memReadPubkey mem (inv.infos[k]'hki).keyPtr)
-        (by rw [u64_add_toNat_noWrap (by rw [hPk, hKeyOff]; omega), hPk, hKeyOff]; omega)
-        fun i hi => by
-          rw [show ABI.accKeyOffset = UInt64.ofNat 8 from rfl, hOffAdd 8 i (by omega),
-              hSlotAt (8 + i) (by omega)]
-          unfold cpiSlotByte cpiCalleeAccSpec
-          simp [show 8 + i < 40 by omega, show ¬ (8 + i < 8) by omega,
-            show ¬ (8 + i = 1) by omega, show ¬ (8 + i = 2) by omega, show ¬ (8 + i = 3) by omega]
-    · unfold AccountView.ownerPtr
-      exact cpi_readPubkey_of_pubkeyByte cs
-        (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accOwnerOffset)
-        (memReadPubkey mem (inv.infos[k]'hki).ownerPtr)
-        (by rw [u64_add_toNat_noWrap (by rw [hPk, hOwnOff]; omega), hPk, hOwnOff]; omega)
-        fun i hi => by
-          rw [show ABI.accOwnerOffset = UInt64.ofNat 40 from rfl, hOffAdd 40 i (by omega),
-              hSlotAt (40 + i) (by omega)]
-          unfold cpiSlotByte cpiCalleeAccSpec
-          simp [show 40 + i < 72 by omega, show ¬ (40 + i < 40) by omega,
-            show ¬ (40 + i < 8) by omega, show ¬ (40 + i = 1) by omega,
-            show ¬ (40 + i = 2) by omega, show ¬ (40 + i = 3) by omega]
-    · exact cpi_readU64_of_u64Byte cs
-        (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accLamportsOffset)
-        (memReadU64 mem (inv.infos[k]'hki).lamportsPtr)
-        fun i hi => by
-          rw [show ABI.accLamportsOffset = UInt64.ofNat 72 from rfl, hOffAdd 72 i (by omega),
-              hSlotAt (72 + i) (by omega)]
-          unfold cpiSlotByte cpiCalleeAccSpec
-          simp [show 72 + i < 80 by omega, show ¬ (72 + i < 72) by omega,
-            show ¬ (72 + i < 40) by omega, show ¬ (72 + i < 8) by omega,
-            show ¬ (72 + i = 1) by omega, show ¬ (72 + i = 2) by omega, show ¬ (72 + i = 3) by omega]
-    · exact cpi_readU64_of_u64Byte cs
-        (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accDataLenOffset)
-        (inv.infos[k]'hki).dataLen
-        fun i hi => by
-          rw [show ABI.accDataLenOffset = UInt64.ofNat 80 from rfl, hOffAdd 80 i (by omega),
-              hSlotAt (80 + i) (by omega)]
-          unfold cpiSlotByte cpiCalleeAccSpec
-          simp [show 80 + i < 88 by omega, show ¬ (80 + i < 80) by omega,
-            show ¬ (80 + i < 72) by omega, show ¬ (80 + i < 40) by omega, show ¬ (80 + i < 8) by omega,
-            show ¬ (80 + i = 1) by omega, show ¬ (80 + i = 2) by omega, show ¬ (80 + i = 3) by omega]
+    rcases hGo with hSpecEq | ⟨j, hSpecEq, hj⟩
+    · -- First occurrence: full slot, exactly the pre-fix argument with the resolved info.
+      have hInfo : (cpiCalleePairs mem inv)[k]'hkPairs =
+          (cpiCalleeAccSpec mem inv (resolved[k]'hkRes), resolved[k]'hkRes) := by
+        rw [hPairEq, hSpecEq]
+      have hDsz : (resolved[k]'hkRes).dataLen.toNat + ABI.accStrideRoundAdd.toNat < 2 ^ 64 :=
+        hDataSmall (resolved[k]'hkRes) (List.getElem_mem hkRes)
+      have hStrEq : (cpiCalleeAccSpec mem inv (resolved[k]'hkRes)).stride =
+          ((resolved[k]'hkRes).dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask := rfl
+      have hStrGe88 : 88 ≤ (cpiCalleeAccSpec mem inv (resolved[k]'hkRes)).stride.toNat := by
+        have hStrBd := accStride_bounds (resolved[k]'hkRes).dataLen hDsz
+        rw [hStrEq]; omega
+      have hTot := accOffsetNat_add_stride_le_total hk
+      rw [hSpecEq] at hTot
+      have hOffAdd : ∀ c0 i : Nat, c0 + i < 88 →
+          accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat c0 + UInt64.ofNat i =
+          accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat (c0 + i) := by
+        intro c0 i hci
+        apply UInt64.toNat_inj.mp
+        rw [u64_add_ofNat_toNat_noWrap (by rw [u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega), hPk]; omega),
+            u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega),
+            u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega), hPk]
+        omega
+      have hSlotAt : ∀ off : Nat, off < 88 →
+          cs.mem (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat off) =
+            cpiSlotByte mem (cpiCalleeAccSpec mem inv (resolved[k]'hkRes)) (resolved[k]'hkRes) off := by
+        intro off hoff
+        rw [hMem]
+        have h2 := marshalCpiCalleeMem_slot_byte calleeProgId mem inv hB hkPairs
+          (off := off) (by
+            have hStride : ((cpiCalleePairs mem inv)[k]'hkPairs).1.stride.toNat =
+                (cpiCalleeAccSpec mem inv (resolved[k]'hkRes)).stride.toNat := by
+              rw [hInfo]
+            rw [hStride]; omega)
+        rwa [hInfo] at h2
+      rw [hSpecEq]
+      unfold ValidAccSlot
+      simp only [cpiCalleeAccSpec, Bool.false_eq_true, ↓reduceIte]
+      have hKeyOff : ABI.accKeyOffset.toNat = 8 := rfl
+      have hOwnOff : ABI.accOwnerOffset.toNat = 40 := rfl
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hDsz⟩
+      · simpa [SvmState.readU8, u64_add_0, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 0 (by decide)
+      · simpa [SvmState.readU8, ABI.accIsSignerOffset, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 1 (by decide)
+      · simpa [SvmState.readU8, ABI.accIsWritableOffset, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 2 (by decide)
+      · simpa [SvmState.readU8, ABI.accIsExecutableOffset, cpiSlotByte, cpiCalleeAccSpec] using hSlotAt 3 (by decide)
+      · unfold AccountView.keyPtr
+        exact cpi_readPubkey_of_pubkeyByte cs
+          (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accKeyOffset)
+          (memReadPubkey mem (resolved[k]'hkRes).keyPtr)
+          (by rw [u64_add_toNat_noWrap (by rw [hPk, hKeyOff]; omega), hPk, hKeyOff]; omega)
+          fun i hi => by
+            rw [show ABI.accKeyOffset = UInt64.ofNat 8 from rfl, hOffAdd 8 i (by omega),
+                hSlotAt (8 + i) (by omega)]
+            unfold cpiSlotByte cpiCalleeAccSpec
+            simp [show 8 + i < 40 by omega, show ¬ (8 + i < 8) by omega,
+              show ¬ (8 + i = 1) by omega, show ¬ (8 + i = 2) by omega, show ¬ (8 + i = 3) by omega]
+      · unfold AccountView.ownerPtr
+        exact cpi_readPubkey_of_pubkeyByte cs
+          (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accOwnerOffset)
+          (memReadPubkey mem (resolved[k]'hkRes).ownerPtr)
+          (by rw [u64_add_toNat_noWrap (by rw [hPk, hOwnOff]; omega), hPk, hOwnOff]; omega)
+          fun i hi => by
+            rw [show ABI.accOwnerOffset = UInt64.ofNat 40 from rfl, hOffAdd 40 i (by omega),
+                hSlotAt (40 + i) (by omega)]
+            unfold cpiSlotByte cpiCalleeAccSpec
+            simp [show 40 + i < 72 by omega, show ¬ (40 + i < 40) by omega,
+              show ¬ (40 + i < 8) by omega, show ¬ (40 + i = 1) by omega,
+              show ¬ (40 + i = 2) by omega, show ¬ (40 + i = 3) by omega]
+      · exact cpi_readU64_of_u64Byte cs
+          (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accLamportsOffset)
+          (memReadU64 mem (resolved[k]'hkRes).lamportsPtr)
+          fun i hi => by
+            rw [show ABI.accLamportsOffset = UInt64.ofNat 72 from rfl, hOffAdd 72 i (by omega),
+                hSlotAt (72 + i) (by omega)]
+            unfold cpiSlotByte cpiCalleeAccSpec
+            simp [show 72 + i < 80 by omega, show ¬ (72 + i < 72) by omega,
+              show ¬ (72 + i < 40) by omega, show ¬ (72 + i < 8) by omega,
+              show ¬ (72 + i = 1) by omega, show ¬ (72 + i = 2) by omega, show ¬ (72 + i = 3) by omega]
+      · exact cpi_readU64_of_u64Byte cs
+          (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + ABI.accDataLenOffset)
+          (resolved[k]'hkRes).dataLen
+          fun i hi => by
+            rw [show ABI.accDataLenOffset = UInt64.ofNat 80 from rfl, hOffAdd 80 i (by omega),
+                hSlotAt (80 + i) (by omega)]
+            unfold cpiSlotByte cpiCalleeAccSpec
+            simp [show 80 + i < 88 by omega, show ¬ (80 + i < 80) by omega,
+              show ¬ (80 + i < 72) by omega, show ¬ (80 + i < 40) by omega, show ¬ (80 + i < 8) by omega,
+              show ¬ (80 + i = 1) by omega, show ¬ (80 + i = 2) by omega, show ¬ (80 + i = 3) by omega]
+    · -- Duplicate: the slot is exactly the 8-byte alias marker of the first occurrence.
+      have hInfoDup : (cpiCalleePairs mem inv)[k]'hkPairs =
+          (cpiDupAccSpec (memReadPubkey mem (resolved[k]'hkRes).keyPtr) j, resolved[k]'hkRes) := by
+        rw [hPairEq, hSpecEq]
+      have hStrideDup : ((cpiCalleePairs mem inv)[k]'hkPairs).1.stride.toNat = 8 := by
+        rw [hInfoDup]; rfl
+      have hByte0 : cs.mem (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) = UInt8.ofNat j := by
+        have h2 := marshalCpiCalleeMem_slot_byte calleeProgId mem inv hB hkPairs
+          (off := 0) (by rw [hStrideDup]; decide)
+        rw [hInfoDup] at h2
+        simpa [hMem, cpiSlotByte, cpiDupAccSpec, u64_add_0] using h2
+      have hj255 : j < 255 := by omega
+      have hNe : UInt8.ofNat j ≠ ABI.nonDupMarker := by
+        intro hEq
+        have h2 := congrArg UInt8.toNat hEq
+        have h2' : j % 2 ^ 8 = 255 := h2
+        omega
+      rw [hSpecEq]
+      unfold ValidAccSlot
+      simp only [cpiDupAccSpec, ↓reduceIte]
+      refine ⟨?_, hNe⟩
+      simpa [SvmState.readU8, cpiDupAccSpec] using hByte0
   · -- ixLenEq
     have hAfter : (afterAccsPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv)).toNat =
         ACC_MEM_LO.toNat + 8 + totalAccsBytes (cpiCalleeAccSpecs mem inv) := by
@@ -537,27 +1005,64 @@ theorem marshalCpiCalleeState_valid_input {calleeProgId : Pubkey} {mem : UInt64 
             (8 + totalAccsBytes (cpiCalleeAccSpecs mem inv)) = i := by omega
         simp [h1, hSub, h2, h3, h4, h5]
 
-/-- Every data byte `off < info.dataLen` of account `k` is copied verbatim from caller `mem`
-    into the marshaled callee state `cs`. -/
+/-- Every data byte `off < info.dataLen` of a FIRST-OCCURRENCE account slot `k` is copied
+    verbatim from caller `mem` into the marshaled callee state `cs`. (Duplicate slots
+    carry no data area — they are 8-byte alias markers.) -/
 theorem marshalCpiCalleeState_data_byte {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
     {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {cs : SvmState}
     (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi = some cs)
-    {k : Nat} (hk : k < inv.infos.length)
-    {off : Nat} (hoff : off < (inv.infos[k]'hk).dataLen.toNat) :
+    {resolved : List CpiAccountInfo} (hres : cpiResolvedInfos mem inv = some resolved)
+    {k : Nat} (hk : k < resolved.length)
+    (hSpec : (cpiCalleeAccSpecs mem inv)[k]'(by
+        have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+        have e2 := cpiResolvedInfos_length hres
+        have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+        omega) = cpiCalleeAccSpec mem inv (resolved[k]'hk))
+    {off : Nat} (hoff : off < (resolved[k]'hk).dataLen.toNat) :
     cs.mem (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat off) =
-      mem ((inv.infos[k]'hk).dataPtr + UInt64.ofNat off) := by
+      mem ((resolved[k]'hk).dataPtr + UInt64.ofNat off) := by
   obtain ⟨hB, hMem, _, _, _, _⟩ := marshalCpiCalleeStateWith_elim h
+  obtain ⟨resolved', hres', hDataSmall⟩ := hB.2.1
+  have hResEq : resolved' = resolved := Option.some.inj (hres'.symm.trans hres)
+  rw [hResEq] at hDataSmall
   have hv := marshalCpiCalleeState_valid_input h
-  have hk' : k < (cpiCalleeAccSpecs mem inv).length := by rw [cpiCalleeAccSpecs_length]; exact hk
-  have hDsz := hB.2.1 (inv.infos[k]'hk) (List.getElem_mem hk)
-  have hStrBd := accStride_bounds (inv.infos[k]'hk).dataLen hDsz
-  have hStrEq : (cpiCalleeAccSpec mem inv (inv.infos[k]'hk)).stride =
-      ((inv.infos[k]'hk).dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask := rfl
+  have hk' : k < (cpiCalleeAccSpecs mem inv).length := by
+    have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+    have e2 := cpiResolvedInfos_length hres
+    have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+    omega
+  have hkPairs : k < (cpiCalleePairs mem inv).length := by rwa [cpiCalleePairs_length]
+  have hDsz := hDataSmall (resolved[k]'hk) (List.getElem_mem hk)
+  have hStrBd := accStride_bounds (resolved[k]'hk).dataLen hDsz
+  have hStrEq : (cpiCalleeAccSpec mem inv (resolved[k]'hk)).stride =
+      ((resolved[k]'hk).dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask := rfl
   have hTot := accOffsetNat_add_stride_le_total hk'
-  rw [cpiCalleeAccSpecs_getElem mem inv hk, hStrEq] at hTot
+  rw [hSpec, hStrEq] at hTot
   have hPk := hv.accPtr_toNat (Nat.le_of_lt hk')
   have hNoWrap := hB.2.2
   have h88 : ABI.accDataOffset.toNat = 88 := rfl
+  have hInfo : (cpiCalleePairs mem inv)[k]'hkPairs =
+      (cpiCalleeAccSpec mem inv (resolved[k]'hk), resolved[k]'hk) := by
+    have hge := cpiCalleePairs_getElem hres hk'
+    rwa [hSpec] at hge
+  have hSlot : marshalCpiCalleeMem calleeProgId mem inv
+      (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat (88 + off)) =
+      mem ((resolved[k]'hk).dataPtr + UInt64.ofNat off) := by
+    have h2 := marshalCpiCalleeMem_slot_byte calleeProgId mem inv hB hkPairs
+      (off := 88 + off) (by
+        have hStride : ((cpiCalleePairs mem inv)[k]'hkPairs).1.stride.toNat =
+            (cpiCalleeAccSpec mem inv (resolved[k]'hk)).stride.toNat := by
+          rw [hInfo]
+        rw [hStride, hStrEq]; omega)
+    rw [hInfo] at h2
+    simpa only [cpiSlotByte, beq_iff_eq, ↓reduceIte,
+      show ¬ (88 + off = 0) by omega, show ¬ (88 + off = 1) by omega,
+      show ¬ (88 + off = 2) by omega, show ¬ (88 + off = 3) by omega,
+      show ¬ (88 + off < 8) by omega, show ¬ (88 + off < 40) by omega,
+      show ¬ (88 + off < 72) by omega, show ¬ (88 + off < 80) by omega,
+      show ¬ (88 + off < 88) by omega,
+      show 88 + off < 88 + (resolved[k]'hk).dataLen.toNat by omega,
+      show 88 + off - 88 = off by omega] using h2
   have hAddrEq : AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat off =
       accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k + UInt64.ofNat (88 + off) := by
     unfold AccountView.dataPtr
@@ -568,15 +1073,8 @@ theorem marshalCpiCalleeState_data_byte {calleeProgId : Pubkey} {mem : UInt64 �
     rw [u64_add_ofNat_toNat_noWrap (by rw [hD, hPk]; omega), hD,
         u64_add_ofNat_toNat_noWrap (by rw [hPk]; omega)]
     omega
-  rw [hAddrEq, hMem, marshalCpiCalleeMem_slot_byte calleeProgId mem inv hB hk (by rw [hStrEq]; omega)]
-  unfold cpiSlotByte
-  simp only [show ¬ (88 + off = 0) by omega, show ¬ (88 + off = 1) by omega,
-    show ¬ (88 + off = 2) by omega, show ¬ (88 + off = 3) by omega,
-    show ¬ (88 + off < 8) by omega, show ¬ (88 + off < 40) by omega,
-    show ¬ (88 + off < 72) by omega, show ¬ (88 + off < 80) by omega,
-    show ¬ (88 + off < 88) by omega, show 88 + off < 88 + (inv.infos[k]'hk).dataLen.toNat by omega,
-    beq_iff_eq, ↓reduceIte]
-  rw [show 88 + off - 88 = off by omega]
+  rw [hAddrEq, hMem]
+  exact hSlot
 
 /-- Every instruction data byte `off < inv.dataLen` is copied verbatim from caller `mem`
     into the marshaled callee state `cs`. -/
@@ -656,24 +1154,38 @@ theorem marshalCpiCalleeState_progId {calleeProgId : Pubkey} {mem : UInt64 → U
         (8 + totalAccsBytes (cpiCalleeAccSpecs mem inv) + 8 + inv.dataLen.toNat) = i := by omega
     simp [h1, hSub, h2, h3, h4, h5, h6, h7]
 
-/-- 8-byte `UInt64` data readback from `marshalCpiCalleeState`. -/
+/-- 8-byte `UInt64` data readback from `marshalCpiCalleeState` (first-occurrence slots). -/
 theorem marshalCpiCalleeState_data_u64 {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
     {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {cs : SvmState}
     (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi = some cs)
-    {k : Nat} (hk : k < inv.infos.length) {off : Nat}
-    (hoff : off + 8 ≤ (inv.infos[k]'hk).dataLen.toNat)
-    (hSrcNW : (inv.infos[k]'hk).dataPtr.toNat + off + 8 ≤ 2 ^ 64) :
+    {resolved : List CpiAccountInfo} (hres : cpiResolvedInfos mem inv = some resolved)
+    {k : Nat} (hk : k < resolved.length)
+    (hSpec : (cpiCalleeAccSpecs mem inv)[k]'(by
+        have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+        have e2 := cpiResolvedInfos_length hres
+        have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+        omega) = cpiCalleeAccSpec mem inv (resolved[k]'hk))
+    {off : Nat}
+    (hoff : off + 8 ≤ (resolved[k]'hk).dataLen.toNat)
+    (hSrcNW : (resolved[k]'hk).dataPtr.toNat + off + 8 ≤ 2 ^ 64) :
     cs.readU64 (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat off) =
-      memReadU64 mem ((inv.infos[k]'hk).dataPtr + UInt64.ofNat off) := by
+      memReadU64 mem ((resolved[k]'hk).dataPtr + UInt64.ofNat off) := by
   have hv := marshalCpiCalleeState_valid_input h
   obtain ⟨hB, _, _, _, _, _⟩ := marshalCpiCalleeStateWith_elim h
-  have hk' : k < (cpiCalleeAccSpecs mem inv).length := by rw [cpiCalleeAccSpecs_length]; exact hk
-  have hDsz := hB.2.1 (inv.infos[k]'hk) (List.getElem_mem hk)
-  have hStrBd := accStride_bounds (inv.infos[k]'hk).dataLen hDsz
-  have hStrEq : (cpiCalleeAccSpec mem inv (inv.infos[k]'hk)).stride =
-      ((inv.infos[k]'hk).dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask := rfl
+  obtain ⟨resolved', hres', hDataSmall⟩ := hB.2.1
+  have hResEq : resolved' = resolved := Option.some.inj (hres'.symm.trans hres)
+  rw [hResEq] at hDataSmall
+  have hk' : k < (cpiCalleeAccSpecs mem inv).length := by
+    have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+    have e2 := cpiResolvedInfos_length hres
+    have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+    omega
+  have hDsz := hDataSmall (resolved[k]'hk) (List.getElem_mem hk)
+  have hStrBd := accStride_bounds (resolved[k]'hk).dataLen hDsz
+  have hStrEq : (cpiCalleeAccSpec mem inv (resolved[k]'hk)).stride =
+      ((resolved[k]'hk).dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask := rfl
   have hTot := accOffsetNat_add_stride_le_total hk'
-  rw [cpiCalleeAccSpecs_getElem mem inv hk, hStrEq] at hTot
+  rw [hSpec, hStrEq] at hTot
   have hPk := hv.accPtr_toNat (Nat.le_of_lt hk')
   have hNoWrap := hB.2.2
   have h88 : ABI.accDataOffset.toNat = 88 := rfl
@@ -683,7 +1195,7 @@ theorem marshalCpiCalleeState_data_u64 {calleeProgId : Pubkey} {mem : UInt64 →
     omega
   have hByte : ∀ i : Nat, i < 8 →
       cs.mem (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat off + UInt64.ofNat i) =
-        mem ((inv.infos[k]'hk).dataPtr + UInt64.ofNat off + UInt64.ofNat i) := by
+        mem ((resolved[k]'hk).dataPtr + UInt64.ofNat off + UInt64.ofNat i) := by
     intro i hi
     have hD : AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat off + UInt64.ofNat i =
         AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat (off + i) := by
@@ -691,16 +1203,16 @@ theorem marshalCpiCalleeState_data_u64 {calleeProgId : Pubkey} {mem : UInt64 →
       rw [u64_add_ofNat_toNat_noWrap (by rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega),
           u64_add_ofNat_toNat_noWrap (by omega), u64_add_ofNat_toNat_noWrap (by omega)]
       omega
-    have hS : (inv.infos[k]'hk).dataPtr + UInt64.ofNat off + UInt64.ofNat i =
-        (inv.infos[k]'hk).dataPtr + UInt64.ofNat (off + i) := by
+    have hS : (resolved[k]'hk).dataPtr + UInt64.ofNat off + UInt64.ofNat i =
+        (resolved[k]'hk).dataPtr + UInt64.ofNat (off + i) := by
       apply UInt64.toNat_inj.mp
       rw [u64_add_ofNat_toNat_noWrap (by rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega),
           u64_add_ofNat_toNat_noWrap (by omega), u64_add_ofNat_toNat_noWrap (by omega)]
       omega
     rw [hD, hS]
-    exact marshalCpiCalleeState_data_byte h hk (by omega)
+    exact marshalCpiCalleeState_data_byte h hres hk hSpec (by omega)
   let dp := AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) k) + UInt64.ofNat off
-  let sp := (inv.infos[k]'hk).dataPtr + UInt64.ofNat off
+  let sp := (resolved[k]'hk).dataPtr + UInt64.ofNat off
   have h0 : cs.mem dp = mem sp := by simpa [dp, sp, u64_add_0] using hByte 0 (by decide)
   have h1 : cs.mem (dp + 1) = mem (sp + 1) := hByte 1 (by decide)
   have h2 : cs.mem (dp + 2) = mem (sp + 2) := hByte 2 (by decide)
@@ -772,22 +1284,32 @@ def commitOneCpiAccount (origMem : UInt64 → UInt8) (inv : CpiInvocation) (cs' 
     else
       m1
 
-/-- Sequential writeback loop over `infos` starting at callee slot index `idx`. -/
+/-- Sequential writeback loop over key-resolved `infos` starting at callee slot index
+    `idx`. Slots whose spec is a duplicate alias are SKIPPED: a duplicate is never
+    committed independently — its canonical (first-occurrence) slot carries the
+    single writeback for that account. -/
 def commitCpiCalleeWritableGo (origMem : UInt64 → UInt8) (inv : CpiInvocation)
     (specs : List SerializedAccSpec) (cs' : SvmState) :
     Nat → List CpiAccountInfo → (UInt64 → UInt8) → (UInt64 → UInt8)
   | _, [], curMem => curMem
   | idx, info :: rest, curMem =>
     let slotPtr := accPtr ACC_MEM_LO specs idx
-    let nextMem := commitOneCpiAccount origMem inv cs' slotPtr info curMem
+    let nextMem :=
+      if (specs[idx]?).elim false (fun sp => sp.isDup) then
+        curMem
+      else
+        commitOneCpiAccount origMem inv cs' slotPtr info curMem
     commitCpiCalleeWritableGo origMem inv specs cs' (idx + 1) rest nextMem
 
 /-- **Concrete Agave Writable Writeback (`commitCpiCalleeWritable`)**:
     Commits ONLY `cpiMetaAllowsWrite`-writable accounts from callee post-state `cs'` back into
-    caller memory `origMem` while strictly enforcing Agave ownership & non-debit lamport rules. -/
+    caller memory `origMem` while strictly enforcing Agave ownership & non-debit lamport rules.
+    Iterates the key-resolved infos in meta order (the same resolution used for
+    marshaling); duplicate aliases are skipped by `commitCpiCalleeWritableGo`. -/
 def commitCpiCalleeWritable (origMem : UInt64 → UInt8) (inv : CpiInvocation)
     (cs' : SvmState) : UInt64 → UInt8 :=
-  commitCpiCalleeWritableGo origMem inv (cpiCalleeAccSpecs origMem inv) cs' 0 inv.infos origMem
+  commitCpiCalleeWritableGo origMem inv (cpiCalleeAccSpecs origMem inv) cs' 0
+    ((cpiResolvedInfos origMem inv).getD inv.infos) origMem
 
 private theorem commitOneCpiAccount_outside (origMem : UInt64 → UInt8) (inv : CpiInvocation)
     (cs' : SvmState) (slotPtr : Ptr) (info : CpiAccountInfo) (curMem : UInt64 → UInt8) (x : UInt64)
@@ -833,11 +1355,18 @@ private theorem commitCpiCalleeWritableGo_outside (origMem : UInt64 → UInt8) (
   | cons info rest ih =>
     intro curMem hData hLam
     unfold commitCpiCalleeWritableGo
-    rw [ih (idx + 1) _
-          (fun i hi => hData i (List.mem_cons_of_mem info hi))
-          (fun i hi => hLam i (List.mem_cons_of_mem info hi))]
-    exact commitOneCpiAccount_outside origMem inv cs' _ info curMem x
-      (hData info List.mem_cons_self) (hLam info List.mem_cons_self)
+    dsimp only
+    by_cases hd : (specs[idx]?).elim false (fun sp => sp.isDup) = true
+    · rw [if_pos hd]
+      exact ih (idx + 1) curMem
+        (fun i hi => hData i (List.mem_cons_of_mem info hi))
+        (fun i hi => hLam i (List.mem_cons_of_mem info hi))
+    · rw [if_neg hd]
+      rw [ih (idx + 1) _
+            (fun i hi => hData i (List.mem_cons_of_mem info hi))
+            (fun i hi => hLam i (List.mem_cons_of_mem info hi))]
+      exact commitOneCpiAccount_outside origMem inv cs' _ info curMem x
+        (hData info List.mem_cons_self) (hLam info List.mem_cons_self)
 
 /-- **Universal Frame Theorem for `commitCpiCalleeWritable`**:
     Every byte `x` outside all writable callee-owned `info.dataPtr[0..dataLen)` spans and all
@@ -849,9 +1378,12 @@ theorem commitCpiCalleeWritable_preserves_outside (origMem : UInt64 → UInt8) (
       ¬ inSpanNat info.dataPtr info.dataLen.toNat x)
     (hLamOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
       ¬ inSpan info.lamportsPtr 8 x) :
-    commitCpiCalleeWritable origMem inv cs' x = origMem x :=
-  commitCpiCalleeWritableGo_outside origMem inv (cpiCalleeAccSpecs origMem inv) cs' x 0 inv.infos
-    origMem hDataOut hLamOut
+    commitCpiCalleeWritable origMem inv cs' x = origMem x := by
+  unfold commitCpiCalleeWritable
+  exact commitCpiCalleeWritableGo_outside origMem inv (cpiCalleeAccSpecs origMem inv) cs' x 0 _
+    origMem
+    (fun info hi => hDataOut info (mem_inv_of_mem_getD_resolved origMem inv hi))
+    (fun info hi => hLamOut info (mem_inv_of_mem_getD_resolved origMem inv hi))
 
 private theorem memReadU64_eq_of_8bytes_ptrs {m1 m2 : UInt64 → UInt8} {p1 p2 : UInt64}
     (hb : ∀ k : Nat, k < 8 → m1 (p1 + UInt64.ofNat k) = m2 (p2 + UInt64.ofNat k)) :
@@ -896,44 +1428,52 @@ private theorem commitCpiCalleeWritableGo_lamports_non_decreasing
   | cons info' rest ih =>
     intro curMem hLe hDisjOwn hDisjOther hSameNotOwn
     unfold commitCpiCalleeWritableGo
-    apply ih (idx + 1) _ _
-      (fun i hi => hDisjOwn i (List.mem_cons_of_mem info' hi))
-      (fun i hi => hDisjOther i (List.mem_cons_of_mem info' hi))
-      (fun i hi => hSameNotOwn i (List.mem_cons_of_mem info' hi))
-    unfold commitOneCpiAccount
-    cases hW : cpiMetaAllowsWrite origMem inv info' with
-    | false => simp [hLe]
-    | true =>
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      let m1 := if memEq32 origMem info'.ownerPtr inv.progKeyPtr = true then
-        memPatchRange curMem cs'.mem info'.dataPtr (AccountView.dataPtr (accPtr ACC_MEM_LO specs idx)) info'.dataLen.toNat
-      else curMem
-      have hM1Eq : memReadU64 m1 lamPtr = memReadU64 curMem lamPtr := by
-        apply memReadU64_eq_of_8bytes; intro k hk
-        dsimp only [m1]
-        cases hOwn : memEq32 origMem info'.ownerPtr inv.progKeyPtr with
-        | false => rfl
-        | true =>
-          simp only [↓reduceIte]
-          exact memPatchRange_outside curMem cs'.mem info'.dataPtr _ _ info'.dataLen.toNat
-            (hDisjOwn info' List.mem_cons_self hW hOwn k hk)
-      split
-      · rename_i hLamCond
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hLamCond
-        by_cases hSame : info'.lamportsPtr = lamPtr
-        · have hNotOwn := hSameNotOwn info' List.mem_cons_self hW hSame
-          rw [hNotOwn, Bool.false_or, decide_eq_true_eq, hSame] at hLamCond
-          rw [hSame, memReadU64_writeU64_same]
-          exact hLamCond.1
-        · have hEq : memReadU64 (memWriteU64 m1 info'.lamportsPtr
-              (cs'.readU64 (accPtr ACC_MEM_LO specs idx + ABI.accLamportsOffset))) lamPtr =
-              memReadU64 m1 lamPtr := by
-            apply memReadU64_eq_of_8bytes; intro k hk
-            exact memWriteU64_outside m1 info'.lamportsPtr (lamPtr + UInt64.ofNat k) _
-              hLamCond.2 (hDisjOther info' List.mem_cons_self hW hSame k hk)
-          rw [hEq, hM1Eq]; exact hLe
-      · change (memReadU64 origMem lamPtr).toNat ≤ (memReadU64 m1 lamPtr).toNat
-        rw [hM1Eq]; exact hLe
+    dsimp only
+    by_cases hd : (specs[idx]?).elim false (fun sp => sp.isDup) = true
+    · rw [if_pos hd]
+      exact ih (idx + 1) curMem hLe
+        (fun i hi => hDisjOwn i (List.mem_cons_of_mem info' hi))
+        (fun i hi => hDisjOther i (List.mem_cons_of_mem info' hi))
+        (fun i hi => hSameNotOwn i (List.mem_cons_of_mem info' hi))
+    · rw [if_neg hd]
+      apply ih (idx + 1) _ _
+        (fun i hi => hDisjOwn i (List.mem_cons_of_mem info' hi))
+        (fun i hi => hDisjOther i (List.mem_cons_of_mem info' hi))
+        (fun i hi => hSameNotOwn i (List.mem_cons_of_mem info' hi))
+      unfold commitOneCpiAccount
+      cases hW : cpiMetaAllowsWrite origMem inv info' with
+      | false => simp [hLe]
+      | true =>
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        let m1 := if memEq32 origMem info'.ownerPtr inv.progKeyPtr = true then
+          memPatchRange curMem cs'.mem info'.dataPtr (AccountView.dataPtr (accPtr ACC_MEM_LO specs idx)) info'.dataLen.toNat
+        else curMem
+        have hM1Eq : memReadU64 m1 lamPtr = memReadU64 curMem lamPtr := by
+          apply memReadU64_eq_of_8bytes; intro k hk
+          dsimp only [m1]
+          cases hOwn : memEq32 origMem info'.ownerPtr inv.progKeyPtr with
+          | false => rfl
+          | true =>
+            simp only [↓reduceIte]
+            exact memPatchRange_outside curMem cs'.mem info'.dataPtr _ _ info'.dataLen.toNat
+              (hDisjOwn info' List.mem_cons_self hW hOwn k hk)
+        split
+        · rename_i hLamCond
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hLamCond
+          by_cases hSame : info'.lamportsPtr = lamPtr
+          · have hNotOwn := hSameNotOwn info' List.mem_cons_self hW hSame
+            rw [hNotOwn, Bool.false_or, decide_eq_true_eq, hSame] at hLamCond
+            rw [hSame, memReadU64_writeU64_same]
+            exact hLamCond.1
+          · have hEq : memReadU64 (memWriteU64 m1 info'.lamportsPtr
+                (cs'.readU64 (accPtr ACC_MEM_LO specs idx + ABI.accLamportsOffset))) lamPtr =
+                memReadU64 m1 lamPtr := by
+              apply memReadU64_eq_of_8bytes; intro k hk
+              exact memWriteU64_outside m1 info'.lamportsPtr (lamPtr + UInt64.ofNat k) _
+                hLamCond.2 (hDisjOther info' List.mem_cons_self hW hSame k hk)
+            rw [hEq, hM1Eq]; exact hLe
+        · change (memReadU64 origMem lamPtr).toNat ≤ (memReadU64 m1 lamPtr).toNat
+          rw [hM1Eq]; exact hLe
 
 /-- Exact byte readback through `commitCpiCalleeWritableGo` at index `i` (with later writable infos
     not overlapping the target address). -/
@@ -951,18 +1491,20 @@ private theorem commitCpiCalleeWritableGo_data_byte (origMem : UInt64 → UInt8)
         ¬ inSpan (infos[j]'hj).lamportsPtr 8 ((infos[i]'hi).dataPtr + UInt64.ofNat off) ∧
         (memEq32 origMem (infos[j]'hj).ownerPtr inv.progKeyPtr = true →
           ¬ inSpanNat (infos[j]'hj).dataPtr (infos[j]'hj).dataLen.toNat ((infos[i]'hi).dataPtr + UInt64.ofNat off))) →
+      (specs[idx + i]?).elim false (fun sp => sp.isDup) = false →
       commitCpiCalleeWritableGo origMem inv specs cs' idx infos curMem ((infos[i]'hi).dataPtr + UInt64.ofNat off) =
         cs'.mem (AccountView.dataPtr (accPtr ACC_MEM_LO specs (idx + i)) + UInt64.ofNat off) := by
   intro idx infos
   induction infos generalizing idx with
   | nil => intro _ i hi; simp at hi
   | cons info0 rest ih =>
-    intro curMem i hi off hW hOwn hNW hoff hSelfLam hLater
+    intro curMem i hi off hW hOwn hNW hoff hSelfLam hLater hnd
     cases i with
     | zero =>
-      simp only [List.getElem_cons_zero, Nat.add_zero] at hW hOwn hNW hoff hSelfLam hLater ⊢
+      simp only [List.getElem_cons_zero, Nat.add_zero] at hW hOwn hNW hoff hSelfLam hLater hnd ⊢
       unfold commitCpiCalleeWritableGo
       dsimp only
+      simp only [hnd, Bool.false_eq_true, ↓reduceIte]
       have hRest : commitCpiCalleeWritableGo origMem inv specs cs' (idx + 1) rest
           (commitOneCpiAccount origMem inv cs' (accPtr ACC_MEM_LO specs idx) info0 curMem)
           (info0.dataPtr + UInt64.ofNat off) =
@@ -986,61 +1528,89 @@ private theorem commitCpiCalleeWritableGo_data_byte (origMem : UInt64 → UInt8)
     | succ i' =>
       have hi' : i' < rest.length := by simpa using hi
       simp only [List.getElem_cons_succ] at hW hOwn hNW hoff hSelfLam hLater ⊢
+      have hnd' : (specs[idx + 1 + i']?).elim false (fun sp => sp.isDup) = false := by
+        rwa [show idx + 1 + i' = idx + (i' + 1) by omega]
       unfold commitCpiCalleeWritableGo
       dsimp only
       rw [show idx + (i' + 1) = idx + 1 + i' by omega]
-      exact ih (idx + 1) _ i' hi' off hW hOwn hNW hoff hSelfLam fun j hj hlt hWJ =>
-        hLater (j + 1) (Nat.succ_lt_succ hj) (Nat.succ_lt_succ hlt) hWJ
+      exact ih (idx + 1) _ i' hi' off hW hOwn hNW hoff hSelfLam
+        (fun j hj hlt hWJ =>
+          hLater (j + 1) (Nat.succ_lt_succ hj) (Nat.succ_lt_succ hlt) hWJ) hnd'
 
 /-- **Exact Data-Byte Readback for `commitCpiCalleeWritable`**:
-    For any writable callee-owned account `i < inv.infos.length` whose data byte at `off < dataLen`
-    does not overlap its own lamports or any later writable account `j > i`, reading `proposedMem`
-    at `info.dataPtr + off` returns the EXACT byte written by the callee in `cs'.mem`! -/
+    For any writable callee-owned FIRST-OCCURRENCE account `i` in the key-resolved list
+    whose data byte at `off < dataLen` does not overlap its own lamports or any later
+    writable account `j > i`, reading the committed memory at `info.dataPtr + off`
+    returns the EXACT byte written by the callee in `cs'.mem`. (Duplicate aliases are
+    never committed; their canonical slot carries the writeback.) -/
 theorem commitCpiCalleeWritable_data_byte (origMem : UInt64 → UInt8) (inv : CpiInvocation)
-    (cs' : SvmState) {i : Nat} (hi : i < inv.infos.length) (off : Nat)
-    (hW : cpiMetaAllowsWrite origMem inv (inv.infos[i]'hi) = true)
-    (hOwn : memEq32 origMem (inv.infos[i]'hi).ownerPtr inv.progKeyPtr = true)
-    (hNW : (inv.infos[i]'hi).dataPtr.toNat + (inv.infos[i]'hi).dataLen.toNat ≤ 2 ^ 64)
-    (hoff : off < (inv.infos[i]'hi).dataLen.toNat)
-    (hSelfLam : ¬ inSpan (inv.infos[i]'hi).lamportsPtr 8 ((inv.infos[i]'hi).dataPtr + UInt64.ofNat off))
-    (hLater : ∀ (j : Nat) (hj : j < inv.infos.length), i < j →
-      cpiMetaAllowsWrite origMem inv (inv.infos[j]'hj) = true →
-      ¬ inSpan (inv.infos[j]'hj).lamportsPtr 8 ((inv.infos[i]'hi).dataPtr + UInt64.ofNat off) ∧
-      (memEq32 origMem (inv.infos[j]'hj).ownerPtr inv.progKeyPtr = true →
-        ¬ inSpanNat (inv.infos[j]'hj).dataPtr (inv.infos[j]'hj).dataLen.toNat
-            ((inv.infos[i]'hi).dataPtr + UInt64.ofNat off))) :
-    commitCpiCalleeWritable origMem inv cs' ((inv.infos[i]'hi).dataPtr + UInt64.ofNat off) =
+    (cs' : SvmState) {resolved : List CpiAccountInfo}
+    (hres : cpiResolvedInfos origMem inv = some resolved)
+    {i : Nat} (hi : i < resolved.length) (off : Nat)
+    (hSpec : (cpiCalleeAccSpecs origMem inv)[i]'(by
+        have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+        have e2 := cpiResolvedInfos_length hres
+        have e3 := decodeCpiMetas_length_aux origMem inv.metasPtr inv.metasLen.toNat
+        omega) = cpiCalleeAccSpec origMem inv (resolved[i]'hi))
+    (hW : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = true)
+    (hOwn : memEq32 origMem (resolved[i]'hi).ownerPtr inv.progKeyPtr = true)
+    (hNW : (resolved[i]'hi).dataPtr.toNat + (resolved[i]'hi).dataLen.toNat ≤ 2 ^ 64)
+    (hoff : off < (resolved[i]'hi).dataLen.toNat)
+    (hSelfLam : ¬ inSpan (resolved[i]'hi).lamportsPtr 8 ((resolved[i]'hi).dataPtr + UInt64.ofNat off))
+    (hLater : ∀ (j : Nat) (hj : j < resolved.length), i < j →
+      cpiMetaAllowsWrite origMem inv (resolved[j]'hj) = true →
+      ¬ inSpan (resolved[j]'hj).lamportsPtr 8 ((resolved[i]'hi).dataPtr + UInt64.ofNat off) ∧
+      (memEq32 origMem (resolved[j]'hj).ownerPtr inv.progKeyPtr = true →
+        ¬ inSpanNat (resolved[j]'hj).dataPtr (resolved[j]'hj).dataLen.toNat
+            ((resolved[i]'hi).dataPtr + UInt64.ofNat off))) :
+    commitCpiCalleeWritable origMem inv cs' ((resolved[i]'hi).dataPtr + UInt64.ofNat off) =
       cs'.mem (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i) + UInt64.ofNat off) := by
+  have hk' : i < (cpiCalleeAccSpecs origMem inv).length := by
+    have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+    have e2 := cpiResolvedInfos_length hres
+    have e3 := decodeCpiMetas_length_aux origMem inv.metasPtr inv.metasLen.toNat
+    omega
+  have hnd : ((cpiCalleeAccSpecs origMem inv)[i]?).elim false (fun sp => sp.isDup) = false := by
+    simp only [List.getElem?_eq_getElem hk', hSpec, Option.elim_some, cpiCalleeAccSpec]
+  have hget : (cpiResolvedInfos origMem inv).getD inv.infos = resolved := by rw [hres]; rfl
   have h := commitCpiCalleeWritableGo_data_byte origMem inv (cpiCalleeAccSpecs origMem inv) cs'
-    0 inv.infos origMem i hi off hW hOwn hNW hoff hSelfLam hLater
+    0 resolved origMem i hi off hW hOwn hNW hoff hSelfLam hLater (by simpa using hnd)
   rw [Nat.zero_add] at h
-  exact h
+  unfold commitCpiCalleeWritable
+  rwa [hget]
 
 /-- **Exact `UInt64` Data Readback for `commitCpiCalleeWritable`**:
-    8-byte `memReadU64` lift of `commitCpiCalleeWritable_data_byte`. -/
+    8-byte `memReadU64` lift of `commitCpiCalleeWritable_data_byte` (first-occurrence slots). -/
 theorem commitCpiCalleeWritable_data_u64 (origMem : UInt64 → UInt8) (inv : CpiInvocation)
-    (cs' : SvmState) {i : Nat} (hi : i < inv.infos.length) (off : Nat)
-    (hW : cpiMetaAllowsWrite origMem inv (inv.infos[i]'hi) = true)
-    (hOwn : memEq32 origMem (inv.infos[i]'hi).ownerPtr inv.progKeyPtr = true)
-    (hNW : (inv.infos[i]'hi).dataPtr.toNat + (inv.infos[i]'hi).dataLen.toNat ≤ 2 ^ 64)
+    (cs' : SvmState) {resolved : List CpiAccountInfo}
+    (hres : cpiResolvedInfos origMem inv = some resolved)
+    {i : Nat} (hi : i < resolved.length) (off : Nat)
+    (hSpec : (cpiCalleeAccSpecs origMem inv)[i]'(by
+        have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+        have e2 := cpiResolvedInfos_length hres
+        have e3 := decodeCpiMetas_length_aux origMem inv.metasPtr inv.metasLen.toNat
+        omega) = cpiCalleeAccSpec origMem inv (resolved[i]'hi))
+    (hW : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = true)
+    (hOwn : memEq32 origMem (resolved[i]'hi).ownerPtr inv.progKeyPtr = true)
+    (hNW : (resolved[i]'hi).dataPtr.toNat + (resolved[i]'hi).dataLen.toNat ≤ 2 ^ 64)
     (hSlotNW : (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i)).toNat + off + 8 ≤ 2 ^ 64)
-    (hoff : off + 8 ≤ (inv.infos[i]'hi).dataLen.toNat)
+    (hoff : off + 8 ≤ (resolved[i]'hi).dataLen.toNat)
     (hSelfLam : ∀ k : Nat, k < 8 →
-      ¬ inSpan (inv.infos[i]'hi).lamportsPtr 8 ((inv.infos[i]'hi).dataPtr + UInt64.ofNat (off + k)))
-    (hLater : ∀ (j : Nat) (hj : j < inv.infos.length), i < j →
-      cpiMetaAllowsWrite origMem inv (inv.infos[j]'hj) = true →
+      ¬ inSpan (resolved[i]'hi).lamportsPtr 8 ((resolved[i]'hi).dataPtr + UInt64.ofNat (off + k)))
+    (hLater : ∀ (j : Nat) (hj : j < resolved.length), i < j →
+      cpiMetaAllowsWrite origMem inv (resolved[j]'hj) = true →
       ∀ k : Nat, k < 8 →
-        ¬ inSpan (inv.infos[j]'hj).lamportsPtr 8 ((inv.infos[i]'hi).dataPtr + UInt64.ofNat (off + k)) ∧
-        (memEq32 origMem (inv.infos[j]'hj).ownerPtr inv.progKeyPtr = true →
-          ¬ inSpanNat (inv.infos[j]'hj).dataPtr (inv.infos[j]'hj).dataLen.toNat
-              ((inv.infos[i]'hi).dataPtr + UInt64.ofNat (off + k)))) :
-    memReadU64 (commitCpiCalleeWritable origMem inv cs') ((inv.infos[i]'hi).dataPtr + UInt64.ofNat off) =
+        ¬ inSpan (resolved[j]'hj).lamportsPtr 8 ((resolved[i]'hi).dataPtr + UInt64.ofNat (off + k)) ∧
+        (memEq32 origMem (resolved[j]'hj).ownerPtr inv.progKeyPtr = true →
+          ¬ inSpanNat (resolved[j]'hj).dataPtr (resolved[j]'hj).dataLen.toNat
+              ((resolved[i]'hi).dataPtr + UInt64.ofNat (off + k)))) :
+    memReadU64 (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + UInt64.ofNat off) =
       cs'.readU64 (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i) + UInt64.ofNat off) := by
   rw [← memReadU64_eq_readU64]
   apply memReadU64_eq_of_8bytes_ptrs
   intro k hk
-  have hD : (inv.infos[i]'hi).dataPtr + UInt64.ofNat off + UInt64.ofNat k =
-      (inv.infos[i]'hi).dataPtr + UInt64.ofNat (off + k) := by
+  have hD : (resolved[i]'hi).dataPtr + UInt64.ofNat off + UInt64.ofNat k =
+      (resolved[i]'hi).dataPtr + UInt64.ofNat (off + k) := by
     apply UInt64.toNat_inj.mp
     rw [u64_add_ofNat_toNat_noWrap (by rw [u64_add_ofNat_toNat_noWrap (by omega)]; omega),
         u64_add_ofNat_toNat_noWrap (by omega), u64_add_ofNat_toNat_noWrap (by omega)]
@@ -1052,8 +1622,8 @@ theorem commitCpiCalleeWritable_data_u64 (origMem : UInt64 → UInt8) (inv : Cpi
         u64_add_ofNat_toNat_noWrap (by omega), u64_add_ofNat_toNat_noWrap (by omega)]
     omega
   rw [hD, hS]
-  exact commitCpiCalleeWritable_data_byte origMem inv cs' hi (off + k) hW hOwn hNW (by omega)
-    (hSelfLam k hk) (fun j hj hlt hWJ => hLater j hj hlt hWJ k hk)
+  exact commitCpiCalleeWritable_data_byte origMem inv cs' hres hi (off + k) hSpec hW hOwn hNW
+    (by omega) (hSelfLam k hk) (fun j hj hlt hWJ => hLater j hj hlt hWJ k hk)
 
 private theorem commitCpiCalleeWritableGo_lamports_u64 (origMem : UInt64 → UInt8) (inv : CpiInvocation)
     (specs : List SerializedAccSpec) (cs' : SvmState) :
@@ -1068,18 +1638,20 @@ private theorem commitCpiCalleeWritableGo_lamports_u64 (origMem : UInt64 → UIn
           ¬ inSpan (infos[j]'hj).lamportsPtr 8 ((infos[i]'hi).lamportsPtr + UInt64.ofNat k) ∧
           (memEq32 origMem (infos[j]'hj).ownerPtr inv.progKeyPtr = true →
             ¬ inSpanNat (infos[j]'hj).dataPtr (infos[j]'hj).dataLen.toNat ((infos[i]'hi).lamportsPtr + UInt64.ofNat k))) →
+      (specs[idx + i]?).elim false (fun sp => sp.isDup) = false →
       memReadU64 (commitCpiCalleeWritableGo origMem inv specs cs' idx infos curMem) (infos[i]'hi).lamportsPtr =
         cs'.readU64 (accPtr ACC_MEM_LO specs (idx + i) + ABI.accLamportsOffset) := by
   intro idx infos
   induction infos generalizing idx with
   | nil => intro _ i hi; simp at hi
   | cons info0 rest ih =>
-    intro curMem i hi hW hOwn hNW hLater
+    intro curMem i hi hW hOwn hNW hLater hnd
     cases i with
     | zero =>
-      simp only [List.getElem_cons_zero, Nat.add_zero] at hW hOwn hNW hLater ⊢
+      simp only [List.getElem_cons_zero, Nat.add_zero] at hW hOwn hNW hLater hnd ⊢
       unfold commitCpiCalleeWritableGo
       dsimp only
+      simp only [hnd, Bool.false_eq_true, ↓reduceIte]
       have hRest : memReadU64 (commitCpiCalleeWritableGo origMem inv specs cs' (idx + 1) rest
           (commitOneCpiAccount origMem inv cs' (accPtr ACC_MEM_LO specs idx) info0 curMem)) info0.lamportsPtr =
           memReadU64 (commitOneCpiAccount origMem inv cs' (accPtr ACC_MEM_LO specs idx) info0 curMem)
@@ -1100,34 +1672,54 @@ private theorem commitCpiCalleeWritableGo_lamports_u64 (origMem : UInt64 → UIn
     | succ i' =>
       have hi' : i' < rest.length := by simpa using hi
       simp only [List.getElem_cons_succ] at hW hOwn hNW hLater ⊢
+      have hnd' : (specs[idx + 1 + i']?).elim false (fun sp => sp.isDup) = false := by
+        rwa [show idx + 1 + i' = idx + (i' + 1) by omega]
       unfold commitCpiCalleeWritableGo
       dsimp only
       rw [show idx + (i' + 1) = idx + 1 + i' by omega]
-      exact ih (idx + 1) _ i' hi' hW hOwn hNW fun j hj hlt hWJ k hk =>
-        hLater (j + 1) (Nat.succ_lt_succ hj) (Nat.succ_lt_succ hlt) hWJ k hk
+      exact ih (idx + 1) _ i' hi' hW hOwn hNW
+        (fun j hj hlt hWJ k hk =>
+          hLater (j + 1) (Nat.succ_lt_succ hj) (Nat.succ_lt_succ hlt) hWJ k hk) hnd'
 
 /-- **Exact Lamports Readback for `commitCpiCalleeWritable`**:
-    For any writable callee-owned account `i < inv.infos.length` not overlapped by later writable
-    infos, `memReadU64 (commitCpiCalleeWritable origMem inv cs') info.lamportsPtr` equals
+    For any writable callee-owned FIRST-OCCURRENCE account `i` in the key-resolved list
+    not overlapped by later writable infos, `memReadU64 (commitCpiCalleeWritable
+    origMem inv cs') info.lamportsPtr` equals
     `cs'.readU64 (accPtr ACC_MEM_LO specs i + ABI.accLamportsOffset)`. -/
 theorem commitCpiCalleeWritable_lamports_u64 (origMem : UInt64 → UInt8) (inv : CpiInvocation)
-    (cs' : SvmState) {i : Nat} (hi : i < inv.infos.length)
-    (hW : cpiMetaAllowsWrite origMem inv (inv.infos[i]'hi) = true)
-    (hOwn : memEq32 origMem (inv.infos[i]'hi).ownerPtr inv.progKeyPtr = true)
-    (hNW : (inv.infos[i]'hi).lamportsPtr.toNat + 8 ≤ 2 ^ 64)
-    (hLater : ∀ (j : Nat) (hj : j < inv.infos.length), i < j →
-      cpiMetaAllowsWrite origMem inv (inv.infos[j]'hj) = true →
+    (cs' : SvmState) {resolved : List CpiAccountInfo}
+    (hres : cpiResolvedInfos origMem inv = some resolved)
+    {i : Nat} (hi : i < resolved.length)
+    (hSpec : (cpiCalleeAccSpecs origMem inv)[i]'(by
+        have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+        have e2 := cpiResolvedInfos_length hres
+        have e3 := decodeCpiMetas_length_aux origMem inv.metasPtr inv.metasLen.toNat
+        omega) = cpiCalleeAccSpec origMem inv (resolved[i]'hi))
+    (hW : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = true)
+    (hOwn : memEq32 origMem (resolved[i]'hi).ownerPtr inv.progKeyPtr = true)
+    (hNW : (resolved[i]'hi).lamportsPtr.toNat + 8 ≤ 2 ^ 64)
+    (hLater : ∀ (j : Nat) (hj : j < resolved.length), i < j →
+      cpiMetaAllowsWrite origMem inv (resolved[j]'hj) = true →
       ∀ k : Nat, k < 8 →
-        ¬ inSpan (inv.infos[j]'hj).lamportsPtr 8 ((inv.infos[i]'hi).lamportsPtr + UInt64.ofNat k) ∧
-        (memEq32 origMem (inv.infos[j]'hj).ownerPtr inv.progKeyPtr = true →
-          ¬ inSpanNat (inv.infos[j]'hj).dataPtr (inv.infos[j]'hj).dataLen.toNat
-              ((inv.infos[i]'hi).lamportsPtr + UInt64.ofNat k))) :
-    memReadU64 (commitCpiCalleeWritable origMem inv cs') (inv.infos[i]'hi).lamportsPtr =
+        ¬ inSpan (resolved[j]'hj).lamportsPtr 8 ((resolved[i]'hi).lamportsPtr + UInt64.ofNat k) ∧
+        (memEq32 origMem (resolved[j]'hj).ownerPtr inv.progKeyPtr = true →
+          ¬ inSpanNat (resolved[j]'hj).dataPtr (resolved[j]'hj).dataLen.toNat
+              ((resolved[i]'hi).lamportsPtr + UInt64.ofNat k))) :
+    memReadU64 (commitCpiCalleeWritable origMem inv cs') (resolved[i]'hi).lamportsPtr =
       cs'.readU64 (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i + ABI.accLamportsOffset) := by
+  have hk' : i < (cpiCalleeAccSpecs origMem inv).length := by
+    have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+    have e2 := cpiResolvedInfos_length hres
+    have e3 := decodeCpiMetas_length_aux origMem inv.metasPtr inv.metasLen.toNat
+    omega
+  have hnd : ((cpiCalleeAccSpecs origMem inv)[i]?).elim false (fun sp => sp.isDup) = false := by
+    simp only [List.getElem?_eq_getElem hk', hSpec, Option.elim_some, cpiCalleeAccSpec]
+  have hget : (cpiResolvedInfos origMem inv).getD inv.infos = resolved := by rw [hres]; rfl
   have h := commitCpiCalleeWritableGo_lamports_u64 origMem inv (cpiCalleeAccSpecs origMem inv) cs'
-    0 inv.infos origMem i hi hW hOwn hNW hLater
+    0 resolved origMem i hi hW hOwn hNW hLater (by simpa using hnd)
   rw [Nat.zero_add] at h
-  exact h
+  unfold commitCpiCalleeWritable
+  rwa [hget]
 
 /-! ===========================================================================
     SECTION 3: CALLEE-LINKED `VerifyCpiHandler` & ZERO-ASSUMPTION BRIDGE
@@ -1241,8 +1833,321 @@ theorem cpiMetasMatchInfos_eq_true_iff (mem : UInt64 → UInt8) (inv : CpiInvoca
         ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hMeta.1), hMeta.2⟩
       exact ⟨fun h => ⟨hSeedOk.1, hSeedOk.2, hMetaOk.1, hMetaOk.2, h⟩, fun h => h.2.2.2.2⟩
 
+/-- Two infos in the same list with equal account keys are equal when the key list
+    has no duplicates. -/
+theorem eq_of_keyEq_mem_nodup {mem : UInt64 → UInt8} {infos : List CpiAccountInfo}
+    {a b : CpiAccountInfo} (ha : a ∈ infos) (hb : b ∈ infos)
+    (hNd : (infos.map (fun info => memReadPubkey mem info.keyPtr)).Nodup)
+    (hkey : memReadPubkey mem a.keyPtr = memReadPubkey mem b.keyPtr) : a = b := by
+  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem ha
+  obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hb
+  have hmap : (infos.map (fun info => memReadPubkey mem info.keyPtr))[i]'(by simpa using hi) =
+      (infos.map (fun info => memReadPubkey mem info.keyPtr))[j]'(by simpa using hj) := by
+    rw [List.getElem_map, List.getElem_map]; exact hkey
+  have hij : i = j := by
+    rcases Nat.lt_trichotomy i j with hlt | he | hgt
+    · have hne := (List.pairwise_iff_getElem.mp hNd) i j (by simpa using hi) (by simpa using hj) hlt
+      exact absurd hmap hne
+    · exact he
+    · have hne := (List.pairwise_iff_getElem.mp hNd) j i (by simpa using hj) (by simpa using hi) hgt
+      exact absurd hmap.symm hne
+  cases hij
+  rfl
+
+/-- **Canonical CPI gate (`cpiMetasResolveOk`)**: Agave's actual acceptance check.
+    Same signer-seed / meta-array bounds as `cpiMetasMatchInfos`, but each instruction
+    meta is validated against the account it RESOLVES TO by public key (first match in
+    `inv.infos`): the meta's key must be present, and its writable/signer privileges
+    must not exceed the resolved account's (PDA seeds may authorize signer status).
+    Extra unused infos and reordered infos are accepted; a meta whose key is absent
+    or whose privileges escalate over the resolved account is rejected. -/
+def cpiMetasResolveOk (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
+  if inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0) then false
+  else if inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0) then false
+  else
+    (cpiResolvedInfos mem inv).elim false (fun resolved =>
+      cpiMetaListMatchesInfos mem inv
+        (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) resolved)
+
+theorem cpiMetasResolveOk_eq_true_iff (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    cpiMetasResolveOk mem inv = true ↔
+      inv.seedsLen ≤ MAX_CPI_SIGNERS ∧
+      (inv.seedsLen ≠ 0 → inv.seedsPtr ≠ 0) ∧
+      inv.metasLen ≤ 255 ∧
+      (inv.metasLen ≠ 0 → inv.metasPtr ≠ 0) ∧
+      ∃ resolved, cpiResolvedInfos mem inv = some resolved ∧
+        ∀ (i : Nat) (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+          (hi : i < resolved.length),
+          cpiMetaMatchesInfo mem inv
+            ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm)
+            (resolved[i]'hi) = true := by
+  unfold cpiMetasResolveOk
+  by_cases hSeed : (inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0)) = true
+  · simp only [hSeed, ↓reduceIte]
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hSeed
+    constructor
+    · intro h; cases h
+    · rintro ⟨h1, h2, _⟩
+      rcases hSeed with hGt | ⟨hNe, hZero⟩
+      · exact absurd (UInt64.not_lt.mpr h1) (by simpa [GT.gt] using hGt)
+      · exact absurd hZero (h2 hNe)
+  · simp only [hSeed, Bool.false_eq_true, ↓reduceIte]
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+      not_or, not_and] at hSeed
+    by_cases hMeta : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = true
+    · simp only [hMeta, ↓reduceIte]
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hMeta
+      constructor
+      · intro h; cases h
+      · rintro ⟨_, _, h3, h4, _⟩
+        rcases hMeta with hGt | ⟨hNe, hZero⟩
+        · exact absurd (UInt64.not_lt.mpr h3) (by simpa [GT.gt] using hGt)
+        · exact absurd hZero (h4 hNe)
+    · simp only [hMeta, Bool.false_eq_true, ↓reduceIte]
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+        not_or, not_and] at hMeta
+      have hSeedOk : inv.seedsLen ≤ MAX_CPI_SIGNERS ∧ (inv.seedsLen ≠ 0 → inv.seedsPtr ≠ 0) :=
+        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hSeed.1), hSeed.2⟩
+      have hMetaOk : inv.metasLen ≤ 255 ∧ (inv.metasLen ≠ 0 → inv.metasPtr ≠ 0) :=
+        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hMeta.1), hMeta.2⟩
+      by_cases hres : ∃ resolved, cpiResolvedInfos mem inv = some resolved
+      · obtain ⟨resolved, hres⟩ := hres
+        have hLHS : (cpiResolvedInfos mem inv).elim false (fun resolved =>
+            cpiMetaListMatchesInfos mem inv
+              (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) resolved) =
+            cpiMetaListMatchesInfos mem inv
+              (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) resolved := by
+          simp only [hres, Option.elim_some]
+        rw [hLHS]
+        rw [cpiMetaListMatchesInfos_eq_true_iff]
+        constructor
+        · rintro ⟨-, hAll⟩
+          exact ⟨hSeedOk.1, hSeedOk.2, hMetaOk.1, hMetaOk.2, resolved, hres, hAll⟩
+        · rintro ⟨_, _, _, _, resolved', hres', hAll⟩
+          have hEq : resolved' = resolved := Option.some.inj (hres'.symm.trans hres)
+          subst hEq
+          exact ⟨by rw [decodeCpiMetas_length, cpiResolvedInfos_length hres], hAll⟩
+      · have hnone : cpiResolvedInfos mem inv = none := by
+          cases h : cpiResolvedInfos mem inv with
+          | none => rfl
+          | some r => exact absurd ⟨r, h⟩ hres
+        have hLHS : (cpiResolvedInfos mem inv).elim false (fun resolved =>
+            cpiMetaListMatchesInfos mem inv
+              (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) resolved) = false := by
+          simp only [hnone, Option.elim_none]
+        rw [hLHS]
+        constructor
+        · intro h; cases h
+        · rintro ⟨_, _, _, _, resolved, hres', -⟩
+          rw [hnone] at hres'; cases hres'
+
+/-- **Resolution invariance (subset form)**: if every supplied info of `inv` is also
+    in `infos₂`, keys in `infos₂` are unique, and resolution succeeds against
+    `inv.infos`, then resolving against `infos₂` instead yields the SAME list.
+    This is the engine behind permutation and irrelevant-extra-info invariance:
+    on the unique-key domain the resolved account for a meta is uniquely determined
+    by its key. -/
+theorem resolveCpiInfos_eq_of_infos_subset (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (infos₂ : List CpiAccountInfo)
+    (hNd₂ : (infos₂.map (fun info => memReadPubkey mem info.keyPtr)).Nodup)
+    (hSub : ∀ info ∈ inv.infos, info ∈ infos₂) :
+    ∀ (ms : List CpiAccountMeta) {r₁ : List CpiAccountInfo},
+      resolveCpiInfos mem inv ms = some r₁ →
+      resolveCpiInfos mem { inv with infos := infos₂ } ms = some r₁ := by
+  intro ms
+  induction ms with
+  | nil =>
+    intro r₁ h₁
+    have h' : resolveCpiInfos mem inv ([] : List CpiAccountMeta) = some [] := rfl
+    rw [h'] at h₁
+    have hEq : r₁ = [] := (Option.some.inj h₁).symm
+    subst hEq
+    rfl
+  | cons m ms ih =>
+    intro r₁ h₁
+    rw [resolveCpiInfos_cons] at h₁
+    cases h1a : resolveCpiInfo mem inv m with
+    | none => rw [h1a] at h₁; cases h₁
+    | some i0 =>
+      cases h1b : resolveCpiInfos mem inv ms with
+      | none => rw [h1a, h1b] at h₁; cases h₁
+      | some rest =>
+        rw [h1a, h1b] at h₁
+        have hEq : i0 :: rest = r₁ := Option.some.inj h₁
+        subst hEq
+        have hi0mem : i0 ∈ infos₂ := hSub i0 (resolveCpiInfo_eq_some h1a).1
+        have hi0key : memEq32 mem i0.keyPtr m.pubkeyPtr = true :=
+          (resolveCpiInfo_eq_some h1a).2
+        have h2a : resolveCpiInfo mem { inv with infos := infos₂ } m = some i0 := by
+          cases h2 : resolveCpiInfo mem { inv with infos := infos₂ } m with
+          | none =>
+            exfalso
+            have h2' : infos₂.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) =
+                none := h2
+            have hnone := List.find?_eq_none.mp h2'
+            exact hnone i0 hi0mem hi0key
+          | some f =>
+            have hfmem : f ∈ infos₂ := (resolveCpiInfo_eq_some h2).1
+            have hfkey : memEq32 mem f.keyPtr m.pubkeyPtr = true :=
+              (resolveCpiInfo_eq_some h2).2
+            have hfeq : f = i0 := eq_of_keyEq_mem_nodup hfmem hi0mem hNd₂
+              (((memEq32_iff_memReadPubkey mem _ _).mp hfkey).trans
+                ((memEq32_iff_memReadPubkey mem _ _).mp hi0key).symm)
+            exact congrArg some hfeq
+        rw [resolveCpiInfos_cons, h2a, ih h1b]
+        rfl
+
+/-- **Permutation invariance of resolution**: permuting the supplied infos does not
+    change key resolution on the unique-key domain. -/
+theorem cpiResolvedInfos_eq_of_perm (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (infos₂ : List CpiAccountInfo) (hPerm : inv.infos.Perm infos₂)
+    (hNd₂ : (infos₂.map (fun info => memReadPubkey mem info.keyPtr)).Nodup)
+    {r₁ : List CpiAccountInfo}
+    (h₁ : cpiResolvedInfos mem inv = some r₁) :
+    cpiResolvedInfos mem { inv with infos := infos₂ } = some r₁ :=
+  resolveCpiInfos_eq_of_infos_subset mem inv infos₂ hNd₂
+    (fun info hi => hPerm.subset hi) _ h₁
+
+/-- **Irrelevant-extra-info invariance of resolution**: appending supplied infos
+    whose presence keeps keys unique does not change key resolution for an
+    invocation that already resolves. -/
+theorem cpiResolvedInfos_eq_of_extra_infos (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (extra : List CpiAccountInfo)
+    (hNd₂ : ((inv.infos ++ extra).map (fun info => memReadPubkey mem info.keyPtr)).Nodup)
+    {r₁ : List CpiAccountInfo}
+    (h₁ : cpiResolvedInfos mem inv = some r₁) :
+    cpiResolvedInfos mem { inv with infos := inv.infos ++ extra } = some r₁ :=
+  resolveCpiInfos_eq_of_infos_subset mem inv (inv.infos ++ extra) hNd₂
+    (fun info hi => List.mem_append_left extra hi) _ h₁
+
+/-- **Gate invariance**: the canonical gate `cpiMetasResolveOk` is preserved when the
+    supplied infos grow to a unique-key superset (in particular under permutations
+    and irrelevant extra infos); the bounds, seeds and caller fields are untouched
+    by an `infos`-only update, and `cpiMetaMatchesInfo` does not depend on
+    `inv.infos`. -/
+theorem cpiMetasResolveOk_of_infos_subset (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (infos₂ : List CpiAccountInfo)
+    (hNd₂ : (infos₂.map (fun info => memReadPubkey mem info.keyPtr)).Nodup)
+    (hSub : ∀ info ∈ inv.infos, info ∈ infos₂)
+    (hGate : cpiMetasResolveOk mem inv = true) :
+    cpiMetasResolveOk mem { inv with infos := infos₂ } = true := by
+  obtain ⟨h1, h2, h3, h4, resolved, hres, hAll⟩ :=
+    (cpiMetasResolveOk_eq_true_iff mem inv).mp hGate
+  rw [cpiMetasResolveOk_eq_true_iff]
+  exact ⟨h1, h2, h3, h4, resolved,
+    resolveCpiInfos_eq_of_infos_subset mem inv infos₂ hNd₂ hSub _ hres, hAll⟩
+
+/-- **Canonical bridge**: on the unique-key domain, the positional gate implies the
+    canonical gate — key resolution then returns exactly the positional partners, so
+    every legacy positional proof obligation discharges through the new gate. -/
+theorem cpiMetasResolveOk_of_cpiMetasMatchInfos_of_nodup
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hMatch : cpiMetasMatchInfos mem inv = true)
+    (hNodup : (inv.infos.map (fun info => memReadPubkey mem info.keyPtr)).Nodup) :
+    cpiMetasResolveOk mem inv = true := by
+  obtain ⟨h1, h2, h3, h4, hLen, hAll⟩ := (cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch
+  have hDecLen : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length =
+      inv.infos.length := by rw [decodeCpiMetas_length, hLen]
+  have hEx : ∀ m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat,
+      ∃ info ∈ inv.infos, memEq32 mem info.keyPtr m.pubkeyPtr = true := by
+    intro m hm
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hm
+    have hi2 : i < inv.infos.length := by rwa [hDecLen] at hi
+    have hPair := hAll i hi hi2
+    refine ⟨inv.infos[i]'hi2, List.getElem_mem _, ?_⟩
+    unfold cpiMetaMatchesInfo at hPair
+    simp only [Bool.and_eq_true] at hPair
+    exact hPair.1.1
+  obtain ⟨resolved, hres, hResLen, hSpec⟩ :=
+    resolveCpiInfos_of_forall_exists mem inv _ hEx
+  rw [cpiMetasResolveOk_eq_true_iff]
+  refine ⟨h1, h2, h3, h4, resolved, hres, ?_⟩
+  intro i hm hi
+  obtain ⟨hi', hmem, hkey⟩ := hSpec i hm
+  have hi2 : i < inv.infos.length := by rwa [hDecLen] at hm
+  have hPair := hAll i hm hi2
+  unfold cpiMetaMatchesInfo at hPair
+  simp only [Bool.and_eq_true] at hPair
+  have hEq : resolved[i]'hi' = inv.infos[i]'hi2 :=
+    eq_of_keyEq_mem_nodup hmem (List.getElem_mem hi2) hNodup
+      (((memEq32_iff_memReadPubkey mem _ _).mp hkey).trans
+        ((memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1).symm)
+  rw [hEq]
+  exact hAll i hm hi2
+
+/-- When `cpiMetasResolveOk mem inv = true`, the marshaled callee `SerializedAccSpec`
+    list has the EXACT same pubkeys in the EXACT same order and count as
+    `decodeCpiMetas` (every slot — canonical or duplicate alias — carries its meta's
+    key, since duplicate specs are keyed by the resolved account they alias). -/
+theorem cpiMetasResolveOk_keys_eq (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hGate : cpiMetasResolveOk mem inv = true) :
+    (cpiCalleeAccSpecs mem inv).map (·.key) =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (fun m => memReadPubkey mem m.pubkeyPtr) := by
+  obtain ⟨_, _, _, _, resolved, hres, hAll⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hGate
+  have hResLen : resolved.length =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
+    rw [cpiResolvedInfos_length hres, decodeCpiMetas_length]
+  have hSpecDef : cpiCalleeAccSpecs mem inv =
+      cpiResolvedAccSpecsGo mem inv 0 []
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved) := by
+    simp only [cpiCalleeAccSpecs, cpiResolvedPairs, hres, Option.map_some]
+  have hPairsLen : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved).length =
+      inv.metasLen.toNat := by
+    rw [List.length_zip]
+    have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+    omega
+  apply List.ext_getElem
+  · have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+    have e2 := cpiResolvedInfos_length hres
+    have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+    simp only [List.length_map]
+    omega
+  · intro i h1 h2
+    rw [List.getElem_map, List.getElem_map]
+    have hiD : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
+      simpa [List.length_map] using h2
+    have hi : i < inv.metasLen.toNat := by
+      have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+      omega
+    have hi' : i < resolved.length := by omega
+    have hkey : memEq32 mem (resolved[i]'hi').keyPtr
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hiD).pubkeyPtr = true := by
+      have hPair := hAll i hiD hi'
+      unfold cpiMetaMatchesInfo at hPair
+      simp only [Bool.and_eq_true] at hPair
+      exact hPair.1.1
+    have hk' : i < (cpiCalleeAccSpecs mem inv).length := by
+      have e1 := cpiCalleeAccSpecs_length_of_resolved hres
+      have e2 := cpiResolvedInfos_length hres
+      have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+      omega
+    have hEq : (cpiCalleeAccSpecs mem inv)[i]'hk' =
+        (cpiResolvedAccSpecsGo mem inv 0 []
+          ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved))[i]'(hSpecDef ▸ hk') :=
+      getElem_congr_list hSpecDef hk'
+    have hSnd : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved).map Prod.snd =
+        resolved :=
+      List.map_snd_zip (by omega)
+    have hPairSnd : (((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved)[i]'
+        (by rwa [hPairsLen])).2 = resolved[i]'hi' := by
+      have h1 := getElem_congr_list hSnd (k := i) (by rw [List.length_map, hPairsLen]; exact hi)
+      rwa [List.getElem_map] at h1
+    have hGo := cpiResolvedAccSpecsGo_getElem mem inv 0 []
+      ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved)
+      (fun e he => by simp at he) i (by rwa [hPairsLen])
+    have hKeyGo : ((cpiResolvedAccSpecsGo mem inv 0 []
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved))[i]'(hSpecDef ▸ hk')).key =
+        memReadPubkey mem (resolved[i]'hi').keyPtr := by
+      rcases hGo with hCase | ⟨j, hCase, _hj⟩
+      · simp only [hCase, hPairSnd, cpiCalleeAccSpec]
+      · simp only [hCase, hPairSnd, cpiDupAccSpec]
+    rw [hEq]
+    exact hKeyGo.trans ((memEq32_iff_memReadPubkey mem _ _).mp hkey)
+
 /-- When `cpiMetasMatchInfos mem inv = true`, the marshaled callee `SerializedAccSpec` list
-    has the EXACT same pubkeys in the EXACT same order and count as `decodeCpiMetas`. -/
+    has the EXACT same pubkeys in the EXACT same order and count as `decodeCpiMetas`.
+    (Under the positional gate, key resolution succeeds and every resolved slot —
+    canonical or duplicate alias — carries its meta's key.) -/
 theorem cpiMetasMatchInfos_keys_eq (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hMatch : cpiMetasMatchInfos mem inv = true) :
     (cpiCalleeAccSpecs mem inv).map (·.key) =
@@ -1250,22 +2155,75 @@ theorem cpiMetasMatchInfos_keys_eq (mem : UInt64 → UInt8) (inv : CpiInvocation
   obtain ⟨_, _, _, _, hLen, hAll⟩ := (cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch
   have hDecLen : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length = inv.infos.length := by
     rw [decodeCpiMetas_length, hLen]
-  apply List.ext_getElem
-  · simp [cpiCalleeAccSpecs_length, hDecLen]
-  · intro i h1 h2
-    have hi : i < inv.infos.length := by simpa [cpiCalleeAccSpecs_length] using h1
-    have hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
-      rw [hDecLen]; exact hi
-    have hPair := hAll i hm hi
+  have hEx : ∀ m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat,
+      ∃ info ∈ inv.infos, memEq32 mem info.keyPtr m.pubkeyPtr = true := by
+    intro m hm
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hm
+    have hi2 : i < inv.infos.length := by rw [← hDecLen]; exact hi
+    have hPair := hAll i hi hi2
+    refine ⟨inv.infos[i]'hi2, List.getElem_mem _, ?_⟩
     unfold cpiMetaMatchesInfo at hPair
     simp only [Bool.and_eq_true] at hPair
-    have hKeyEq := (memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1
-    simp [cpiCalleeAccSpecs, cpiCalleeAccSpec, hKeyEq]
+    exact hPair.1.1
+  obtain ⟨resolved, hres, hResLen, hSpec⟩ :=
+    resolveCpiInfos_of_forall_exists mem inv _ hEx
+  have hres' : cpiResolvedInfos mem inv = some resolved := hres
+  have hSpecDef : cpiCalleeAccSpecs mem inv =
+      cpiResolvedAccSpecsGo mem inv 0 []
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved) := by
+    simp only [cpiCalleeAccSpecs, cpiResolvedPairs, hres', Option.map_some]
+  have hPairsLen : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved).length =
+      inv.metasLen.toNat := by
+    rw [List.length_zip]
+    have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+    omega
+  apply List.ext_getElem
+  · have e1 := cpiCalleeAccSpecs_length_of_resolved hres'
+    have e2 := cpiResolvedInfos_length hres'
+    have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+    simp only [List.length_map]
+    omega
+  · intro i h1 h2
+    rw [List.getElem_map, List.getElem_map]
+    have hiD : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
+      simpa [List.length_map] using h2
+    have hi : i < inv.metasLen.toNat := by
+      have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+      omega
+    obtain ⟨hi', hmem, hkey⟩ := hSpec i hiD
+    have hk' : i < (cpiCalleeAccSpecs mem inv).length := by
+      have e1 := cpiCalleeAccSpecs_length_of_resolved hres'
+      have e2 := cpiResolvedInfos_length hres'
+      have e3 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+      omega
+    have hEq : (cpiCalleeAccSpecs mem inv)[i]'hk' =
+        (cpiResolvedAccSpecsGo mem inv 0 []
+          ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved))[i]'(hSpecDef ▸ hk') :=
+      getElem_congr_list hSpecDef hk'
+    have hSnd : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved).map Prod.snd =
+        resolved :=
+      List.map_snd_zip (by omega)
+    have hPairSnd : (((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved)[i]'
+        (by rwa [hPairsLen])).2 = resolved[i]'hi' := by
+      have h1 := getElem_congr_list hSnd (k := i) (by rw [List.length_map, hPairsLen]; exact hi)
+      rwa [List.getElem_map] at h1
+    have hGo := cpiResolvedAccSpecsGo_getElem mem inv 0 []
+      ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved)
+      (fun e he => by simp at he) i (by rwa [hPairsLen])
+    have hKeyGo : ((cpiResolvedAccSpecsGo mem inv 0 []
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip resolved))[i]'(hSpecDef ▸ hk')).key =
+        memReadPubkey mem (resolved[i]'hi').keyPtr := by
+      rcases hGo with hCase | ⟨j, hCase, _hj⟩
+      · simp only [hCase, hPairSnd, cpiCalleeAccSpec]
+      · simp only [hCase, hPairSnd, cpiDupAccSpec]
+    rw [hEq]
+    exact hKeyGo.trans ((memEq32_iff_memReadPubkey mem _ _).mp hkey)
 
 /-- **Concrete Callee-Linked `VerifyCpiHandler` (`calleeLinkedCpiHandler`)**:
-    When a CPI invokes `calleeProgId`, FIRST verifies `cpiMetasMatchInfos mem inv` (exact
-    count, exact positional pubkey order, and compatible writable/signer privileges against
-    the CPI instruction's `AccountMeta` list), THEN marshals `(mem, inv)` via
+    When a CPI invokes `calleeProgId`, FIRST verifies `cpiMetasResolveOk mem inv`
+    (canonical public-key resolution: every instruction meta's key must be present in
+    the supplied infos, with no writable/signer privilege escalation over the account
+    it resolves to), THEN marshals `(mem, inv)` via
     `marshalCpiCalleeState`, executes the real `calleeEntry : SolanaM UInt64`, and on `.ok 0 cs'`
     commits ONLY writable accounts via `commitCpiCalleeWritable`; otherwise fails closed with
     `(1, mem)`. For all other target programs, delegates to `fallback mem inv`. -/
@@ -1273,7 +2231,7 @@ def calleeLinkedCpiHandler (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64
     (fallback : VerifyCpiHandler) : VerifyCpiHandler :=
   fun mem inv =>
     if isProgInvBool calleeProgId mem inv then
-      if !cpiMetasMatchInfos mem inv then (1, mem)
+      if !cpiMetasResolveOk mem inv then (1, mem)
       else
         match marshalCpiCalleeState calleeProgId mem inv with
         | none => (1, mem)
@@ -1315,7 +2273,7 @@ def calleeLinkedCpiReturnDataHandler (calleeProgId : Pubkey) (calleeEntry : Sola
     (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) :=
   fun mem inv =>
     if isProgInvBool calleeProgId mem inv then
-      if !cpiMetasMatchInfos mem inv then none
+      if !cpiMetasResolveOk mem inv then none
       else
         match marshalCpiCalleeState calleeProgId mem inv with
         | none => none
@@ -1358,7 +2316,7 @@ theorem calleeLinkedCpiHandler_callee_ok
   unfold calleeLinkedCpiHandler at hOk
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg] at hOk
   simp only [↓reduceIte] at hOk
-  cases hMatch : cpiMetasMatchInfos mem inv with
+  cases hMatch : cpiMetasResolveOk mem inv with
   | false => simp [hMatch] at hOk
   | true =>
     simp only [hMatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -1379,22 +2337,22 @@ theorem calleeLinkedCpiHandler_callee_ok
         · simp only [hrc, Bool.false_eq_true, ↓reduceIte] at hOk; cases hOk
 
 /-- Whenever `calleeLinkedCpiHandler` succeeds with `(0, proposedMem)` on `calleeProgId`,
-    `cpiMetasMatchInfos mem inv = true` holds and the callee's marshaled account keys match
-    `decodeCpiMetas` in exact order and count! -/
-theorem calleeLinkedCpiHandler_callee_ok_metasMatch
+    the canonical gate `cpiMetasResolveOk mem inv = true` holds and the callee's marshaled
+    account keys match `decodeCpiMetas` in exact order and count! -/
+theorem calleeLinkedCpiHandler_callee_ok_resolveOk
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (hOk : calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (0, proposedMem)) :
-    cpiMetasMatchInfos mem inv = true ∧
+    cpiMetasResolveOk mem inv = true ∧
     (cpiCalleeAccSpecs mem inv).map (·.key) =
       (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (fun m => memReadPubkey mem m.pubkeyPtr) := by
   unfold calleeLinkedCpiHandler at hOk
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg] at hOk
   simp only [↓reduceIte] at hOk
-  cases hMatch : cpiMetasMatchInfos mem inv with
+  cases hMatch : cpiMetasResolveOk mem inv with
   | false => simp [hMatch] at hOk
-  | true => exact ⟨rfl, cpiMetasMatchInfos_keys_eq mem inv hMatch⟩
+  | true => exact ⟨rfl, cpiMetasResolveOk_keys_eq mem inv hMatch⟩
 
 /-- `SvmProgram` specialization of `calleeLinkedCpiHandler_callee_ok`, also returning `ValidSerializedInput`. -/
 theorem calleeLinkedProgramCpiHandler_callee_ok
@@ -1413,24 +2371,25 @@ theorem calleeLinkedProgramCpiHandler_callee_ok
   exact ⟨cs, cs', hM, marshalCpiCalleeState_valid_input hM,
     (calleeEntryOfProgram_ok0_iff calleeProg cs cs').mp hRun, hMem⟩
 
-/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_callee_ok_metasMatch`. -/
-theorem calleeLinkedProgramCpiHandler_callee_ok_metasMatch
+/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_callee_ok_resolveOk`. -/
+theorem calleeLinkedProgramCpiHandler_callee_ok_resolveOk
     (calleeProgId : Pubkey) (calleeProg : SvmProgram) (fallback : VerifyCpiHandler)
     (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (hOk : calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (0, proposedMem)) :
-    cpiMetasMatchInfos mem inv = true ∧
+    cpiMetasResolveOk mem inv = true ∧
     (cpiCalleeAccSpecs mem inv).map (·.key) =
       (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (fun m => memReadPubkey mem m.pubkeyPtr) :=
-  calleeLinkedCpiHandler_callee_ok_metasMatch calleeProgId (calleeEntryOfProgram calleeProg)
+  calleeLinkedCpiHandler_callee_ok_resolveOk calleeProgId (calleeEntryOfProgram calleeProg)
     fallback mem proposedMem inv hProg hOk
 
-/-- Converse liveness theorem for `calleeLinkedCpiHandler` (proves non-vacuity when metas match infos!). -/
+/-- Converse liveness theorem for `calleeLinkedCpiHandler` (proves non-vacuity when the
+    canonical gate passes: every meta resolves by key with compatible privileges). -/
 theorem calleeLinkedCpiHandler_callee_succeeds
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation) (cs cs' : SvmState)
     (hProg : isProgInv calleeProgId mem inv)
-    (hMatch : cpiMetasMatchInfos mem inv = true)
+    (hMatch : cpiMetasResolveOk mem inv = true)
     (hM : marshalCpiCalleeState calleeProgId mem inv = some cs)
     (hRun : calleeEntry cs = .ok 0 cs') :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv =
@@ -1439,126 +2398,111 @@ theorem calleeLinkedCpiHandler_callee_succeeds
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg]
   simp [hMatch, hM, hRun]
 
-/-- **Fail-Closed Rejection Theorem**: whenever `cpiMetasMatchInfos mem inv = false`,
+/-- **Fail-Closed Rejection Theorem**: whenever the canonical gate
+    `cpiMetasResolveOk mem inv = false` (a meta's key is missing, or its privileges
+    escalate over the resolved account, or the seed/meta bounds fail),
     `calleeLinkedCpiHandler` rejects with `(1, mem)` without invoking `calleeEntry`. -/
-theorem calleeLinkedCpiHandler_rejects_of_metas_mismatch
+theorem calleeLinkedCpiHandler_rejects_of_unresolvable
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
-    (hMismatch : cpiMetasMatchInfos mem inv = false) :
+    (hGate : cpiMetasResolveOk mem inv = false) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
   unfold calleeLinkedCpiHandler
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg]
-  simp [hMismatch]
+  simp [hGate]
 
-/-- **Negative Theorem (Account-List Length Mismatch)**:
-    If `inv.metasLen.toNat ≠ inv.infos.length` (equivalently `metas.length ≠ inv.infos.length`),
-    `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
-theorem calleeLinkedCpiHandler_rejects_of_length_ne
-    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
-    (mem : UInt64 → UInt8) (inv : CpiInvocation)
-    (hProg : isProgInv calleeProgId mem inv)
-    (hLenNe : inv.metasLen.toNat ≠ inv.infos.length) :
-    calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
-  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
-  cases hMatch : cpiMetasMatchInfos mem inv with
-  | false => rfl
-  | true =>
-    exfalso
-    exact hLenNe ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.1
-
-/-- **Negative Theorem (Account Key Order / Key Mismatch at Index `i`)**:
-    If at ANY index `i`, the pubkey of `metas[i]` differs from the pubkey of `infos[i]`,
-    `calleeLinkedCpiHandler` fails closed with `(1, mem)`! -/
-theorem calleeLinkedCpiHandler_rejects_of_key_mismatch_at
+/-- **Negative Theorem (Missing Account Key)**:
+    If NO supplied info carries the pubkey of instruction meta `i` (Agave:
+    `MissingAccount`), `calleeLinkedCpiHandler` fails closed with `(1, mem)`.
+    This replaces the old positional length/key-mismatch rejections, which were
+    false under canonical resolution: unequal list lengths and reordered infos
+    are ACCEPTED whenever every meta's key is present. -/
+theorem calleeLinkedCpiHandler_rejects_of_missing_key
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (i : Nat)
     (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
-    (hi : i < inv.infos.length)
-    (hKeyNe : memReadPubkey mem ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).pubkeyPtr ≠
-              memReadPubkey mem (inv.infos[i]'hi).keyPtr) :
+    (hMissing : ∀ info ∈ inv.infos,
+      memEq32 mem info.keyPtr
+        ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).pubkeyPtr = false) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
-  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
-  cases hMatch : cpiMetasMatchInfos mem inv with
+  apply calleeLinkedCpiHandler_rejects_of_unresolvable calleeProgId calleeEntry fallback mem inv hProg
+  cases hGate : cpiMetasResolveOk mem inv with
   | false => rfl
   | true =>
     exfalso
-    have hPair := ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.2 i hm hi
+    obtain ⟨_, _, _, _, resolved, hres, hAll⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hGate
+    have hi : i < resolved.length := by
+      have e1 := cpiResolvedInfos_length hres
+      have e2 := decodeCpiMetas_length_aux mem inv.metasPtr inv.metasLen.toNat
+      omega
+    have hPair := hAll i hm hi
     unfold cpiMetaMatchesInfo at hPair
     simp only [Bool.and_eq_true] at hPair
-    exact hKeyNe ((memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1).symm
+    have hmem : resolved[i]'hi ∈ inv.infos :=
+      mem_inv_of_mem_resolveCpiInfos mem inv _ resolved hres _ (List.getElem_mem hi)
+    have hcontra := hMissing _ hmem
+    rw [hPair.1.1] at hcontra
+    cases hcontra
 
-/-- **Negative Theorem (Writable Privilege Escalation at Index `i`)**:
-    If `metas[i].isWritable = true` while `infos[i].isWritable = false`,
-    `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+/-- **Negative Theorem (Writable Privilege Escalation at Meta `i`)**:
+    If meta `i` demands writable while the account it RESOLVES TO is read-only,
+    `calleeLinkedCpiHandler` fails closed with `(1, mem)` (Agave:
+    `PrivilegeEscalation`). The check is against the resolved account, not the
+    positional partner. -/
 theorem calleeLinkedCpiHandler_rejects_of_writable_escalation_at
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (i : Nat)
     (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
-    (hi : i < inv.infos.length)
+    {resolved : List CpiAccountInfo} (hres : cpiResolvedInfos mem inv = some resolved)
+    (hi : i < resolved.length)
     (hMetaW : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isWritable = true)
-    (hInfoRo : (inv.infos[i]'hi).isWritable = false) :
+    (hInfoRo : (resolved[i]'hi).isWritable = false) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
-  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
-  cases hMatch : cpiMetasMatchInfos mem inv with
+  apply calleeLinkedCpiHandler_rejects_of_unresolvable calleeProgId calleeEntry fallback mem inv hProg
+  cases hGate : cpiMetasResolveOk mem inv with
   | false => rfl
   | true =>
     exfalso
-    have hPair := ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.2 i hm hi
+    obtain ⟨_, _, _, _, resolved', hres', hAll⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hGate
+    have hEq : resolved' = resolved := Option.some.inj (hres'.symm.trans hres)
+    subst hEq
+    have hPair := hAll i hm hi
     unfold cpiMetaMatchesInfo at hPair
     simp [hMetaW, hInfoRo] at hPair
 
-/-- **Negative Theorem (Signer Privilege Escalation at Index `i`)**:
-    If `metas[i].isSigner = true` while `infos[i].isSigner = false` and no valid PDA signer seeds
-    authorize `(infos[i]).keyPtr`, `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+/-- **Negative Theorem (Signer Privilege Escalation at Meta `i`)**:
+    If meta `i` demands signer while the account it RESOLVES TO is not a signer and
+    no valid PDA signer seeds authorize the resolved account's key,
+    `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
 theorem calleeLinkedCpiHandler_rejects_of_signer_escalation_at
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (i : Nat)
     (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
-    (hi : i < inv.infos.length)
+    {resolved : List CpiAccountInfo} (hres : cpiResolvedInfos mem inv = some resolved)
+    (hi : i < resolved.length)
     (hMetaS : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isSigner = true)
-    (hInfoNoS : (inv.infos[i]'hi).isSigner = false)
-    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId (inv.infos[i]'hi).keyPtr
+    (hInfoNoS : (resolved[i]'hi).isSigner = false)
+    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId (resolved[i]'hi).keyPtr
         inv.seedsPtr inv.seedsLen = false) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
-  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
-  cases hMatch : cpiMetasMatchInfos mem inv with
+  apply calleeLinkedCpiHandler_rejects_of_unresolvable calleeProgId calleeEntry fallback mem inv hProg
+  cases hGate : cpiMetasResolveOk mem inv with
   | false => rfl
   | true =>
     exfalso
-    have hPair := ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.2 i hm hi
+    obtain ⟨_, _, _, _, resolved', hres', hAll⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hGate
+    have hEq : resolved' = resolved := Option.some.inj (hres'.symm.trans hres)
+    subst hEq
+    have hPair := hAll i hm hi
     unfold cpiMetaMatchesInfo at hPair
     simp [hMetaS, hInfoNoS, hNoPda] at hPair
-
-/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_length_ne`. -/
-theorem calleeLinkedProgramCpiHandler_rejects_of_length_ne
-    (calleeProgId : Pubkey) (calleeProg : SvmProgram) (fallback : VerifyCpiHandler)
-    (mem : UInt64 → UInt8) (inv : CpiInvocation)
-    (hProg : isProgInv calleeProgId mem inv)
-    (hLenNe : inv.metasLen.toNat ≠ inv.infos.length) :
-    calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
-  calleeLinkedCpiHandler_rejects_of_length_ne calleeProgId (calleeEntryOfProgram calleeProg)
-    fallback mem inv hProg hLenNe
-
-/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_key_mismatch_at`. -/
-theorem calleeLinkedProgramCpiHandler_rejects_of_key_mismatch_at
-    (calleeProgId : Pubkey) (calleeProg : SvmProgram) (fallback : VerifyCpiHandler)
-    (mem : UInt64 → UInt8) (inv : CpiInvocation)
-    (hProg : isProgInv calleeProgId mem inv)
-    (i : Nat)
-    (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
-    (hi : i < inv.infos.length)
-    (hKeyNe : memReadPubkey mem ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).pubkeyPtr ≠
-              memReadPubkey mem (inv.infos[i]'hi).keyPtr) :
-    calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
-  calleeLinkedCpiHandler_rejects_of_key_mismatch_at calleeProgId (calleeEntryOfProgram calleeProg)
-    fallback mem inv hProg i hm hi hKeyNe
 
 /-- **THEOREM 3a (`calleeLinkedCpiHandler_preserves_readonly`)**:
     When `calleeLinkedCpiHandler` succeeds on `calleeProgId`, EVERY address `x` outside all
@@ -1615,12 +2559,38 @@ theorem calleeLinkedCpiHandler_satisfies_cpiPolicyAgave
           hNL
       · -- 2b: Non-decreasing lamports on writable non-callee-owned infos
         intro info hIn hW hNotOwn hDisjOwn hDisjOther hSameNotOwn
-        exact commitCpiCalleeWritableGo_lamports_non_decreasing mem inv
-          (cpiCalleeAccSpecs mem inv) cs' info.lamportsPtr 0 inv.infos mem (Nat.le_refl _)
-          (fun info' hIn' hW' hOwn' k hk hin =>
-            (hDisjOwn info' hIn' hW' hOwn' k hk).1
-              ⟨hin.1, Nat.lt_of_lt_of_le hin.2 (Nat.add_le_add_left (Nat.le_add_right _ _) _)⟩)
-          hDisjOther hSameNotOwn
+        cases hres : cpiResolvedInfos mem inv with
+        | none =>
+          have hget : (cpiResolvedInfos mem inv).getD inv.infos = inv.infos := by
+            rw [hres]; rfl
+          unfold commitCpiCalleeWritable
+          rw [hget]
+          exact commitCpiCalleeWritableGo_lamports_non_decreasing mem inv
+            (cpiCalleeAccSpecs mem inv) cs' info.lamportsPtr 0 inv.infos mem (Nat.le_refl _)
+            (fun info' hIn' hW' hOwn' k hk hin =>
+              (hDisjOwn info' hIn' hW' hOwn' k hk).1
+                ⟨hin.1, Nat.lt_of_lt_of_le hin.2 (Nat.add_le_add_left (Nat.le_add_right _ _) _)⟩)
+            hDisjOther hSameNotOwn
+        | some resolved =>
+          have hget : (cpiResolvedInfos mem inv).getD inv.infos = resolved := by
+            rw [hres]; rfl
+          unfold commitCpiCalleeWritable
+          rw [hget]
+          exact commitCpiCalleeWritableGo_lamports_non_decreasing mem inv
+            (cpiCalleeAccSpecs mem inv) cs' info.lamportsPtr 0 resolved mem (Nat.le_refl _)
+            (fun info' hIn' hW' hOwn' k hk hin =>
+              (hDisjOwn info'
+                (mem_inv_of_mem_resolveCpiInfos mem inv _ resolved hres info' hIn')
+                hW' hOwn' k hk).1
+                ⟨hin.1, Nat.lt_of_lt_of_le hin.2 (Nat.add_le_add_left (Nat.le_add_right _ _) _)⟩)
+            (fun info' hIn' hW' hNe' k hk =>
+              hDisjOther info'
+                (mem_inv_of_mem_resolveCpiInfos mem inv _ resolved hres info' hIn')
+                hW' hNe' k hk)
+            (fun info' hIn' hW' hEq' =>
+              hSameNotOwn info'
+                (mem_inv_of_mem_resolveCpiInfos mem inv _ resolved hres info' hIn')
+                hW' hEq')
       · -- 2c: Caller stack `< ACC_MEM_LO` untouched
         intro hAccLo x hxLt _
         exact commitCpiCalleeWritable_preserves_outside mem inv cs' x

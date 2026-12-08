@@ -15,7 +15,7 @@ Run: lake env lean tests/cpi/CalleeResolution.lean
 def fixtureMem (p : UInt64) : UInt8 :=
   if p == 100 then 1 else if p == 200 then 2 else if p == 300 then 3 else 0
 
-def meta (key : UInt64) (writable signer : Bool) : CpiAccountMeta :=
+def mkMeta (key : UInt64) (writable signer : Bool) : CpiAccountMeta :=
   { pubkeyPtr := key, isWritable := writable, isSigner := signer }
 
 def info (key : UInt64) (writable signer : Bool) : CpiAccountInfo :=
@@ -51,8 +51,8 @@ def accepted (ms : List CpiAccountMeta) (infos : List CpiAccountInfo) : Bool :=
 def positional (ms : List CpiAccountMeta) (infos : List CpiAccountInfo) : Bool :=
   cpiMetaListMatchesInfos fixtureMem (fixtureInv infos) ms infos
 
-def a := meta 100 false false
-def b := meta 200 false false
+def a := mkMeta 100 false false
+def b := mkMeta 200 false false
 def ai := info 100 true true
 def bi := info 200 true true
 def extra := info 300 false false
@@ -73,12 +73,12 @@ def extra := info 300 false false
 
 -- Missing key, writable escalation and signer escalation.
 #guard accepted [a, b] [ai] == false
-#guard accepted [meta 100 true false] [info 100 false true] == false
-#guard accepted [meta 100 false true] [info 100 true false] == false
-#guard accepted [meta 100 true true] [ai] == true
+#guard accepted [mkMeta 100 true false] [info 100 false true] == false
+#guard accepted [mkMeta 100 false true] [info 100 true false] == false
+#guard accepted [mkMeta 100 true true] [ai] == true
 
 -- First-key match is not a search for more permissive info.
-#guard accepted [meta 100 true false] [info 100 false false, ai] == false
+#guard accepted [mkMeta 100 true false] [info 100 false false, ai] == false
 
 -- Lookup multiplicity only; does NOT prove aliasing or duplicate ABI fidelity.
 #guard ((resolveInMetaOrder fixtureMem (fixtureInv [ai]) [a, a]).map

@@ -1,0 +1,33 @@
+name: CPI verification gate
+on:
+  push:
+    branches: [fix/cpi-verification-phase2]
+  pull_request:
+    branches: [review/cpi-baseline-d27a8bf]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lean-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee
+        with:
+          auto-config: 'false'
+          build: 'false'
+          test: 'false'
+          lint: 'false'
+          use-mathlib-cache: 'false'
+          use-github-cache: 'false'
+      - name: Build pinned verification module
+        run: |
+          lean --version
+          lake build LeanSVM.Verify.CalleeLink
+      - name: Compile regression guards and proof
+        run: lake env lean tests/cpi/CalleeResolution.lean
+      - name: Full Lean build
+        run: lake build

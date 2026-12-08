@@ -18,3 +18,9 @@ name = "falcon-vectors"
 srcDir = "tests/falcon512"
 root = "FalconVectors"
 supportInterpreter = true
+
+[[lean_exe]]
+name = "fndsa-vectors"
+srcDir = "tests/fndsa512"
+root = "FnDsaVectors"
+supportInterpreter = true

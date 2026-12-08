@@ -10,3 +10,4 @@ import Examples.CompilerRegression
 import Examples.CertifiedCounter
 import Examples.PdaReturnData
 import Examples.Falcon512Verify
+import Examples.FnDsa512Verify

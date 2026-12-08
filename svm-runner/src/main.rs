@@ -12,6 +12,8 @@ use {
     std::path::PathBuf,
 };
 
+mod fndsa512;
+
 const SPL_TOKEN_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const SPL_TOKEN_2022_ID: Address = address!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
@@ -1917,6 +1919,15 @@ fn test_falcon512() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "fndsa512-gen") {
+        fndsa512::write_vectors(args.iter().skip_while(|a| *a != "fndsa512-gen").nth(1).cloned());
+        return;
+    }
+    if args.iter().any(|a| a == "fndsa512") {
+        fndsa512::test();
+        return;
+    }
     if std::env::args().any(|a| a == "falcon512") {
         test_falcon512();
         return;
@@ -1937,6 +1948,7 @@ fn main() {
     test_compiler_optimizations();
     test_spl_token_v1_parity();
     test_falcon512();
+    fndsa512::test();
     bench_vs_rust();
     println!("  ALL 8 FORMALLY VERIFIED LEAN 4 PROGRAMS + HEAD-TO-HEAD RUST BENCHMARKS PASSED!");
     println!("==================================================================================");

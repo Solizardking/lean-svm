@@ -3,6 +3,7 @@ import LeanSVM.Sha256
 import LeanSVM.Keccak256
 import LeanSVM.Shake256
 import LeanSVM.Falcon512
+import LeanSVM.FnDsa512
 import LeanSVM.Ed25519
 import LeanSVM.Runtime
 import LeanSVM.Input

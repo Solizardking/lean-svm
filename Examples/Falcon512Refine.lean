@@ -26,9 +26,13 @@
   (the accumulator ends at its start plus `normSum (sqd s scr) i`, the sum of squared centred
   distances of `C[k] − S2[k]·n⁻¹`, with no wraparound under a stated bound).
 
-  Planned (not yet done): the `tables` routine (discharges the twiddle-table hypotheses),
-  Keccak, the two decoders, the final composition into `verify_eq_verifySpec`-style statement
-  for the entrypoint, and the glue.
+  Table set-up: `powTable_spec`, `tables_spec` and `tables_setup` show that running `powTable`
+  then `tables` from any state leaves exactly `Falcon512.zetas` / `izetas` in the `Z` / `IZ`
+  regions (the `brv9`, `ψ⁻ᵉ = −ψ⁵¹²⁻ᵉ` and per-entry facts are kernel-checked), discharging the
+  twiddle-table hypotheses of the NTT-level specs.
+
+  Planned (not yet done): Keccak and HashToPoint, the two decoders (`decodeS2` and the public
+  key), and the final composition for the entrypoint.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory
@@ -1247,6 +1251,237 @@ theorem normS1_spec (scr : UInt64) (hF1 : Fits scr S2_OFF) (hF3 : Fits scr C_OFF
       (by rw [hr1, hV, hi1, hcong]; omega) h
     rw [this, hr1, hV, hi1, hcong, normSum_succ _ _ hi512, hsqd]
     omega
+
+set_option maxRecDepth 8000 in
+theorem powTable_spec (scr : UInt64) (hF : Fits scr P_OFF) :
+    ∀ F (k cur : UInt64), 512 - k.toNat = F → k.toNat ≤ 512 →
+    cur.toNat = Falcon512.psi ^ k.toNat % Falcon512.q →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState),
+      powTable scr k cur s = .ok r s' →
+      ∀ n, n < 512 → A s' scr P_OFF n =
+        if k.toNat ≤ n then Falcon512.psi ^ n % Falcon512.q else A s scr P_OFF n := by
+  intro F
+  induction F with
+  | zero =>
+    intro k cur hF0 hk hcur s r s' h n hn
+    have hkge : ¬ k < N := by rw [UInt64.lt_iff_toNat_lt]; show ¬ _ < 512; omega
+    rw [powTable.eq_1] at h
+    simp only [hkge, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    have hs : s' = s := (SvmStep.ok.inj h2).2.symm
+    subst hs
+    rw [ite_eq_right (by omega)]
+  | succ F ih =>
+    intro k cur hF0 hk hcur s r s' h n hn
+    have hklt : k < N := by rw [UInt64.lt_iff_toNat_lt]; show _ < 512; omega
+    have hk512 : k.toNat < 512 := UInt64.lt_iff_toNat_lt.mp hklt
+    have hk1 : (k + 1).toNat = k.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    rw [powTable.eq_1] at h
+    simp only [hklt, ite_true, bind, SolanaM.bind, stw, storeU64, rawStoreU64, ia_eq] at h
+    have hw : ia scr P_OFF k = ia scr P_OFF (UInt64.ofNat k.toNat) := by rw [← lvl_ofNat k]
+    rw [hw] at h
+    generalize hs1 : s.writeU64 (ia scr P_OFF (UInt64.ofNat k.toNat)) cur = s1 at h
+    have hA1 : ∀ n, n < 512 → A s1 scr P_OFF n = if n = k.toNat then cur.toNat else A s scr P_OFF n := by
+      intro n hn; rw [← hs1]; exact A_write _ _ _ hF _ hk512 _ _ hn
+    have hcl : cur.toNat < 12289 := by rw [hcur]; exact Nat.mod_lt _ (by decide)
+    have hnext : (cur * PSI % Q).toNat = Falcon512.psi ^ (k.toNat + 1) % Falcon512.q := by
+      have hm : (cur * PSI).toNat = cur.toNat * 10302 := by
+        rw [UInt64.toNat_mul]; apply Nat.mod_eq_of_lt
+        have : cur.toNat * 10302 < 12289 * 10302 := Nat.mul_lt_mul_of_pos_right hcl (by decide)
+        have h64 : (PSI).toNat = 10302 := rfl
+        rw [h64]; omega
+      rw [UInt64.toNat_mod, hm, hcur]
+      show _ % 12289 = _
+      simp only [Falcon512.psi, Falcon512.q, Nat.pow_succ, Nat.mul_mod, Nat.mod_mod]
+    have := ih (k + 1) (cur * PSI % Q) (by omega) (by omega) (by rw [hk1]; exact hnext) s1 r s' h n hn
+    rw [this, hk1, hA1 n hn]
+    by_cases c1 : k.toNat + 1 ≤ n
+    · rw [ite_eq_left c1, ite_eq_left (show k.toNat ≤ n by omega)]
+    · rw [ite_eq_right c1]
+      by_cases c2 : n = k.toNat
+      · subst c2; rw [ite_eq_left rfl, ite_eq_left (Nat.le_refl _), hcur]
+      · rw [ite_eq_right c2, ite_eq_right (show ¬ k.toNat ≤ n by omega)]
+
+theorem brv_facts : ∀ k, k < 512 →
+    (brv9 (UInt64.ofNat k)).toNat = Falcon512.brv9 k ∧ Falcon512.brv9 k < 512 := by
+  decide +kernel
+
+theorem inv_fact : ∀ e, e < 512 →
+    (if e = 0 then 1 else 12289 - Falcon512.psi ^ (512 - e) % 12289) =
+      Falcon512.psiInv ^ e % Falcon512.q := by
+  decide +kernel
+
+theorem zetas_get (k : Nat) (hk : k < 512) :
+    Falcon512.zetas[k]! = Falcon512.psi ^ Falcon512.brv9 k % Falcon512.q := by
+  have h1 : k < Falcon512.zetas.size := by simp [Falcon512.zetas, Falcon512.n]; exact hk
+  rw [getElem!_pos Falcon512.zetas k h1]
+  simp [Falcon512.zetas]
+
+theorem izetas_get (k : Nat) (hk : k < 512) :
+    Falcon512.izetas[k]! = Falcon512.psiInv ^ Falcon512.brv9 k % Falcon512.q := by
+  have h1 : k < Falcon512.izetas.size := by simp [Falcon512.izetas, Falcon512.n]; exact hk
+  rw [getElem!_pos Falcon512.izetas k h1]
+  simp [Falcon512.izetas]
+
+set_option maxRecDepth 8000 in
+theorem tables_spec (scr : UInt64) (hP : Fits scr P_OFF) (hZ : Fits scr Z_OFF)
+    (hI : Fits scr IZ_OFF) :
+    ∀ F (k : UInt64), 512 - k.toNat = F → k.toNat ≤ 512 →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState),
+      (∀ j, j < 512 → A s scr P_OFF j = Falcon512.psi ^ j % Falcon512.q) →
+      tables scr k s = .ok r s' →
+      (∀ n, n < 512 → A s' scr Z_OFF n =
+        if k.toNat ≤ n then Falcon512.zetas[n]! else A s scr Z_OFF n) ∧
+      (∀ n, n < 512 → A s' scr IZ_OFF n =
+        if k.toNat ≤ n then Falcon512.izetas[n]! else A s scr IZ_OFF n) ∧
+      (∀ n, n < 512 → A s' scr P_OFF n = A s scr P_OFF n) := by
+  have hDPZ : P_OFF.toNat + 4096 ≤ Z_OFF.toNat ∨ Z_OFF.toNat + 4096 ≤ P_OFF.toNat := by
+    right; decide
+  have hDPI : P_OFF.toNat + 4096 ≤ IZ_OFF.toNat ∨ IZ_OFF.toNat + 4096 ≤ P_OFF.toNat := by
+    right; decide
+  have hDZI : Z_OFF.toNat + 4096 ≤ IZ_OFF.toNat ∨ IZ_OFF.toNat + 4096 ≤ Z_OFF.toNat := by
+    left; decide
+  have hDIZ : IZ_OFF.toNat + 4096 ≤ Z_OFF.toNat ∨ Z_OFF.toNat + 4096 ≤ IZ_OFF.toNat := by
+    right; decide
+  have hDZP : Z_OFF.toNat + 4096 ≤ P_OFF.toNat ∨ P_OFF.toNat + 4096 ≤ Z_OFF.toNat := by
+    left; decide
+  have hDIP : IZ_OFF.toNat + 4096 ≤ P_OFF.toNat ∨ P_OFF.toNat + 4096 ≤ IZ_OFF.toNat := by
+    left; decide
+  intro F
+  induction F with
+  | zero =>
+    intro k hF0 hk s r s' hPs h
+    have hkge : ¬ k < N := by rw [UInt64.lt_iff_toNat_lt]; show ¬ _ < 512; omega
+    rw [tables.eq_1] at h
+    simp only [hkge, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    have hs : s' = s := (SvmStep.ok.inj h2).2.symm
+    subst hs
+    exact ⟨fun n hn => by rw [ite_eq_right (by omega)], fun n hn => by rw [ite_eq_right (by omega)],
+      fun _ _ => rfl⟩
+  | succ F ih =>
+    intro k hF0 hk s r s' hPs h
+    have hklt : k < N := by rw [UInt64.lt_iff_toNat_lt]; show _ < 512; omega
+    have hk512 : k.toNat < 512 := UInt64.lt_iff_toNat_lt.mp hklt
+    have hk1 : (k + 1).toNat = k.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    have hbk := brv_facts k.toNat hk512
+    rw [← lvl_ofNat k] at hbk
+    rw [tables.eq_1] at h
+    simp only [hklt, ite_true, bind, SolanaM.bind, ldw, stw, loadU64, storeU64, rawLoadU64,
+      rawStoreU64, ia_eq] at h
+    have hwZ : ia scr Z_OFF k = ia scr Z_OFF (UInt64.ofNat k.toNat) := by rw [← lvl_ofNat k]
+    have hwI : ia scr IZ_OFF k = ia scr IZ_OFF (UInt64.ofNat k.toNat) := by rw [← lvl_ofNat k]
+    generalize he : brv9 k = e at h hbk
+    have hel : e.toNat < 512 := by rw [hbk.1]; exact hbk.2
+    have hzval : (s.readU64 (ia scr P_OFF e)).toNat = Falcon512.zetas[k.toNat]! := by
+      have : (s.readU64 (ia scr P_OFF e)).toNat = A s scr P_OFF e.toNat := by
+        unfold A; rw [← lvl_ofNat e]
+      rw [this, hPs _ hel, hbk.1, zetas_get _ hk512]
+    generalize hzv : s.readU64 (ia scr P_OFF e) = zv at h hzval
+    rw [hwZ] at h
+    generalize hs1 : s.writeU64 (ia scr Z_OFF (UInt64.ofNat k.toNat)) zv = s1 at h
+    have hA1Z : ∀ n, n < 512 → A s1 scr Z_OFF n =
+        if n = k.toNat then zv.toNat else A s scr Z_OFF n := by
+      intro n hn; rw [← hs1]; exact A_write _ _ _ hZ _ hk512 _ _ hn
+    have hfr1 : ∀ x : UInt64, ¬ inSpan (scr + Z_OFF) 4096 x → s1.mem x = s.mem x := by
+      intro x hx; rw [← hs1]; exact write_frame s scr Z_OFF hZ _ hk512 _ x hx
+    have hA1P : ∀ n, n < 512 → A s1 scr P_OFF n = A s scr P_OFF n :=
+      fun n hn => A_frame s s1 scr Z_OFF P_OFF hZ hP hDZP hfr1 n hn
+    have hA1I : ∀ n, n < 512 → A s1 scr IZ_OFF n = A s scr IZ_OFF n :=
+      fun n hn => A_frame s s1 scr Z_OFF IZ_OFF hZ hI hDZI hfr1 n hn
+    have key : ∀ (V : UInt64) (s2 : SvmState),
+        s2 = s1.writeU64 (ia scr IZ_OFF (UInt64.ofNat k.toNat)) V →
+        V.toNat = Falcon512.izetas[k.toNat]! →
+        tables scr (k + 1) s2 = .ok r s' →
+        (∀ n, n < 512 → A s' scr Z_OFF n =
+          if k.toNat ≤ n then Falcon512.zetas[n]! else A s scr Z_OFF n) ∧
+        (∀ n, n < 512 → A s' scr IZ_OFF n =
+          if k.toNat ≤ n then Falcon512.izetas[n]! else A s scr IZ_OFF n) ∧
+        (∀ n, n < 512 → A s' scr P_OFF n = A s scr P_OFF n) := by
+      intro V s2 hs2 hV h2
+      have hA2I : ∀ n, n < 512 → A s2 scr IZ_OFF n =
+          if n = k.toNat then V.toNat else A s scr IZ_OFF n := by
+        intro n hn; rw [hs2, A_write _ _ _ hI _ hk512 _ _ hn, hA1I n hn]
+      have hfr2 : ∀ x : UInt64, ¬ inSpan (scr + IZ_OFF) 4096 x → s2.mem x = s1.mem x := by
+        intro x hx; rw [hs2]; exact write_frame s1 scr IZ_OFF hI _ hk512 _ x hx
+      have hA2Z : ∀ n, n < 512 → A s2 scr Z_OFF n = A s1 scr Z_OFF n :=
+        fun n hn => A_frame s1 s2 scr IZ_OFF Z_OFF hI hZ hDIZ hfr2 n hn
+      have hA2P : ∀ n, n < 512 → A s2 scr P_OFF n = A s scr P_OFF n :=
+        fun n hn => by rw [A_frame s1 s2 scr IZ_OFF P_OFF hI hP hDIP hfr2 n hn, hA1P n hn]
+      obtain ⟨f1, f2, f3⟩ := ih (k + 1) (by omega) (by omega) s2 r s'
+        (fun j hj => by rw [hA2P j hj]; exact hPs j hj) h2
+      refine ⟨fun n hn => ?_, fun n hn => ?_, fun n hn => by rw [f3 n hn, hA2P n hn]⟩
+      · rw [f1 n hn, hk1, hA2Z n hn, hA1Z n hn]
+        by_cases c1 : k.toNat + 1 ≤ n
+        · rw [ite_eq_left c1, ite_eq_left (show k.toNat ≤ n by omega)]
+        · rw [ite_eq_right c1]
+          by_cases c2 : n = k.toNat
+          · subst c2; rw [ite_eq_left rfl, ite_eq_left (Nat.le_refl _), hzval]
+          · rw [ite_eq_right c2, ite_eq_right (show ¬ k.toNat ≤ n by omega)]
+      · rw [f2 n hn, hk1, hA2I n hn]
+        by_cases c1 : k.toNat + 1 ≤ n
+        · rw [ite_eq_left c1, ite_eq_left (show k.toNat ≤ n by omega)]
+        · rw [ite_eq_right c1]
+          by_cases c2 : n = k.toNat
+          · subst c2; rw [ite_eq_left rfl, ite_eq_left (Nat.le_refl _), hV]
+          · rw [ite_eq_right c2, ite_eq_right (show ¬ k.toNat ≤ n by omega)]
+    by_cases he0 : (e == 0) = true
+    · rw [ite_eq_left he0] at h
+      simp only [SolanaM.bind, rawStoreU64] at h
+      rw [hwI] at h
+      have hfz : e.toNat = 0 := by
+        have := beq_iff_eq.mp he0
+        rw [this]; rfl
+      refine key 1 _ rfl ?_ h
+      rw [izetas_get _ hk512, ← hbk.1, hfz, Nat.pow_zero]
+      decide
+    · rw [ite_eq_right he0] at h
+      simp only [SolanaM.bind, rawLoadU64, rawStoreU64] at h
+      rw [hwI] at h
+      have hene : e.toNat ≠ 0 := by
+        intro h0; apply he0
+        have : e = 0 := UInt64.toNat_inj.mp (by rw [h0]; rfl)
+        rw [this]; rfl
+      have hNe : (N - e).toNat = 512 - e.toNat := by
+        have hle : e ≤ N := by rw [UInt64.le_iff_toNat_le]; show _ ≤ 512; omega
+        rw [UInt64.toNat_sub_of_le _ _ hle]; rfl
+      have hwval : (s1.readU64 (ia scr P_OFF (N - e))).toNat =
+          Falcon512.psi ^ (512 - e.toNat) % Falcon512.q := by
+        have : (s1.readU64 (ia scr P_OFF (N - e))).toNat = A s1 scr P_OFF (N - e).toNat := by
+          unfold A; rw [← lvl_ofNat (N - e)]
+        rw [this, hNe, hA1P _ (by omega), hPs _ (by omega)]
+      generalize hwv : s1.readU64 (ia scr P_OFF (N - e)) = wv at h hwval
+      refine key (Q - wv) _ rfl ?_ h
+      have hwl : wv.toNat < 12289 := by
+        rw [hwval]; exact Nat.mod_lt _ (by decide)
+      have hle : wv ≤ Q := by rw [UInt64.le_iff_toNat_le]; show _ ≤ 12289; omega
+      rw [UInt64.toNat_sub_of_le _ _ hle, izetas_get _ hk512, ← hbk.1, hwval]
+      have := inv_fact e.toNat hel
+      rw [ite_eq_right hene] at this
+      exact this
+
+theorem zetas_lt (k : Nat) (hk : k < 512) : Falcon512.zetas[k]! < 12289 := by
+  rw [zetas_get k hk]; exact Nat.mod_lt _ (by decide)
+
+theorem izetas_lt (k : Nat) (hk : k < 512) : Falcon512.izetas[k]! < 12289 := by
+  rw [izetas_get k hk]; exact Nat.mod_lt _ (by decide)
+
+/-- The program's table set-up (`powTable` then `tables`) leaves exactly the reference twiddle
+    tables `Falcon512.zetas` / `Falcon512.izetas` in memory, from any starting state. -/
+theorem tables_setup (scr : UInt64) (hP : Fits scr P_OFF) (hZ : Fits scr Z_OFF)
+    (hI : Fits scr IZ_OFF) (s s1 s2 : SvmState) (r1 r2 : Unit)
+    (h1 : powTable scr 0 1 s = .ok r1 s1) (h2 : tables scr 0 s1 = .ok r2 s2) :
+    (∀ k, k < 512 → A s2 scr Z_OFF k = Falcon512.zetas[k]!) ∧
+    (∀ k, k < 512 → A s2 scr IZ_OFF k = Falcon512.izetas[k]!) := by
+  have h0 : (0 : UInt64).toNat = 0 := rfl
+  have hp := powTable_spec scr hP _ 0 1 rfl (by simp) (by rw [h0]; decide) s r1 s1 h1
+  have hPs : ∀ j, j < 512 → A s1 scr P_OFF j = Falcon512.psi ^ j % Falcon512.q := by
+    intro j hj; rw [hp j hj, h0, ite_eq_left (Nat.zero_le _)]
+  obtain ⟨f1, f2, _⟩ := tables_spec scr hP hZ hI _ 0 rfl (by simp) s1 r2 s2 hPs h2
+  exact ⟨fun k hk => by rw [f1 k hk, h0, ite_eq_left (Nat.zero_le _)],
+    fun k hk => by rw [f2 k hk, h0, ite_eq_left (Nat.zero_le _)]⟩
 
 end Examples.Falcon512Refine
 

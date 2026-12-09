@@ -21,8 +21,14 @@
   `Falcon512.inttLevel` by `intt_levels_eq_inttFrom`. (The `n⁻¹` scaling the spec applies at the
   end is fused into the on-chain `normS1` via `N_INV`, so it belongs to that proof.)
 
-  Planned (not yet done): `pointwise`, `normS1` (with the `n⁻¹` scaling), the `tables` routine
-  (discharges the twiddle-table hypotheses), Keccak, the two decoders, and the entrypoint glue.
+  Pointwise product and norm: `pointwise_spec` / `pointwise_rep` (memory then holds
+  `pointwiseProd fa fb`, exactly `Falcon512.mulNtt`'s middle step), and `normS1_spec`
+  (the accumulator ends at its start plus `normSum (sqd s scr) i`, the sum of squared centred
+  distances of `C[k] − S2[k]·n⁻¹`, with no wraparound under a stated bound).
+
+  Planned (not yet done): the `tables` routine (discharges the twiddle-table hypotheses),
+  Keccak, the two decoders, the final composition into `verify_eq_verifySpec`-style statement
+  for the entrypoint, and the glue.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory
@@ -959,6 +965,288 @@ theorem intt_levels_eq_inttFrom (a : Array Nat) :
   have hl : Falcon512.levels.reverse = (List.range' 0 (9 - 0)).map (fun i => 1 <<< i) := by decide
   rw [hl, List.foldl_map]
   simp only [LeanSVM.NttCorrect.falcon_inttLevel]
+
+/-- A single word write inside the region changes no byte outside it. -/
+theorem write_frame (s : SvmState) (scr base : UInt64) (hF : Fits scr base) (i : Nat) (hi : i < 512)
+    (v : UInt64) : ∀ x : UInt64, ¬ inSpan (scr + base) 4096 x →
+      (s.writeU64 (ia scr base (UInt64.ofNat i)) v).mem x = s.mem x := by
+  intro x hx
+  have hF' := hF; unfold Fits at hF'
+  have hsb : (scr + base).toNat = scr.toNat + base.toNat := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt]; have := base.toNat_lt; omega
+  have h8 : (8 : UInt64).toNat = 8 := rfl
+  apply mem_writeU64_outside_span _ _ _ _ (by rw [ia_toNat scr base hF _ hi]; omega)
+  intro hin
+  apply hx
+  unfold inSpan at hin ⊢
+  rw [ia_toNat scr base hF i hi, h8] at hin
+  rw [hsb]
+  have : (4096 : UInt64).toNat = 4096 := rfl
+  rw [this]; omega
+
+set_option maxRecDepth 8000 in
+theorem pointwise_spec (scr : UInt64) (hF1 : Fits scr S2_OFF) (hF2 : Fits scr H_OFF) :
+    ∀ F (i : UInt64), 512 - i.toNat = F → i.toNat ≤ 512 →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState),
+      (∀ n, n < 512 → A s scr S2_OFF n < 12289) → (∀ n, n < 512 → A s scr H_OFF n < 12289) →
+      pointwise scr i s = .ok r s' →
+      (∀ n, n < 512 → A s' scr S2_OFF n =
+        if i.toNat ≤ n then A s scr S2_OFF n * A s scr H_OFF n % 12289 else A s scr S2_OFF n) ∧
+      (∀ n, n < 512 → A s' scr S2_OFF n < 12289) ∧
+      (∀ n, n < 512 → A s' scr H_OFF n = A s scr H_OFF n) := by
+  have hD : S2_OFF.toNat + 4096 ≤ H_OFF.toNat ∨ H_OFF.toNat + 4096 ≤ S2_OFF.toNat := by
+    right; decide
+  intro F
+  induction F with
+  | zero =>
+    intro i hF0 hi s r s' hs hh h
+    have hige : ¬ i < N := by rw [UInt64.lt_iff_toNat_lt]; show ¬ _ < 512; omega
+    rw [pointwise.eq_1] at h
+    simp only [hige, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    have hs' : s' = s := (SvmStep.ok.inj h2).2.symm
+    subst hs'
+    exact ⟨fun n hn => by rw [ite_eq_right (by omega)], hs, fun _ _ => rfl⟩
+  | succ F ih =>
+    intro i hF0 hi s r s' hs hh h
+    have hilt : i < N := by rw [UInt64.lt_iff_toNat_lt]; show _ < 512; omega
+    have hi512 : i.toNat < 512 := by
+      have := UInt64.lt_iff_toNat_lt.mp hilt; exact this
+    have hi1 : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    rw [pointwise.eq_1] at h
+    simp only [hilt, ite_true, bind, SolanaM.bind, ldw, stw, loadU64, storeU64, rawLoadU64,
+      rawStoreU64, ia_eq] at h
+    have ha : (s.readU64 (ia scr S2_OFF i)).toNat = A s scr S2_OFF i.toNat := by
+      unfold A; rw [← lvl_ofNat i]
+    have hb : (s.readU64 (ia scr H_OFF i)).toNat = A s scr H_OFF i.toNat := by
+      unfold A; rw [← lvl_ofNat i]
+    have hw : ia scr S2_OFF i = ia scr S2_OFF (UInt64.ofNat i.toNat) := by
+      rw [← lvl_ofNat i]
+    have hQ : Q.toNat = 12289 := rfl
+    have hv : ((s.readU64 (ia scr S2_OFF i) * s.readU64 (ia scr H_OFF i)) % Q).toNat =
+        A s scr S2_OFF i.toNat * A s scr H_OFF i.toNat % 12289 := by
+      have hlt1 := hs _ hi512
+      have hlt2 := hh _ hi512
+      have hm : (s.readU64 (ia scr S2_OFF i) * s.readU64 (ia scr H_OFF i)).toNat =
+          A s scr S2_OFF i.toNat * A s scr H_OFF i.toNat := by
+        rw [UInt64.toNat_mul, ha, hb]; apply Nat.mod_eq_of_lt
+        have : A s scr S2_OFF i.toNat * A s scr H_OFF i.toNat < 12289 * 12289 :=
+          Nat.mul_lt_mul'' hlt1 hlt2
+        omega
+      rw [UInt64.toNat_mod, hm, hQ]
+    generalize (s.readU64 (ia scr S2_OFF i) * s.readU64 (ia scr H_OFF i)) % Q = V at h hv
+    rw [hw] at h
+    generalize hs1 : s.writeU64 (ia scr S2_OFF (UInt64.ofNat i.toNat)) V = s1 at h
+    have hA1 : ∀ n, n < 512 → A s1 scr S2_OFF n =
+        if n = i.toNat then V.toNat else A s scr S2_OFF n := by
+      intro n hn; rw [← hs1]; exact A_write _ _ _ hF1 _ hi512 _ _ hn
+    have hfr : ∀ x : UInt64, ¬ inSpan (scr + S2_OFF) 4096 x → s1.mem x = s.mem x := by
+      intro x hx; rw [← hs1]; exact write_frame s scr S2_OFF hF1 _ hi512 _ x hx
+    have hH1 : ∀ n, n < 512 → A s1 scr H_OFF n = A s scr H_OFF n :=
+      fun n hn => A_frame s s1 scr S2_OFF H_OFF hF1 hF2 hD hfr n hn
+    have hs1inv : ∀ n, n < 512 → A s1 scr S2_OFF n < 12289 := by
+      intro n hn; rw [hA1 n hn]; split
+      · rw [hv]; exact Nat.mod_lt _ (by decide)
+      · exact hs n hn
+    obtain ⟨hform, hlt', hHfr⟩ := ih (i + 1) (by omega) (by omega) s1 r s' hs1inv
+      (fun n hn => by rw [hH1 n hn]; exact hh n hn) h
+    refine ⟨fun n hn => ?_, hlt', fun n hn => by rw [hHfr n hn, hH1 n hn]⟩
+    rw [hform n hn, hi1, hA1 n hn, hH1 n hn]
+    by_cases c1 : i.toNat + 1 ≤ n
+    · rw [ite_eq_left c1, ite_eq_left (show i.toNat ≤ n by omega),
+        ite_eq_right (show ¬ n = i.toNat by omega)]
+    · by_cases c2 : n = i.toNat
+      · subst c2
+        rw [ite_eq_right c1, ite_eq_left rfl, ite_eq_left (Nat.le_refl _), hv]
+      · rw [ite_eq_right c1, ite_eq_right c2, ite_eq_right (show ¬ i.toNat ≤ n by omega)]
+
+/-- The pure pointwise product of two NTT-domain arrays (as in `Falcon512.mulNtt`). -/
+def pointwiseProd (fa fb : Array Nat) : Array Nat :=
+  (List.range Falcon512.n).toArray.map fun i => fa[i]! * fb[i]! % Falcon512.q
+
+theorem pointwiseProd_size (fa fb : Array Nat) : (pointwiseProd fa fb).size = 512 := by
+  simp [pointwiseProd, Falcon512.n]
+
+theorem pointwiseProd_get (fa fb : Array Nat) (n : Nat) (hn : n < 512) :
+    (pointwiseProd fa fb)[n]! = fa[n]! * fb[n]! % 12289 := by
+  have h1 : n < (pointwiseProd fa fb).size := by rw [pointwiseProd_size]; exact hn
+  rw [getElem!_pos (pointwiseProd fa fb) n h1]
+  simp [pointwiseProd, Falcon512.q, Falcon512.n]
+
+theorem pointwise_rep (scr : UInt64) (hF1 : Fits scr S2_OFF) (hF2 : Fits scr H_OFF)
+    (s : SvmState) (r : Unit) (s' : SvmState) (fa fb : Array Nat)
+    (hA : Rep s scr S2_OFF fa) (hB : Rep s scr H_OFF fb)
+    (hAi : ∀ n, n < 512 → A s scr S2_OFF n < 12289) (hBi : ∀ n, n < 512 → A s scr H_OFF n < 12289)
+    (h : pointwise scr 0 s = .ok r s') :
+    Rep s' scr S2_OFF (pointwiseProd fa fb) ∧ Rep s' scr H_OFF fb ∧
+      (∀ n, n < 512 → A s' scr S2_OFF n < 12289) := by
+  obtain ⟨hform, hlt, hH⟩ := pointwise_spec scr hF1 hF2 _ 0 rfl (by simp) s r s' hAi hBi h
+  have h0 : (0 : UInt64).toNat = 0 := rfl
+  refine ⟨⟨pointwiseProd_size _ _, fun n hn => ?_⟩, ⟨hB.1, fun n hn => ?_⟩, hlt⟩
+  · rw [hform n hn, h0, ite_eq_left (Nat.zero_le _), hA.2 n hn, hB.2 n hn,
+      pointwiseProd_get _ _ n hn]
+  · rw [hH n hn, hB.2 n hn]
+
+/-- `∑_{k = i}^{511} f k`. -/
+def normSum (f : Nat → Nat) (i : Nat) : Nat := ((List.range' i (512 - i)).map f).sum
+
+theorem normSum_succ (f : Nat → Nat) (i : Nat) (hi : i < 512) :
+    normSum f i = f i + normSum f (i + 1) := by
+  unfold normSum
+  rw [show 512 - i = (512 - (i + 1)) + 1 by omega, List.range'_succ, List.map_cons, List.sum_cons]
+
+theorem normSum_nil (f : Nat → Nat) : normSum f 512 = 0 := by simp [normSum]
+
+theorem normSum_congr (f g : Nat → Nat) (i : Nat) (h : ∀ k, k < 512 → f k = g k) :
+    normSum f i = normSum g i := by
+  unfold normSum
+  congr 1
+  apply List.map_congr_left
+  intro k hk
+  rw [List.mem_range'] at hk
+  exact h k (by omega)
+
+/-- Squared centred distance of word `k` of `C` and the `n⁻¹`-scaled word `k` of `S2`. -/
+def sqd (s : SvmState) (scr : UInt64) (k : Nat) : Nat :=
+  let d := (A s scr C_OFF k + 12289 - A s scr S2_OFF k * 12265 % 12289) % 12289
+  let a := if d > 6144 then 12289 - d else d
+  a * a
+
+/-- Address of the `‖s₁‖²` accumulator. -/
+def accAddr (scr : UInt64) : UInt64 := scr + (META_OFF + M_ACC)
+
+set_option maxRecDepth 8000 in
+/-- Writing the accumulator leaves the array words alone. -/
+theorem A_acc_write (s : SvmState) (scr base : UInt64) (hF : Fits scr base)
+    (hm : scr.toNat + 21504 + 32 + 8 ≤ 2 ^ 64)
+    (hd : base.toNat + 4096 ≤ 21536 ∨ 21544 ≤ base.toNat) (v : UInt64) (n : Nat) (hn : n < 512) :
+    A (s.writeU64 (accAddr scr) v) scr base n = A s scr base n := by
+  unfold A
+  have hF' := hF; unfold Fits at hF'
+  have hk8 := ia_toNat scr base hF n hn
+  have hacc : (accAddr scr).toNat = scr.toNat + 21536 := by
+    unfold accAddr
+    have : (META_OFF + M_ACC).toNat = 21536 := rfl
+    rw [UInt64.toNat_add, this, Nat.mod_eq_of_lt (by omega)]
+  have key : (s.writeU64 (accAddr scr) v).readU64 (ia scr base (UInt64.ofNat n)) =
+      s.readU64 (ia scr base (UInt64.ofNat n)) := by
+    apply readU64_writeU64_disjoint_span
+    · rw [hacc]; omega
+    · rw [hk8]; omega
+    · unfold spansDisjoint
+      rw [hacc, hk8]
+      have h2 : (8 : UInt64).toNat = 8 := rfl
+      rw [h2]; omega
+  rw [key]
+
+theorem sqd_congr (s s1 : SvmState) (scr : UInt64)
+    (h1 : ∀ n, n < 512 → A s1 scr S2_OFF n = A s scr S2_OFF n)
+    (h2 : ∀ n, n < 512 → A s1 scr C_OFF n = A s scr C_OFF n) :
+    ∀ k, k < 512 → sqd s1 scr k = sqd s scr k := by
+  intro k hk; unfold sqd; rw [h1 k hk, h2 k hk]
+
+set_option maxRecDepth 8000 in
+theorem normS1_spec (scr : UInt64) (hF1 : Fits scr S2_OFF) (hF3 : Fits scr C_OFF)
+    (hm : scr.toNat + 21504 + 32 + 8 ≤ 2 ^ 64) :
+    ∀ F (i : UInt64), 512 - i.toNat = F → i.toNat ≤ 512 →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState),
+      (∀ n, n < 512 → A s scr S2_OFF n < 12289) → (∀ n, n < 512 → A s scr C_OFF n < 12289) →
+      (s.readU64 (accAddr scr)).toNat + normSum (sqd s scr) i.toNat < 2 ^ 64 →
+      normS1 scr i s = .ok r s' →
+      (s'.readU64 (accAddr scr)).toNat =
+        (s.readU64 (accAddr scr)).toNat + normSum (sqd s scr) i.toNat := by
+  intro F
+  induction F with
+  | zero =>
+    intro i hF0 hi s r s' hs hc hnw h
+    have hige : ¬ i < N := by rw [UInt64.lt_iff_toNat_lt]; show ¬ _ < 512; omega
+    rw [normS1.eq_1] at h
+    simp only [hige, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    have hs' : s' = s := (SvmStep.ok.inj h2).2.symm
+    subst hs'
+    have : i.toNat = 512 := by omega
+    rw [this, normSum_nil]; rfl
+  | succ F ih =>
+    intro i hF0 hi s r s' hs hc hnw h
+    have hilt : i < N := by rw [UInt64.lt_iff_toNat_lt]; show _ < 512; omega
+    have hi512 : i.toNat < 512 := UInt64.lt_iff_toNat_lt.mp hilt
+    have hi1 : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    rw [normS1.eq_1] at h
+    simp only [hilt, ite_true, bind, SolanaM.bind, ldw, loadU64, storeU64, rawLoadU64,
+      rawStoreU64, ia_eq] at h
+    have hSA : (s.readU64 (ia scr S2_OFF i)).toNat = A s scr S2_OFF i.toNat := by
+      unfold A; rw [← lvl_ofNat i]
+    have hCA : (s.readU64 (ia scr C_OFF i)).toNat = A s scr C_OFF i.toNat := by
+      unfold A; rw [← lvl_ofNat i]
+    have hQ : Q.toNat = 12289 := rfl
+    have hNI : N_INV.toNat = 12265 := rfl
+    have ht := hs _ hi512
+    have hcc := hc _ hi512
+    -- the centred distance
+    have hd : ((s.readU64 (ia scr C_OFF i) + Q - s.readU64 (ia scr S2_OFF i) * N_INV % Q) % Q).toNat =
+        (A s scr C_OFF i.toNat + 12289 - A s scr S2_OFF i.toNat * 12265 % 12289) % 12289 := by
+      have hm1 : (s.readU64 (ia scr S2_OFF i) * N_INV).toNat = A s scr S2_OFF i.toNat * 12265 := by
+        rw [UInt64.toNat_mul, hSA, hNI]; apply Nat.mod_eq_of_lt; omega
+      have hm2 : (s.readU64 (ia scr S2_OFF i) * N_INV % Q).toNat =
+          A s scr S2_OFF i.toNat * 12265 % 12289 := by
+        rw [UInt64.toNat_mod, hm1, hQ]
+      have hxq : (s.readU64 (ia scr C_OFF i) + Q).toNat = A s scr C_OFF i.toNat + 12289 := by
+        rw [UInt64.toNat_add, hQ, hCA]; apply Nat.mod_eq_of_lt; omega
+      have hle : (s.readU64 (ia scr S2_OFF i) * N_INV % Q) ≤ s.readU64 (ia scr C_OFF i) + Q := by
+        rw [UInt64.le_iff_toNat_le, hxq, hm2]
+        have := Nat.mod_lt (A s scr S2_OFF i.toNat * 12265) (show 12289 > 0 by decide)
+        omega
+      rw [UInt64.toNat_mod, UInt64.toNat_sub_of_le _ _ hle, hxq, hm2, hQ]
+    generalize hdd : (s.readU64 (ia scr C_OFF i) + Q - s.readU64 (ia scr S2_OFF i) * N_INV % Q) % Q = d
+      at h hd
+    have hdl : d.toNat < 12289 := by rw [hd]; exact Nat.mod_lt _ (by decide)
+    have ha : (if d > 6144 then Q - d else d).toNat =
+        (if d.toNat > 6144 then 12289 - d.toNat else d.toNat) := by
+      by_cases hg : d.toNat > 6144
+      · have hg' : d > 6144 := by rw [gt_iff_lt, UInt64.lt_iff_toNat_lt]; exact hg
+        rw [ite_eq_left hg', ite_eq_left hg]
+        have hle : d ≤ Q := by rw [UInt64.le_iff_toNat_le, hQ]; omega
+        rw [UInt64.toNat_sub_of_le _ _ hle, hQ]
+      · have hg' : ¬ d > 6144 := by rw [gt_iff_lt, UInt64.lt_iff_toNat_lt]; exact hg
+        rw [ite_eq_right hg', ite_eq_right hg]
+    generalize haa : (if d > 6144 then Q - d else d) = a at h ha
+    have hal : a.toNat ≤ 6144 := by rw [ha]; split <;> omega
+    have hsq : (a * a).toNat = a.toNat * a.toNat := by
+      rw [UInt64.toNat_mul]; apply Nat.mod_eq_of_lt
+      have : a.toNat * a.toNat ≤ 6144 * 6144 := Nat.mul_le_mul hal hal
+      omega
+    have hsqd : sqd s scr i.toNat = a.toNat * a.toNat := by
+      unfold sqd; simp only []; rw [ha, hd]
+    have hnw1 := hnw
+    rw [normSum_succ _ _ hi512, hsqd] at hnw1
+    have hV : (s.readU64 (accAddr scr) + a * a).toNat =
+        (s.readU64 (accAddr scr)).toNat + a.toNat * a.toNat := by
+      rw [UInt64.toNat_add, hsq]; apply Nat.mod_eq_of_lt; omega
+    have hacc : scr + (META_OFF + M_ACC) = accAddr scr := rfl
+    rw [hacc] at h
+    generalize hVV : s.readU64 (accAddr scr) + a * a = V at h hV
+    generalize hs1 : s.writeU64 (accAddr scr) V = s1 at h
+    have hd1 : 4096 + 4096 ≤ 21536 ∨ 21544 ≤ 4096 := Or.inl (by decide)
+    have hS1 : ∀ n, n < 512 → A s1 scr S2_OFF n = A s scr S2_OFF n := by
+      intro n hn; rw [← hs1]
+      exact A_acc_write s scr S2_OFF hF1 hm (Or.inl (by decide)) V n hn
+    have hC1 : ∀ n, n < 512 → A s1 scr C_OFF n = A s scr C_OFF n := by
+      intro n hn; rw [← hs1]
+      exact A_acc_write s scr C_OFF hF3 hm (Or.inl (by decide)) V n hn
+    have hr1 : (s1.readU64 (accAddr scr)).toNat = V.toNat := by
+      rw [← hs1]; unfold accAddr
+      rw [SvmState.readU64_writeU64_same]
+    have hcong : normSum (sqd s1 scr) (i.toNat + 1) = normSum (sqd s scr) (i.toNat + 1) :=
+      normSum_congr _ _ _ (sqd_congr s s1 scr hS1 hC1)
+    have := ih (i + 1) (by omega) (by omega) s1 r s'
+      (fun n hn => by rw [hS1 n hn]; exact hs n hn)
+      (fun n hn => by rw [hC1 n hn]; exact hc n hn)
+      (by rw [hr1, hV, hi1, hcong]; omega) h
+    rw [this, hr1, hV, hi1, hcong, normSum_succ _ _ hi512, hsqd]
+    omega
 
 end Examples.Falcon512Refine
 

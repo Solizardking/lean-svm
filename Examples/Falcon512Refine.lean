@@ -9,8 +9,15 @@
   leaves all words reduced, and touches nothing else of the array. No assumptions beyond the
   region fitting in the address space and reduced inputs.
 
-  Planned (not yet done): the block / level loops (`ctBlocks`, `nttLevels`, their Gentleman–Sande
-  mirrors and `pointwise`), then Keccak, the two decoders, and the entrypoint glue.
+  Also done: the block and level loops. `ctBlocks_spec` (pointwise, mirrors `NttCorrect.outer`),
+  `nttLevel_spec` (one level of `nttLevels` leaves memory holding `levelG nF nG zt L a`), and
+  `nttLevels_spec` (all nine levels: memory holds `nttFrom zt 0 a`, which `ntt_eq_nttFrom` ties to
+  `Falcon512.ntt` for the Falcon twiddle table). Frame lemmas show the twiddle table and every
+  byte outside the array are untouched. Hypotheses: reduced inputs, and the twiddle table in
+  memory equals `zt` (to be discharged by proving the on-chain `tables` routine).
+
+  Planned (not yet done): the Gentleman–Sande mirror (`gsInner`/`gsBlocks`/`inttLevels`),
+  `pointwise`, `normS1`, the `tables` routine, Keccak, the two decoders, and the entrypoint glue.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory
@@ -207,6 +214,328 @@ theorem ctInner_spec (scr base z start len : UInt64) (hF : Fits scr base)
       rw [ite_eq_right (by omega), k2, hv2]
       simp only [show start.toNat + j.toNat + len.toNat - len.toNat = start.toNat + j.toNat by omega]
     · exact key n hn (by omega) (by omega)
+
+set_option maxRecDepth 8000 in
+/-- Bytes outside the 4096-byte array region are untouched by `ctInner`. -/
+theorem ctInner_frame (scr base z start len : UInt64) (hF : Fits scr base)
+    (hse : start.toNat + 2 * len.toNat ≤ 512) :
+    ∀ F (j : UInt64), len.toNat - j.toNat = F → j.toNat ≤ len.toNat →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState),
+      ctInner scr base z start len j s = .ok r s' →
+      ∀ x : UInt64, ¬ inSpan (scr + base) 4096 x → s'.mem x = s.mem x := by
+  intro F
+  induction F with
+  | zero =>
+    intro j hF0 hjl s r s' h x hx
+    have hjge : ¬ j < len := by
+      rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [ctInner.eq_1] at h
+    simp only [hjge, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    rw [(SvmStep.ok.inj h2).2.symm]
+  | succ F ih =>
+    intro j hF0 hjl s r s' h x hx
+    have hjlt : j < len := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have hj1 : (j + 1).toNat = j.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    have hsj : start + j = UInt64.ofNat (start.toNat + j.toNat) :=
+      u_add_ofNat _ _ (by omega)
+    have hsjl : start + j + len = UInt64.ofNat (start.toNat + j.toNat + len.toNat) := by
+      rw [hsj, u_add_ofNat _ _ (by rw [ofNat_toNat_small _ (by omega)]; omega),
+        ofNat_toNat_small _ (by omega)]
+    rw [ctInner.eq_1] at h
+    simp only [hjlt, ite_true, bind, SolanaM.bind, ldw, stw, loadU64, storeU64, rawLoadU64,
+      rawStoreU64, ia_eq] at h
+    have hjn : j.toNat < len.toNat := UInt64.lt_iff_toNat_lt.mp hjlt
+    have hlt1 : start.toNat + j.toNat < 512 := by omega
+    have hlt2 : start.toNat + j.toNat + len.toNat < 512 := by omega
+    rw [hsjl, hsj] at h
+    generalize hV1 : (s.readU64 (ia scr base (UInt64.ofNat (start.toNat + j.toNat))) +
+      z * s.readU64 (ia scr base (UInt64.ofNat (start.toNat + j.toNat + len.toNat))) % Q) % Q = V1 at h
+    generalize hV2 : (s.readU64 (ia scr base (UInt64.ofNat (start.toNat + j.toNat))) + Q -
+      z * s.readU64 (ia scr base (UInt64.ofNat (start.toNat + j.toNat + len.toNat))) % Q) % Q = V2 at h
+    generalize hs1 : (s.writeU64 (ia scr base (UInt64.ofNat (start.toNat + j.toNat))) V1).writeU64
+      (ia scr base (UInt64.ofNat (start.toNat + j.toNat + len.toNat))) V2 = s1 at h
+    have ih' := ih (j + 1) (by omega) (by omega) s1 r s' h x hx
+    rw [ih', ← hs1]
+    have hF' := hF; unfold Fits at hF'
+    have hx' : ¬ inSpan (scr + base) 4096 x := hx
+    have hsb : (scr + base).toNat = scr.toNat + base.toNat := by
+      rw [UInt64.toNat_add, Nat.mod_eq_of_lt]; have := base.toNat_lt; omega
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    have hxo : ∀ i, i < 512 → ¬ inSpan (ia scr base (UInt64.ofNat i)) 8 x := by
+      intro i hi hin
+      apply hx'
+      unfold inSpan at hin ⊢
+      rw [ia_toNat scr base hF i hi, h8] at hin
+      rw [hsb]
+      have : (4096 : UInt64).toNat = 4096 := rfl
+      rw [this]; omega
+    rw [mem_writeU64_outside_span _ _ _ _ (by rw [ia_toNat scr base hF _ hlt2]; omega) (hxo _ hlt2),
+      mem_writeU64_outside_span _ _ _ _ (by rw [ia_toNat scr base hF _ hlt1]; omega) (hxo _ hlt1)]
+
+
+theorem u_mul_ofNat (a b : UInt64) (h : a.toNat * b.toNat < 2 ^ 64) :
+    a * b = UInt64.ofNat (a.toNat * b.toNat) := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_mul, Nat.mod_eq_of_lt h]; simp; omega
+
+/-- Words of a second array region are unchanged when only bytes of a disjoint region change. -/
+theorem A_frame (s s' : SvmState) (scr base base' : UInt64) (hF : Fits scr base)
+    (hF' : Fits scr base')
+    (hD : base.toNat + 4096 ≤ base'.toNat ∨ base'.toNat + 4096 ≤ base.toNat)
+    (hfr : ∀ x : UInt64, ¬ inSpan (scr + base) 4096 x → s'.mem x = s.mem x)
+    (k : Nat) (hk : k < 512) : A s' scr base' k = A s scr base' k := by
+  unfold A
+  have hF1 := hF; have hF2 := hF'; unfold Fits at hF1 hF2
+  have hsb : (scr + base).toNat = scr.toNat + base.toNat := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt]; have := base.toNat_lt; omega
+  have hk8 := ia_toNat scr base' hF' k hk
+  congr 1
+  apply readU64_eq_of_memEqRange (by rw [hk8]; omega)
+  apply memEqRange_of_memEqOutside_span (wBase := scr + base) (wLen := 4096)
+  · exact fun x hx => hfr x hx
+  · unfold spansDisjoint
+    rw [hsb, hk8]
+    have h1 : (4096 : UInt64).toNat = 4096 := rfl
+    have h2 : (8 : UInt64).toNat = 8 := rfl
+    rw [h1, h2]; omega
+
+set_option maxRecDepth 8000 in
+theorem ctBlocks_spec (scr base len nb : UInt64) (hF : Fits scr base) (hFz : Fits scr Z_OFF)
+    (hD : base.toNat + 4096 ≤ Z_OFF.toNat ∨ Z_OFF.toNat + 4096 ≤ base.toNat)
+    (hL : 0 < len.toNat) (hnb : nb.toNat * (2 * len.toNat) ≤ 512) :
+    ∀ F (blk : UInt64), nb.toNat - blk.toNat = F → blk.toNat ≤ nb.toNat →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState),
+      (∀ n, n < 512 → A s scr base n < 12289) → (∀ k, k < 512 → A s scr Z_OFF k < 12289) →
+      ctBlocks scr base len nb blk s = .ok r s' →
+      (∀ b j, blk.toNat ≤ b → b < nb.toNat → j < len.toNat →
+        A s' scr base (b * 2 * len.toNat + j) =
+          (A s scr base (b * 2 * len.toNat + j) +
+            A s scr Z_OFF (nb.toNat + b) * A s scr base (b * 2 * len.toNat + j + len.toNat) % 12289)
+            % 12289 ∧
+        A s' scr base (b * 2 * len.toNat + len.toNat + j) =
+          (A s scr base (b * 2 * len.toNat + j) + 12289 -
+            A s scr Z_OFF (nb.toNat + b) * A s scr base (b * 2 * len.toNat + len.toNat + j) % 12289)
+            % 12289) ∧
+      (∀ k, k < 512 → (k < blk.toNat * (2 * len.toNat) ∨ nb.toNat * (2 * len.toNat) ≤ k) →
+        A s' scr base k = A s scr base k) ∧
+      (∀ n, n < 512 → A s' scr base n < 12289) ∧
+      (∀ k, k < 512 → A s' scr Z_OFF k = A s scr Z_OFF k) := by
+  intro F
+  induction F with
+  | zero =>
+    intro blk hF0 hbl s r s' hinv hz h
+    have hbge : ¬ blk < nb := by rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [ctBlocks.eq_1] at h
+    simp only [hbge, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    have hs : s' = s := (SvmStep.ok.inj h2).2.symm
+    subst hs
+    exact ⟨fun b j h1 h2 _ => by omega, fun _ _ _ => rfl, hinv, fun _ _ => rfl⟩
+  | succ F ih =>
+    intro blk hF0 hbl s r s' hinv hz h
+    have hblt : blk < nb := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have hb : blk.toNat < nb.toNat := UInt64.lt_iff_toNat_lt.mp hblt
+    have hnb' : nb.toNat ≤ 256 := by
+      have : nb.toNat * 2 ≤ nb.toNat * (2 * len.toNat) := Nat.mul_le_mul_left _ (by omega)
+      omega
+    have hb1 : (blk.toNat + 1) * (2 * len.toNat) ≤ nb.toNat * (2 * len.toNat) :=
+      Nat.mul_le_mul_right _ hb
+    have hb2 : (blk.toNat + 1) * (2 * len.toNat) = blk.toNat * (2 * len.toNat) + 2 * len.toNat :=
+      Nat.succ_mul _ _
+    have hb3 : blk.toNat * 2 * len.toNat = blk.toNat * (2 * len.toNat) := Nat.mul_assoc _ _ _
+    have hbj1 : (blk + 1).toNat = blk.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    have hnbb : nb + blk = UInt64.ofNat (nb.toNat + blk.toNat) := u_add_ofNat _ _ (by omega)
+    have hzA : (s.readU64 (ia scr Z_OFF (nb + blk))).toNat =
+        A s scr Z_OFF (nb.toNat + blk.toNat) := by rw [hnbb]; rfl
+    have hz1 : (s.readU64 (ia scr Z_OFF (nb + blk))).toNat < 12289 := by
+      rw [hzA]; exact hz _ (by omega)
+    have e1 : (blk * 2).toNat = blk.toNat * 2 := by
+      rw [UInt64.toNat_mul, show (2 : UInt64).toNat = 2 from rfl, Nat.mod_eq_of_lt (by omega)]
+    have e2 : (blk * 2 * len).toNat = blk.toNat * 2 * len.toNat := by
+      rw [UInt64.toNat_mul, e1, Nat.mod_eq_of_lt (by omega)]
+    have hse : (blk * 2 * len).toNat + 2 * len.toNat ≤ 512 := by omega
+    rw [ctBlocks.eq_1] at h
+    simp only [hblt, ite_true, bind, SolanaM.bind, ldw, loadU64, rawLoadU64, ia_eq] at h
+    rcases hc : ctInner scr base (s.readU64 (ia scr Z_OFF (nb + blk))) (blk * 2 * len) len 0 s
+      with ⟨a, s1⟩ | ⟨c, s1⟩
+    · rw [hc] at h
+      simp only at h
+      have h0 : (0 : UInt64).toNat = 0 := rfl
+      obtain ⟨hform, hlt1⟩ := ctInner_spec scr base _ (blk * 2 * len) len hF hz1 hse
+        _ 0 rfl (by omega) s a s1 hinv hc
+      have hfr := ctInner_frame scr base _ (blk * 2 * len) len hF hse _ 0 rfl (by omega) s a s1 hc
+      have hZ1 : ∀ k, k < 512 → A s1 scr Z_OFF k = A s scr Z_OFF k :=
+        fun k hk => A_frame s s1 scr base Z_OFF hF hFz hD hfr k hk
+      obtain ⟨hI1, hI2, hI3, hI4⟩ := ih (blk + 1) (by omega) (by omega) s1 r s' hlt1
+        (fun k hk => by rw [hZ1 k hk]; exact hz k hk) h
+      simp only [h0, Nat.add_zero] at hform
+      rw [hbj1] at hI1 hI2
+      simp only [e2] at hform
+      rw [hzA] at hform
+      have hfree : ∀ n, n < 512 → (n < blk.toNat * (2 * len.toNat) ∨
+          blk.toNat * (2 * len.toNat) + 2 * len.toNat ≤ n) → A s1 scr base n = A s scr base n := by
+        intro n hn hc'
+        rw [hform n hn, ite_eq_right (by omega), ite_eq_right (by omega)]
+      refine ⟨fun b' j hb1' hb2' hj => ?_, fun k hk hk2 => ?_, hI3, fun k hk => ?_⟩
+      · rcases Nat.eq_or_lt_of_le hb1' with rfl | hgt
+        · refine ⟨?_, ?_⟩
+          · rw [hI2 _ (by omega) (Or.inl (by omega)), hform _ (by omega),
+              ite_eq_left ⟨by omega, by omega⟩]
+          · rw [hI2 _ (by omega) (Or.inl (by omega)), hform _ (by omega),
+              ite_eq_right (by omega), ite_eq_left ⟨by omega, by omega⟩,
+              show blk.toNat * 2 * len.toNat + len.toNat + j - len.toNat
+                = blk.toNat * 2 * len.toNat + j by omega]
+        · have hge : (blk.toNat + 1) * (2 * len.toNat) ≤ b' * (2 * len.toNat) :=
+            Nat.mul_le_mul_right _ hgt
+          have hb'1 : (b' + 1) * (2 * len.toNat) ≤ nb.toNat * (2 * len.toNat) :=
+            Nat.mul_le_mul_right _ hb2'
+          have hb'2 : (b' + 1) * (2 * len.toNat) = b' * (2 * len.toNat) + 2 * len.toNat :=
+            Nat.succ_mul _ _
+          have hb'3 : b' * 2 * len.toNat = b' * (2 * len.toNat) := Nat.mul_assoc _ _ _
+          obtain ⟨i1, i2⟩ := hI1 b' j (by omega) hb2' hj
+          rw [hZ1 _ (by omega), hfree (b' * 2 * len.toNat + j) (by omega) (Or.inr (by omega)),
+            hfree (b' * 2 * len.toNat + j + len.toNat) (by omega) (Or.inr (by omega))] at i1
+          rw [hZ1 _ (by omega), hfree (b' * 2 * len.toNat + j) (by omega) (Or.inr (by omega)),
+            hfree (b' * 2 * len.toNat + len.toNat + j) (by omega) (Or.inr (by omega))] at i2
+          exact ⟨i1, i2⟩
+      · rw [hI2 k hk (by omega)]
+        exact hfree k hk (by omega)
+      · rw [hI4 k hk, hZ1 k hk]
+    · rw [hc] at h
+      simp only at h
+      cases h
+
+/-- Memory holds the array `a` (512 words) at scratch offset `base`. -/
+def Rep (s : SvmState) (scr base : UInt64) (a : Array Nat) : Prop :=
+  a.size = 512 ∧ ∀ n, n < 512 → A s scr base n = a[n]!
+
+open LeanSVM.NttCorrect in
+/-- The pure forward NTT from level `m` onward (levels `m, m+1, …, 8`). -/
+def nttFrom (zt : Array Nat) (m : Nat) (a : Array Nat) : Array Nat :=
+  (List.range' m (9 - m)).foldl (fun a i => levelG nF nG zt (256 >>> i) a) a
+
+open LeanSVM.NttCorrect in
+theorem nttFrom_succ (zt : Array Nat) (m : Nat) (hm : m < 9) (a : Array Nat) :
+    nttFrom zt m a = nttFrom zt (m + 1) (levelG nF nG zt (256 >>> m) a) := by
+  unfold nttFrom
+  rw [show 9 - m = (9 - (m + 1)) + 1 by omega, List.range'_succ, List.foldl_cons]
+
+theorem nttFrom_nine (zt : Array Nat) (a : Array Nat) : nttFrom zt 9 a = a := by
+  simp [nttFrom]
+
+theorem shift_facts : ∀ m, m < 9 →
+    (256 >>> UInt64.ofNat m).toNat = 256 >>> m ∧ (1 <<< UInt64.ofNat m).toNat = 1 <<< m ∧
+    (256 >>> m) ∈ Falcon512.levels ∧ Falcon512.n / (2 * (256 >>> m)) = 1 <<< m ∧
+    (1 <<< m) * (2 * (256 >>> m)) = 512 := by decide
+
+theorem lvl_ofNat (lvl : UInt64) : lvl = UInt64.ofNat lvl.toNat := by
+  apply UInt64.toNat_inj.mp; simp
+
+open LeanSVM.NttCorrect in
+set_option maxRecDepth 8000 in
+theorem nttLevel_spec (scr base : UInt64) (hF : Fits scr base) (hFz : Fits scr Z_OFF)
+    (hD : base.toNat + 4096 ≤ Z_OFF.toNat ∨ Z_OFF.toNat + 4096 ≤ base.toNat)
+    (zt : Array Nat) (m : Nat) (hm : m < 9)
+    (s : SvmState) (r : Unit) (s' : SvmState) (a : Array Nat)
+    (hrep : Rep s scr base a) (hinv : ∀ n, n < 512 → A s scr base n < 12289)
+    (hzrep : ∀ k, k < 512 → A s scr Z_OFF k = zt[k]!)
+    (hzt : ∀ k, k < 512 → zt[k]! < 12289)
+    (h : ctBlocks scr base (256 >>> UInt64.ofNat m) (1 <<< UInt64.ofNat m) 0 s = .ok r s') :
+    Rep s' scr base (levelG nF nG zt (256 >>> m) a) ∧ (∀ n, n < 512 → A s' scr base n < 12289) ∧
+      (∀ k, k < 512 → A s' scr Z_OFF k = A s scr Z_OFF k) := by
+  obtain ⟨e1, e2, hlev, hnq, hprod⟩ := shift_facts m hm
+  generalize hLd : 256 >>> m = L at *
+  generalize hNd : 1 <<< m = N at *
+  have hnqf : N = Falcon512.n / (2 * L) := hnq.symm
+  clear hnq
+  have h0 : (0 : UInt64).toNat = 0 := rfl
+  obtain ⟨hL0, _⟩ := levels_facts _ hlev
+  obtain ⟨hI1, hI2, hI3, hI4⟩ := ctBlocks_spec scr base (256 >>> UInt64.ofNat m)
+    (1 <<< UInt64.ofNat m) hF hFz hD (by rw [e1]; exact hL0) (by rw [e1, e2]; omega) _ 0 rfl
+    (by omega) s r s' hinv (fun k hk => by rw [hzrep k hk]; exact hzt k hk) h
+  rw [e1, e2] at hI1 hI2
+  obtain ⟨hsz, hv⟩ := levelG_get nF nG zt L hlev a hrep.1
+  refine ⟨⟨hsz, fun n hn => ?_⟩, hI3, hI4⟩
+  obtain ⟨blk, j, hj, hij, hle⟩ := decomp L n hL0
+  have hblk : blk < N := by
+    have : blk * (2 * L) < N * (2 * L) := by omega
+    exact Nat.lt_of_mul_lt_mul_right this
+  have hv' := hv blk j (by rw [← hnqf]; exact hblk) hj
+  rw [← hnqf] at hv'
+  have hN : N ≤ 256 := by
+    have : N * 2 ≤ N * (2 * L) := Nat.mul_le_mul_left _ (by omega)
+    omega
+  have hz : A s scr Z_OFF (N + blk) = zt[N + blk]! := hzrep _ (by omega)
+  have hr : ∀ i, i < 512 → A s scr base i = a[i]! := hrep.2
+  obtain ⟨o1, o2⟩ := hI1 blk j (by omega) hblk hj
+  have hbl : blk * (2 * L) + 2 * L ≤ 512 := by
+    have : (blk + 1) * (2 * L) ≤ N * (2 * L) := Nat.mul_le_mul_right _ hblk
+    rw [Nat.succ_mul] at this; omega
+  have hb3 : blk * 2 * L = blk * (2 * L) := Nat.mul_assoc _ _ _
+  rw [hz, hr _ (by omega), hr _ (by omega)] at o1
+  rw [hz, hr _ (by omega), hr _ (by omega)] at o2
+  rcases hij with rfl | rfl
+  · rw [o1, show blk * 2 * L + j + L = blk * 2 * L + L + j by omega, (hv'.1)]; rfl
+  · rw [o2, (hv'.2)]; rfl
+
+theorem ofNat_succ (m : Nat) (_h : m < 2 ^ 64 - 1) : UInt64.ofNat m + 1 = UInt64.ofNat (m + 1) := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_add]; simp
+
+open LeanSVM.NttCorrect in
+set_option maxRecDepth 8000 in
+theorem nttLevels_spec (scr base : UInt64) (hF : Fits scr base) (hFz : Fits scr Z_OFF)
+    (hD : base.toNat + 4096 ≤ Z_OFF.toNat ∨ Z_OFF.toNat + 4096 ≤ base.toNat)
+    (zt : Array Nat) (hzt : ∀ k, k < 512 → zt[k]! < 12289) :
+    ∀ F (m : Nat), 9 - m = F → m ≤ 9 →
+    ∀ (s : SvmState) (r : Unit) (s' : SvmState) (a : Array Nat),
+      Rep s scr base a → (∀ n, n < 512 → A s scr base n < 12289) →
+      (∀ k, k < 512 → A s scr Z_OFF k = zt[k]!) →
+      nttLevels scr base (UInt64.ofNat m) s = .ok r s' →
+      Rep s' scr base (nttFrom zt m a) ∧ (∀ n, n < 512 → A s' scr base n < 12289) ∧
+      (∀ k, k < 512 → A s' scr Z_OFF k = A s scr Z_OFF k) := by
+  intro F
+  induction F with
+  | zero =>
+    intro m hF0 hm9 s r s' a hrep hinv hz h
+    have hm : m = 9 := by omega
+    subst hm
+    rw [nttLevels.eq_1] at h
+    simp only [show ¬ (UInt64.ofNat 9 < 9) by decide, ite_false] at h
+    have h2 : SvmStep.ok () s = SvmStep.ok r s' := h
+    have hs : s' = s := (SvmStep.ok.inj h2).2.symm
+    subst hs
+    rw [nttFrom_nine]
+    exact ⟨hrep, hinv, fun _ _ => rfl⟩
+  | succ F ih =>
+    intro m hF0 hm9 s r s' a hrep hinv hz h
+    have hm : m < 9 := by omega
+    have hlt : UInt64.ofNat m < 9 := by
+      rw [UInt64.lt_iff_toNat_lt, ofNat_toNat_small _ (by omega)]; exact hm
+    rw [nttLevels.eq_1] at h
+    simp only [hlt, ite_true, bind, SolanaM.bind] at h
+    rcases hc : ctBlocks scr base (256 >>> UInt64.ofNat m) (1 <<< UInt64.ofNat m) 0 s
+      with ⟨a1, s1⟩ | ⟨c, s1⟩
+    · rw [hc] at h
+      simp only at h
+      rw [ofNat_succ m (by omega)] at h
+      obtain ⟨hr1, hi1, hz1⟩ := nttLevel_spec scr base hF hFz hD zt m hm s a1 s1 a hrep hinv hz hzt hc
+      obtain ⟨hr2, hi2, hz2⟩ := ih (m + 1) (by omega) (by omega) s1 r s' _ hr1 hi1
+        (fun k hk => by rw [hz1 k hk]; exact hz k hk) h
+      rw [nttFrom_succ zt m hm]
+      exact ⟨hr2, hi2, fun k hk => by rw [hz2 k hk, hz1 k hk]⟩
+    · rw [hc] at h
+      simp only at h
+      cases h
+
+theorem ntt_eq_nttFrom (a : Array Nat) : Falcon512.ntt a = nttFrom Falcon512.zetas 0 a := by
+  unfold Falcon512.ntt nttFrom
+  have hl : Falcon512.levels = (List.range' 0 (9 - 0)).map (fun i => 256 >>> i) := by decide
+  rw [hl, List.foldl_map]
+  simp only [LeanSVM.NttCorrect.falcon_nttLevel]
 
 end Examples.Falcon512Refine
 

@@ -43,9 +43,11 @@
   Proved here (zero `sorry`, kernel axioms only `propext`, `Classical.choice`, `Quot.sound`):
   the decoders only produce in-range coefficients, the acceptance predicate equals `fn-dsa`'s
   32-bit formula on every reachable input, and a `u64` accumulator cannot overflow.
-  Not proved: `verify = verifySpec` for all inputs (NTT ≡ evaluation at the `ωᵢ`), and
-  equality with `fn-dsa-vrfy` itself. Both are checked by differential tests (`FnDsaVectors` and the
-  `svm-runner fndsa512` fuzz loop, which signs and verifies with the `fn-dsa` crates).
+  `verify = verifySpec` for all inputs (NTT ≡ evaluation at the `ωᵢ`, and `keyPoly` inverts
+  it) is proved in `LeanSVM.FnDsaNttCorrect` (`LeanSVM.FnDsaNttCorrect.verify_eq_verifySpec`).
+  Not proved: equality with `fn-dsa-vrfy` itself. It is checked by differential tests
+  (`FnDsaVectors` and the `svm-runner fndsa512` fuzz loop, which signs and verifies with the
+  `fn-dsa` crates).
 -/
 import LeanSVM.Falcon512
 

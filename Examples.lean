@@ -11,5 +11,6 @@ import Examples.CertifiedCounter
 import Examples.PdaReturnData
 import Examples.Blake3Secp256k1
 import Examples.Falcon512Verify
+import Examples.Falcon512Refine
 import Examples.FnDsa512Verify
 import Examples.TypedVault

@@ -31,10 +31,10 @@
   regions (the `brv9`, `ψ⁻ᵉ = −ψ⁵¹²⁻ᵉ` and per-entry facts are kernel-checked), discharging the
   twiddle-table hypotheses of the NTT-level specs.
 
-  Public-key decoding is in `Examples/Falcon512DecodeRefine.lean` (`decodePk_refines`).
+  Public-key decoding is in `Examples/Falcon512DecodeRefine.lean` (`decodePk_refines`), and
+  signature decoding in `Examples/Falcon512SigRefine.lean` (`sigPhase_refines`).
 
-  Planned (not yet done): Keccak and HashToPoint, the signature decoder `decodeS2`, and the
-  final composition for the entrypoint.
+  Planned (not yet done): Keccak and HashToPoint, and the final composition for the entrypoint.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

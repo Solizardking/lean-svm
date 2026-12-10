@@ -187,10 +187,10 @@ A zero-heap, on-chain verifier for **Falcon-512** (NIST round-3 format, the same
 - A decoded key has 512 coefficients, all `< q`; a decoded `s₂` coefficient lies in `[−2047, 2047]`, and a set sign bit means it is strictly negative.
 - The program's constants equal the spec's.
 - `verify = verifySpec` for **every** input (`LeanSVM.NttCorrect.verify_eq_verifySpec`). The in-place NTT product equals the schoolbook negacyclic product exactly, so the fast verifier and the specification agree everywhere, not only on the test vectors.
-- Parts of the on-chain program refine the pure reference (`Examples/Falcon512Refine.lean` and `Examples/Falcon512DecodeRefine.lean`, work in progress): the forward and inverse NTT levels, the pointwise product, the norm accumulation, the twiddle-table set-up (the tables in memory equal `zetas` and `izetas`) and the public-key decoder. Each is proved under stated hypotheses, such as reduced inputs and non-overlapping scratch regions.
+- Parts of the on-chain program refine the pure reference (`Examples/Falcon512Refine.lean`, `Examples/Falcon512DecodeRefine.lean` and `Examples/Falcon512SigRefine.lean`, work in progress): the forward and inverse NTT levels, the pointwise product, the norm accumulation, the twiddle-table set-up (the tables in memory equal `zetas` and `izetas`), the public-key decoder and the signature decoder (`sigPhase_refines`: accepts exactly when `Falcon512.decodeS2` does). Each is proved under stated hypotheses, such as reduced inputs and non-overlapping scratch regions.
 
 **Not proved yet:**
-- Refinement of the rest of the on-chain program against `LeanSVM.Falcon512.verify`: Keccak and `HashToPoint`, the signature decoder, and the composition for the entrypoint. These are differential-tested on LiteSVM.
+- Refinement of the rest of the on-chain program against `LeanSVM.Falcon512.verify`: Keccak and `HashToPoint`, and the composition for the entrypoint. These are differential-tested on LiteSVM.
 
 This code verifies signatures only. It has no key generation or signing, and it has not been audited.
 

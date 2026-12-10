@@ -17,7 +17,7 @@
   memory equals `zt` (to be discharged by proving the on-chain `tables` routine).
 
   Inverse side (Gentleman–Sande): `gsInner_spec`/`gsInner_frame`, `gsBlocks_spec`,
-  `inttLevel_spec` and `inttLevels_spec` show memory ends up holding `inttFrom izt 0 a`, tied to
+  `inttLevel_spec` and `iinttLevels_spec` show memory ends up holding `inttFrom izt 0 a`, tied to
   `Falcon512.inttLevel` by `intt_levels_eq_inttFrom`. (The `n⁻¹` scaling the spec applies at the
   end is fused into the on-chain `normS1` via `N_INV`, so it belongs to that proof.)
 

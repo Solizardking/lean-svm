@@ -17,7 +17,7 @@
   memory equals `zt` (to be discharged by proving the on-chain `tables` routine).
 
   Inverse side (Gentleman–Sande): `gsInner_spec`/`gsInner_frame`, `gsBlocks_spec`,
-  `inttLevel_spec` and `inttLevels_spec` show memory ends up holding `inttFrom izt 0 a`, tied to
+  `inttLevel_spec` and `iinttLevels_spec` show memory ends up holding `inttFrom izt 0 a`, tied to
   `Falcon512.inttLevel` by `intt_levels_eq_inttFrom`. (The `n⁻¹` scaling the spec applies at the
   end is fused into the on-chain `normS1` via `N_INV`, so it belongs to that proof.)
 
@@ -31,10 +31,10 @@
   regions (the `brv9`, `ψ⁻ᵉ = −ψ⁵¹²⁻ᵉ` and per-entry facts are kernel-checked), discharging the
   twiddle-table hypotheses of the NTT-level specs.
 
-  Public-key decoding is in `Examples/Falcon512DecodeRefine.lean` (`decodePk_refines`).
+  Public-key decoding is in `Examples/Falcon512DecodeRefine.lean` (`decodePk_refines`), and
+  signature decoding in `Examples/Falcon512SigRefine.lean` (`sigPhase_refines`).
 
-  Planned (not yet done): Keccak and HashToPoint, the signature decoder `decodeS2`, and the
-  final composition for the entrypoint.
+  Planned (not yet done): Keccak and HashToPoint, and the final composition for the entrypoint.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

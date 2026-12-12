@@ -1,0 +1,28 @@
+name: Independent production ELF validation
+on:
+  push:
+    branches: [clawd/certified-execution-gate]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  elf-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee
+        with:
+          auto-config: "false"
+          build: "false"
+          test: "false"
+          lint: "false"
+          use-github-cache: "false"
+          use-mathlib-cache: "false"
+      - name: Validate production compiler ELF and every byte offset
+        run: |
+          git rev-parse HEAD
+          lake build Examples.ScalarValidatorAddInput LeanSVM.Compiler.CertifiedElf LeanSVM.Compiler.CertificateSHA256
+          lake env lean Examples/IndependentProductionElfFixture.lean

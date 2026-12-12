@@ -37,12 +37,13 @@ def zeroBlock : Kind → Block
   | .mod => { id := 2, term := .jmp 3 #[1] }
 
 def target (kind : Kind) (a : UInt64) : Program :=
-  { entry := { name := "entry", params := #[0],
+  { entry := {
+      name := "entry", params := #[0]
       blocks := #[
         { id := 0, stmts := #[.constImm 1 a], term := .brCmpImm .ne 0 0 1 #[] 2 #[] },
         { id := 1, stmts := #[.binOp kind.opcode 3 1 0], term := .jmp 3 #[3] },
         zeroBlock kind,
-        { id := 3, params := #[2], term := .ret 2 }],
+        { id := 3, params := #[2], term := .ret 2 }]
       nextVReg := match kind with | .div => 5 | .mod => 4 },
     rodata := ByteArray.empty }
 
@@ -101,7 +102,7 @@ theorem target_halts (kind : Kind) (a : UInt64) (x : Input) :
     unfold IRHaltsWithFuel evalIRProg <;>
     simp [target, zeroBlock, output, Kind.eval, Kind.opcode, evalIRProgBlocks,
       evalIRProgBlocks.evalIRProgStmts, evalIRStmt, evalIRTerm, initFuncIRState,
-      findBlock?, bindBlockParams, bindParallelVals, IRState.setVReg,
+      findBlock?, LowerProofs.bindBlockParams, bindParallelVals, IRState.setVReg,
       CmpOp.evalU64, Proofs.evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64,
       hz, h, div_zero, mod_zero, hdd, hdm, hd3, hd4, hmd, hmm, hm3, hm4]
 

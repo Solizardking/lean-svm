@@ -26,3 +26,5 @@ jobs:
           git rev-parse HEAD
           lean --version
           lake build LeanSVM.Compiler.LoweringReturnRule
+      - name: Kernel check literal rule and composed certificate
+        run: lake build LeanSVM.Compiler.LoweringLiteralRule

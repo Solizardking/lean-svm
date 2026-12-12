@@ -55,3 +55,7 @@ theorem wrong_entry_rejected :
   simp [check, exampleManifest]
 
 end LeanSVM.Compiler.CertificateConsumer
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from
+  liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertificateConsumer.")

@@ -1,0 +1,32 @@
+name: Certificate consumer kernel check
+on:
+  push:
+    branches: [clawd/certificate-consumer-contract]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee
+        with:
+          auto-config: "false"
+          build: "false"
+          test: "false"
+          lint: "false"
+          use-github-cache: "false"
+          use-mathlib-cache: "false"
+      - name: Record revision and toolchain
+        run: |
+          git rev-parse HEAD
+          lean --version
+          lake --version
+      - name: Check consumer declarations
+        run: lake build LeanSVM.Compiler.CertificateConsumer
+      - name: Check conditional composition declarations
+        run: lake build LeanSVM.Compiler.ExecutionComposition

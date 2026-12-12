@@ -141,6 +141,44 @@ theorem compileMachineChecked_sound (env : Lean.Environment) (entry : Lean.Name)
   obtain ⟨m, hs, hc, hg⟩ := compileMachineChecked_binding env entry opts r h
   exact ⟨m, hs, hc, fun x y hy => accepted_machine_observation m r hg x y hy⟩
 
+/-- The accepted source is exactly the supported input-add program. Expose
+    the checker facts so the optimized-IR and machine theorems can compose. -/
+theorem accepted_source (m : MonoProgram) (r : CertifiedCompileResult)
+    (h : check m r = true) :
+    m = source (.inputAdd 7) ∧ CertifiedExecutionGate.checkResult m r = true := by
+  cases hs : ScalarTranslationValidator.recognize m with
+  | none => simp [check, hs] at h
+  | some w =>
+    have hm := w.property
+    cases hf : w.val with
+    | literal v => simp [check, hs, hf] at h
+    | add a b => simp [check, hs, hf] at h
+    | inputAdd b =>
+      simp only [check, hs, hf, Bool.and_eq_true, beq_iff_eq] at h
+      obtain ⟨⟨hb, hg⟩, _⟩ := h
+      rw [hf, hb] at hm
+      exact ⟨hm, hg⟩
+
+/-- Discharge the optimized-IR to complete symbolic-machine correspondence
+    for every halting observation of the accepted production scalar program.
+    The source has a concrete halting witness for every input, so this
+    composition needs no caller-supplied source termination premise. -/
+theorem compileMachineChecked_ir_refines (env : Lean.Environment)
+    (entry : Lean.Name) (opts : CompileOptions) (r : CertifiedCompileResult)
+    (h : compileMachineChecked env entry opts = .ok r)
+    (x : Input) (z : Output) (hz : IRHalts r.optProg x z) :
+    ∃ y, MachineHalts r.insns r.optProg.rodata x y ∧ ObsEq x z y := by
+  obtain ⟨m, _, hc, hg⟩ := compileMachineChecked_binding env entry opts r h
+  obtain ⟨hm, hi⟩ := accepted_source m r hg
+  have hs : MonoHalts m [] x (output (.inputAdd 7) x) := by
+    rw [hm]
+    exact source_halts (.inputAdd 7) x
+  obtain ⟨q, hq, he⟩ :=
+    CertifiedExecutionGate.checked_optimized_refines env entry opts m r hc hi x _ hs
+  have eq := IRHalts_deterministic hz hq
+  subst z
+  exact ⟨_, (accepted_machine_observation m r hg x _ hs).1, he.symm⟩
+
 end LeanSVM.Compiler.ScalarMachineGate
 
 open Lean Elab Command in

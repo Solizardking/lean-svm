@@ -35,6 +35,8 @@ def fuel : Shape → Nat
   | .r6 => 5
   | .r6r7 => 6
 
+set_option maxHeartbeats 4000000 in
+set_option maxRecDepth 4096 in
 theorem machine_halts (s : Shape) (x : Input) :
     MachineHalts (code s) ByteArray.empty x (output (.inputAdd 7) x) := by
   refine ⟨initState x, machineRun (code s) ByteArray.empty (fuel s) (initState x),

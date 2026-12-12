@@ -137,7 +137,7 @@ private theorem source_cases (e : MonoEnv) (s z nz : MonoVar) (v : UInt64)
   · subst v
     simp [casesTarget, h, selectAlt, bindAll]
   · have hn' : v.toNat ≠ 0 := fun h0 => hz (hn.mp h0)
-    simp [casesTarget, h, selectAlt, bindAll, hz, hn']
+    simp [casesTarget, h, selectAlt, hz, Ne.symm hn']
 
 private theorem take_edge {ctx : LowerCtx} {n : LowerNode} {fn : Func}
     {j : Nat} {bid : BlockId} {v : MonoVar} {r : VReg}

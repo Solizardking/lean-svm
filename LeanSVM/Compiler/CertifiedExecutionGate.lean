@@ -58,7 +58,7 @@ theorem checked_optimized_refines (e : Lean.Environment) (n : Lean.Name)
     (hg : checkResult m r = true) :
     LowerRefines m [] r.optProg := by
   have hl := (checkResult_sound m r hg).1
-  have ho := (compileEntrypointCertified_certifies_all e n o r hc).2.2.2.1
+  have ho := (LeanSVM.Compiler.Proofs.compileEntrypointCertified_certifies_all e n o r hc).2.2.2.1
   intro x y hy
   obtain ⟨z, ⟨fuel, hz⟩, heq⟩ := hl x y hy
   obtain ⟨fuel', hz'⟩ := ho fuel x.ptr x.initMem x.initStackSp x.rodataBase

@@ -1,0 +1,29 @@
+name: Restricted scalar whole-machine check
+on:
+  push:
+    branches: [clawd/certified-execution-gate]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scalar-machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee
+        with:
+          auto-config: "false"
+          build: "false"
+          test: "false"
+          lint: "false"
+          use-github-cache: "false"
+          use-mathlib-cache: "false"
+      - name: Kernel check exact scalar machine execution
+        run: lake build LeanSVM.Compiler.ScalarMachineGate
+      - name: Production scalar machine acceptance and mutation
+        run: |
+          lake build Examples.ScalarValidatorAddInput
+          lake env lean Examples/ScalarMachineGateFixture.lean

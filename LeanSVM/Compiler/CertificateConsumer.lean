@@ -26,6 +26,7 @@ theorem check_sound (c : CertificateManifest) (version : UInt32)
     (h : check c version entry elf = true) :
     Matches c version entry elf := by
   unfold check at h
+  unfold Matches
   exact of_decide_eq_true h
 
 theorem check_complete (c : CertificateManifest) (version : UInt32)

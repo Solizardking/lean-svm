@@ -40,7 +40,8 @@ def recognizeEdge (ctx : LowerCtx) (n : LowerNode) (fn : Func)
             if hp : blk.params = #[] then
               some (by
                 rcases h with ⟨ha, hb', hr, hjp, hd, hl⟩
-                exact { next, blk, found := hn, member := hm,
+                exact {
+                  next, blk, found := hn, member := hm
                   code := by simpa only [ha] using hc
                   vars := by simpa only [hb', hr] using hv
                   jp := hjp, depth := hd, loc := hl, blockFound := hb, params := hp })
@@ -132,7 +133,11 @@ private theorem source_cases (e : MonoEnv) (s z nz : MonoVar) (v : UInt64)
       some (e, if v = 0 then .ret z else .ret nz) := by
   have hn : v.toNat = 0 ↔ v = 0 := by
     rw [← UInt64.toNat_zero, UInt64.toNat_inj]
-  simp [casesTarget, h, selectAlt, bindAll, hn, eq_comm]
+  by_cases hz : v = 0
+  · subst v
+    simp [casesTarget, h, selectAlt, bindAll]
+  · have hn' : v.toNat ≠ 0 := fun h0 => hz (hn.mp h0)
+    simp [casesTarget, h, selectAlt, bindAll, hz, hn']
 
 private theorem take_edge {ctx : LowerCtx} {n : LowerNode} {fn : Func}
     {j : Nat} {bid : BlockId} {v : MonoVar} {r : VReg}
@@ -163,7 +168,7 @@ private theorem take_edge {ctx : LowerCtx} {n : LowerNode} {fn : Func}
       rfl
     have h := IRStep.jump (p := ctx.target) (c := ic) (blk := current)
       (tb := edge.blk) (tgt := bid) (args := #[]) hEmpty hBlk hJump hTarget hArity
-    simpa [after, edge.params, bindBlockParams, bindParallelVals] using h
+    simpa [after, edge.params, LowerProofs.bindBlockParams, bindParallelVals] using h
   refine ⟨j, edge.member, edge.next, ks, after, cs, edge.found,
     .step (.local hStep) (.refl _), ?_⟩
   refine ⟨_, _, _, _, rfl, edge.code.symm, hK, ?_, ?_, ?_, ⟨edge.blk, hTarget, ?_⟩,
@@ -244,13 +249,14 @@ def zeroNode : LowerNode :=
   { witnessNode1 with irLoc := ⟨none, 1, 0⟩ }
 
 def nonzeroNode : LowerNode :=
-  { witnessNode1 with id := 2, srcCode := .ret 2, irLoc := ⟨none, 2, 0⟩,
+  { witnessNode1 with
+    id := 2, srcCode := .ret 2, irLoc := ⟨none, 2, 0⟩
     varMap := [(2, .reg 2)] }
 
 def branchCtx : LowerCtx :=
   { source := mkProg branchNode.srcCode, rodata := [],
-    target := { entry := { name := "branch", params := #[0],
-        blocks := #[branchBlock, { id := 1, term := .ret 1 }, { id := 2, term := .ret 2 }] },
+    target := {
+      entry := { name := "branch", params := #[0], blocks := #[branchBlock, { id := 1, term := .ret 1 }, { id := 2, term := .ret 2 }] }
       rodata := ByteArray.empty },
     cert := { nodes := #[branchNode, zeroNode, nonzeroNode], entry := 0, helpers := #[] } }
 

@@ -68,11 +68,40 @@ theorem checked_optimized_refines (e : Lean.Environment) (n : Lean.Name)
 /-- Compile and check the actual raw IR, optimized code certificates, and
 exact emitted ELF from one invocation. No unsupported case is accepted. -/
 def compileChecked (env : Lean.Environment) (entry : Lean.Name)
-    (opts : CompileOptions := {}) : Except String CertifiedCompileResult := do
-  let m ← LowerExtract.extractMono env entry
-  let r ← compileEntrypointCertified env entry opts
-  if checkResult m r then pure r
-  else throw "restricted semantic execution gate rejected compiler result"
+    (opts : CompileOptions := {}) : Except String CertifiedCompileResult :=
+  match LowerExtract.extractMono env entry with
+  | .error msg => .error msg
+  | .ok m =>
+    match compileEntrypointCertified env entry opts with
+    | .error msg => .error msg
+    | .ok r =>
+      if checkResult m r then .ok r
+      else .error "restricted semantic execution gate rejected compiler result"
+
+/-- A successful gate invocation binds the result to the actual compiler
+    invocation and extracted source; no caller-supplied simulation proof. -/
+theorem compileChecked_sound (env : Lean.Environment) (entry : Lean.Name)
+    (opts : CompileOptions) (r : CertifiedCompileResult)
+    (h : compileChecked env entry opts = .ok r) :
+    ∃ m, LowerExtract.extractMono env entry = .ok m ∧
+      compileEntrypointCertified env entry opts = .ok r ∧
+      LowerRefines m [] r.optProg ∧
+      CertifiedImage r.elfBytes r.insns r.optProg.rodata := by
+  unfold compileChecked at h
+  cases hs : LowerExtract.extractMono env entry with
+  | error msg => simp [hs] at h
+  | ok m =>
+    simp only [hs] at h
+    cases hc : compileEntrypointCertified env entry opts with
+    | error msg => simp [hc] at h
+    | ok result =>
+      simp only [hc] at h
+      split at h
+      · rename_i hg
+        cases h
+        exact ⟨m, rfl, rfl, checked_optimized_refines env entry opts m _ hc hg,
+          (checkResult_sound m _ hg).2.1⟩
+      · cases h
 
 end LeanSVM.Compiler.CertifiedExecutionGate
 

@@ -27,3 +27,17 @@ jobs:
         run: |
           lake build Examples.ScalarValidatorAddInput
           lake env lean Examples/ScalarMachineGateFixture.lean
+      - name: Bind evidence to checked source and commit
+        run: |
+          git rev-parse HEAD > scalar-machine-evidence/commit.txt
+          cp Examples/ScalarValidatorAddInput.lean Examples/ScalarMachineGateFixture.lean LeanSVM/Compiler/ScalarMachineGate.lean LeanSVM/Compiler/CertifiedExecutionGate.lean lean-toolchain scalar-machine-evidence/
+          printf '%s\n' 'Scope: restricted scalar symbolic machine semantics; not an ELF loader theorem.' 'Manifest: v1; source bytes supplied; general lowering certificate bytes absent.' > scalar-machine-evidence/SCOPE.txt
+          cd scalar-machine-evidence
+          sha256sum entry.so entry.cert *.lean lean-toolchain commit.txt SCOPE.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Upload accepted scalar execution evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scalar-machine-evidence-${{ github.sha }}
+          path: scalar-machine-evidence/
+          if-no-files-found: error

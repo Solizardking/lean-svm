@@ -26,3 +26,21 @@ run_cmd do
   if ScalarMachineGate.checkMachine mutated then
     throwError "Machine checker accepted trailing instruction mutation"
   logInfo "Machine instruction mutation rejected"
+
+  -- Export only after the positive gate and negative instruction test pass.
+  -- This is the existing v1 artifact manifest; no general lowering certificate
+  -- is supplied. The fixture and checked proof module are retained separately.
+  let sourceBytes ← IO.FS.readBinFile "Examples/ScalarValidatorAddInput.lean"
+  let sidecar := CertificateArtifact.certificateBytes checked sourceBytes
+  unless CertificateArtifact.checkCertificate checked sidecar sourceBytes do
+    throwError "Generated certificate sidecar failed readback check"
+  IO.FS.createDirAll "scalar-machine-evidence"
+  IO.FS.writeBinFile "scalar-machine-evidence/entry.so" checked.elfBytes
+  IO.FS.writeBinFile "scalar-machine-evidence/entry.cert" sidecar
+  let imageReadback ← IO.FS.readBinFile "scalar-machine-evidence/entry.so"
+  let certReadback ← IO.FS.readBinFile "scalar-machine-evidence/entry.cert"
+  unless imageReadback.data == checked.elfBytes.data do
+    throwError "Written ELF differs from accepted compiler output"
+  unless CertificateArtifact.checkCertificate checked certReadback sourceBytes do
+    throwError "Written certificate failed readback check"
+  logInfo "Accepted production ELF and certificate sidecar exported"

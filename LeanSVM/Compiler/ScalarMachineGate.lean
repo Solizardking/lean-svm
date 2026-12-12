@@ -95,6 +95,50 @@ theorem literal_code_mutation_rejected :
     (shapes.any (fun s => decide
       (#[.label "entrypoint", .alu64Imm .mov .r0 7, .exit] = code s))) = false := by decide
 
+/-- A production-only wrapper: every success must come from extraction
+and certified compilation of the same environment and entrypoint. -/
+def compileMachineChecked (env : Lean.Environment) (entry : Lean.Name)
+    (opts : CompileOptions := {}) : Except String CertifiedCompileResult :=
+  match LowerExtract.extractMono env entry with
+  | .error msg => .error msg
+  | .ok m =>
+    match compileEntrypointCertified env entry opts with
+    | .error msg => .error msg
+    | .ok r =>
+      if check m r then .ok r
+      else .error "restricted scalar whole-machine gate rejected compiler output"
+
+theorem compileMachineChecked_binding (env : Lean.Environment) (entry : Lean.Name)
+    (opts : CompileOptions) (r : CertifiedCompileResult)
+    (h : compileMachineChecked env entry opts = .ok r) :
+    ∃ m, LowerExtract.extractMono env entry = .ok m ∧
+      compileEntrypointCertified env entry opts = .ok r ∧ check m r = true := by
+  unfold compileMachineChecked at h
+  cases hs : LowerExtract.extractMono env entry with
+  | error msg => simp [hs] at h
+  | ok m =>
+    simp only [hs] at h
+    cases hc : compileEntrypointCertified env entry opts with
+    | error msg => simp [hc] at h
+    | ok result =>
+      simp only [hc] at h
+      split at h
+      · rename_i hg
+        cases h
+        exact ⟨m, rfl, rfl, hg⟩
+      · cases h
+
+theorem compileMachineChecked_sound (env : Lean.Environment) (entry : Lean.Name)
+    (opts : CompileOptions) (r : CertifiedCompileResult)
+    (h : compileMachineChecked env entry opts = .ok r) :
+    ∃ m, LowerExtract.extractMono env entry = .ok m ∧
+      compileEntrypointCertified env entry opts = .ok r ∧
+      ∀ x y, MonoHalts m [] x y →
+        MachineHalts r.insns r.optProg.rodata x y ∧
+          CertifiedImage r.elfBytes r.insns r.optProg.rodata := by
+  obtain ⟨m, hs, hc, hg⟩ := compileMachineChecked_binding env entry opts r h
+  exact ⟨m, hs, hc, fun x y hy => accepted_machine_observation m r hg x y hy⟩
+
 end LeanSVM.Compiler.ScalarMachineGate
 
 open Lean Elab Command in

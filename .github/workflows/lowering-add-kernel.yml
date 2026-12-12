@@ -26,3 +26,5 @@ jobs:
           git rev-parse HEAD
           lean --version
           lake build LeanSVM.Compiler.LoweringAddRule
+      - name: Check six non-trapping binary rules
+        run: lake build LeanSVM.Compiler.LoweringBinaryRule

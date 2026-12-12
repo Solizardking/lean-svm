@@ -16,6 +16,12 @@ run_cmd do
   unless ScalarMachineGate.check m r do
     throwError "Scalar machine gate rejected actual production output"
   logInfo "Production scalar machine gate accepted"
+  let checked ← match ScalarMachineGate.compileMachineChecked env `entry with
+    | .ok result => pure result
+    | .error msg => throwError "Production-bound machine wrapper: {msg}"
+  unless checked.elfBytes.data == r.elfBytes.data do
+    throwError "Production-bound wrapper emitted different ELF bytes"
+  logInfo "Production-bound machine wrapper accepted identical ELF"
   let mutated := { r with insns := r.insns.push .exit }
   if ScalarMachineGate.checkMachine mutated then
     throwError "Machine checker accepted trailing instruction mutation"

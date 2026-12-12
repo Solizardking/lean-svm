@@ -20,6 +20,7 @@ run_cmd do
   unless r.elfBytes.size > 0 do
     throwError "Empty production ELF"
   logInfo m!"Independent production ELF accepted ({r.elfBytes.size} bytes)"
+  logInfo m!"Production symbolic sBPF instructions: {repr r.insns}"
   logInfo m!"ELF SHA256: {CertificateSHA256.toHex (CertificateSHA256.sha256 r.elfBytes)}"
   for i in [0:r.elfBytes.size] do
     let changed := r.elfBytes.set! i (r.elfBytes[i]! ^^^ (1 : UInt8))

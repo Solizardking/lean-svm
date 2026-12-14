@@ -1565,6 +1565,19 @@ def joinedArm (ctx : LowerCtx) (n : LowerNode) (payload : VReg)
         if p.1 ∈ ps then decide (p ∈ ps.zip [.reg payload, .erased]) else decide (p ∈ n.varMap))
     | _, _ => false
 
+/-- One joined-result error arm binds `[.reg payload, .erased]` and may also narrow the
+    scrutinee `d` to `.ctorTag 1 [.reg payload, .erased]` when not shadowed by `ps`. -/
+def joinedErrArm (ctx : LowerCtx) (n : LowerNode) (d : MonoVar) (payload : VReg)
+    (ps : List MonoVar) (body : MonoCode) (tgt : BlockId) : Bool :=
+  listNoDup ps && decide (ps.length = 2) && n.succs.any fun i =>
+    match ctx.cert.nodes[i]?, blockAt ctx n tgt with
+    | some s, some tb =>
+      decide (s.srcCode = body ∧ tb.params = #[]) && edgeCheck ctx n s tgt #[] &&
+      decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) && s.varMap.all (fun p =>
+        if p.1 ∈ ps then decide (p ∈ ps.zip [.reg payload, .erased])
+        else decide (p ∈ n.varMap ∨ p = (d, .ctorTag 1 [.reg payload, .erased])))
+    | _, _ => false
+
 /-- Dispatch a dynamic SvmStep using the actual zero-tag branch. -/
 def checkJoinedStepCases (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.srcCode with
@@ -1572,9 +1585,56 @@ def checkJoinedStepCases (ctx : LowerCtx) (n : LowerNode) : Bool :=
     match n.varMap.lookup? d, termAt ctx n with
     | some (.joinedStep tag payload), some (.brCmpImm .eq r imm ok ys err ns) =>
       decide (tag = r ∧ imm = 0 ∧ ys = #[] ∧ ns = #[]) &&
-        joinedArm ctx n payload ps okBody ok && joinedArm ctx n payload qs errBody err
+        joinedArm ctx n payload ps okBody ok && joinedErrArm ctx n d payload qs errBody err
     | _, _ => false
   | _ => false
+
+theorem joinedErrArm_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar} {payload : VReg}
+    {ps : List MonoVar} {body : MonoCode} {tgt : BlockId}
+    {ks : List CallFrameRel} {x : Input} {env env' : MonoEnv} {k : MonoKont}
+    {mc : MonoMach} {ic : IRCursor} {cs : List IRCursor} {t : Term}
+    (hA : joinedErrArm ctx n d payload ps body tgt = true)
+    (hrel : StateRel ctx n ks x (.running n.srcCode env k mc) ic cs)
+    (hd : env.vars d = some (.ctor 1 [.scalar (ic.st.vregs payload), .erased]))
+    (hbind : bindAll env ps [.scalar (ic.st.vregs payload), .erased] = some env')
+    (hT : termAt ctx n = some t) (hE : evalIRTerm t ic.st = .jump tgt #[]) :
+    ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+      StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+      StateRel ctx n' ks' x (.running body env' k mc) ic' cs' := by
+  simp only [joinedErrArm, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at hA
+  obtain ⟨⟨hnd, _⟩, i, hi, ha⟩ := hA
+  split at ha
+  next s tb hn htb =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ha
+    obtain ⟨⟨⟨⟨hbody, hparams⟩, hedge⟩, hjpsub⟩, hvars⟩ := ha
+    have hrel0 := hrel
+    obtain ⟨_, _, _, _, hms, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _, _, _, _, hv, hj⟩ := hrel0
+    cases hms
+    obtain ⟨tb', htb', hfind, _, _, hprot, hloc, hflow, hstep⟩ :=
+      edge_run hT hE hedge hf hb hblk hstmts
+    cases Option.some.inj (htb.symm.trans htb')
+    have hst : (jumpCursor ic tb tgt #[]).st = ic.st := by
+      simp [jumpCursor, hparams, bindBlockParams_empty]
+    refine ⟨i, hi, s, ks, _, cs, hn, StackSegs.of_segs (IRSegs.single hstep) cs, ?_⟩
+    refine jump_rel hrel hfind hloc hflow hbody.symm ?_ ?_
+    · intro p hp
+      rw [hst]
+      by_cases hmem : p.1 ∈ ps
+      · have hzip := hvars p hp
+        simp only [hmem, ↓reduceIte, decide_eq_true_eq] at hzip
+        exact bindAll_zip_matches ps [.reg payload, .erased] _ env env' hbind hnd
+          (by simp [VarRep.MatchesList, VarRep.Matches]) p.1 p.2 hzip
+      · have hmem' := hvars p hp
+        simp only [hmem, ↓reduceIte, decide_eq_true_eq] at hmem'
+        rcases hmem' with hin | heq
+        · obtain ⟨v, he, hm⟩ := hv p hin
+          exact ⟨v, (bindAll_not_mem ps _ env env' hbind hmem).trans he, hm⟩
+        · subst heq
+          exact ⟨_, (bindAll_not_mem ps _ env env' hbind hmem).trans hd,
+            by simp [VarRep.Matches, VarRep.MatchesList]⟩
+    · rw [hst, bindAll_jps env ps _ env' hbind]
+      exact jp_subset hjpsub hj
+  next => contradiction
 
 theorem joinedArm_sound {ctx : LowerCtx} {n : LowerNode} {payload : VReg}
     {ps : List MonoVar} {body : MonoCode} {tgt : BlockId}
@@ -1646,7 +1706,9 @@ theorem checkJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode}
           exact joinedArm_sound hok hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
         · simp [casesTarget, he, hz, selectAlt] at htake
           obtain ⟨e, hb, rfl, rfl⟩ := htake
-          exact joinedArm_sound herr hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+          have he' : env.vars d = some (.ctor 1 [.scalar (ic.st.vregs payload), .erased]) := by
+            simpa [hz] using he
+          exact joinedErrArm_sound herr hr he' hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
     next => contradiction
   next => contradiction
 
@@ -1670,7 +1732,7 @@ def checkJoinedPairCases (ctx : LowerCtx) (n : LowerNode) : Bool :=
     match n.varMap.lookup? d, termAt ctx n with
     | some (.joinedPair tag v1 v2), some (.brCmpImm .eq r imm ok ys err ns) =>
       decide (tag = r ∧ imm = 0 ∧ ys = #[] ∧ ns = #[]) &&
-        joinedPairOkArm ctx n v1 v2 ps okBody ok && joinedArm ctx n v1 qs errBody err
+        joinedPairOkArm ctx n v1 v2 ps okBody ok && joinedErrArm ctx n d v1 qs errBody err
     | _, _ => false
   | _ => false
 
@@ -1747,7 +1809,7 @@ theorem checkJoinedPairCases_sound {ctx : LowerCtx} {n : LowerNode}
           subst v
           simp [casesTarget, he, selectAlt] at htake
           obtain ⟨e, hb, rfl, rfl⟩ := htake
-          exact joinedArm_sound herr hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+          exact joinedErrArm_sound herr hr he hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
     next => contradiction
   next => contradiction
 
@@ -1771,7 +1833,7 @@ def checkJoinedStructCases (ctx : LowerCtx) (n : LowerNode) : Bool :=
     match n.varMap.lookup? d, termAt ctx n with
     | some (.joinedStruct tag okRep errReg), some (.brCmpImm .eq r imm ok ys err ns) =>
       decide (tag = r ∧ imm = 0 ∧ ys = #[] ∧ ns = #[]) &&
-        joinedStructOkArm ctx n okRep ps okBody ok && joinedArm ctx n errReg qs errBody err
+        joinedStructOkArm ctx n okRep ps okBody ok && joinedErrArm ctx n d errReg qs errBody err
     | _, _ => false
   | _ => false
 
@@ -1848,7 +1910,7 @@ theorem checkJoinedStructCases_sound {ctx : LowerCtx} {n : LowerNode}
           subst v
           simp [casesTarget, he, selectAlt] at htake
           obtain ⟨e, hb, rfl, rfl⟩ := htake
-          exact joinedArm_sound herr hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+          exact joinedErrArm_sound herr hr he hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
     next => contradiction
   next => contradiction
 

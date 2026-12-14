@@ -2211,6 +2211,73 @@ def checkTaggedPayload (facts : List LowerRegFacts.RegFact) (t : Nat) (sg : Sig)
       LowerHelpers.payloadModeCompatible true payRep
   else payRep == .reg source
 
+/-- Resolve the return slice directly, or across one empty parameterless `jmp` forwarding block. -/
+def resolveReturnSlice (f : Func) (b : Block) (idx : Nat) : Option (List Stmt × Term) :=
+  match b.stmts.toList.drop idx, b.term with
+  | [], .jmp tgt args =>
+    if args == #[] then
+      match findBlock? f.blocks.toList tgt with
+      | some tb => if tb.params == #[] then some (tb.stmts.toList, tb.term) else none
+      | none => none
+    else none
+  | ss, term => some (ss, term)
+
+private theorem tagged_return_run_resolved (p : Program) (ic : IRCursor) (blk : Block)
+    (idx : Nat) (out source tagReg : VReg) (off : Int16) (tag : UInt64)
+    (hb : findBlock? ic.func.blocks.toList ic.bid = some blk)
+    (htail : ic.stmts = blk.stmts.toList.drop idx)
+    (hres : resolveReturnSlice ic.func blk idx =
+      some ([.store .b8 out off source, .constImm tagReg tag], .ret tagReg)) :
+    ∃ ce, IRSegs p ic ce ∧
+      ce.Ret tag (storeBytes ic.st.mem (ic.st.vregs out + signExt16 off) .b8 (ic.st.vregs source))
+        ic.env := by
+  unfold resolveReturnSlice at hres
+  cases hdrop : blk.stmts.toList.drop idx with
+  | nil =>
+    simp only [hdrop] at hres
+    cases hterm : blk.term with
+    | jmp tgt args =>
+      simp only [hterm] at hres
+      split at hres
+      next ha =>
+        have ha' : args = #[] := eq_of_beq ha
+        subst ha'
+        cases htb : findBlock? ic.func.blocks.toList tgt with
+        | none => simp [htb] at hres
+        | some tb =>
+          simp only [htb] at hres
+          split at hres
+          next hp =>
+            have hp' : tb.params = #[] := eq_of_beq hp
+            injection hres with hpair
+            have hstmts : tb.stmts.toList = [.store .b8 out off source, .constImm tagReg tag] :=
+              congrArg Prod.fst hpair
+            have hterm' : tb.term = .ret tagReg := congrArg Prod.snd hpair
+            have hst : LowerProofs.bindBlockParams tb.params #[] ic.st = ic.st := by
+              simp [hp', LowerProofs.bindBlockParams, bindParallelVals]
+            let ic1 : IRCursor :=
+              { ic with
+                bid := tgt
+                stmts := tb.stmts.toList
+                st := LowerProofs.bindBlockParams tb.params #[] ic.st }
+            have hj : IRStep p ic ic1 :=
+              .jump (htail.trans hdrop) hb (by simp [hterm, evalIRTerm]) htb (by simp [hp'])
+            obtain ⟨ce, hseg, hret⟩ := tagged_return_run p ic1 tb out source tagReg off tag
+              htb hstmts hterm'
+            simpa only [ic1, hst] using (⟨ce, .step hj hseg, hret⟩ :
+              ∃ ce, IRSegs p ic ce ∧
+                ce.Ret tag (storeBytes ic1.st.mem (ic1.st.vregs out + signExt16 off) .b8
+                  (ic1.st.vregs source)) ic1.env)
+          next => simp at hres
+      next => simp at hres
+    | br _ _ _ _ _ | brCmp _ _ _ _ _ _ _ | brCmpImm _ _ _ _ _ _ _ | ret _ | unreach =>
+      simp [hterm] at hres
+  | cons s rest =>
+    simp only [hdrop, Option.some.injEq, Prod.mk.injEq] at hres
+    obtain ⟨hstmts, hterm⟩ := hres
+    exact tagged_return_run p ic blk out source tagReg off tag hb
+      (htail.trans (hdrop.trans hstmts)) hterm
+
 /-- Unsupported representations, including unproved dynamic tags, are rejected. -/
 def taggedReturnWithFacts? (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx)
     (n : LowerNode) : Option TaggedReturn := do
@@ -2219,10 +2286,10 @@ def taggedReturnWithFacts? (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx)
   let some (.ctorTag t [payRep, .erased]) := n.varMap.lookup? v | none
   let f ← n.irLoc.func? ctx.target
   let b ← findBlock? f.blocks.toList n.irLoc.blockId
-  let [.store .b8 out off source, .constImm tagReg tag] :=
-    b.stmts.toList.drop n.irLoc.stmtIdx | none
+  let ([.store .b8 out off source, .constImm tagReg tag], .ret tagReg') ←
+    resolveReturnSlice f b n.irLoc.stmtIdx | none
   if out = sg.out ∧ checkTaggedPayload facts t sg payRep source = true ∧
-      tag = UInt64.ofNat t ∧ b.term = .ret tagReg ∧
+      tag = UInt64.ofNat t ∧ tagReg' = tagReg ∧
       (t = 0 ∨ t = 1) ∧ (t = 0 → sg.unitOK = false) ∧
       off.toInt = resultOffset sg (t = 1) then
     pure ⟨v, sg, t, source, tagReg, off⟩
@@ -2356,12 +2423,19 @@ theorem checkPayloadReturnWithFacts_step {K : KontSpec}
   try dsimp only at hsite
   split at hsite
   all_goals try contradiction
-  rename_i out off source tagReg tag hstmts
+  rename_i _ hres
+  dsimp only at hsite
+  split at hsite
+  all_goals try contradiction
+  rename_i out off source tagReg tag tagReg'
   split at hsite
   all_goals try contradiction
   rename_i hchecks
   obtain ⟨hout, hpayOK, htag, hterm, htags, hunit, hoff⟩ := hchecks
-  subst out tag
+  subst out tag tagReg'
+  have hres' : resolveReturnSlice f blk n.irLoc.stmtIdx =
+      some ([.store .b8 sg.out off source, .constImm tagReg (UInt64.ofNat t)], .ret tagReg) :=
+    hres
   intro ks x ms ic cs hrel _ hhere
   obtain ⟨code, env, k, mc, hms, hc, hk, hd, hfunc, hb,
     ⟨b, hblock, htail⟩, hm, hh, hsp, hro, hv, hj⟩ := hrel
@@ -2381,8 +2455,8 @@ theorem checkPayloadReturnWithFacts_step {K : KontSpec}
       subst payRep
       exact hpayMatch
   let value : UInt64 := ic.st.vregs source
-  obtain ⟨ce, hseg, hret⟩ := tagged_return_run ctx.target ic blk sg.out source tagReg off
-    (UInt64.ofNat t) hblock (htail.trans hstmts) hterm
+  obtain ⟨ce, hseg, hret⟩ := tagged_return_run_resolved ctx.target ic blk n.irLoc.stmtIdx
+    sg.out source tagReg off (UInt64.ofNat t) hblock htail hres'
   subst ms
   rw [hc, hcode]
   refine ⟨?_, ?_⟩

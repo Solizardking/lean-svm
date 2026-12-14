@@ -120,10 +120,11 @@ private def passesToJoin (dst : MonoVar) : Nat → MonoCode → Bool
 /-- Bindings use emitted destinations. Entry error literals stay static except at pending
     joined inline returns. Helper error payloads materialize before their output-slot stores. -/
 private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
-    (narrowFacts : LowerNarrowMask.NarrowFactsCert) (vars : VarMap) (loc : IRLoc)
+    (narrowFacts : LowerNarrowMask.NarrowFactsCert)
+    (narrowOuts : List LowerNarrowMask.OutSlotSummary) (vars : VarMap) (loc : IRLoc)
     (dst : MonoVar) (rhs : MonoRhs)
     (body : MonoCode) (jpMap : List (MonoVar × Nat)) (kont : KontMode) (depth : Option Nat)
-    (isUnitFallible : Bool := false) :
+    (isUnitFallible : Bool := false) (wantsBool : Bool := true) :
     Except String (LowerRule × VarRep × IRLoc) := do
   let blk ← blockAt p loc
   let ss := blk.stmts.toList.drop loc.stmtIdx
@@ -146,7 +147,7 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
       if !staticError || loc.helperLabel?.isSome then
         if let some r := consumerReg? vars dst body blk ss then
           let fs := LowerRegFacts.atLoc p regFacts loc ++
-            LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc
+            LowerNarrowMask.regFactsAtLocNarrowWith narrowOuts p narrowFacts loc
           if LowerRegFacts.RegFact.eqImm r c ∈ fs then
             return (.val, .reg r, loc)
       return (.val, rep, loc)
@@ -167,7 +168,10 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
         let isFallibleUnitStore := isUnitFallible && match rest, blk.term with
           | [.store .b8 _ _ src, .constImm tr 0], .ret tr' => tag == 0 && src == r && tr == tr'
           | _, _ => false
-        if w == UInt64.ofNat tag && !isFallibleUnitStore &&
+        let isFallibleUnitJoin := !wantsBool && match rest, blk.term with
+          | [.constImm tr 0], .jmp _ args => tag == 0 && args == #[tr, r]
+          | _, _ => false
+        if w == UInt64.ofNat tag && !isFallibleUnitStore && !isFallibleUnitJoin &&
             !(loc.helperLabel?.isNone && rest.isEmpty && blk.term == .ret r) then
           return (.layout, .boolReg r, advance loc 1)
     return (.layout, rep, loc)
@@ -190,7 +194,7 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
     if let some a := LowerMemory.access? ctx n then
       if fn == a.name then return (.mem, a.rep, advance loc 1)
     let fs := LowerRegFacts.atLoc p regFacts loc ++
-      LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc
+      LowerNarrowMask.regFactsAtLocNarrowWith narrowOuts p narrowFacts loc
     let candidates := LowerScalar.planWithFacts true fs vars fn args ++
       LowerScalar.planWithFacts false fs vars fn args
     let fitsSlice : (LowerScalar.Shape × VReg × VReg) → Bool := fun (sh, a, b) =>
@@ -339,6 +343,7 @@ structure ReplayState where
   pruneJoins : Bool := true
   regFacts : LowerRegFacts.RegFactsCert := []
   narrowFacts : LowerNarrowMask.NarrowFactsCert := []
+  narrowOuts : List LowerNarrowMask.OutSlotSummary := []
   inlineResumes : List (Nat × IRLoc) := []
   boolResumes : List Nat := []
   noScalarJoinLocs : List IRLoc := []
@@ -795,6 +800,41 @@ private def hasBoolCtorReturn (bools okVars : List MonoVar) : Nat → MonoCode �
     dflt.any (hasBoolCtorReturn bools okVars fuel)
   | _ + 1, .ret v => v ∈ okVars
   | _ + 1, _ => false
+
+private def atomUsesVar (v : MonoVar) : MonoAtom → Bool
+  | .var x => x == v
+  | _ => false
+
+private def rhsUsesVar (v : MonoVar) : MonoRhs → Bool
+  | .atom a => atomUsesVar v a
+  | .ctor _ args | .app _ args | .externCall _ args => args.any (atomUsesVar v)
+  | .proj _ src => src == v
+
+private def usesVar (v : MonoVar) : Nat → MonoCode → Bool
+  | 0, _ => true
+  | fuel + 1, .letBind dst rhs body =>
+    rhsUsesVar v rhs || (dst != v && usesVar v fuel body)
+  | fuel + 1, .jp _ ps jb body =>
+    (!ps.contains v && usesVar v fuel jb) || usesVar v fuel body
+  | _, .jmp _ args => args.any (atomUsesVar v)
+  | fuel + 1, .cases d alts dflt =>
+    let altsUse := alts.any fun (_, ps, b) => !ps.contains v && usesVar v fuel b
+    let dfltUses := match dflt with
+      | none => false
+      | some b => usesVar v fuel b
+    d == v || altsUse || dfltUses
+  | _, .ret x => x == v
+  | _, .unreach => false
+
+/-- False when the caller immediately destructures `dst` and ignores the tag-0 ok payload (e.g. `Unit`). -/
+private def callerUsesOkPayload (dst : MonoVar) : MonoCode → Bool
+  | .cases d alts _ =>
+    if d == dst then
+      match alts.find? (fun a => a.1 == 0) with
+      | some (_, p0 :: _, okBody) => usesVar p0 512 okBody
+      | _ => true
+    else true
+  | _ => true
 
 /-- Propose the actual two-register join. The independent exit rule checks its tag and payload. -/
 private def joinedResume (p : Program) (facts : LowerRegFacts.RegFactsCert)
@@ -1318,7 +1358,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
             -- Both reservations precede descent into the recursive region.
             let id ← node code loc vars .inline kont jpMap depth reuse
             let resumeId ← node body loc [] .control kont [] depth
-            if hasBoolCtorReturn [] [] 64 decl.body then
+            if hasBoolCtorReturn [] [] 64 decl.body && callerUsesOkPayload dst body then
               modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
             let mode := KontMode.loop (some (resumeId, dst)) (recursiveDests decl)
             let callee ← withFreshJpScope (recur decl.body
@@ -1362,7 +1402,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
   let runInline : ReplayM Nat := do
     let id ← node code loc vars .inline kont jpMap depth reuse
     let resumeId ← node body loc [] .ret kont [] depth
-    if hasBoolCtorReturn [] [] 64 decl.body then
+    if hasBoolCtorReturn [] [] 64 decl.body && callerUsesOkPayload dst body then
       modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
     let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
     let params := decl.params.zip reps
@@ -1607,8 +1647,11 @@ def replay (source : MonoProgram) (p : Program) :
       let isUnitFallible := match loc.helperLabel? with
         | some lbl => curSt.unitFallibleLabels.contains lbl
         | none => false
-      let (rule, rep, next) ← binding p curSt.regFacts curSt.narrowFacts vars loc dst rhs body
-        jpMap kont depth isUnitFallible
+      let wantsBool := match kont.site with
+        | some (rid, _) => curSt.boolResumes.contains rid
+        | none => true
+      let (rule, rep, next) ← binding p curSt.regFacts curSt.narrowFacts curSt.narrowOuts
+        vars loc dst rhs body jpMap kont depth isUnitFallible wantsBool
       let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
         let id ← node code loc vars rule kont jpMap depth reuse
         let retained := vars.filter (fun q => q.1 != dst)
@@ -1617,12 +1660,6 @@ def replay (source : MonoProgram) (p : Program) :
           | _, _ => (dst, rep) :: retained
         let succ ← replay source p fuel body next vars jpMap kont depth none
         link id [succ]
-        if let .app `LeanSVM.rawStackAlloc _ := rhs then
-          let ctx ← context source p
-          let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
-          let regFacts := (← get).regFacts
-          unless LowerStackAlloc.checkStackAllocNodeCert regFacts ctx n do
-            throw "replay stack allocation rejected"
         return id
       continueBinding rule rep next
     | .cases discr alts dflt =>
@@ -1721,7 +1758,11 @@ def replay (source : MonoProgram) (p : Program) :
             | throw "missing joined replay alternative"
           unless ps.length == 2 do throw "joined replay field arity"
           let fields := ps.zip [.reg payload, .erased]
-          let armVars := fields ++ vars.filter (fun q => !ps.contains q.1)
+          let baseVars := vars.filter (fun q => !ps.contains q.1)
+          let armVars := if ctor == 1 && !ps.contains discr then
+            fields ++ (discr, .ctorTag 1 [.reg payload, .erased]) ::
+              baseVars.filter (fun q => q.1 != discr)
+          else fields ++ baseVars
           let arm ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
           succs := succs ++ [arm]
         link id succs
@@ -1740,7 +1781,11 @@ def replay (source : MonoProgram) (p : Program) :
             | throw "missing joined pair replay alternative"
           unless ps.length == 2 do throw "joined pair replay field arity"
           let fields := ps.zip reps
-          let armVars := fields ++ vars.filter (fun q => !ps.contains q.1)
+          let baseVars := vars.filter (fun q => !ps.contains q.1)
+          let armVars := if ctor == 1 && !ps.contains discr then
+            fields ++ (discr, .ctorTag 1 [.reg v1, .erased]) ::
+              baseVars.filter (fun q => q.1 != discr)
+          else fields ++ baseVars
           let arm ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
           succs := succs ++ [arm]
         link id succs
@@ -1759,7 +1804,11 @@ def replay (source : MonoProgram) (p : Program) :
             | throw "missing joined struct replay alternative"
           unless ps.length == 2 do throw "joined struct replay field arity"
           let fields := ps.zip reps
-          let armVars := fields ++ vars.filter (fun q => !ps.contains q.1)
+          let baseVars := vars.filter (fun q => !ps.contains q.1)
+          let armVars := if ctor == 1 && !ps.contains discr then
+            fields ++ (discr, .ctorTag 1 [.reg errReg, .erased]) ::
+              baseVars.filter (fun q => q.1 != discr)
+          else fields ++ baseVars
           let arm ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
           succs := succs ++ [arm]
         link id succs
@@ -1923,11 +1972,12 @@ def replay (source : MonoProgram) (p : Program) :
       let isBasicRealJmp := LowerControl.checkJmp ctx n j args
       let isBasicZeroJmp := !isBasicRealJmp && LowerControl.checkJmpZero ctx n j args
       let narrowCert := (← get).narrowFacts
+      let narrowOuts := (← get).narrowOuts
       let (isRealJmp, isAnyJmp) :=
         if isBasicRealJmp then (true, true)
         else if isBasicZeroJmp then (false, true)
         else
-          let narrowFs := LowerNarrowMask.regFactsAtLocNarrow p narrowCert loc
+          let narrowFs := LowerNarrowMask.regFactsAtLocNarrowWith narrowOuts p narrowCert loc
           if LowerControl.checkJmpFacts narrowFs ctx n j args then (true, true)
           else (false, LowerControl.checkJmpZeroFacts narrowFs ctx n j args)
       unless isAnyJmp do
@@ -2086,15 +2136,28 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
   | some d =>
     match d.params with
     | [arg] =>
+      let narrow := LowerNarrowMask.computeNarrowFacts p
       match (replay m p (replayFuel p) d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
           (.direct none)
           (some 0) none).run {
             pruneJoins := prune
             regFacts := replayRegFacts p
-            narrowFacts := LowerNarrowMask.computeNarrowFacts p
+            narrowFacts := narrow
+            narrowOuts := LowerNarrowMask.helperOutSummaries p narrow
           } with
       | .error msg => .error msg
-      | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩, false⟩
+      | .ok (root, st) =>
+        let cert : LowerCert := ⟨(finish st).nodes, root, st.helpers⟩
+        let ctx : LowerCtx := ⟨m, ro, p, cert⟩
+        let allocOk := cert.nodes.all fun n =>
+          match n.srcCode with
+          | .letBind _ (.app `LeanSVM.rawStackAlloc _) _ =>
+            LowerStackAlloc.checkStackAllocNodeCert st.regFacts ctx n ||
+              LowerCursorDisplaced.checkDisplacedClockCert st.regFacts ctx n ||
+              LowerCursorDisplacedBranched.checkBranchedClockCert st.regFacts ctx n
+          | _ => true
+        if allocOk then .ok ⟨m, ro, cert, false⟩
+        else .error "replay stack allocation rejected"
     | _ => .error "replay entry must be unary"
 
 /-- Diagnostic count of actual block attempts, optionally using the former arity-only search.
@@ -2110,6 +2173,7 @@ def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
       pruneJoins := prune
       regFacts := facts
       narrowFacts := narrow
+      narrowOuts := LowerNarrowMask.helperOutSummaries p narrow
     }
   return st.joinAttempts
 
@@ -2179,10 +2243,13 @@ theorem emitRaw_extracted (entry : Lean.Name) (p : Program) (m : MonoProgram)
   split at h
   · cases h
   · split at h
-    · split at h
+    · dsimp only at h
+      split at h
       · cases h
-      · cases h
-        exact ⟨rfl, rfl⟩
+      · split at h
+        · cases h
+          exact ⟨rfl, rfl⟩
+        · cases h
     · cases h
 
 /-- Replay evidence is bound to this environment and entrypoint's extraction. -/

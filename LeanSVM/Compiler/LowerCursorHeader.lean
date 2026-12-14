@@ -28,10 +28,10 @@ def scalarHeaderView (n s : LowerNode) (dst : MonoVar) : LowerNode :=
 /-- Recursive preheader whose first loop-header instruction is a scalar operation
     checked by `ScalarLift.check` or `ScalarLift.checkFactsCert rf`. -/
 def checkRecursiveScalarHeaderCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  pendingNotAt ctx n.kont.site n.irLoc &&
+  (n.rule == .inline) &&
+    pendingNotAt ctx n.kont.site n.irLoc &&
     OrdinaryLift.checkJumpSafe ctx n &&
     decide (SafeCode n.srcCode) &&
-    (n.rule == .inline) &&
     match n.srcCode, n.succs with
     | .letBind dst _ _, [j] =>
       match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
@@ -62,7 +62,7 @@ private theorem checkRecursiveScalarHeader_sim_abi {ctx n}
     (h : checkRecursiveScalarHeader ctx n = true) :
     NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx n := by
   simp only [checkRecursiveScalarHeader, checkRecursiveScalarHeaderCert, Bool.and_eq_true] at h
-  obtain ⟨⟨⟨⟨hguard, hsafe⟩, _⟩, _⟩, h⟩ := h
+  obtain ⟨⟨⟨⟨_, hguard⟩, hsafe⟩, _⟩, h⟩ := h
   split at h
   next dst rhs body j hcode hsucc =>
     split at h
@@ -163,13 +163,13 @@ theorem recursiveScalarHeader_sim {priv : Input → Ptr → Prop} {ctx n}
   have hsafe : SafeCode n.srcCode := by
     simp only [checkRecursiveScalarHeader, checkRecursiveScalarHeaderCert,
       Bool.and_eq_true, decide_eq_true_eq] at h
-    exact h.1.1.2
+    exact h.1.2
   exact scratch_ordinary (checkRecursiveScalarHeader_sim_abi h) hn hsafe
 
 /-- Loop-exit single-register scalar return join: unwinds tail-recursive loop frames and then
     dispatches through `LowerScalarJoin.checkScalarJoinReturn`. -/
 def checkLoopScalarJoinReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  decide (SafeCode n.srcCode) && (n.rule == .inline) &&
+  (n.rule == .inline) && decide (SafeCode n.srcCode) &&
     match n.kont with
     | .loop (some (j, dst)) ds =>
       LowerInline.checkUnwind ctx n ds &&
@@ -181,7 +181,7 @@ theorem loopScalarJoinReturn_sim {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkLoopScalarJoinReturn ctx n = true) :
     ScratchNodeSim priv ctx n := by
   simp only [checkLoopScalarJoinReturn, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨hsafe, _⟩, hbody⟩ := h
+  obtain ⟨⟨_, hsafe⟩, hbody⟩ := h
   cases hkont : n.kont with
   | direct _ => simp [hkont] at hbody
   | loop site ds =>

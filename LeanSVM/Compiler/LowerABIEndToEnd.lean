@@ -24,24 +24,31 @@ open LeanSVM.Compiler.LowerNarrowMask
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
 /-- Narrow-fact node checker for arg-pack / join masks and constant-equivalent register jumps. -/
-def checkNarrowNodeCert (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkNarrowNodeCertWith (outs : List OutSlotSummary) (nf : NarrowFactsCert)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
   if nf.isEmpty then false else
-  let fs := regFactsAtLocNarrow ctx.target nf n.irLoc
   match n.rule with
-  | .val => LowerValue.checkReuseWithFacts fs ctx n
+  | .val =>
+    let fs := regFactsAtLocNarrowWith outs ctx.target nf n.irLoc
+    LowerValue.checkReuseWithFacts fs ctx n
   | .scalar =>
+    let fs := regFactsAtLocNarrowWith outs ctx.target nf n.irLoc
     LowerWidenZeroStep.checkWidenZeroStepWithFacts fs ctx n ||
       ScalarLift.checkFactsWithFactList fs false ctx n ||
       ScalarLift.checkFactsWithFactList fs true ctx n
   | .control =>
     match n.srcCode with
     | .jmp j args =>
+      let fs := regFactsAtLocNarrowWith outs ctx.target nf n.irLoc
       LowerControl.checkJmpZeroFacts fs ctx n j args ||
         (LowerControl.checkJmpFacts fs ctx n j args &&
           OrdinaryLift.checkJumpSafe ctx n &&
           pendingNotAt ctx n.kont.site n.irLoc)
     | _ => false
   | _ => false
+
+def checkNarrowNodeCert (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkNarrowNodeCertWith (helperOutSummaries ctx.target nf) nf ctx n
 
 def checkNarrowNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkNarrowNodeCert (computeNarrowFacts ctx.target) ctx n
@@ -747,7 +754,7 @@ theorem checkNarrowNode_sound (ctx : LowerCtx) (n : LowerNode)
   have hrA0 := hrA
   obtain ⟨_, _, _, _, _, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hrA0
   have hhere : FactsHold (regFactsAtLocNarrow ctx.target (computeNarrowFacts ctx.target) n.irLoc)
-      ic.st := cursor_regFactsAtLocNarrow (hnf ic List.mem_cons_self) hf hb hblk hstmts
+      ic.st := cursor_regFactsAtLocNarrow (hnf.1 ic List.mem_cons_self) hf hb hblk hstmts
   have liftStep :
       ((∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
         ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
@@ -771,7 +778,7 @@ theorem checkNarrowNode_sound (ctx : LowerCtx) (n : LowerNode)
         ⟨withFacts_rel.mpr ⟨hr', StackSegs_preserves_facts (compute_checked ctx.target) hseg hrf⟩,
          StackSegs_preserves_narrowFacts (computeNarrow_checked ctx.target) hseg hnf⟩⟩
   apply liftStep
-  unfold checkNarrowNode checkNarrowNodeCert at h
+  unfold checkNarrowNode checkNarrowNodeCert checkNarrowNodeCertWith at h
   split at h
   · contradiction
   dsimp only at h
@@ -816,18 +823,23 @@ theorem checkNarrowNode_sound (ctx : LowerCtx) (n : LowerNode)
           simpa [LowerValue.avoids] using hne
         exact (LowerControl.matches_bbp _ _ _ hav (v := .scalar (ic.st.vregs sg.out)) rfl).symm
 
-def checkABICoreFactsCert (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode)
+def checkABICoreFactsCertWith (outs : List OutSlotSummary) (rf : RegFactsCert)
+    (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode)
     (policy : ObservationPolicy := .exactHost) : Bool :=
   match policy with
   | .allocationCursor => Cursor.checkNode ctx n
   | .exactHost =>
       ((checkABICore ctx n || LowerValue.checkReuseCert rf ctx n || ScalarLift.checkFactsCert rf ctx n) ||
-      (checkScalarizedOkReturn ctx n (atLoc ctx.target rf n.irLoc) ||
-        checkFallibleReturnLiftFacts (atLoc ctx.target rf n.irLoc) ctx n ||
-        InlineLift.checkBoolJoinedStepReturn ctx n (atLoc ctx.target rf n.irLoc) ||
-        (checkBaseABI ctx n &&
-          LowerReturn.checkReturnFacts (atLoc ctx.target rf n.irLoc) ctx n))) ||
-      checkNarrowNodeCert nf ctx n
+      (let fs := atLoc ctx.target rf n.irLoc
+       checkScalarizedOkReturn ctx n fs ||
+         checkFallibleReturnLiftFacts fs ctx n ||
+         InlineLift.checkBoolJoinedStepReturn ctx n fs ||
+         (checkBaseABI ctx n && LowerReturn.checkReturnFacts fs ctx n))) ||
+      checkNarrowNodeCertWith outs nf ctx n
+
+def checkABICoreFactsCert (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode)
+    (policy : ObservationPolicy := .exactHost) : Bool :=
+  checkABICoreFactsCertWith (helperOutSummaries ctx.target nf) rf nf ctx n policy
 
 def checkABICoreFacts (ctx : LowerCtx) (n : LowerNode)
     (policy : ObservationPolicy := .exactHost) : Bool :=
@@ -837,7 +849,7 @@ theorem checkABICoreFacts_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true) (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkABICoreFacts ctx n = true) :
     NodeSimulationWith certifiedNarrowK (ABIInvariant ctx) ctx n := by
-  unfold checkABICoreFacts checkABICoreFactsCert at h
+  unfold checkABICoreFacts checkABICoreFactsCert checkABICoreFactsCertWith at h
   obtain hstd | hnarr := Bool.or_eq_true_iff.mp h
   · apply narrow_lift_simulation (computeNarrow_checked ctx.target)
     obtain hold | hret := Bool.or_eq_true_iff.mp hstd
@@ -1179,8 +1191,9 @@ private theorem checkABICoreFactsCert_nil_mono (rf : RegFactsCert) (nf : NarrowF
   cases policy with
   | allocationCursor => exact h
   | exactHost =>
-    unfold checkABICoreFactsCert at h ⊢
-    rw [show checkNarrowNodeCert [] ctx n = false from rfl, Bool.or_false] at h
+    unfold checkABICoreFactsCert checkABICoreFactsCertWith at h ⊢
+    rw [show checkNarrowNodeCertWith (helperOutSummaries ctx.target []) [] ctx n = false from rfl,
+      Bool.or_false] at h
     exact Bool.or_eq_true_iff.mpr (Or.inl h)
 
 private theorem checkCursorNodeABICert_nil_mono (rf : RegFactsCert) (nf : NarrowFactsCert)
@@ -1585,9 +1598,9 @@ private theorem narrow_scratch_compose (priv : Input → Ptr → Prop) (ctx : Lo
       ⟨LowerCursorDisplaced.scratchRel_of_exact hrC, hnf⟩ True.intro habi hready hclock
     exact ⟨z, irRun_to_halts ⟨blk, hb, last, hrun, hret⟩, ho⟩
 
-/-- Node gate for scratch-aware cursor validation with ABI scratch and displaced clock regions. -/
-def checkCursorScratchNodeCertWith (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : LowerCtx)
-    (n : LowerNode) : Bool :=
+/-- Node gate for scratch-aware cursor validation with hoisted out-slot summaries. -/
+def checkCursorScratchNodeCertWithOuts (outs : List OutSlotSummary)
+    (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   LowerCursorDisplaced.checkSha256ABI ctx n ||
     LowerCursorHeader.checkLoopScalarJoinReturn ctx n ||
     LowerCursorHeader.checkRecursiveScalarHeaderCert rf ctx n ||
@@ -1595,8 +1608,13 @@ def checkCursorScratchNodeCertWith (rf : RegFactsCert) (nf : NarrowFactsCert) (c
     LowerCursorDisplaced.checkDisplacedClockCert rf ctx n ||
     checkAllocABICert rf ctx n ||
     (decide (LowerStackAlloc.Cursor.SafeCode n.srcCode) &&
-      (checkABICoreFactsCert rf nf ctx n ||
+      (checkABICoreFactsCertWith outs rf nf ctx n ||
         LowerCursorDisplaced.checkSafeSyscallABI ctx n))
+
+/-- Node gate for scratch-aware cursor validation with ABI scratch and displaced clock regions. -/
+def checkCursorScratchNodeCertWith (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
+  checkCursorScratchNodeCertWithOuts (helperOutSummaries ctx.target nf) rf nf ctx n
 
 def checkCursorScratchNodeCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkCursorScratchNodeCertWith rf (computeNarrowFacts ctx.target) ctx n
@@ -1608,7 +1626,7 @@ theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
     (hkind : checkFunctionKinds ctx.target = true)
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkCursorScratchNode ctx n = true) :
     NarrowScratchNodeSim priv ctx n := by
-  unfold checkCursorScratchNode checkCursorScratchNodeCertWith at h
+  unfold checkCursorScratchNode checkCursorScratchNodeCertWith checkCursorScratchNodeCertWithOuts at h
   obtain h1 | habi := Bool.or_eq_true_iff.mp h
   · obtain h2 | halloc := Bool.or_eq_true_iff.mp h1
     · obtain h3 | hdisp := Bool.or_eq_true_iff.mp h2
@@ -1632,7 +1650,7 @@ private theorem checkCursorScratchNodeCertWith_nil_mono (rf : RegFactsCert) (nf 
     (ctx : LowerCtx) (n : LowerNode)
     (h : checkCursorScratchNodeCertWith rf [] ctx n = true) :
     checkCursorScratchNodeCertWith rf nf ctx n = true := by
-  unfold checkCursorScratchNodeCertWith at h ⊢
+  unfold checkCursorScratchNodeCertWith checkCursorScratchNodeCertWithOuts at h ⊢
   obtain h1 | h2 := Bool.or_eq_true_iff.mp h
   · exact Bool.or_eq_true_iff.mpr (Or.inl h1)
   · obtain ⟨hs, hcore⟩ := Bool.and_eq_true_iff.mp h2
@@ -1646,11 +1664,12 @@ private theorem checkCursorScratchNodeCertWith_nil_mono (rf : RegFactsCert) (nf 
     together with displaced 40-byte clock-buffer stack allocations strictly below `-16..-8`. -/
 def validateLowerProgramABICursorScratchWith (rf : RegFactsCert) (nf : NarrowFactsCert)
     (m : MonoProgram) (ro : MonoRodata) (p : Program) (cert : LowerCert) : Bool :=
+  let outs := helperOutSummaries p nf
   checkRegFacts p rf && (nf.isEmpty || checkNarrowFacts p nf) &&
     ((checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
         checkRodataCert p p.rodataTables && checkFunctionKinds p &&
         checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
-        cert.nodes.toList.all (checkCursorScratchNodeCertWith rf nf ⟨m, ro, p, cert⟩)) ||
+        cert.nodes.toList.all (checkCursorScratchNodeCertWithOuts outs rf nf ⟨m, ro, p, cert⟩)) ||
       validateLowerProgramABICert rf nf m ro p cert .allocationCursor)
 
 def validateLowerProgramABICursorScratch (m : MonoProgram) (ro : MonoRodata) (p : Program)

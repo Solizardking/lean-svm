@@ -163,7 +163,7 @@ def checkBranchedClockWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerN
 
 /-- Check a branched `getClockSlot` node against a hoisted `RegFactsCert`. -/
 def checkBranchedClockCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkBranchedClockWithFacts (atLoc ctx.target rf n.irLoc) ctx n
+  n.rule == .mem && checkBranchedClockWithFacts (atLoc ctx.target rf n.irLoc) ctx n
 
 /-- Check a branched `getClockSlot` node against `computeRegFacts ctx.target`. -/
 def checkBranchedClock (ctx : LowerCtx) (n : LowerNode) : Bool :=
@@ -745,6 +745,7 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkBranchedClock ctx n = true) :
     ScratchNodeSim priv ctx n := by
   unfold checkBranchedClock checkBranchedClockCert checkBranchedClockWithFacts at h
+  obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨hhead, hrest⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨_, hdepth⟩ := Bool.and_eq_true_iff.mp hhead
   cases hsucc : n.succs with

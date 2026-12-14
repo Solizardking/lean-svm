@@ -679,13 +679,17 @@ def funcAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) :
     List (VReg × Int16 × Nat) :=
   ctx.cert.nodes.toList.filterMap fun m =>
     if m.irLoc.helperLabel? == n.irLoc.helperLabel? then
-      match nodeSiteWithFacts? (atLoc ctx.target rf m.irLoc) ctx m with
-      | some site =>
-        if 0 < site.bytes && site.bytes ≤ 4096 &&
-            site.off.toInt + (align8 site.bytes : Int) ≤ 0 then
-          some (site.dst, site.off, align8 site.bytes)
-        else none
-      | none => none
+      match m.srcCode with
+      | .letBind _ (.app fn [_, _]) _ =>
+        if fn != `LeanSVM.rawStackAlloc then none else
+          match nodeSiteWithFacts? (atLoc ctx.target rf m.irLoc) ctx m with
+          | some site =>
+            if 0 < site.bytes && site.bytes ≤ 4096 &&
+                site.off.toInt + (align8 site.bytes : Int) ≤ 0 then
+              some (site.dst, site.off, align8 site.bytes)
+            else none
+          | none => none
+      | _ => none
     else none
 
 /-- Certified `rawStackAlloc` sites in `f` that strictly precede `n` in execution order. -/
@@ -713,19 +717,20 @@ def stackOffsetValid (predSites : List (VReg × Int16 × Nat)) (site : Site) : B
 are scanned from the actual function, including zero stores, bounded packed-call ABI slots,
 and sibling `rawStackAlloc` sites stacked from `r10` downward. -/
 def checkStackAllocNodeCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  match n.srcCode, n.succs, nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n,
-      n.irLoc.func? ctx.target with
-  | .letBind dst (.app fn _) body, [j], some site, some f =>
-    match ctx.cert.nodes[j]? with
-    | none => false
-    | some s =>
-      let extraSites := funcAllocSites rf ctx n
-      let predSites := prevAllocSites rf ctx f n
-      checkStackAllocSites ctx.target f site extraSites (.stackAddr site.dst site.off) &&
-        stackOffsetValid predSites site &&
-        decide (fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
-          s.srcCode = body ∧ NodePreserves ctx n s dst site)
-  | _, _, _, _ => false
+  match n.srcCode, n.succs with
+  | .letBind dst (.app fn _) body, [j] =>
+    if fn != `LeanSVM.rawStackAlloc then false else
+      match nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n,
+          n.irLoc.func? ctx.target, ctx.cert.nodes[j]? with
+      | some site, some f, some s =>
+        let extraSites := funcAllocSites rf ctx n
+        let predSites := prevAllocSites rf ctx f n
+        checkStackAllocSites ctx.target f site extraSites (.stackAddr site.dst site.off) &&
+          stackOffsetValid predSites site &&
+          decide (fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
+            s.srcCode = body ∧ NodePreserves ctx n s dst site)
+      | _, _, _ => false
+  | _, _ => false
 
 def checkStackAllocNodeWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.srcCode, n.succs, nodeSiteWithFacts? fs ctx n, n.irLoc.func? ctx.target with
@@ -754,14 +759,17 @@ theorem checkStackAllocNode_sound {ctx : LowerCtx} {n : LowerNode}
       s.srcCode = body ∧ NodePreserves ctx n s dst site := by
   unfold checkStackAllocNode checkStackAllocNodeCert at h
   split at h
-  next dst fn args body j site f hc hs hsite hf =>
+  next dst fn args body j hc hs =>
     split at h
     next => contradiction
-    next s hn =>
-      simp only [Bool.and_eq_true] at h
-      obtain ⟨⟨hl, _⟩, hp⟩ := h
-      exact ⟨dst, fn, args, body, j, site, f, s, hc, hs, hsite, hf, hn,
-        (checkStackAllocSites_sound hl).1, of_decide_eq_true hp⟩
+    next =>
+      split at h
+      next site f s hsite hf hn =>
+        simp only [Bool.and_eq_true] at h
+        obtain ⟨⟨hl, _⟩, hp⟩ := h
+        exact ⟨dst, fn, args, body, j, site, f, s, hc, hs, hsite, hf, hn,
+          (checkStackAllocSites_sound hl).1, of_decide_eq_true hp⟩
+      next => contradiction
   next => contradiction
 
 /-- Allocation writes only its destination register, including for nested live values. -/

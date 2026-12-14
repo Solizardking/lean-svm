@@ -935,29 +935,33 @@ private def termUseRegs : Term → List VReg
 private def candidateAllocSizes (f : Func) : List Nat :=
   if f.stackAllocBytes == 0 then []
   else
-    let rec scanStmts (acc : List Nat) : List Stmt → List Nat
-      | [] => acc
-      | .stackAddr dst off :: rest =>
-        let isAbi := match rest with
-          | .call _ _ args :: _ => args.toList.contains dst
-          | _ => false
-        let acc' :=
-          if !isAbi && off.toInt < 0 then
-            let sz := (-off.toInt).toNat
-            if acc.contains sz then acc else sz :: acc
-          else acc
-        scanStmts acc' rest
+    let rec scanStmts (offs sizes : List Nat) : List Stmt → List Nat × List Nat
+      | [] => (offs, sizes)
+      | .stackAddr _ off :: rest =>
+        let offs' :=
+          if off.toInt < 0 then
+            let o := (-off.toInt).toNat
+            if offs.contains o then offs else o :: offs
+          else offs
+        scanStmts offs' sizes rest
       | .syscall _ sym _ :: rest =>
         let extra? :=
           if sym == "sol_get_clock_sysvar" then some 40
           else if sym == "sol_get_rent_sysvar" then some 24
           else none
-        let acc' := match extra? with
-          | some sz => if acc.contains sz then acc else sz :: acc
-          | none => acc
-        scanStmts acc' rest
-      | _ :: rest => scanStmts acc rest
-    f.blocks.toList.foldl (fun acc b => scanStmts acc b.stmts.toList) []
+        let sizes' := match extra? with
+          | some sz => if sizes.contains sz then sizes else sz :: sizes
+          | none => sizes
+        scanStmts offs sizes' rest
+      | _ :: rest => scanStmts offs sizes rest
+    let (offs, baseSizes) := f.blocks.toList.foldl
+      (fun (os, ss) b => scanStmts os ss b.stmts.toList) ([0, f.stackAllocBytes], [])
+    offs.foldl (fun acc a =>
+      offs.foldl (fun acc2 b =>
+        if b < a then
+          let d := a - b
+          if acc2.contains d then acc2 else d :: acc2
+        else acc2) acc) baseSizes
 
 /-- Registers that can be read across a basic-block boundary in `f`: function params, block
     params, any register read in a block before being defined in that block, and stack-allocation

@@ -1061,7 +1061,7 @@ def checkInlineBodyWith (cap : LowerCtx → LowerNode → LowerNode → VarRep �
       (t.jpMap = [] ∨ jpMapSavedTo ctx n t t.jpMap = true) ∧ Flow n t ∧
       (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ cap ctx n t p.2 = true) ∧
       checkUnique s.varMap = true ∧ checkParams n.varMap s.varMap decl.params args = true ∧
-      headNotCall ctx n = true ∧ t.irLoc.helperLabel? = n.irLoc.helperLabel?)
+      t.irLoc.helperLabel? = n.irLoc.helperLabel?)
   | _, _ => false
 
 def checkInlineBody (ctx : LowerCtx) (n : LowerNode) : Bool :=
@@ -1086,7 +1086,7 @@ theorem checkInlineBody_sound : RuleSound checkInlineBody := by
     all_goals try contradiction
     rename_i t ht
     obtain ⟨hbody, rfl, hloc, hsjp, hdep, hn, huns, hcont, htjp,
-      hflow, hsave, hu, hp, _, hparent⟩ := of_decide_eq_true h
+      hflow, hsave, hu, hp, hparent⟩ := of_decide_eq_true h
     intro ks x ms ic cs hrel _
     obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, hl,
       hmem, hen, hsp, hro, hv, hjp⟩ := hrel
@@ -2204,7 +2204,7 @@ theorem checkInlineBody_sound : RuleSound checkInlineBody := by
     all_goals try contradiction
     rename_i t ht
     obtain ⟨hbody, rfl, hloc, hsjp, hdep, hn, huns, hcont, htjp,
-      hflow, hsave, hu, hp, _, hparent⟩ := of_decide_eq_true h
+      hflow, hsave, hu, hp, hparent⟩ := of_decide_eq_true h
     intro ks x ms ic cs hrel _
     obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, hl,
       hmem, hen, hsp, hro, hv, hjp⟩ := hrel

@@ -70,3 +70,5 @@ import LeanSVM.Verify.CpiCommitted
 import LeanSVM.Verify.CpiStaging
 import LeanSVM.Verify.SplTransport
 import LeanSVM.Verify.ReadBytesInverse
+import LeanSVM.Verify.CpiCommitAuto
+import LeanSVM.Verify.SlotFrameAuto

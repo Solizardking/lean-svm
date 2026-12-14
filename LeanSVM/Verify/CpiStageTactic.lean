@@ -447,14 +447,16 @@ macro_rules
       | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stage_metasFirst_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
           svm_stage_goals)
-         obtain ⟨rfl, $h:ident⟩ := $h)
+         obtain ⟨hBuf, $h:ident⟩ := $h
+         try subst hBuf)
       | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stageAndInvoke_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
           svm_stage_goals_gen))
       | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stage_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
           svm_stage_goals_gen)
-         obtain ⟨rfl, $h:ident⟩ := $h))
+         obtain ⟨hBuf, $h:ident⟩ := $h
+         try subst hBuf))
 
 macro "svm_commit_proj " t:term : tactic => `(tactic| (
   apply $t

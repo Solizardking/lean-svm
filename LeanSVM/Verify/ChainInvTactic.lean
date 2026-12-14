@@ -395,11 +395,14 @@ elab "svm_trace_step" : tactic => do
 
 private def closeBranch (g : MVarId) : TacticM Bool := do
   if ← g.assumptionCore then return true
+  let origGoals ← getGoals
   let saved ← saveState
   try
     let (_, g') ← g.intros
     setGoals [g']
-    if ← runTraceStepCore then return true
+    if ← runTraceStepCore then
+      setGoals origGoals
+      return true
     restoreState saved
     return false
   catch _ =>

@@ -37,13 +37,24 @@ theorem fallible_diagnostics_exact :
       packedFallibleDiagnostic = StrictFallibleReplay.packedFallibleStrict := by
   exact ⟨rfl, rfl, rfl⟩
 
+/-- Indirect-pointer fixture that loads an arbitrary store target from memory. -/
+def indirectPtrEntry (input : Ptr) : SolanaM Unit := do
+  let d ← rawLoadU64 (input + 8)
+  rawStoreU32 d 0x5445524D
+
 open Lean Elab Command in
--- Compatibility retains its static pointer check for the same indirect-pointer fixture.
+-- Both compatibility and strict modes enforce the static spill check on indirect pointers.
 run_elab do
-  match compileEntrypointCertified (← getEnv) ``StrictFallibleReplay.evilEntry {} with
+  match compileEntrypointCertified (← getEnv) ``indirectPtrEntry {} with
   | .error msg =>
-    unless msg.startsWith "TraceSpillSafe violation" do throwError "unexpected compatibility failure: {msg}"
+    unless msg.startsWith "TraceSpillSafe violation" do
+      throwError "unexpected compatibility failure: {msg}"
   | .ok _ => throwError "compatibility skipped its static spill check"
+  match compileEntrypointCertifiedStrict (← getEnv) ``indirectPtrEntry {} with
+  | .error msg =>
+    unless msg.startsWith "TraceSpillSafe violation" do
+      throwError "unexpected strict failure: {msg}"
+  | .ok _ => throwError "strict skipped its static spill check"
 
 /-- This checkout calls the requested checked entrypoint `strictCheckedCounter`. -/
 def counterResult : CertifiedCompileResult := diagnostic_fixture Examples.CertifiedCounter.strictCheckedCounter

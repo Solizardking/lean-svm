@@ -307,6 +307,7 @@ structure ReplayState where
   anyMatchedJps : List Nat := []
   failedBoolSlots : List (Nat × Nat) := []
   inDeadJp : Bool := false
+  deadStartSid : Option Nat := none
   failedTailCalls : List (Lean.Name × IRLoc) := []
   jpBlockHints : List ((Option String × MonoVar) × BlockId) := []
 
@@ -456,7 +457,7 @@ where
           | some prev => if candidate.2 > prev.2 then candidate else prev
         let wasLookedUp := jpSid ∈ failed.lookedUpJps
         let wasRealMatched := jpSid ∈ failed.realMatchedJps
-        let wasZeroMatched := jpSid ∈ failed.anyMatchedJps && !wasRealMatched
+        let wasZeroMatched := (jpSid ∈ failed.anyMatchedJps && !wasRealMatched) || st.inDeadJp
         let outerLooked := mergeVars (failed.lookedUpJps.filter (· != jpSid)) st.lookedUpJps
         let outerSlots := mergeSlots (failed.failedBoolSlots.filter (·.1 != jpSid)) st.failedBoolSlots
         let allHints := mergeHints failed.jpBlockHints st.jpBlockHints
@@ -1602,15 +1603,21 @@ def replay (source : MonoProgram) (p : Program) :
           }
           let succ ← replay source p fuel body loc vars ((j, entry) :: jpMap.filter (fun q => q.1 != j)) kont depth none
           let prevDead := (← get).inDeadJp
+          let prevDeadStart := (← get).deadStartSid
           let isDead := !(sid ∈ (← get).matchedJps)
+          let nextDeadStart := match prevDeadStart, isDead with
+            | some d, _ => some d
+            | none, true => some sid
+            | none, false => none
           modify fun st => {
             st with
             jpScopes := outerScopes
             lookedUpJps := mergeVars [sid] st.lookedUpJps
             inDeadJp := prevDead || isDead
+            deadStartSid := nextDeadStart
           }
           let _ ← replay source p fuel jb entryLoc entryVars jpMap kont depth (some entry)
-          modify fun st => { st with inDeadJp := prevDead }
+          modify fun st => { st with inDeadJp := prevDead, deadStartSid := prevDeadStart }
           link id [succ]
           let ctx ← context source p
           let n ← requireSome "missing replay join node" ctx.cert.nodes[id]?
@@ -1708,6 +1715,11 @@ def replay (source : MonoProgram) (p : Program) :
                   (entrySids.find? (fun q => q.1 == oe)).map (·.2)
                 if !outerSids.isEmpty then
                   modify fun st => { st with lookedUpJps := mergeVars outerSids st.lookedUpJps }
+            else if loc.stmtIdx == 0 && loc.blockId != en.irLoc.blockId then
+              modify fun st => {
+                st with
+                jpBlockHints := mergeHints [((loc.helperLabel?, j), loc.blockId)] st.jpBlockHints
+              }
           if let some sid := sid? then
             let paramReps := en.varMap.take args.length
             if paramReps.length == args.length then
@@ -1740,7 +1752,10 @@ def replay (source : MonoProgram) (p : Program) :
           | true, some sid, false => mergeVars [sid] st.realMatchedJps
           | _, _, _ => st.realMatchedJps
         anyMatchedJps := match sid? with
-          | some sid => mergeVars [sid] st.anyMatchedJps
+          | some sid =>
+            if !st.inDeadJp || st.deadStartSid.all (fun d => sid >= d) then
+              mergeVars [sid] st.anyMatchedJps
+            else st.anyMatchedJps
           | none => st.anyMatchedJps
       }
       return reserved

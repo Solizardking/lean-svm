@@ -273,7 +273,8 @@ private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : TacticM (Opt
     if used then
       for g in gs do
         if ok && !(← g.isAssigned) then
-          if !(← Tactic.run g (evalTactic (← `(tactic| first | rfl | assumption | decide | omega)))).isEmpty then
+          if !(← Tactic.run g (evalTactic (← `(tactic| first | rfl | assumption | decide | omega |
+              exact bundle_hdr_spanValid _ (by assumption))))).isEmpty then
             ok := false
     let pf ← instantiateMVars mv
     if ok && used && !pf.hasSorry && !pf.hasMVar then return some pf
@@ -505,31 +506,37 @@ elab "svm_acct_bind" : tactic => focus do
         (congrTheorems := ← getSimpCongrTheorems)
     let closed ← solveConj fun tgt => do
       if ← hdrFrameLeaf tgt then return true
-      let trySimp : TacticM Bool := do
-        try match (← simpGoal (← getMainGoal) ctx).1 with
-          | none => replaceMainGoal []
-                    return true
-          | some (_, g') => replaceMainGoal [g']
-                            evalTactic (← `(tactic| first | rfl | assumption))
-                            return (← getGoals).isEmpty
-        catch _ => return false
-      let s0 ← saveState
-      if ← trySimp then return true
-      restoreState s0
-      if let some (_, lhs, _) := tgt.eq? then
-        if let some (s, p, proj) ← parseHdrRead? lhs then
-          if p.isAppOfArity ``TxSlotBundle.slotPtr 8 then
-            if let some bd := p.getAppArgs[6]? then
-              let sPre ← mkAppM ``TxSlotBundle.sPre #[bd]
-              if !(← eqRed s sPre) then
-                if let some hHdr ← findHdrEq? p sPre s then
-                  try
-                    let eqPf ← mkAppM proj #[← mkAppM ``HdrEq.symm #[hHdr]]
-                    let r ← (← getMainGoal).rewrite (← getMainTarget) eqPf
-                    replaceMainGoal [← (← getMainGoal).replaceTargetEq r.eNew r.eqProof]
-                    return ← trySimp
-                  catch _ => pure ()
-      return false
+      if let some (_, lhs, rhs) := tgt.eq? then
+        for side in #[lhs, rhs] do
+          if let some (s, p, proj) ← parseHdrRead? side then
+            if p.isAppOfArity ``TxSlotBundle.slotPtr 8 then
+              if let some bd := p.getAppArgs[6]? then
+                let sPre ← mkAppM ``TxSlotBundle.sPre #[bd]
+                if !(← eqRed s sPre) then
+                  if let some hHdr ← findHdrEq? p sPre s then
+                    try
+                      let eqPf ← mkAppM proj #[← mkAppM ``HdrEq.symm #[hHdr]]
+                      let r ← (← getMainGoal).rewrite (← getMainTarget) eqPf
+                      replaceMainGoal [← (← getMainGoal).replaceTargetEq r.eNew r.eqProof]
+                    catch _ => pure ()
+      if ← withTransparency .reducible (← getMainGoal).assumptionCore then
+        replaceMainGoal []
+        return true
+      let stSymm ← saveState
+      try
+        let gs ← (← getMainGoal).applyConst ``Eq.symm
+        if gs.length == 1 && (← withTransparency .reducible gs[0]!.assumptionCore) then
+          replaceMainGoal []
+          return true
+      catch _ => pure ()
+      restoreState stSymm
+      try match (← withTransparency .reducible (simpGoal (← getMainGoal) ctx)).1 with
+        | none => replaceMainGoal []
+                  return true
+        | some (_, g') => replaceMainGoal [g']
+                          evalTactic (← `(tactic| first | rfl | assumption))
+                          return (← getGoals).isEmpty
+      catch _ => return false
     unless closed do throwError "svm_acct_bind: could not close account-binding goal"
   catch e => restoreState saved
              throw e

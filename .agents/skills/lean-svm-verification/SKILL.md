@@ -378,6 +378,9 @@ Provides `ChainInvBundle`, `VaultSolvencyInv`, `TraceInvCert` (auto-discharging 
 **C32. Share-pool & directed-rounding tactic (`LeanSVM.Verify.SharePoolTactic`; `import LeanSVM.Verify`).**
 Provides `UInt64`↔`Nat` ERC-4626 mint/redeem/burn, non-dilution, round-trip, donation-lock, and delayed-exit `minU64` bridges plus pure `TacticM` tactics `svm_share_round` (48 hb) and `svm_share_math` (1.7k–2.9k hb).
 
+**C33. Oracle, BPS & `K`-slot clamp-bound tactic (`LeanSVM.Verify.OracleBoundsTactic`; `import LeanSVM.Verify`).**
+Provides BPS floor/ceil/complement, `im ≥ mm + move`, `clampMove` `K`-slot compounding, staleness/confidence monotonicity, worst-of-two reference-price bounds, and `UInt64` bridges (`clampMove64_nat`, `bpsFloor64_nat`, `bpsCeil64_nat`) plus pure `TacticM` tactics `svm_bps_bound` (45 hb) and `svm_oracle_bound` (1.1k–3.1k hb).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -502,6 +505,7 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
 - **1-file cap & 2–3-pass stop rule for `flash` high-ROI kit adoption:** Once upstream `LeanSVM.Verify.*` kits are built, `flash` delivers strong $/LOC ROI on **single-file (1.5k–4k LOC)** mechanical kit adoption (`SlotFrameAuto`/`OwnerNiAuto`/`CpiCommitAuto`/`QueueDrainAuto`/`SharePoolAuto`/`CertifiedProgramAuto`/`MultiAccountFrameAuto`/`DispatchFrameTactic`/`WitnessExecTactic`/`CpiStageTactic`/`ChainInvTactic`) on a separate quota pool, whereas Medium remains superior for multi-file architectural abstractions and open-ended proofs. Stop after **2–3 `flash` passes** (~250 steps) per file: diminishing returns and context bloat dominate past pass 3 — land the achieved compression or lift remaining repeated patterns into an upstream `LeanSVM.Verify.*` kit instead of looping.
 - **Exclude umbrella modules from incremental importer builds:** When verifying a leaf file plus its direct importers with `lake build --wfail`, ALWAYS exclude repo-wide umbrella files (e.g. `TypedHygieneCheck`, `MyProtocol.lean`, `Examples.lean`) — accidentally including an umbrella module triggers a 15-minute full-repo rebuild (`10+ GB` RAM) per worker.
 - **Kill and swap context hogs past ~1,000 steps:** If an iterative worker crosses ~1,000 steps (>3 MB / >150k cached tokens per turn), kill it and spawn a fresh 0-context finisher over the edits already on disk; it finishes the last 1–2 errors in <100 steps at 1/10th the token cost.
+- **Land multi-finding audit fixes incrementally:** When a post-push audit flags 3+ independent P0/P1 findings spanning >10 files, commit and push each independent verified fix as its own strict-improvement commit rather than bundling all findings into one long-running mega-worker (prevents a hard tail witness from holding up already-proved P0/P1 fixes).
 
 
 

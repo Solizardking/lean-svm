@@ -82,3 +82,4 @@ import LeanSVM.Verify.DispatchFrameTactic
 import LeanSVM.Verify.CpiStageTactic
 import LeanSVM.Verify.ChainInvTactic
 import LeanSVM.Verify.SharePoolTactic
+import LeanSVM.Verify.OracleBoundsTactic

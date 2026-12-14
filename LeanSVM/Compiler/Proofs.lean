@@ -3190,7 +3190,8 @@ theorem funcUsesScratchR5_complete (f : Func) (locs : Std.HashMap VReg Loc)
   simp only [Array.any_eq_false] at h
   obtain ⟨bi, hbi, rfl⟩ := Array.mem_iff_getElem.mp hblk
   have hblkFalse : _ = false := Bool.eq_false_iff.mpr (h bi hbi)
-  obtain ⟨hStmts0, hTerm⟩ := Bool.or_eq_false_iff.mp hblkFalse
+  obtain ⟨hSites, _⟩ := Bool.or_eq_false_iff.mp hblkFalse
+  obtain ⟨hStmts0, hTerm⟩ := Bool.or_eq_false_iff.mp hSites
   simp only [Array.any_eq_false] at hStmts0
   constructor
   · intro s hs
@@ -5299,7 +5300,7 @@ theorem stmtDstValid_sound (base total : Nat) (alloc : AllocResult) (s : Stmt) (
       | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _
       | cmp _ _ _ _ | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _
       | loadStack _ _ _ | storeStack _ _ _ | storeStackImm _ _ _ | stackAddr _ _
-      | syscall _ _ _ | call _ _ _ => cases h.2
+      | syscall _ _ _ | call _ _ _ | rodataLoad _ _ _ _ _ => cases h.2
     · intro d' val v hs himm; subst hs; subst himm
       exact eq_of_beq h.2
 
@@ -5323,6 +5324,7 @@ theorem checkProgramCFG_sound (prog : Program) (h : checkProgramCFG prog = true)
   unfold checkProgramCFG at h
   dsimp only at h
   simp only [Bool.and_eq_true, List.all_eq_true] at h
+  rcases h with ⟨⟨h, _⟩, _⟩
   rcases h with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hentryCFG⟩, _⟩, hentryCalls⟩, hhelpers⟩
   have hBlocksExtract : ∀ (f : Func), checkBlocksCFG f.params f.blocks.toList = true →
       f.params.size ≤ 5 ∧

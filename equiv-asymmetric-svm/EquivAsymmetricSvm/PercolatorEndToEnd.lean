@@ -471,10 +471,18 @@ def vaultProgram : Svm.Program :=
     { version := .v3, text := #[], entryPc := 0, textOff := 0,
       isCalldest := fun _ => false, isSyscall := fun _ => false, vasAdjust := false }
 
+/-- Every `solanaSyscallSem` symbol that the pinned `asymmetric-research/lean-svm` registry
+    (`Svm.registeredSyscalls`) registers. `sol_blake3` is deliberately absent: the Svm model never
+    registers it, so the vault refinement uses `solanaSyscallSem.restrict vaultAllowedSyscall`. -/
 private def knownSyscallNames : List String :=
   [ "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_memcpy_",
     "sol_memset_", "sol_memcmp_", "sol_sha256", "sol_keccak256", "sol_get_clock_sysvar",
-    "sol_get_rent_sysvar", "sol_set_return_data", "sol_invoke_signed_c" ]
+    "sol_get_rent_sysvar", "sol_set_return_data", "sol_invoke_signed_c",
+    "sol_secp256k1_recover", "sol_get_return_data", "sol_create_program_address",
+    "sol_try_find_program_address" ]
+
+/-- The IR syscall symbols the vault refinement admits: exactly the Svm-registered ones. -/
+def vaultAllowedSyscall (sym : String) : Bool := knownSyscallNames.contains sym
 
 private def vaultTextLit : Array UInt64 := #[
   695, 951, 1207, 1578105, 2098197, 4729, 1053561, 4294968503, 78397, 1207, 1573909, 12831, 8571,
@@ -484,7 +492,7 @@ private def vaultTextLit : Array UInt64 := #[
 ]
 
 -- 100% Pure Lean Kernel Reduction of `SBPF.emitElf` → `Svm.Elf.load` → `Loaded.toProgram`
--- → `verifyFromFuel` (`Svm.verify = .ok ()`) → exact 44-word `text` extraction → all 9 syscall
+-- → `verifyFromFuel` (`Svm.verify = .ok ()`) → exact 44-word `text` extraction → all 16 syscall
 -- Murmur3-32 hashes & registrations!
 -- ZERO `sorry`, ZERO `native_decide`, strictly `[propext, Classical.choice, Quot.sound]`!
 set_option maxHeartbeats 2000000 in
@@ -577,7 +585,13 @@ theorem vaultProgram_text_eq : vaultProgram.text = vaultTextLit :=
 theorem vaultProgram_verify_ok : Svm.verify vaultProgram = .ok () :=
   verify_ok_of_fuel vaultProgram vaultElf_unpacked.2.2.2.2.2.2.2.2.2.1 vaultElf_unpacked.2.2.2.2.2.2.2.2.2.2.1
 
+/-- The vault program reads no `.rodata` table (lean-svm#47), kernel-checked on the concrete IR. -/
+private theorem vaultIRProg_rodataFree :
+    (vaultIRProg.entry :: vaultIRProg.helpers.toList).all funcRodataFree = true := by
+  decide +kernel
+
 theorem vaultIRProg_noSpills : NoSpillsProg vaultIRProg vaultFuncBounds := by
+  refine ⟨?_, fun f hf => List.all_eq_true.mp vaultIRProg_rodataFree f hf⟩
   intro f hf
   exact of_decide_eq_true (List.all_eq_true.mp vaultElf_unpacked.1 f hf)
 
@@ -629,6 +643,7 @@ def stmtUsesScratchR5Pure (xs : List (VReg × Loc)) (s : Stmt) : Bool :=
   | .binOp _ _ _ r => isNonRegLocPure xs r
   | .cmp _ _ _ r => isNonRegLocPure xs r
   | .store _ _ _ v => isNonRegLocPure xs v
+  | .rodataLoad _ d _ _ _ => isNonRegLocPure xs d
   | _ => false
 
 def stmtRegSafetyPure (xs : List (VReg × Loc)) (s : Stmt) (liveAfter : List VReg) : Bool :=
@@ -934,7 +949,8 @@ private theorem stmtBytesLoaded_congr_text {p1 p2 : Svm.Program} (hT : p1.text =
       straightBytesAt_congr_text hT hPost, hNext⟩
   | constImm _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _
   | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _
-  | storeStack _ _ _ | storeStackImm _ _ _ | stackAddr _ _ | constRodata _ _ =>
+  | storeStack _ _ _ | storeStackImm _ _ _ | stackAddr _ _ | constRodata _ _
+  | rodataLoad _ _ _ _ _ =>
     exact ⟨straightBytesAt_congr_text hT h.1, h.2⟩
 
 private theorem stmtListBytesLoaded_congr_text {p1 p2 : Svm.Program} (hT : p1.text = p2.text)
@@ -1216,55 +1232,37 @@ private theorem knownSyscallNames_not_logCu :
         (Svm.symbolKey sym == Svm.symbolKey "sol_log_compute_units_") = false)) = true := by
   decide +kernel
 
-private theorem mem_knownSyscallNames_of_solanaSyscallSem {sym : String}
+/-- A successful restricted syscall names an allowed (Svm-registered) symbol and is a
+    successful `solanaSyscallSem` call. -/
+private theorem restrictCall_inv {sym : String}
     {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {irMem irMem' : UInt64 → UInt8}
     {env env' : SvmMeta} {rv : UInt64}
-    (hCall : solanaSyscallSem.call sym args irMem env = some (rv, irMem', env')) :
-    sym ∈ knownSyscallNames := by
-  unfold solanaSyscallSem at hCall; dsimp only at hCall
-  by_cases h1 : sym = "sol_log_"
-  · subst h1; decide
-  · by_cases h2 : sym = "sol_log_64_"
-    · subst h2; decide
-    · by_cases h3 : sym = "sol_log_compute_units_"
-      · subst h3; decide
-      · by_cases h4 : sym = "sol_memcpy_"
-        · subst h4; decide
-        · by_cases h5 : sym = "sol_memset_"
-          · subst h5; decide
-          · by_cases h6 : sym = "sol_memcmp_"
-            · subst h6; decide
-            · by_cases h7 : sym = "sol_sha256"
-              · subst h7; decide
-              · by_cases h8 : sym = "sol_get_clock_sysvar"
-                · subst h8; decide
-                · by_cases h9 : sym = "sol_invoke_signed_c"
-                  · subst h9; decide
-                  · by_cases h10 : sym = "sol_get_rent_sysvar"
-                    · subst h10; decide
-                    · by_cases h11 : sym = "sol_set_return_data"
-                      · subst h11; decide
-                      · by_cases h12 : sym = "sol_keccak256"
-                        · subst h12; decide
-                        · exfalso
-                          split at hCall <;> first | contradiction | cases hCall
+    (hCall : (solanaSyscallSem.restrict vaultAllowedSyscall).call sym args irMem env =
+      some (rv, irMem', env')) :
+    sym ∈ knownSyscallNames ∧ solanaSyscallSem.call sym args irMem env = some (rv, irMem', env') := by
+  simp only [IRSyscallSem.restrict] at hCall
+  split at hCall
+  · rename_i hAllowed
+    exact ⟨List.contains_iff_mem.mp hAllowed, hCall⟩
+  · cases hCall
 
 theorem vaultSyscallHandler_refines :
-    SyscallHandlerRefinesStatic vaultProgram vaultSyscallHandler solanaSyscallSem where
+    SyscallHandlerRefinesStatic vaultProgram vaultSyscallHandler
+      (solanaSyscallSem.restrict vaultAllowedSyscall) where
   hash_eq := by
     intro sym args irMem env rv irMem' env' hCall
-    have hMem := mem_knownSyscallNames_of_solanaSyscallSem hCall
+    have hMem := (restrictCall_inv hCall).1
     have hOk := List.all_eq_true.mp vaultElf_unpacked.2.2.2.2.2.2.2.2.2.2.2 sym hMem
     simp only [Bool.and_eq_true, beq_iff_eq] at hOk
     exact hOk
   call_refines := by
     intro sym nArgs args irMem irMem' env env' rv activeSpills mst m cu sPost envPost
-      hCall hRef hWf hAgree _ _ _ _ _ hH
+      hCallR hRef hWf hAgree _ _ _ _ _ hH
+    have ⟨hMem, hCall⟩ := restrictCall_inv hCallR
     unfold vaultSyscallHandler at hH
     by_cases hKey : (Svm.symbolKey sym == Svm.symbolKey "sol_log_compute_units_") = true
     · simp only [hKey, ↓reduceIte, Svm.SyscallResult.ok.injEq] at hH
       rcases hH with ⟨rfl, rfl⟩
-      have hMem := mem_knownSyscallNames_of_solanaSyscallSem hCall
       have hSymEq : sym = "sol_log_compute_units_" := by
         rcases of_decide_eq_true (List.all_eq_true.mp knownSyscallNames_not_logCu sym hMem) with hEq | hNe
         · exact hEq
@@ -1743,12 +1741,14 @@ theorem vault_elf_verified_end_to_end
     rw [vaultIRProg_eq]; exact vaultIRProg_noSpills
   have hLeafC : ∀ hf ∈ (compileSolanaProg vaultTransferProg).helpers.toList, funcCallFree hf = true := by
     rw [vaultIRProg_eq]; exact vaultIRProg_leafHelpers
-  have hRes := solanaProg_static_elf_refines_svm_exit_noSpills
+  have hAllowedC : progSyscallsAllowed vaultAllowedSyscall (compileSolanaProg vaultTransferProg) = true := by
+    rw [vaultIRProg_eq]; decide +kernel
+  have hRes := solanaProg_static_elf_refines_svm_exit_noSpills_restrict vaultAllowedSyscall
     vaultProgram vaultSyscallHandler vaultTransferProg
     vaultEntryCert vaultHelperCerts vaultFuncEntryPc vaultFuncBlockPc vaultFuncBounds
     32 0x400000000 0x200001000 0 s0 (vaultSpecStep 0x400000000 s0).1 (vaultSpecStep 0x400000000 s0).2
     mst0 m0 cu s' env'
-    vaultTransferProg_wf vaultSyscallHandler_refines hValC hBytesC
+    vaultTransferProg_wf hAllowedC vaultSyscallHandler_refines hValC hBytesC
     hBEntryC hBHelpersC hNoSpC hLeafC
     hEval hPc0 hFr0
     (by change m0.getReg ⟨1, by decide⟩ = 0x400000000; exact hR1)
@@ -1972,7 +1972,8 @@ theorem percolator_round4_static_elf_bounty_transfer
         (∀ irFuel,
           TraceSpillSafe (compileSolanaProg sp) solanaSyscallSem funcBounds irFuel
             (compileSolanaProg sp).entry 0
-            (initFuncIRState (compileSolanaProg sp).entry [mst0.regs Reg.r1] st0.mem (mst0.regs Reg.r10) rodataBase)
+            (initFuncIRState (compileSolanaProg sp).entry [mst0.regs Reg.r1] st0.mem (mst0.regs Reg.r10) rodataBase
+              (compileSolanaProg sp).rodata)
             st0.toMeta 0 (fun _ => False)) ∧
         ∀ (s' : Svm.VmState) (mst' : MachState),
           s'.toMachine.getReg ⟨0, by decide⟩ = (specStep st0).2 →

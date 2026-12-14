@@ -69,6 +69,38 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     else if op == 2 then processWithdraw vp rp uk amount
     else SolanaM.fail Err.invalidInstructionData
 
+/-- A withdrawal checks the receipt owner and available balance. Even for aliased pointers,
+all its writes stay within the two balance fields and preserve the stack budget. -/
+theorem processWithdraw_body {vp rp uk amount : UInt64} {s t : SvmState} {n : Nat}
+    (room : MathSpecs.StackRoom s n) (run : processWithdraw vp rp uk amount s = .ok () t) :
+    (UserReceipt.read s rp).owner = readPubkey s uk ∧ amount.toNat ≤ (UserReceipt.read s rp).balance.toNat ∧
+    MathSpecs.StackRoom t n ∧ MemStackOr s t (fun x =>
+      SymExec.WSpan (rp + UserReceipt.balanceOff) 8 x ∨ SymExec.WSpan (vp + VaultState.totalDepositsOff) 8 x) := by
+  unfold processWithdraw at run
+  svm_peel_body run using room
+  exact ⟨hkey, hsub, hroom, hmem⟩
+
+/-- A successful vault instruction checked the three leading accounts. The serialized transaction
+may contain additional metas, including duplicates of these accounts. -/
+theorem entrypoint_account_prefix {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {s t : SvmState}
+    (valid : ValidSerializedInput s ACC_MEM_LO (txAccSpecs c metas signers) (UInt64.ofNat ix.size))
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let specs := txAccSpecs c metas signers
+    let slot := accPtr ACC_MEM_LO specs
+    let pid := afterAccsPtr ACC_MEM_LO specs + 8 + UInt64.ofNat ix.size
+    3 ≤ metas.length ∧
+    s.mem (slot 0) = ABI.nonDupMarker ∧ s.mem (slot 1) = ABI.nonDupMarker ∧ s.mem (slot 2) = ABI.nonDupMarker ∧
+    s.readU8 (slot 0 + ABI.accIsSignerOffset) ≠ 0 ∧
+    s.readU8 (slot 1 + ABI.accIsWritableOffset) ≠ 0 ∧ s.readU8 (slot 2 + ABI.accIsWritableOffset) ≠ 0 ∧
+    accOwner s (slot 1) = readPubkey s pid ∧ accOwner s (slot 2) = readPubkey s pid ∧
+    s.readU64 (slot 1 + ABI.accDataLenOffset) = VaultState.size ∧
+    s.readU64 (slot 2 + ABI.accDataLenOffset) = UserReceipt.size := by
+  simp only [entrypoint, VaultAccs.unpack, unpack3, bind_assoc, pure_bind] at run
+  svm_peel_prefix run with valid
+  exact ⟨by simpa only [txAccSpecs_length] using h_count, h_nd_0, h_nd_1, h_nd_2,
+    h_sig_0, h_wr_1, h_wr_2, h_own_1, h_own_2, h_len_1, h_len_2⟩
+
 /-! ### 100% Byte-Free Pure-Record Verification (`0 sorry`, Zero Byte-Offset Arithmetic) -/
 
 theorem processInit_spec {vp rp uk : UInt64} {s s' : SvmState}
@@ -204,6 +236,76 @@ private theorem commit_vault_receipt {c : Chain} {metas : List TxAccMeta} {signe
   · have : i = ⟨1, by decide⟩ := Fin.ext h1; subst this; exact hkV hi.symm
   · have : i = ⟨2, by decide⟩ := Fin.ext (List.mem_singleton.mp h2); subst this; exact hkR hi.symm
 
+/-- Lift a successful deposit from the real entrypoint to both persistent records.
+    The three-slot prefix may be followed by arbitrary transaction metas. -/
+theorem entrypoint_deposit_commit_wire {c c' : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {progId : Pubkey} (bounds : AgaveTxBounds c metas signers ix)
+    (room : 1 ≤ ix.size) (opcode : byteArrayRead ix 0 = 1)
+    (exec : executeChainTxn c progId entrypoint metas signers ix = c') (changed : c' ≠ c) :
+    ∃ u : VaultAccs.Bundle c metas signers ix progId,
+      let v := c'.acctOrEmpty u.vaultKey
+      let r := c'.acctOrEmpty u.receiptKey
+      let beforeV := VaultState.readBytes u.vaultAcct.data
+      let beforeR := UserReceipt.readBytes u.receiptAcct.data
+      let amount := u.tx.sPre.readU64 (afterAccsPtr ACC_MEM_LO u.tx.specs + 8 + 1)
+      c'.accts u.vaultKey = some v ∧ c'.accts u.receiptKey = some r ∧
+      VaultState.readBytes v.data = { beforeV with totalDeposits := beforeV.totalDeposits + amount } ∧
+      UserReceipt.readBytes r.data = { beforeR with balance := beforeR.balance + amount } ∧
+      v.lamports = u.vaultAcct.lamports ∧
+      (∀ key, TxCommitAuto.CleanKey u.tx [1, 2] key →
+        (c.accts key = none → metaIsWritable metas key = false) → c'.accts key = c.accts key) := by
+  obtain ⟨post, run, _⟩ :=
+    (TxCommitAuto.ChainWireEnv.of_execute (mkCanonBundle bounds (Nat.zero_le _)) exec changed).unpack
+  obtain ⟨u, _, _, deposit⟩ := peel_nonInit bounds (by decide) room opcode run
+  simp only [show ((1 : UInt8) == 1) = true from rfl, ↓reduceIte] at deposit
+  let wire := TxCommitAuto.ChainWireEnv.of_run u.tx exec run
+  let v : Fin 3 := ⟨1, by decide⟩
+  let r : Fin 3 := ⟨2, by decide⟩
+  have nv := u.allNonDup v
+  have nr := u.allNonDup r
+  have wv : metaIsWritable metas (u.tx.key v) = true := u.vault_writable
+  have wr : metaIsWritable metas (u.tx.key r) = true := u.receipt_writable
+  have oldV : u.tx.acct v = u.vaultAcct := TxCommitAuto.acctOrEmpty_eq u.vault_some
+  have oldR : u.tx.acct r = u.receiptAcct := TxCommitAuto.acctOrEmpty_eq u.receipt_some
+  have fitV : VaultState.size.toNat ≤ (u.tx.acct v).data.size := by
+    rw [oldV, u.vault_size]
+    exact Nat.le_refl _
+  have fitR : UserReceipt.size.toNat ≤ (u.tx.acct r).data.size := by
+    rw [oldR, u.receipt_size]
+    exact Nat.le_refl _
+  have disjoint := u.disj_data (i := v) (j := r) (szI := VaultState.size) (szJ := UserReceipt.size)
+    (by decide) fitV fitR
+  obtain ⟨readV, readR, _, _, _, writes⟩ :=
+    processDeposit_conserves u.vault_spanValid u.receipt_spanValid disjoint deposit
+  have frame : MemStackOr u.tx.sPre wire.post (u.tx.inDirtyDataSlots [1, 2]) :=
+    writes.weaken fun _ hx => hx.elim
+      (u.tx.inFieldSpan_sub_dirty nv (by decide) u.vault_spanValid fitV (by decide))
+      (u.tx.inFieldSpan_sub_dirty nr (by decide) u.receipt_spanValid fitR (by decide))
+  have preV := VaultState.readBytes_eq_read_pre u.tx nv fitV
+  have preR := UserReceipt.readBytes_eq_read_pre u.tx nr fitR
+  rw [oldV] at preV
+  rw [oldR] at preR
+  change VaultState.read post (u.tx.dataPtr v.val) = _ at readV
+  change UserReceipt.read post (u.tx.dataPtr r.val) = _ at readR
+  change _ = VaultState.read u.tx.sPre (u.tx.dataPtr v.val) at preV
+  change _ = UserReceipt.read u.tx.sPre (u.tx.dataPtr r.val) at preR
+  rw [← preV] at readV
+  rw [← preR] at readR
+  refine ⟨u, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · change c'.accts (u.tx.key v) = some (c'.acctOrEmpty (u.tx.key v))
+    svm_commit_wire with wire
+  · change c'.accts (u.tx.key r) = some (c'.acctOrEmpty (u.tx.key r))
+    svm_commit_wire with wire
+  · change VaultState.readBytes (c'.acctOrEmpty (u.tx.key v)).data = _
+    svm_commit_wire with wire
+  · change UserReceipt.readBytes (c'.acctOrEmpty (u.tx.key r)).data = _
+    svm_commit_wire with wire
+  · change (c'.acctOrEmpty (u.tx.key v)).lamports = _
+    have oldLamports : (u.tx.acct v).lamports = u.vaultAcct.lamports := congrArg ChainAcct.lamports oldV
+    svm_commit_wire with wire
+  · intro key clean notNew
+    svm_commit_wire with wire
+
 theorem entrypoint_deposit_chain_conserves {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
     (hB : AgaveTxBounds c metas signers ix) (hFit : 1 ≤ ix.size) (hOp : byteArrayRead ix 0 = 1) {sPost : SvmState}
     (h : entrypoint ACC_MEM_LO (serializeTx c metas signers ix progId) = .ok () sPost) :
@@ -248,3 +350,220 @@ theorem entrypoint_withdraw_chain_sound {c : Chain} {metas : List TxAccMeta} {si
   have hK := u.tx.lift_read_keyPtr (u.allNonDup ⟨0, by decide⟩); dsimp only at hK
   have hAuthKey : (UserReceipt.readBytes u.receiptAcct.data).owner = u.userKey := by dsimp only [VaultAccs.Bundle.userPtr, VaultAccs.Bundle.userKey] at hOwn ⊢; rw [hPreR, hOwn]; exact hK
   exact ⟨u, v', r', hAuthKey ▸ u.user_signer, hCv, hCr, by rw [hRbV, hvNat, ← hPreV], by rw [hRbR, hrNat, ← hPreR]⟩
+
+/-! ### Agave deposit and withdrawal with committed readback -/
+
+private theorem wire_balance_instruction
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray}
+    {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 0)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (op : byteArrayRead ix 0 = 1 ∨ byteArrayRead ix 0 = 2)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c (commitTx c metas signers t) signers ∧
+    9 ≤ ix.size := by
+  have entryRun := run
+  have hTag : s.readU8 (env.toTxEnv.ixSlice.ptr + 0) = byteArrayRead ix 0 := by
+    change s.readU8 (afterAccsPtr ACC_MEM_LO (txAccSpecs c metas signers) + 8 + 0) = _
+    rw [env.hSer, serializeTxWithCpi_default]
+    have hByte := ChainLiveness.serializeTx_ix_readU8 c metas signers ix progId env.hBounds 0 (by omega)
+    rwa [show UInt64.ofNat 0 = 0 from rfl] at hByte
+  simp only [entrypoint, VaultAccs.unpack, unpack3, bind_assoc, pure_bind] at run
+  rcases op with tag | tag <;> rw [tag] at hTag <;>
+    svm_wire_handler run with env
+      using [@checkMagic, @processDeposit, @processWithdraw, @UserReceipt.require_owner] closing
+      refine ⟨env.target_step signed entryRun, ?_⟩
+      have hLen : (9 : UInt64) ≤ UInt64.ofNat ix.size := hreq
+      have hIxFits := env.hBounds.2.2
+      have hSize : ix.size < 2 ^ 64 := by omega
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hSize] at hLen
+      exact hLen
+
+private theorem read_balance_amount
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (u : VaultAccs.Bundle c metas signers ix progId) (fits : 9 ≤ ix.size) :
+    u.tx.sPre.readU64 (afterAccsPtr ACC_MEM_LO u.tx.specs + 8 + 1) = byteArrayReadU64 ix 1 := by
+  have read := serializeTx_ix_readU64 (progId := progId) u.tx.hB (AccMemUnchanged.refl _ _ _) (off := 1) fits
+  rwa [show UInt64.ofNat 1 = 1 from rfl] at read
+
+/-- A successful deposit commits the encoded amount to both ledgers and frames every other existing account. -/
+theorem entrypoint_deposit_agave_step
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray}
+    {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 0)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (tag : byteArrayRead ix 0 = 1)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let c' := commitTx c metas signers t
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c c' signers ∧
+    ∃ u : VaultAccs.Bundle c metas signers ix progId, ∃ v' r' : ChainAcct,
+      let amount := byteArrayReadU64 ix 1
+      let vault := VaultState.readBytes u.vaultAcct.data
+      let receipt := UserReceipt.readBytes u.receiptAcct.data
+      let vault' := VaultState.readBytes v'.data
+      let receipt' := UserReceipt.readBytes r'.data
+      c'.accts u.vaultKey = some v' ∧ c'.accts u.receiptKey = some r' ∧
+      vault' = { vault with totalDeposits := vault.totalDeposits + amount } ∧
+      receipt' = { receipt with balance := receipt.balance + amount } ∧
+      vault'.totalDeposits.toNat + receipt'.balance.toNat =
+        vault.totalDeposits.toNat + receipt.balance.toNat + 2 * amount.toNat ∧
+      (∀ k, k ≠ u.vaultKey → k ≠ u.receiptKey → c.accts k ≠ none → c'.accts k = c.accts k) := by
+  obtain ⟨step, hSize⟩ := wire_balance_instruction env signed fits (Or.inl tag) run
+  have hRun := (env.hSer.trans (serializeTxWithCpi_default ..)) ▸ run
+  obtain ⟨u, v', r', hVault, hReceipt, hv, hr, hTotal, hClean⟩ :=
+    entrypoint_deposit_chain_conserves env.hBounds fits tag hRun
+  have hAmount := read_balance_amount u hSize
+  exact ⟨step, u, v', r', hVault, hReceipt, hAmount ▸ hv, hAmount ▸ hr, hAmount ▸ hTotal,
+    fun k hv hr hp => hClean k hv hr fun hn => (hp hn).elim⟩
+
+/-- A successful withdrawal is authorized by the receipt owner and debits both committed ledgers exactly. -/
+theorem entrypoint_withdraw_agave_step
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray}
+    {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 0)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (tag : byteArrayRead ix 0 = 2)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let c' := commitTx c metas signers t
+    let amount := (byteArrayReadU64 ix 1).toNat
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c c' signers ∧
+    ∃ u : VaultAccs.Bundle c metas signers ix progId, ∃ v' r' : ChainAcct,
+      (UserReceipt.readBytes u.receiptAcct.data).owner ∈ signers ∧
+      c'.accts u.vaultKey = some v' ∧ c'.accts u.receiptKey = some r' ∧
+      (VaultState.readBytes v'.data).totalDeposits.toNat + amount =
+        (VaultState.readBytes u.vaultAcct.data).totalDeposits.toNat ∧
+      (UserReceipt.readBytes r'.data).balance.toNat + amount =
+        (UserReceipt.readBytes u.receiptAcct.data).balance.toNat := by
+  obtain ⟨step, hSize⟩ := wire_balance_instruction env signed fits (Or.inr tag) run
+  have hRun := (env.hSer.trans (serializeTxWithCpi_default ..)) ▸ run
+  obtain ⟨u, v', r', hOwner, hVault, hReceipt, hv, hr⟩ :=
+    entrypoint_withdraw_chain_sound env.hBounds fits tag hRun
+  have hAmount := read_balance_amount u hSize
+  exact ⟨step, u, v', r', hOwner, hVault, hReceipt, hAmount ▸ hv, hAmount ▸ hr⟩
+
+/-! ### Typed getter peeling tests -/
+
+section GetterPeelTests
+
+open LeanSVM.Verify.SvmPeel
+
+private example (p : Ptr) :
+    PureOp (UserReceipt.get_magic p) ∧ PureOp (UserReceipt.get_balance p) ∧
+      PureOp (UserReceipt.get_owner p) :=
+  ⟨inferInstance, inferInstance, inferInstance⟩
+
+private example (p : Ptr) (s s' : SvmState) (next : Pubkey → SolanaM Unit)
+    (h : (UserReceipt.get_owner p >>= next) s = .ok () s') :
+    next (UserReceipt.read s p).owner s = .ok () s' := by
+  svm_peel h
+  simp_all only [UserReceipt.get_owner_ok_iff, and_true]
+
+private example (p : Ptr) (limit : UInt64) (s s' : SvmState) (next : Pubkey → SolanaM Unit)
+    (h : (do
+      let balance ← UserReceipt.get_balance p
+      SolanaM.require (balance ≤ limit) Err.invalidAccountData
+      let owner ← UserReceipt.get_owner p
+      next owner) s = .ok () s') :
+    (UserReceipt.read s p).balance ≤ limit ∧ next (UserReceipt.read s p).owner s = .ok () s' := by
+  svm_peel_all h
+  refine ⟨hg, ?_⟩
+  simp_all only [UserReceipt.get_owner_ok_iff, and_true]
+
+end GetterPeelTests
+
+/-! ### Constructive Liveness (`ConstructiveAuto` + `TxForward` + `AgaveAuto`) -/
+
+namespace Live
+
+open ConstructiveAuto TxForward TxCommitFrame TxBuilderAuto FrameAuto WireAuto
+
+private def userKey : Pubkey := ⟨1, 0, 0, 0⟩
+private def vaultKey : Pubkey := ⟨2, 0, 0, 0⟩
+private def receiptKey : Pubkey := ⟨3, 0, 0, 0⟩
+private def progKey : Pubkey := ⟨4, 0, 0, 0⟩
+private def metas := mkMetas [(userKey, false), (vaultKey, true), (receiptKey, true)]
+private def signers := [userKey]
+private def userSlot : Fin metas.length := ⟨0, by decide⟩
+private def vaultSlot : Fin metas.length := ⟨1, by decide⟩
+private def receiptSlot : Fin metas.length := ⟨2, by decide⟩
+
+/-- Fresh initialized accounts (`total = receipt = 0`, receipt owned by `userKey`) or funded ones (`total = 5`). -/
+private def vaultBytes (total : UInt8) : ByteArray :=
+  ⟨#[0x4C, 0x55, 0x41, 0x56, total] ++ Array.replicate 39 0⟩
+private def receiptBytes (balance : UInt8) : ByteArray :=
+  ⟨#[0x54, 0x50, 0x43, 0x52, 0, 0, 0, 0, balance] ++ Array.replicate 7 0 ++ #[1] ++ Array.replicate 31 0⟩
+
+private def genesis (total : UInt8) : Chain :=
+  putChainAcct (putChainAcct (putChainAcct { accts := fun _ => none }
+    (mkChainAcct userKey Pubkey.zero 1 ByteArray.empty))
+    (mkChainAcct vaultKey progKey 1 (vaultBytes total)))
+    (mkChainAcct receiptKey progKey 1 (receiptBytes total))
+
+private abbrev Step :=
+  ProgramAgaveStep progKey entrypoint (fun _ => False) (fun _ => False) (· = userKey)
+    (fun _ => False) (fun _ => True)
+
+private theorem metaKeys : (metas.map TxAccMeta.key).Nodup := by
+  apply mkMetas_nodup
+  simp only [List.map_cons, List.map_nil, List.nodup_cons, List.mem_singleton, List.nodup_nil, and_true]
+  decide
+
+private theorem present (total : UInt8) : ∀ m ∈ metas, (genesis total).accts m.key ≠ none := by
+  intro m hm
+  change m ∈ [⟨userKey, false⟩, ⟨vaultKey, true⟩, ⟨receiptKey, true⟩] at hm
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl | rfl <;>
+    simp [genesis, putChainAcct, mkChainAcct, userKey, vaultKey, receiptKey]
+
+private theorem sizes (total : UInt8) (m : TxAccMeta) (hm : m ∈ metas) :
+    ((genesis total).acctOrEmpty m.key).data.size ≤ MAX_PERMITTED_DATA_LENGTH := by
+  change m ∈ [⟨userKey, false⟩, ⟨vaultKey, true⟩, ⟨receiptKey, true⟩] at hm
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl | rfl <;>
+    simp [genesis, Chain.acctOrEmpty, putChainAcct, mkChainAcct, userKey, vaultKey, receiptKey,
+      vaultBytes, receiptBytes, MAX_PERMITTED_DATA_LENGTH, ByteArray.size, Array.size_append]
+
+private def bundle (total op : UInt8) :
+    TxSlotBundle (genesis total) metas signers (mkIxU8U64 op 3) progKey metas.length :=
+  mkBundle metaKeys (by decide) (by simp [PACKET_DATA_SIZE]) (sizes total)
+
+/-- **Constructive liveness + safety (deposit)**: a signed `Deposit 3` against freshly initialized accounts is
+    *constructed* (`svm_tx_step` runs the real `entrypoint` through `VaultAccs.unpack`, `checkMagic`, `add_*`, and
+    the Agave commit) as a `ProgramAgaveStep`; the committed vault and receipt both read `3`, and the
+    signer's account is untouched. -/
+theorem deposit_live :
+    ∃ c', Step (genesis 0) c' signers ∧
+      (VaultState.readBytes (c'.acctOrEmpty vaultKey).data).totalDeposits = 3 ∧
+      (UserReceipt.readBytes (c'.acctOrEmpty receiptKey).data).balance = 3 ∧
+      c'.accts userKey = (genesis 0).accts userKey := by
+  let b := bundle 0 1
+  have hCover : CommitCoverage b [vaultSlot, receiptSlot] := commitCoverage_of_present (present 0)
+  have hSign : ∀ k ∈ signers, k = userKey ∧ ¬ False := by simp [signers]
+  have hClean : userKey ∉ dirtyKeys b [vaultSlot, receiptSlot] := by
+    change userKey ∉ [vaultKey, receiptKey]
+    decide
+  svm_tx_step b dirty [vaultSlot, receiptSlot]
+
+/-- **Constructive liveness + safety (withdraw)**: the receipt owner withdrawing `3` of `5` leaves both
+    ledgers at `2`. -/
+theorem withdraw_live :
+    ∃ c', Step (genesis 5) c' signers ∧
+      (VaultState.readBytes (c'.acctOrEmpty vaultKey).data).totalDeposits = 2 ∧
+      (UserReceipt.readBytes (c'.acctOrEmpty receiptKey).data).balance = 2 ∧
+      c'.accts userKey = (genesis 5).accts userKey := by
+  let b := bundle 5 2
+  have hCover : CommitCoverage b [vaultSlot, receiptSlot] := commitCoverage_of_present (present 5)
+  have hSign : ∀ k ∈ signers, k = userKey ∧ ¬ False := by simp [signers]
+  have hClean : userKey ∉ dirtyKeys b [vaultSlot, receiptSlot] := by
+    change userKey ∉ [vaultKey, receiptKey]
+    decide
+  svm_tx_step b dirty [vaultSlot, receiptSlot]
+end Live
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedVault.")
+
+end Examples.TypedVault

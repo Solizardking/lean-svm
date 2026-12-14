@@ -12,6 +12,7 @@
     8 bytes little-endian `UInt64` transfer amount in lamports.
 -/
 import LeanSVM
+import LeanSVM.Verify
 
 open LeanSVM
 
@@ -104,5 +105,85 @@ theorem vault_rejects_insufficient_funds
   have hnotge : ¬ (s.readU64 (fromAcc + ABI.accLamportsOffset) ≥ amount) := fun hge =>
     Nat.not_lt_of_ge (UInt64.le_iff_toNat_le.mp hge) (UInt64.lt_iff_toNat_lt.mp hlt)
   simp only [Bind.bind, SolanaM.bind, hnotge, decide_false, Bool.false_eq_true, ↓reduceIte]
+  rfl
+
+open LeanSVM.Verify LeanSVM.Verify.ConstructiveAuto in
+/-- **Constructive liveness**: with sufficient funds, no overflow, and disjoint lamport words,
+    `transferLamports` is *constructed* (`svm_fwd_run`) to succeed with exact balance readbacks. -/
+theorem vault_transfer_live
+    (fromAcc toAcc amount : UInt64) (s : SvmState)
+    (hdisj : spansDisjoint (fromAcc + ABI.accLamportsOffset) 8 (toAcc + ABI.accLamportsOffset) 8)
+    (hFrom : (fromAcc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64)
+    (hTo : (toAcc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64)
+    (hsuff : amount.toNat ≤ (s.readU64 (fromAcc + ABI.accLamportsOffset)).toNat)
+    (hfit : (s.readU64 (toAcc + ABI.accLamportsOffset)).toNat + amount.toNat < 2 ^ 64) :
+    ∃ t, transferLamports fromAcc toAcc amount s = .ok () t ∧
+      t.readU64 (fromAcc + ABI.accLamportsOffset) = s.readU64 (fromAcc + ABI.accLamportsOffset) - amount ∧
+      t.readU64 (toAcc + ABI.accLamportsOffset) = s.readU64 (toAcc + ABI.accLamportsOffset) + amount := by
+  unfold transferLamports
+  svm_fwd_run
+  svm_pres_close
+
+open LeanSVM.Verify LeanSVM.Verify.SplTransferAuto in
+/-- SPL sweep from a vault token account (not wired into `entrypoint`): one `TransferChecked` CPI
+    followed by a no-op tail. `SplTransferAuto` covers distinct, self, delegated and wSOL sources. -/
+def sweepSpl (token src mint dst authority : AccountView) (amt : UInt64) (decimals : UInt8) :
+    SolanaM Unit := do
+  CPI.tokenTransferChecked token src mint dst authority amt decimals
+  pure ()
+
+open LeanSVM.Verify LeanSVM.Verify.SplTransferAuto in
+/-- **SPL showcase**: `svm_symexec` peels the transfer in one step (scoped `step_splTransferChecked`)
+    and the combined vault + destination token balance is conserved in EVERY branch. -/
+theorem sweepSpl_conserves {s t : SvmState} {token src mint dst authority : AccountView}
+    {amt : UInt64} {decimals : UInt8}
+    (policy : CpiPolicyAgave (bytesToPubkey s.callerProgramId) s.cpiHandler)
+    (room : MathSpecs.StackRoom s 376) (geo : TransferGeometry s token src mint dst authority)
+    (slots : accKey s src ≠ accKey s dst → spansDisjoint src 253 dst 253)
+    (run : sweepSpl token src mint dst authority amt decimals s = .ok () t) :
+    (splBalance t src).toNat + (splBalance t dst).toNat =
+      (splBalance s src).toNat + (splBalance s dst).toNat := by
+  unfold sweepSpl at run
+  svm_symexec run
+  exact SplTransferEffect.conserves ‹_›
+
+open LeanSVM.Verify LeanSVM.Verify.SplTransferAuto in
+/-- A self-sweep (`src.key = dst.key`) is an exact no-op on both balances. -/
+theorem sweepSpl_self_noop {s t : SvmState} {token src mint dst authority : AccountView}
+    {amt : UInt64} {decimals : UInt8}
+    (policy : CpiPolicyAgave (bytesToPubkey s.callerProgramId) s.cpiHandler)
+    (room : MathSpecs.StackRoom s 376) (geo : TransferGeometry s token src mint dst authority)
+    (self : accKey s src = accKey s dst)
+    (run : CPI.tokenTransferChecked token src mint dst authority amt decimals s = .ok () t) :
+    splBalance t src = splBalance s src ∧ splBalance t dst = splBalance s dst := by
+  obtain ⟨⟨-, ⟨-, hs, hd⟩ | ⟨ne, -⟩⟩, -⟩ :=
+    spl_transfer_checked_full_spec policy room geo (fun ne => absurd self ne) run
+  · exact ⟨hs, hd⟩
+  · exact absurd self ne
+
+open LeanSVM.Verify LeanSVM.Verify.SplTransferAuto in
+/-- PDA-signed variant of `sweepSpl` (not wired into `entrypoint`). -/
+def sweepSplSigned (token src mint dst authority : AccountView) (amt : UInt64) (decimals bump : UInt8)
+    (tag : UInt32) (seed : Ptr) : SolanaM Unit := do
+  CPI.tokenTransferCheckedSigned token src mint dst authority amt decimals tag seed bump
+  pure ()
+
+open LeanSVM.Verify LeanSVM.Verify.SplTransferAuto in
+/-- The signed rule (`step_splTransferCheckedSigned`) also fires in one `svm_symexec` step. -/
+theorem sweepSplSigned_conserves {s t : SvmState} {token src mint dst authority : AccountView}
+    {amt : UInt64} {decimals bump : UInt8} {tag : UInt32} {seed : Ptr}
+    (policy : CpiPolicyAgave (bytesToPubkey s.callerProgramId) s.cpiHandler)
+    (room : MathSpecs.StackRoom s 449) (geo : TransferGeometry s token src mint dst authority)
+    (seedLo : ACC_MEM_LO.toNat ≤ seed.toNat) (seedEnd : seed.toNat + 32 < 2 ^ 64)
+    (slots : accKey s src ≠ accKey s dst → spansDisjoint src 253 dst 253)
+    (run : sweepSplSigned token src mint dst authority amt decimals bump tag seed s = .ok () t) :
+    (splBalance t src).toNat + (splBalance t dst).toNat =
+      (splBalance s src).toNat + (splBalance s dst).toNat := by
+  unfold sweepSplSigned at run
+  svm_symexec run
+  exact SplTransferEffect.conserves ‹_›
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.Vault.")
 
 end Examples.Vault

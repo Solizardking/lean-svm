@@ -8,8 +8,11 @@
     `LeanSVM.Compiler.Proofs`): tiny, pure, total boolean checkers that independently certify:
     1. CFG integrity: unique block IDs, block 0 present, every edge target exists with exact
        block-parameter arity, every `.call` target exists in `Program.helpers`.
-    2. ISA / verifier safety: every shift immediate is in `[0, 63]` / `[0, 31]`; no `sub64`/`sub32`
-       immediate uses `Int32.minValue` (guaranteeing sBPF v3 safety).
+    2. ISA / verifier safety: every shift immediate is in `[0, 63]` / `[0, 31]` and every
+       `div`/`mod` immediate is non-zero (`stmtImmWellFormed`). `sub64`/`sub32` immediates,
+       including `Int32.minValue`, are deliberately NOT restricted here: `CodeGen` lowers every
+       one of them to `ADD_IMM` (`-2^31` as two `add64 2^30`), and `checkSbpfInsn` rejects any
+       emitted `SUB_IMM` (`sbpfAluImmLegal`), guaranteeing sBPF v3 safety.
     3. Register & stack well-formedness: every allocated reg is in `r1..r9` (never `r0` or `r10`),
        every spill slot is 8-byte aligned, strictly disjoint from user `stackAllocBytes`, and within
        the 4096-byte sBPF stack frame (`totalStackBytes ≤ 4096`).
@@ -149,6 +152,62 @@ def checkBlocksCFG (params : Array VReg) (blocks : List Block) : Bool :=
       | some tb => args.size == tb.params.size
       | none    => false
 
+/-- Total queue traversal. At most one new ID is queued for each edge, so the initial seed
+    count plus the edge count bounds the number of queue removals, including missing targets. -/
+private def visitReachable (edges : Std.HashMap BlockId (List BlockId)) :
+    Nat → Nat → Array (BlockId × Nat) → Std.HashSet BlockId → List BlockId → List BlockId
+  | 0, _, _, _, reached => reached
+  | steps + 1, cursor, queue, visited, reached =>
+    if h : cursor < queue.size then Id.run do
+      let (id, remaining) := queue[cursor]
+      let mut queue := queue
+      let mut visited := visited
+      let mut reached := reached
+      if remaining > 0 then
+        for target in edges.getD id [] do
+          if !visited.contains target then
+            visited := visited.insert target
+            reached := target :: reached
+            queue := queue.push (target, remaining - 1)
+      return visitReachable edges steps (cursor + 1) queue visited reached
+    else reached
+
+/-- Breadth-first CFG traversal, bounded by path length `fuel`. Each discovered ID is queued
+    once. The adjacency map and visited set give expected O(B + E) work for a whole CFG. -/
+def reachableBlockIds (blocks : List Block) (fuel : Nat) (seeds : List BlockId) : List BlockId := Id.run do
+  let mut edges : Std.HashMap BlockId (List BlockId) := {}
+  let mut steps := seeds.length
+  for blk in blocks do
+    let targets := blk.term.edges.map Prod.fst
+    steps := steps + targets.length
+    edges := edges.insert blk.id (targets ++ edges.getD blk.id [])
+  let mut visited : Std.HashSet BlockId := {}
+  let mut queue : Array (BlockId × Nat) := #[]
+  for id in seeds do
+    if !visited.contains id then
+      visited := visited.insert id
+      queue := queue.push (id, fuel)
+  return visitReachable edges steps 0 queue visited seeds
+
+/-- First reachable impossible branch, for both certification and diagnostics. -/
+def reachableUnreachBlock? (f : Func) : Option BlockId :=
+  let reached := reachableBlockIds f.blocks.toList f.blocks.size [0]
+  let visited : Std.HashSet BlockId := Std.HashSet.ofList reached
+  f.blocks.toList.findSome? fun blk =>
+    if visited.contains blk.id then
+      match blk.term with
+      | .unreach => some blk.id
+      | _ => none
+    else none
+
+/-- A reachable impossible branch is a compiler error, never an executable exit. -/
+def checkNoReachableUnreach (f : Func) : Bool :=
+  let reached := Std.HashSet.ofList (reachableBlockIds f.blocks.toList f.blocks.size [0])
+  f.blocks.toList.all fun blk =>
+    match blk.term with
+    | .unreach => !reached.contains blk.id
+    | _ => true
+
 /-- Check interprocedural `Program` CFG, entrypoint/helper role discipline, static IR stack bounds,
     and call-target integrity. -/
 def checkProgramCFG (prog : Program) : Bool :=
@@ -167,10 +226,12 @@ def checkProgramCFG (prog : Program) : Bool :=
   checkBlocksCFG prog.entry.params prog.entry.blocks.toList &&
   checkBlocksStackBounds (alignedBaseStack prog.entry.stackAllocBytes) prog.entry.blocks.toList &&
   checkCalls prog.entry &&
-  prog.helpers.toList.all fun h =>
+  (prog.helpers.toList.all fun h =>
     checkBlocksCFG h.params h.blocks.toList &&
     checkBlocksStackBounds (alignedBaseStack h.stackAllocBytes) h.blocks.toList &&
-    checkCalls h
+    checkCalls h)
+  && checkNoReachableUnreach prog.entry
+  && prog.helpers.toList.all checkNoReachableUnreach
 
 /-- True iff `v` is explicitly allocated in `alloc.locs` to a well-formed location. -/
 def vregLocValid (baseStackAligned totalStackBytes : Nat) (alloc : AllocResult) (v : VReg) : Bool :=
@@ -207,6 +268,7 @@ def stmtUsesScratchR5 (alloc : AllocResult) (s : Stmt) : Bool :=
   | .binOp _ _ _ r => isNonRegLoc alloc r
   | .cmp _ _ _ r   => isNonRegLoc alloc r
   | .store _ _ _ v => isNonRegLoc alloc v
+  | .rodataLoad _ d _ _ _ => isNonRegLoc alloc d
   | _              => false
 
 /-- Check `r5` scratch safety and call callee-saved safety for statement `s` with live-after set `liveAfter`. -/
@@ -564,5 +626,70 @@ def validateSbpfProgram (entryName : String) (insns : Array Insn) (rodataSize : 
     .ok ()
   else
     .error s!"[lean-svm] post-peephole sBPF translation validation failed for '{entryName}'"
+
+/-! ### 4. Read-only `.rodata` table side certificate (lean-svm#47) -/
+
+/-- One certificate entry `(roOff, byteLen, align)` is well formed for a pool of `rodataSize`
+    bytes: element-width alignment (`1/2/4/8`), an `align`-aligned offset, a whole number of
+    elements, a non-empty span, and the whole span inside the pool. -/
+def checkRodataTable (rodataSize : Nat) (t : RodataTable) : Bool :=
+  (t.align == 1 || t.align == 2 || t.align == 4 || t.align == 8) &&
+  t.roOff.toNat % t.align == 0 &&
+  t.byteLen % t.align == 0 &&
+  decide (0 < t.byteLen) &&
+  decide (t.roOff.toNat + t.byteLen ≤ rodataSize)
+
+/-- A `.rodataLoad` is certified iff its `(roOff, nElems * stride, stride)` is a recorded table
+    entry and its element count keeps the bounds-check immediate exact. Other statements pass. -/
+def stmtRodataCertified (tables : List RodataTable) : Stmt → Bool
+  | .rodataLoad sz _ _ roOff n =>
+    decide (0 < n) && decide (n ≤ rodataMaxElems) &&
+    tables.any (fun t =>
+      t.roOff == roOff && t.align == rodataStride sz && t.byteLen == n * rodataStride sz)
+  | _ => true
+
+/-- Program-level `.rodata` certificate check: the pool stays inside the low 4 GiB window, every
+    recorded table is well formed, and every `.rodataLoad` of every function is bound to one. -/
+def checkRodataCert (prog : Program) (tables : Array RodataTable) : Bool :=
+  decide (prog.rodata.size ≤ rodataMaxPoolBytes) &&
+  tables.toList.all (checkRodataTable prog.rodata.size) &&
+  (prog.entry :: prog.helpers.toList).all fun f =>
+    f.blocks.toList.all fun blk => blk.stmts.toList.all (stmtRodataCertified tables.toList)
+
+/-- **THEOREM (`checkRodataCert` Soundness)**: every `.rodataLoad sz _ _ roOff n` of a certified
+    program reads a non-empty table of at most `rodataMaxElems` elements whose offset is
+    `stride`-aligned and whose whole span `[roOff, roOff + n * stride)` lies inside `prog.rodata`,
+    itself at most `rodataMaxPoolBytes` long. -/
+theorem checkRodataCert_sound (prog : Program) (tables : Array RodataTable)
+    (h : checkRodataCert prog tables = true) :
+    prog.rodata.size ≤ rodataMaxPoolBytes ∧
+    ∀ f ∈ prog.entry :: prog.helpers.toList, ∀ blk ∈ f.blocks.toList,
+      ∀ sz d i roOff n, Stmt.rodataLoad sz d i roOff n ∈ blk.stmts.toList →
+        0 < n ∧ n ≤ rodataMaxElems ∧ roOff.toNat % rodataStride sz = 0 ∧
+        roOff.toNat + n * rodataStride sz ≤ prog.rodata.size := by
+  unfold checkRodataCert at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  rcases h with ⟨⟨hSize, hTables⟩, hFuncs⟩
+  refine ⟨hSize, ?_⟩
+  intro f hf blk hblk sz d i roOff n hs
+  have hStmt := hFuncs f hf blk hblk _ hs
+  simp only [stmtRodataCertified, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true,
+    beq_iff_eq] at hStmt
+  rcases hStmt with ⟨⟨hPos, hMax⟩, t, ht, ⟨hOff, hAlign⟩, hLen⟩
+  have hT := hTables t ht
+  simp only [checkRodataTable, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hT
+  rcases hT with ⟨⟨⟨⟨_, hMod⟩, _⟩, _⟩, hFit⟩
+  rw [hOff, hAlign] at hMod
+  rw [hOff, hLen] at hFit
+  exact ⟨hPos, hMax, hMod, hFit⟩
+
+/-- Fail-closed `Except` wrapper of `checkRodataCert` for the compiler drivers. -/
+def validateRodataCert (entryName : String) (prog : Program) (tables : Array RodataTable) :
+    Except String Unit :=
+  if checkRodataCert prog tables then
+    .ok ()
+  else
+    .error s!"[lean-svm] .rodata table certificate validation failed for '{entryName}'"
+
 
 end LeanSVM.Compiler

@@ -141,86 +141,23 @@ theorem certifyLoweredProg_sound (prog : Program) (h : certifyLoweredProg prog =
 
 /-! ## 2. `sol_memset_` Syscall Specification & `solanaSyscallSem` Compatibility -/
 
-/-- Exact byte-write specification of Solana's `sol_memset_` syscall for small constant lengths (`≤ 40` B),
-    required by `forwardOptPass`'s inline `sol_memset_` expansion. -/
+/-- Zero-length memset can be eliminated for every destination, including null. Nonempty
+    calls retain their trapping behavior until expansion carries a pointer-validity proof. -/
 def MemsetSyscallSpec {σ : Type} (sys : IRSyscallSem σ) : Prop :=
   ∀ (dst val len r4 r5 : UInt64) (mem : UInt64 → UInt8) (env : σ),
-    len.toNat ≤ 40 →
+    len.toNat = 0 →
     sys.call "sol_memset_" (dst, val, len, r4, r5) mem env =
       some (0, fun a =>
         if (a - dst).toNat < len.toNat then val.toUInt8 else mem a, env)
-
-private theorem sysMemset_loop_spec (dst val len : UInt64) (hLen : len.toNat ≤ 40) :
-    ∀ (i : Nat) (_hi : i ≤ len.toNat) (s : SvmState),
-      (sysMemset.loop dst val len i s).toMeta = s.toMeta ∧
-      ∀ a : UInt64,
-        (sysMemset.loop dst val len i s).mem a =
-          if len.toNat - i ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat then val.toUInt8 else s.mem a := by
-  intro i
-  induction i with
-  | zero =>
-    intro hi s
-    refine ⟨rfl, fun a => ?_⟩
-    unfold sysMemset.loop
-    split
-    · omega
-    · rfl
-  | succ n ih =>
-    intro hi s
-    unfold sysMemset.loop
-    have hRec := ih (by omega) (s.writeU8 (dst + (len.toNat - (n + 1)).toUInt64) val.toUInt8)
-    refine ⟨hRec.1, fun a => ?_⟩
-    rw [hRec.2 a]
-    have hIdxLt : len.toNat - (n + 1) < 2 ^ 64 := by omega
-    have hOffToNat : ((len.toNat - (n + 1)).toUInt64).toNat = len.toNat - (n + 1) := by
-      change (len.toNat - (n + 1)) % 2 ^ 64 = len.toNat - (n + 1)
-      exact Nat.mod_eq_of_lt hIdxLt
-    have hEqIff : a = dst + (len.toNat - (n + 1)).toUInt64 ↔ (a - dst).toNat = len.toNat - (n + 1) := by
-      constructor
-      · intro heq; subst heq
-        have hsub : dst + (len.toNat - (n + 1)).toUInt64 - dst = (len.toNat - (n + 1)).toUInt64 := by
-          apply UInt64.toBitVec_inj.mp
-          rw [UInt64.toBitVec_sub, UInt64.toBitVec_add, BitVec.add_comm]
-          exact BitVec.add_sub_cancel _ _
-        rw [hsub, hOffToNat]
-      · intro hsub
-        have h1 : a - dst = (len.toNat - (n + 1)).toUInt64 := UInt64.toNat_inj.mp (by rw [hsub, hOffToNat])
-        have h2 := congrArg (dst + ·) h1
-        have h3 : dst + (a - dst) = a := by
-          apply UInt64.toBitVec_inj.mp
-          rw [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.add_comm]
-          exact BitVec.sub_add_cancel _ _
-        simpa [h3] using h2
-    by_cases hRange : len.toNat - n ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat
-    · have hOuter : len.toNat - (n + 1) ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat := by omega
-      simp [hRange, hOuter]
-    · simp only [hRange, ↓reduceIte]
-      unfold SvmState.writeU8; dsimp only
-      by_cases hCur : (a - dst).toNat = len.toNat - (n + 1)
-      · have hEq := hEqIff.mpr hCur
-        have hOuter : len.toNat - (n + 1) ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat := by omega
-        rw [ite_eq_left_iff.mpr (fun hn => absurd hOuter hn), hEq, beq_self_eq_true]; rfl
-      · have hNe : a ≠ dst + (len.toNat - (n + 1)).toUInt64 := fun heq => hCur (hEqIff.mp heq)
-        have hNotOuter : ¬ (len.toNat - (n + 1) ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat) := by omega
-        rw [beq_false_of_ne hNe]
-        simp only [Bool.false_eq_true, hNotOuter, ↓reduceIte]
 
 /-- **THEOREM (`solanaSyscallSem` satisfies `MemsetSyscallSpec`)**:
     `CompileProofs.solanaSyscallSem` (wrapping `LeanSVM.sysMemset`) satisfies `MemsetSyscallSpec`! -/
 theorem solanaSyscallSem_memsetSpec : MemsetSyscallSpec CompileProofs.solanaSyscallSem := by
   intro dst val len r4 r5 mem env hLen
-  unfold CompileProofs.solanaSyscallSem sysMemset
-  dsimp only
-  have ⟨hMeta, hMem⟩ := sysMemset_loop_spec dst val len hLen len.toNat (Nat.le_refl _) (SvmState.ofMemMeta mem env)
-  have hMetaEq : (sysMemset.loop dst val len len.toNat (SvmState.ofMemMeta mem env)).toMeta = env := by
-    rw [hMeta, SvmState.toMeta_ofMemMeta]
-  have hMemEq : (sysMemset.loop dst val len len.toNat (SvmState.ofMemMeta mem env)).mem =
-      fun a => if (a - dst).toNat < len.toNat then val.toUInt8 else mem a := by
-    funext a
-    have ha := hMem a
-    simp only [Nat.sub_self, Nat.zero_le, true_and, SvmState.mem_ofMemMeta] at ha
-    exact ha
-  rw [hMetaEq, hMemEq]
+  have hZero : len = 0 := UInt64.toNat_inj.mp hLen
+  subst len
+  simp [CompileProofs.solanaSyscallSem, sysMemset, sysMemset.loop,
+    SvmState.toMeta_ofMemMeta]
   rfl
 
 /-! ## 3. Unconditional Dead-Helper Elimination Soundness (`removeDeadHelpers_evalIRProg_sound`) -/
@@ -328,13 +265,14 @@ private theorem evalIRProgBlocks_removeDeadHelpers {σ : Type} (prog : Program) 
                 have hCalReach : CallReachable prog cal.labelPrefix := hCalLbl.symm ▸ hReach
                 rw [ih cal (Or.inr ⟨hCalMem, hCalReach⟩) 0 _ e]
                 cases evalIRProgBlocks prog sys cal k 0
-                  (initFuncIRState cal (args.toList.map st.vregs) st.mem (st.stackPtr + 4096) st.rodataBase) e with
+                  (initFuncIRState cal (args.toList.map st.vregs) st.mem (st.stackPtr + 4096)
+                      st.rodataBase st.rodataBytes) e with
                 | stuck => rfl
                 | halted rv mem' env' => exact ihs hRestSub _ _
               · rfl
           | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
           | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-          | storeStackImm _ _ _ | stackAddr _ _ =>
+          | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
             dsimp only
             cases evalIRStmt _ st with
             | none => rfl
@@ -375,10 +313,12 @@ theorem removeDeadHelpers_evalIRProg_sound {σ : Type} (prog : Program) (sys : I
     program `prog` (for helper resolution). -/
 def FuncSimForward {σ : Type} (prog1 prog2 : Program) (sys : IRSyscallSem σ)
     (f1 f2 : Func) : Prop :=
-  ∀ (fuel : Nat) (args : List UInt64) (mem : UInt64 → UInt8) (sp ro : UInt64) (env : σ)
+  ∀ (fuel : Nat) (args : List UInt64) (mem : UInt64 → UInt8) (sp ro : UInt64) (rb : ByteArray) (env : σ)
     (rv : UInt64) (mem' : UInt64 → UInt8) (env' : σ),
-    evalIRProgBlocks prog1 sys f1 fuel 0 (initFuncIRState f1 args mem sp ro) env = .halted rv mem' env' →
-    ∃ fuel', evalIRProgBlocks prog2 sys f2 fuel' 0 (initFuncIRState f2 args mem sp ro) env = .halted rv mem' env'
+    evalIRProgBlocks prog1 sys f1 fuel 0 (initFuncIRState f1 args mem sp ro rb) env =
+      .halted rv mem' env' →
+    ∃ fuel', evalIRProgBlocks prog2 sys f2 fuel' 0 (initFuncIRState f2 args mem sp ro rb) env =
+      .halted rv mem' env'
 
 /-- Bidirectional semantic equivalence between `f1` and `f2` across ALL host helper tables `P`. -/
 def FuncSameProgEquiv {σ : Type} (sys : IRSyscallSem σ) (f1 f2 : Func) : Prop :=
@@ -386,19 +326,19 @@ def FuncSameProgEquiv {σ : Type} (sys : IRSyscallSem σ) (f1 f2 : Func) : Prop 
 
 theorem FuncSameProgEquiv.refl {σ : Type} (sys : IRSyscallSem σ) (f : Func) :
     FuncSameProgEquiv sys f f :=
-  fun _ => ⟨fun fuel _ _ _ _ _ _ _ _ h => ⟨fuel, h⟩, fun fuel _ _ _ _ _ _ _ _ h => ⟨fuel, h⟩⟩
+  fun _ => ⟨fun fuel _ _ _ _ _ _ _ _ _ h => ⟨fuel, h⟩, fun fuel _ _ _ _ _ _ _ _ _ h => ⟨fuel, h⟩⟩
 
 theorem FuncSameProgEquiv.trans {σ : Type} {sys : IRSyscallSem σ} {f1 f2 f3 : Func}
     (h12 : FuncSameProgEquiv sys f1 f2) (h23 : FuncSameProgEquiv sys f2 f3) :
     FuncSameProgEquiv sys f1 f3 := by
   intro P
   constructor
-  · intro fuel args mem sp ro env rv mem' env' h
-    rcases (h12 P).1 fuel args mem sp ro env rv mem' env' h with ⟨f', hf'⟩
-    exact (h23 P).1 f' args mem sp ro env rv mem' env' hf'
-  · intro fuel args mem sp ro env rv mem' env' h
-    rcases (h23 P).2 fuel args mem sp ro env rv mem' env' h with ⟨f', hf'⟩
-    exact (h12 P).2 f' args mem sp ro env rv mem' env' hf'
+  · intro fuel args mem sp ro rb env rv mem' env' h
+    rcases (h12 P).1 fuel args mem sp ro rb env rv mem' env' h with ⟨f', hf'⟩
+    exact (h23 P).1 f' args mem sp ro rb env rv mem' env' hf'
+  · intro fuel args mem sp ro rb env rv mem' env' h
+    rcases (h23 P).2 fuel args mem sp ro rb env rv mem' env' h with ⟨f', hf'⟩
+    exact (h12 P).2 f' args mem sp ro rb env rv mem' env' hf'
 
 theorem evalIRProgStmts_fuel_mono {σ : Type} (prog : Program) (sys : IRSyscallSem σ)
     (ss : List Stmt) (n m : Nat) (hnm : n ≤ m) (st st' : IRState) (env env' : σ)
@@ -425,7 +365,8 @@ theorem evalIRProgStmts_fuel_mono {σ : Type} (prog : Program) (sys : IRSyscallS
         · rename_i hAr
           simp only [hAr, ↓reduceIte]
           cases hRun : evalIRProgBlocks prog sys hf n 0
-              (initFuncIRState hf (args.toList.map st.vregs) st.mem (st.stackPtr + 4096) st.rodataBase) env with
+              (initFuncIRState hf (args.toList.map st.vregs) st.mem (st.stackPtr + 4096)
+                  st.rodataBase st.rodataBytes) env with
           | stuck => rw [hRun] at h; cases h
           | halted rv1 mem1 env1 =>
             rw [hRun] at h
@@ -435,7 +376,7 @@ theorem evalIRProgStmts_fuel_mono {σ : Type} (prog : Program) (sys : IRSyscallS
         · cases h
     | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
     | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-    | storeStackImm _ _ _ | stackAddr _ _ =>
+    | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
       dsimp only at h ⊢
       cases hS : evalIRStmt _ st with
       | none => rw [hS] at h; cases h
@@ -452,7 +393,8 @@ theorem lift_sameProg_to_interproc_forward {σ : Type} (sys : IRSyscallSem σ)
     (hHelpers : ∀ lbl h1, findHelper? P1.helpers.toList lbl = some h1 →
       ∃ h2, findHelper? P2.helpers.toList lbl = some h2 ∧
         h2.params.size = h1.params.size ∧
-        (∀ P, FuncSimForward P P sys h1 h2)) :
+        (∀ P, FuncSimForward P P sys h1 h2))
+    (hRo : P1.rodata = P2.rodata) :
     ∀ (fuel : Nat) (inputPtr : UInt64) (mem : UInt64 → UInt8) (sp ro : UInt64) (env : σ)
       (rv : UInt64) (mem' : UInt64 → UInt8) (env' : σ),
       evalIRProg P1 sys fuel inputPtr mem sp ro env = .halted rv mem' env' →
@@ -507,14 +449,15 @@ theorem lift_sameProg_to_interproc_forward {σ : Type} (sys : IRSyscallSem σ)
                   split at hss
                   · rename_i hAr1
                     cases hRun1 : evalIRProgBlocks P1 sys h1 k 0
-                        (initFuncIRState h1 (args.toList.map s0.vregs) s0.mem (s0.stackPtr + 4096) s0.rodataBase) e0 with
+                        (initFuncIRState h1 (args.toList.map s0.vregs) s0.mem (s0.stackPtr + 4096)
+                            s0.rodataBase s0.rodataBytes) e0 with
                     | stuck => rw [hRun1] at hss; cases hss
                     | halted rv1 mem1 env1' =>
                       rw [hRun1] at hss; dsimp only at hss
                       rcases ih h1 0 _ e0 rv1 mem1 env1' hRun1 with ⟨fA, hfA⟩
                       rcases hHelpers lbl h1 hF1 with ⟨h2, hF2, hParEq, hSim12⟩
-                      rcases hSim12 P2 fA (args.toList.map s0.vregs) s0.mem (s0.stackPtr + 4096) s0.rodataBase e0
-                          rv1 mem1 env1' hfA with ⟨fB, hfB⟩
+                      rcases hSim12 P2 fA (args.toList.map s0.vregs) s0.mem (s0.stackPtr + 4096) s0.rodataBase
+                          s0.rodataBytes e0 rv1 mem1 env1' hfA with ⟨fB, hfB⟩
                       rcases ihr _ s1 _ e1 hss with ⟨fC, hfC⟩
                       let fMax := max fB fC
                       refine ⟨fMax, ?_⟩
@@ -530,7 +473,7 @@ theorem lift_sameProg_to_interproc_forward {σ : Type} (sys : IRSyscallSem σ)
                   · cases hss
               | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
               | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-              | storeStackImm _ _ _ | stackAddr _ _ =>
+              | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
                 dsimp only at hss
                 cases hE : evalIRStmt _ s0 with
                 | none => rw [hE] at hss; cases hss
@@ -565,8 +508,10 @@ theorem lift_sameProg_to_interproc_forward {σ : Type} (sys : IRSyscallSem σ)
               · cases h
   intro fuel inputPtr mem sp ro env rv mem' env' h
   unfold evalIRProg at h ⊢
-  rcases hSwap fuel P1.entry 0 (initFuncIRState P1.entry [inputPtr] mem sp ro) env rv mem' env' h with ⟨f1, hf1⟩
-  exact hEntry P2 f1 [inputPtr] mem sp ro env rv mem' env' hf1
+  rcases hSwap fuel P1.entry 0 (initFuncIRState P1.entry [inputPtr] mem sp ro P1.rodata) env rv mem' env' h with
+    ⟨f1, hf1⟩
+  rw [← hRo]
+  exact hEntry P2 f1 [inputPtr] mem sp ro P1.rodata env rv mem' env' hf1
 
 /-! ## 5. DCE Pass Translation Validator (`checkDceStep`, `checkDceStep_sound`) -/
 
@@ -574,14 +519,14 @@ theorem lift_sameProg_to_interproc_forward {σ : Type} (sys : IRSyscallSem σ)
 def VRegsAgreeOn (live : List VReg) (st1 st2 : IRState) : Prop :=
   st1.mem = st2.mem ∧
   st1.stackPtr = st2.stackPtr ∧
-  st1.rodataBase = st2.rodataBase ∧
+  (st1.rodataBase = st2.rodataBase ∧ st1.rodataBytes = st2.rodataBytes) ∧
   ∀ v ∈ live, st1.vregs v = st2.vregs v
 
 /-- State agreement outside a set of dead/private `VReg`s. -/
 def VRegsAgreeOutside (dead : List VReg) (st1 st2 : IRState) : Prop :=
   st1.mem = st2.mem ∧
   st1.stackPtr = st2.stackPtr ∧
-  st1.rodataBase = st2.rodataBase ∧
+  (st1.rodataBase = st2.rodataBase ∧ st1.rodataBytes = st2.rodataBytes) ∧
   ∀ v, v ∉ dead → st1.vregs v = st2.vregs v
 
 /-- List-based DCE keep predicate matching `Optimize.dceKeepStmt`. -/
@@ -673,7 +618,7 @@ private theorem evalIRStmt_pure_of_noSideEffect (s : Stmt) (hNoSE : s.hasSideEff
   | cmp op d l r => exact ⟨if op.evalU64 (st.vregs l) (st.vregs r) then 1 else 0, rfl⟩
   | stackAddr d off => exact ⟨st.stackPtr + signExt16 off, rfl⟩
   | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | storeStack _ _ _ | storeStackImm _ _ _
-  | syscall _ _ _ | call _ _ _ =>
+  | syscall _ _ _ | call _ _ _ | rodataLoad _ _ _ _ _ =>
     simp [Stmt.hasSideEffect] at hNoSE
   | loadStack sz d off => exact ⟨loadBytes st.mem (st.stackPtr + signExt16 off) sz, rfl⟩
 
@@ -744,6 +689,10 @@ private theorem evalIRStmt_agreeOn (live : List VReg) (s : Stmt) (st1 st2 : IRSt
   | stackAddr d off =>
     simp only [evalIRStmt, hSp]; exact hSetVReg d _
   | syscall _ _ _ | call _ _ _ => trivial
+  | rodataLoad sz d idx roOff n =>
+    have hi : st1.vregs idx = st2.vregs idx := hVr idx (hUses idx (by simp [Stmt.usedRegs]))
+    simp only [evalIRStmt, hi, hRo.2]
+    exact hSetVReg d _
 
 private theorem evalCallArgs_agreeOn (live : List VReg) (args : Array VReg) (st1 st2 : IRState)
     (hAgree : VRegsAgreeOn live st1 st2) (hUses : ∀ u ∈ args.toList, u ∈ live) :
@@ -1025,9 +974,11 @@ private theorem evalIRProgStmts_dce_sim {σ : Type} (P : Program) (sys : IRSysca
           intro u hu
           exact hAgree.2.2.2 u (hsUses u (by simpa [Stmt.usedRegs] using hu))
         have hInitEq : ∀ hf : Func,
-            initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096) st1.rodataBase =
-            initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096) st2.rodataBase := fun hf => by
-          rw [hArgMap, hAgree.1, hAgree.2.1, hAgree.2.2.1]
+            initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096) st1.rodataBase
+              st1.rodataBytes =
+            initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096) st2.rodataBase
+              st2.rodataBytes := fun hf => by
+          rw [hArgMap, hAgree.1, hAgree.2.1, hAgree.2.2.1.1, hAgree.2.2.1.2]
         have hAgreeAfter : ∀ (rv : UInt64) (mem1 : UInt64 → UInt8),
             VRegsAgreeOn live
               (match dst? with | some d => (st1.setMem mem1).setVReg d rv | none => st1.setMem mem1)
@@ -1052,7 +1003,8 @@ private theorem evalIRProgStmts_dce_sim {σ : Type} (P : Program) (sys : IRSysca
               simp only [hAr, ↓reduceIte]
               rw [← hInitEq hf]
               cases hRun : evalIRProgBlocks P sys hf k 0
-                  (initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096) st1.rodataBase) env with
+                  (initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096)
+                      st1.rodataBase st1.rodataBytes) env with
               | stuck => rw [hRun] at h; cases h
               | halted rv mem1 env1 =>
                 rw [hRun] at h; dsimp only at h ⊢
@@ -1071,7 +1023,8 @@ private theorem evalIRProgStmts_dce_sim {σ : Type} (P : Program) (sys : IRSysca
               simp only [hAr, ↓reduceIte]
               rw [hInitEq hf]
               cases hRun : evalIRProgBlocks P sys hf k 0
-                  (initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096) st2.rodataBase) env with
+                  (initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096)
+                      st2.rodataBase st2.rodataBytes) env with
               | stuck => rw [hRun] at h; cases h
               | halted rv mem1 env1 =>
                 rw [hRun] at h; dsimp only at h ⊢
@@ -1081,7 +1034,7 @@ private theorem evalIRProgStmts_dce_sim {σ : Type} (P : Program) (sys : IRSysca
             · cases h
       | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
       | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-      | storeStackImm _ _ _ | stackAddr _ _ =>
+      | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
         have hAg := evalIRStmt_agreeOn live _ st1 st2 hAgree hsUses
         constructor
         · intro st1' env' h
@@ -1327,14 +1280,14 @@ theorem checkDceStep_sound {σ : Type} (sys : IRSyscallSem σ) (f f' : Func) (li
   have hInitEq : ∀ args mem sp ro, initFuncIRState f args mem sp ro = initFuncIRState f' args mem sp ro := by
     intro args mem sp ro; unfold initFuncIRState; rw [hPar]
   constructor
-  · intro fuel args mem sp ro env rv mem' env' h
+  · intro fuel args mem sp ro rb env rv mem' env' h
     refine ⟨fuel, ?_⟩
     rw [← hInitEq]
-    exact (hSim P fuel 0 _ _ env ⟨rfl, rfl, rfl, fun _ _ => rfl⟩).1 rv mem' env' h
-  · intro fuel args mem sp ro env rv mem' env' h
+    exact (hSim P fuel 0 _ _ env ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩).1 rv mem' env' h
+  · intro fuel args mem sp ro rb env rv mem' env' h
     refine ⟨fuel, ?_⟩
     rw [hInitEq]
-    exact (hSim P fuel 0 _ _ env ⟨rfl, rfl, rfl, fun _ _ => rfl⟩).2 rv mem' env' h
+    exact (hSim P fuel 0 _ _ env ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩).2 rv mem' env' h
 
 /-- Untrusted certificate producer for `checkDceStep`: computes the exact live `VReg` set of `f`. -/
 def computeDceLive (f : Func) : List VReg := Id.run do
@@ -1430,6 +1383,10 @@ private theorem evalIRStmt_agreeOutside (dead : List VReg) (s : Stmt) (st1 st2 :
   | stackAddr d off =>
     simp only [evalIRStmt, hSp]; exact hSetVReg d _
   | syscall _ _ _ | call _ _ _ => trivial
+  | rodataLoad sz d idx roOff n =>
+    have hi : st1.vregs idx = st2.vregs idx := hVr idx (hUses idx (by simp [Stmt.usedRegs]))
+    simp only [evalIRStmt, hi, hRo.2]
+    exact hSetVReg d _
 
 private theorem evalCallArgs_agreeOutside (dead : List VReg) (args : Array VReg) (st1 st2 : IRState)
     (hAgree : VRegsAgreeOutside dead st1 st2) (hUses : ∀ u ∈ args.toList, u ∉ dead) :
@@ -1513,9 +1470,11 @@ private theorem evalIRProgStmts_agreeOutside {σ : Type} (P : Program) (sys : IR
         apply List.map_congr_left
         intro u hu; exact hAgree.2.2.2 u (hsUses u (by simpa [Stmt.usedRegs] using hu))
       have hInitEq : ∀ hf : Func,
-          initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096) st1.rodataBase =
-          initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096) st2.rodataBase := fun hf => by
-        rw [hArgMap, hAgree.1, hAgree.2.1, hAgree.2.2.1]
+          initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096) st1.rodataBase
+            st1.rodataBytes =
+          initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096) st2.rodataBase
+            st2.rodataBytes := fun hf => by
+        rw [hArgMap, hAgree.1, hAgree.2.1, hAgree.2.2.1.1, hAgree.2.2.1.2]
       have hAfter : ∀ (rv : UInt64) (mem1 : UInt64 → UInt8),
           VRegsAgreeOutside dead
             (match dst? with | some d => (st1.setMem mem1).setVReg d rv | none => st1.setMem mem1)
@@ -1538,7 +1497,8 @@ private theorem evalIRProgStmts_agreeOutside {σ : Type} (P : Program) (sys : IR
           split at h
           · rename_i hAr; simp only [hAr, ↓reduceIte]; rw [← hInitEq hf]
             cases hRun : evalIRProgBlocks P sys hf k 0
-                (initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096) st1.rodataBase) env with
+                (initFuncIRState hf (args.toList.map st1.vregs) st1.mem (st1.stackPtr + 4096)
+                    st1.rodataBase st1.rodataBytes) env with
             | stuck => rw [hRun] at h; cases h
             | halted rv mem1 env1 =>
               rw [hRun] at h; dsimp only at h ⊢
@@ -1555,7 +1515,8 @@ private theorem evalIRProgStmts_agreeOutside {σ : Type} (P : Program) (sys : IR
           split at h
           · rename_i hAr; simp only [hAr, ↓reduceIte]; rw [hInitEq hf]
             cases hRun : evalIRProgBlocks P sys hf k 0
-                (initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096) st2.rodataBase) env with
+                (initFuncIRState hf (args.toList.map st2.vregs) st2.mem (st2.stackPtr + 4096)
+                    st2.rodataBase st2.rodataBytes) env with
             | stuck => rw [hRun] at h; cases h
             | halted rv mem1 env1 =>
               rw [hRun] at h; dsimp only at h ⊢
@@ -1565,7 +1526,7 @@ private theorem evalIRProgStmts_agreeOutside {σ : Type} (P : Program) (sys : IR
           · cases h
     | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
     | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-    | storeStackImm _ _ _ | stackAddr _ _ =>
+    | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
       have hAg := evalIRStmt_agreeOutside dead _ st1 st2 hAgree hsUses
       constructor
       · intro st1' env' h
@@ -1608,10 +1569,10 @@ private theorem bindParallelVals_only_writes_params (dead : List VReg)
     (hDead : ∀ p ∈ qs, p ∈ dead) :
     VRegsAgreeOutside dead (bindParallelVals st (qs.zip vs)) st := by
   induction qs generalizing vs st with
-  | nil => exact ⟨rfl, rfl, rfl, fun _ _ => rfl⟩
+  | nil => exact ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩
   | cons q qs ih =>
     cases vs with
-    | nil => exact ⟨rfl, rfl, rfl, fun _ _ => rfl⟩
+    | nil => exact ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩
     | cons v vs =>
       simp only [List.zip_cons_cons, bindParallelVals]
       have hRec := ih vs (st.setVReg q v) (fun p hp => hDead p (List.mem_cons_of_mem _ hp))
@@ -1788,7 +1749,8 @@ private theorem eval_constRetBlock {σ : Type} (P : Program) (sys : IRSyscallSem
             rw [hSt, hTm] at hConst; dsimp only at hConst; cases hConst
         | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
         | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-        | storeStackImm _ _ _ | stackAddr _ _ | syscall _ _ _ | call _ _ _ =>
+        | storeStackImm _ _ _ | stackAddr _ _ | syscall _ _ _ | call _ _ _
+        | rodataLoad _ _ _ _ _ =>
           rw [hSt] at hConst; dsimp only at hConst; cases hConst
   · cases hConst
 
@@ -2014,7 +1976,8 @@ theorem checkCfgCleanupStep_sound {σ : Type} (sys : IRSyscallSem σ) (f f' : Fu
               have hDeadP : ∀ p ∈ bk.params.toList, p ∈ dead := fun p hp => List.contains_iff_mem.mp (hBkDead p hp)
               have hAg' : VRegsAgreeOutside dead st1' st2 :=
                 have h1 := bindParallelVals_only_writes_params dead bk.params.toList vs st1 hDeadP
-                ⟨h1.1.trans hAg.1, h1.2.1.trans hAg.2.1, h1.2.2.1.trans hAg.2.2.1,
+                ⟨h1.1.trans hAg.1, h1.2.1.trans hAg.2.1,
+                 ⟨h1.2.2.1.1.trans hAg.2.2.1.1, h1.2.2.1.2.trans hAg.2.2.1.2⟩,
                  fun u hu => (h1.2.2.2 u hu).trans (hAg.2.2.2 u hu)⟩
               have hBkLen : bk.params.toList.length = vs.length := by
                 have : bk.params.toList.length = bk.params.size := by simp
@@ -2172,7 +2135,8 @@ theorem checkCfgCleanupStep_sound {σ : Type} (sys : IRSyscallSem σ) (f f' : Fu
             have hDeadP : ∀ p ∈ bk.params.toList, p ∈ dead := fun p hp => List.contains_iff_mem.mp (hBkDead p hp)
             have hAg' : VRegsAgreeOutside dead st1' st2 :=
               have h1 := bindParallelVals_only_writes_params dead bk.params.toList vs st1 hDeadP
-              ⟨h1.1.trans hAg.1, h1.2.1.trans hAg.2.1, h1.2.2.1.trans hAg.2.2.1,
+              ⟨h1.1.trans hAg.1, h1.2.1.trans hAg.2.1,
+               ⟨h1.2.2.1.1.trans hAg.2.2.1.1, h1.2.2.1.2.trans hAg.2.2.1.2⟩,
                fun u hu => (h1.2.2.2 u hu).trans (hAg.2.2.2 u hu)⟩
             rcases ihd nxt t' a a' vs st1' st2 env k rv mem' env' hNext hAg' hVsLen hVsMap hIH hRun with ⟨fuel1, hF1⟩
             refine ⟨fuel1 + 1, ?_⟩
@@ -2395,12 +2359,12 @@ theorem checkCfgCleanupStep_sound {σ : Type} (sys : IRSyscallSem σ) (f f' : Fu
   have hInitEq : ∀ args mem sp ro, initFuncIRState f args mem sp ro = initFuncIRState f' args mem sp ro := by
     intro args mem sp ro; unfold initFuncIRState; rw [hPar]
   constructor
-  · intro fuel args mem sp ro env rv mem' env' h
+  · intro fuel args mem sp ro rb env rv mem' env' h
     rw [← hInitEq]
-    exact hSimFwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, rfl, fun _ _ => rfl⟩ h
-  · intro fuel args mem sp ro env rv mem' env' h
+    exact hSimFwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩ h
+  · intro fuel args mem sp ro rb env rv mem' env' h
     rw [hInitEq]
-    exact hSimBwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, rfl, fun _ _ => rfl⟩ h
+    exact hSimBwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩ h
 
 /-- Untrusted certificate producer for `checkCfgCleanupStep`: collects block parameters of `f`
     that are never used in `f'` (and not function parameters). -/
@@ -2611,6 +2575,10 @@ private theorem stepConstsStmt_sound (s : Stmt) (cs : List (VReg × UInt64)) (st
     unfold evalIRStmt at hStep; cases hStep; exact hSat
   | syscall _ _ _ | call _ _ _ =>
     unfold evalIRStmt at hStep; cases hStep
+  | rodataLoad sz d idx roOff n =>
+    unfold evalIRStmt at hStep
+    cases hStep
+    exact hFilter d _
 
 private theorem stepConstsStmts_evalIRProgStmts {σ : Type} (P : Program) (sys : IRSyscallSem σ)
     (k : Nat) (ss : List Stmt) (cs : List (VReg × UInt64)) (st st' : IRState) (env env' : σ)
@@ -2649,7 +2617,8 @@ private theorem stepConstsStmts_evalIRProgStmts {σ : Type} (P : Program) (sys :
         rw [hF] at hRun; dsimp only at hRun
         split at hRun
         · cases hR : evalIRProgBlocks P sys hf k 0
-              (initFuncIRState hf (args.toList.map st.vregs) st.mem (st.stackPtr + 4096) st.rodataBase) env with
+              (initFuncIRState hf (args.toList.map st.vregs) st.mem (st.stackPtr + 4096)
+                  st.rodataBase st.rodataBytes) env with
           | stuck => rw [hR] at hRun; cases hRun
           | halted rv mem1 env1 =>
             rw [hR] at hRun; dsimp only at hRun
@@ -2667,7 +2636,7 @@ private theorem stepConstsStmts_evalIRProgStmts {σ : Type} (P : Program) (sys :
         · cases hRun
     | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
     | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-    | storeStackImm _ _ _ | stackAddr _ _ =>
+    | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
       dsimp only at hRun
       cases hS : evalIRStmt _ st with
       | none => rw [hS] at hRun; cases hRun
@@ -3788,12 +3757,14 @@ theorem checkJumpThreadStep_sound {σ : Type} (sys : IRSyscallSem σ) (f f' : Fu
     have hInitEq : ∀ args mem sp ro, initFuncIRState f args mem sp ro = initFuncIRState f' args mem sp ro := by
       intro args mem sp ro; unfold initFuncIRState; rw [hPar]
     constructor
-    · intro fuel args mem sp ro env rv mem' env' h
+    · intro fuel args mem sp ro rb env rv mem' env' h
       rw [← hInitEq]
-      exact hSimFwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, rfl, fun _ _ => rfl⟩ (hSat0 _) h
-    · intro fuel args mem sp ro env rv mem' env' h
+      exact hSimFwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩
+        (hSat0 _) h
+    · intro fuel args mem sp ro rb env rv mem' env' h
       rw [hInitEq]
-      exact hSimBwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, rfl, fun _ _ => rfl⟩ (hSat0 _) h
+      exact hSimBwd P fuel 0 b01 b02 _ _ env rv mem' env' hf01 hf02 ⟨rfl, rfl, ⟨rfl, rfl⟩, fun _ _ => rfl⟩
+        (hSat0 _) h
 
 /-- Untrusted certificate producer for `checkJumpThreadStep`: computes the fixed-point
     per-block constant map (starting empty at block 0 and intersecting incoming edges) and
@@ -3816,6 +3787,24 @@ def computeJumpThreadCert (f : Func) :
     if let some (p, _, _, _, _) := isDispatchBlock blk then
       if usedOnlyIn p blk.id then
         dParams := dParams.push p
+  -- Single-definition `constImm` facts `(d, v)`: `d` has exactly ONE definition counting function
+  -- params, block params and statement defs (exactly as `jumpThreadPass` counts them), so every
+  -- statement and every edge transfer preserves `(d, v)` (top-like seed for unreachable blocks).
+  let mut defCount : Std.HashMap VReg Nat := {}
+  for fp in f.params do
+    defCount := defCount.insert fp (defCount.getD fp 0 + 1)
+  for blk in f.blocks do
+    for bp in blk.params do
+      defCount := defCount.insert bp (defCount.getD bp 0 + 1)
+    for s in blk.stmts do
+      if let some d := s.defReg? then
+        defCount := defCount.insert d (defCount.getD d 0 + 1)
+  let mut singleDefConsts : List (VReg × UInt64) := []
+  for blk in f.blocks do
+    for s in blk.stmts do
+      if let .constImm d v := s then
+        if defCount.getD d 0 == 1 then
+          singleDefConsts := (d, v) :: singleDefConsts
   -- Forward dataflow intersection for per-block constant facts
   let mut inMap : Std.HashMap BlockId (Option (List (VReg × UInt64))) := {}
   inMap := inMap.insert 0 (some [])
@@ -3849,11 +3838,13 @@ def computeJumpThreadCert (f : Func) :
                   inMap := inMap.insert tgt (some joined)
                   changed := true
     if !changed then break
-  -- Any unreachable block defaults to `[]`; re-converge so `checkJumpThreadStep`'s
-  -- all-blocks inductive edge check holds on edges from unreachable blocks too.
+  -- Seed every unreachable block (e.g. dead blocks `forwardOpt` leaves for `cfgCleanup`) with the
+  -- single-definition `constImm` set rather than `[]`, then re-converge so `checkJumpThreadStep`'s
+  -- all-blocks inductive edge check holds on edges from unreachable blocks too. A `[]` seed would
+  -- wipe entry-block constants at any join a dead block jumps into, rejecting valid threaded edges.
   for b in f.blocks do
     if (inMap.getD b.id none).isNone then
-      inMap := inMap.insert b.id (some [])
+      inMap := inMap.insert b.id (some singleDefConsts)
   for _ in [0:f.blocks.size + 4] do
     let mut changed := false
     for b in f.blocks do

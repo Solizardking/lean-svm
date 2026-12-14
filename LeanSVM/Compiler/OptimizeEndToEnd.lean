@@ -107,15 +107,25 @@ def factsConst? (facts : List SymFact) (r : VReg) : Option UInt64 :=
   | some (.isConst _ v) => some v
   | _ => none
 
-/-- Lookup tightest known `VRange` of `r` (or its alias root) in `facts`. -/
+/-- Intersect `acc` with EVERY `.inRange x rng` fact in `fs` whose `x` is `r` or `r'`
+    (sound interval meet `⟨max lo, min hi⟩`; facts on other registers are skipped). -/
+def meetInRangeFacts (r r' : VReg) : List SymFact → VRange → VRange
+  | [], acc => acc
+  | f :: rest, acc =>
+    let acc' : VRange :=
+      match f with
+      | .inRange x rng => if x == r || x == r' then ⟨max acc.lo rng.lo, min acc.hi rng.hi⟩ else acc
+      | _ => acc
+    meetInRangeFacts r r' rest acc'
+
+/-- Lookup tightest known `VRange` of `r` (or its alias root) in `facts`: `exact c` for a known
+    constant, else the intersection of EVERY `inRange` fact on `r` or its alias root (`top` if none).
+    E.g. after `m := d &&& 3; t := m <<< 64` is rewritten to `t := m`, `facts` holds both
+    `isAlias t m` and `inRange t top`, and the meet with `inRange m [0, 3]` recovers `t ∈ [0, 3]`. -/
 def factsRange (facts : List SymFact) (r : VReg) : VRange :=
   match factsConst? facts r with
   | some c => VRange.exact c
-  | none =>
-    let r' := resolveFactAlias facts 16 r
-    match facts.find? (fun f => match f with | .inRange x _ => x == r || x == r' | _ => false) with
-    | some (.inRange _ rng) => rng
-    | _ => VRange.top
+  | none => meetInRangeFacts r (resolveFactAlias facts 16 r) facts VRange.top
 
 /-- Lookup `isAddOff` of `r` (or its alias root) in `facts`. -/
 def factsAddOff? (facts : List SymFact) (r : VReg) : Option (VReg × Int32) :=
@@ -369,6 +379,13 @@ def checkForwardStmtPair (facts : List SymFact) (mFacts : List MemFact) (s s' : 
     match s' with
     | .call dst?' lbl' args' =>
       decide (dst?' = dst?) && lbl' == lbl && factsArgsEq facts args args'
+    | _ => false
+  | .rodataLoad sz d idx roOff n =>
+    -- lean-svm#47: only an identical lookup (same table, width and alias-equal index) matches.
+    -- No range or memory fact is ever recorded for it, so it takes no part in load CSE.
+    match s' with
+    | .rodataLoad sz' d' idx' roOff' n' =>
+      d' == d && decide (sz' = sz) && factsEq facts idx' idx && roOff' == roOff && n' == n
     | _ => false
 
 /-- Check a single inline `sol_memset_` store chunk against a generated `Stmt`. -/
@@ -684,6 +701,32 @@ private theorem factsConst_sound (facts : List SymFact) (st : IRState)
       · rw [← resolveFactAlias_sound facts st hSat 16 r, ← hAl, hHold]
     | _ => cases h
 
+/-- Every accumulator step of `meetInRangeFacts` preserves `st.vregs r ∈ acc` whenever all facts
+    hold and `st.vregs r' = st.vregs r` (so `.inRange r' rng` also bounds `st.vregs r`). -/
+private theorem meetInRangeFacts_sound (st : IRState) (r r' : VReg)
+    (hR' : st.vregs r' = st.vregs r) :
+    ∀ (fs : List SymFact), StSatisfiesSym fs st → ∀ (acc : VRange), acc.contains (st.vregs r) →
+      (meetInRangeFacts r r' fs acc).contains (st.vregs r)
+  | [], _, _, hAcc => hAcc
+  | f :: rest, hSat, acc, hAcc => by
+    unfold meetInRangeFacts
+    refine meetInRangeFacts_sound st r r' hR' rest (fun g hg => hSat g (List.mem_cons_of_mem _ hg)) _ ?_
+    cases f with
+    | inRange x rng =>
+      dsimp only
+      split
+      · next hx =>
+        have hHold : rng.contains (st.vregs x) := hSat _ (List.mem_cons_self ..)
+        have hxr : st.vregs x = st.vregs r := by
+          simp only [Bool.or_eq_true, beq_iff_eq] at hx
+          rcases hx with rfl | rfl
+          · rfl
+          · exact hR'
+        rw [hxr] at hHold
+        exact ⟨Nat.max_le.mpr ⟨hAcc.1, hHold.1⟩, Nat.le_min.mpr ⟨hAcc.2, hHold.2⟩⟩
+      · exact hAcc
+    | isConst _ _ | isAlias _ _ | isAddOff _ _ _ | isStackOff _ _ | isCmp _ _ _ _ => exact hAcc
+
 private theorem factsRange_sound (facts : List SymFact) (st : IRState)
     (hSat : StSatisfiesSym facts st) (r : VReg) :
     (factsRange facts r).contains (st.vregs r) := by
@@ -693,21 +736,9 @@ private theorem factsRange_sound (facts : List SymFact) (st : IRState)
     have hEq := factsConst_sound facts st hSat r c hC
     rw [hEq]; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
   | none =>
-    dsimp only
-    cases hF : facts.find? (fun f => match f with | .inRange x _ => x == r || x == resolveFactAlias facts 16 r | _ => false) with
-    | none =>
-      exact ⟨Nat.zero_le _, Nat.le_pred_of_lt (st.vregs r).toNat_lt⟩
-    | some fact =>
-      cases fact with
-      | inRange x rng =>
-        have hMem : SymFact.inRange x rng ∈ facts := List.mem_of_find?_eq_some hF
-        have hCond := List.find?_some hF
-        simp only [Bool.or_eq_true, beq_iff_eq] at hCond
-        have hHold : rng.contains (st.vregs x) := hSat _ hMem
-        rcases hCond with rfl | hAl
-        · exact hHold
-        · rw [← resolveFactAlias_sound facts st hSat 16 r, ← hAl]; exact hHold
-      | _ => exact ⟨Nat.zero_le _, Nat.le_pred_of_lt (st.vregs r).toNat_lt⟩
+    exact meetInRangeFacts_sound st r (resolveFactAlias facts 16 r)
+      (resolveFactAlias_sound facts st hSat 16 r) facts hSat VRange.top
+      ⟨Nat.zero_le _, Nat.le_pred_of_lt (st.vregs r).toNat_lt⟩
 
 private theorem factsAddOff_sound (facts : List SymFact) (st : IRState)
     (hSat : StSatisfiesSym facts st) (r base : VReg) (off : Int32)
@@ -1254,6 +1285,18 @@ private theorem checkForwardStmtPair_evalIRStmt (facts : List SymFact) (mFacts :
     unfold evalCallArgs; simp only [Prod.mk.injEq]
     exact ⟨hElem 0, hElem 1, hElem 2, hElem 3, hElem 4⟩
   cases s with
+  | rodataLoad sz d idx roOff n =>
+    unfold checkForwardStmtPair at h
+    cases s' with
+    | rodataLoad sz' d' idx' roOff' n' =>
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+      rcases h with ⟨⟨⟨⟨rfl, rfl⟩, hI⟩, rfl⟩, rfl⟩
+      refine ⟨fun _ _ _ he => (nomatch he), fun _ _ _ he => (nomatch he), fun _ _ =>
+        ⟨fun _ _ _ he => (nomatch he), fun _ _ _ he => (nomatch he), ?_⟩⟩
+      unfold evalIRStmt
+      dsimp only
+      rw [factsEq_sound facts st hSat idx' idx hI]
+    | _ => cases h
   | syscall dst? sym args =>
     unfold checkForwardStmtPair at h
     cases s' with
@@ -1623,7 +1666,7 @@ private theorem addFrom_sound (facts : List SymFact) (st st' : IRState)
     intro f hf; simp only [List.mem_singleton] at hf; subst hf
     simpa [SymFact.holds] using VRange.forMemSize_sound st.mem (st.stackPtr + signExt16 off) sz
   | constRodata _ _ | neg64 _ _ | store _ _ _ _ | storeImm _ _ _ _ | storeStack _ _ _
-  | storeStackImm _ _ _ | syscall _ _ _ | call _ _ _ =>
+  | storeStackImm _ _ _ | syscall _ _ _ | call _ _ _ | rodataLoad _ _ _ _ _ =>
     intro f hf; cases hf
 
 private theorem updateFactsPair_evalIRStmt (facts : List SymFact) (mFacts : List MemFact)
@@ -1654,6 +1697,11 @@ private theorem updateFactsPair_evalIRStmt (facts : List SymFact) (mFacts : List
       unfold evalIRStmt at hE2; dsimp only at hE2; cases hE2
       intro f hf; have hH := hSat f hf; cases f <;> exact hH
     | syscall _ _ _ | call _ _ _ => unfold evalIRStmt at hE2; dsimp only at hE2; cases hE2
+    | rodataLoad _ d _ _ _ =>
+      unfold evalIRStmt at hE2
+      dsimp only at hE2
+      cases hE2
+      exact killSymReg_sound facts st d _ hSat
   have hAdd1 := addFrom_sound facts st st' hSat s hE1
   have hAdd2 := addFrom_sound facts st st' hSat s' hE2
   unfold updateFactsPair; dsimp only
@@ -1716,6 +1764,11 @@ private theorem updateFactsPair_evalIRStmt (facts : List SymFact) (mFacts : List
       · split at hE2
         · cases hE2
         · cases hE2; exact killMemReg_sound mFacts st d _ hMem
+    | rodataLoad _ d _ _ _ =>
+      unfold evalIRStmt at hE2
+      dsimp only at hE2
+      cases hE2
+      exact killMemReg_sound mFacts st d _ hMem
 
 private theorem updateFactsPair_memEffect (facts : List SymFact) (mFacts : List MemFact)
     (st : IRState) (hSat : StSatisfiesSym facts st)
@@ -1762,7 +1815,7 @@ private theorem evalIRProgStmts_cons_nonCall {σ : Type} (P : Program) (sys : IR
   | call d? lbl a => exact absurd rfl (hNotC d? lbl a)
   | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _
   | cmp _ _ _ _ | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _
-  | storeStack _ _ _ | storeStackImm _ _ _ | stackAddr _ _ =>
+  | storeStack _ _ _ | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
     conv => lhs; unfold evalIRProgBlocks.evalIRProgStmts; dsimp only
     rfl
 
@@ -1813,10 +1866,10 @@ private theorem checkMemsetChunks_sound {σ : Type} (P : Program) (sys : IRSysca
 private theorem execMemsetPlan_eq_spec (byte : UInt8) (len : UInt64) (maxStores : Nat)
     (stores : List (MemSize × Int16 × Int32)) (base : UInt64) (mem : UInt64 → UInt8)
     (hplan : planMemsetStores byte len.toNat maxStores = some stores) :
-    len.toNat ≤ 40 ∧
+    len.toNat = 0 ∧
     execMemsetPlan base mem stores =
       fun a => if (a - base).toNat < len.toNat then byte else mem a := by
-  have hLe : len.toNat ≤ 40 := by
+  have hLe : len.toNat = 0 := by
     unfold planMemsetStores at hplan; split at hplan
     · cases hplan
     · omega
@@ -1890,7 +1943,7 @@ private theorem checkForwardStmts_sound {σ : Type} (P : Program) (sys : IRSysca
         have ha2 : args[2] = args[2]! := by simp [getElem!_pos, h2]
         simp only [h0, h1, h2, h3, h4, ↓reduceDIte, ha0, ha1, ha2, hArg1, hArg2]
       rcases hCase with ⟨rfl, hRec⟩ | ⟨_, stores, hPlan, hLenGe, hChunks, hRec⟩
-      · have hSys := hMemset (st.vregs args[0]!) cv 0 0 0 st.mem env (by decide)
+      · have hSys := hMemset (st.vregs args[0]!) cv 0 0 0 st.mem env rfl
         have hMemId : (fun a => if (a - st.vregs args[0]!).toNat < (0 : UInt64).toNat then cv.toUInt8 else st.mem a) = st.mem := by
           funext a; simp
         rw [hMemId] at hSys
@@ -2049,7 +2102,8 @@ private theorem checkForwardStmts_sound {σ : Type} (P : Program) (sys : IRSysca
                 dsimp only
                 split
                 · cases hRun : evalIRProgBlocks P sys hf k 0
-                      (initFuncIRState hf (args'.toList.map st.vregs) st.mem (st.stackPtr + 4096) st.rodataBase) env with
+                      (initFuncIRState hf (args'.toList.map st.vregs) st.mem (st.stackPtr + 4096)
+                          st.rodataBase st.rodataBytes) env with
                   | stuck => exact ⟨rfl, fun _ _ h => by cases h⟩
                   | halted rv mem1 env1 =>
                     dsimp only
@@ -2062,7 +2116,7 @@ private theorem checkForwardStmts_sound {σ : Type} (P : Program) (sys : IRSysca
             exact hEqCall
           | constImm _ _ | constRodata _ _ | mov _ _ | binOp _ _ _ _ | binImm _ _ _ _ | neg64 _ _ | cmp _ _ _ _
           | load _ _ _ _ | store _ _ _ _ | storeImm _ _ _ _ | loadStack _ _ _ | storeStack _ _ _
-          | storeStackImm _ _ _ | stackAddr _ _ =>
+          | storeStackImm _ _ _ | stackAddr _ _ | rodataLoad _ _ _ _ _ =>
             exact hNonCallBranch (fun _ _ _ he => (nomatch he)) (fun _ _ _ he => (nomatch he))
         · cases hChk
 
@@ -2513,11 +2567,11 @@ theorem checkForwardOptStep_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset :
   have hInitEq : ∀ args mem sp ro, initFuncIRState f args mem sp ro = initFuncIRState f' args mem sp ro := by
     intro args mem sp ro; unfold initFuncIRState; rw [hPar]
   constructor
-  · intro fuel args mem sp ro env rv mem' env' h
+  · intro fuel args mem sp ro rb env rv mem' env' h
     refine ⟨fuel, ?_⟩
     rw [← hInitEq, ← hSim P fuel 0 _ env h0Reach (hSat0 _)]
     exact h
-  · intro fuel args mem sp ro env rv mem' env' h
+  · intro fuel args mem sp ro rb env rv mem' env' h
     refine ⟨fuel, ?_⟩
     rw [hInitEq, hSim P fuel 0 _ env h0Reach (hSat0 _)]
     exact h
@@ -2545,6 +2599,108 @@ def computeForwardFactCert (f f' : Func) :
             visited := visited.insert tgt
             queue := queue.push tgt
   let reach := queue.toList
+  -- 1b. Compute reverse postorder (RPO) over `reach` so DAGs converge in 1 pass,
+  -- and compute per-block `liveIn` sets so dead temporary-vreg facts are never carried across blocks.
+  let mut rpoVisited : Std.HashSet BlockId := {}
+  let mut postOrder : Array BlockId := #[]
+  let mut dfsStack : Array (BlockId × Bool) := #[(0, false)]
+  for _ in [0:f'.blocks.size * 4 + 8] do
+    if dfsStack.isEmpty then break
+    let (bid, expanded) := dfsStack.back!
+    dfsStack := dfsStack.pop
+    if expanded then
+      postOrder := postOrder.push bid
+    else if !rpoVisited.contains bid then
+      rpoVisited := rpoVisited.insert bid
+      dfsStack := dfsStack.push (bid, true)
+      if let some b' := blkMap'.get? bid then
+        for (tgt, _) in b'.term.edges.reverse do
+          if !rpoVisited.contains tgt then
+            dfsStack := dfsStack.push (tgt, false)
+  let rpo : List BlockId := postOrder.toList.reverse
+  -- Precompute per-block upward-exposed uses and defs across both `b` and `b'`.
+  let blockUsesAndDefs (b : Block) : Std.HashSet VReg × Std.HashSet VReg := Id.run do
+    let mut uses : Std.HashSet VReg := {}
+    let mut defs : Std.HashSet VReg := {}
+    for u in b.term.usedRegs do
+      uses := uses.insert u
+    let n := b.stmts.size
+    for i in [0:n] do
+      let s := b.stmts[n - 1 - i]!
+      if let some d := s.defReg? then
+        uses := uses.erase d
+        defs := defs.insert d
+      for u in s.usedRegs do
+        uses := uses.insert u
+    return (uses, defs)
+  let mut useMap : Std.HashMap BlockId (Std.HashSet VReg) := {}
+  let mut defMap : Std.HashMap BlockId (Std.HashSet VReg) := {}
+  let mut predsMap : Std.HashMap BlockId (Array BlockId) := {}
+  for bid in rpo do
+    let mut uAll : Std.HashSet VReg := {}
+    let mut dBoth : Std.HashSet VReg := {}
+    let (u1, d1) := match blkMap.get? bid with | some b => blockUsesAndDefs b | none => ({}, {})
+    let (u2, d2) := match blkMap'.get? bid with | some b' => blockUsesAndDefs b' | none => ({}, {})
+    for r in u1 do uAll := uAll.insert r
+    for r in u2 do uAll := uAll.insert r
+    -- Only kill a reg across `bid` if it is locally defined in BOTH `b` and `b'` (safe conservative kill).
+    for r in d1 do
+      if d2.contains r then dBoth := dBoth.insert r
+    useMap := useMap.insert bid uAll
+    defMap := defMap.insert bid dBoth
+    if let some b' := blkMap'.get? bid then
+      for (tgt, _) in b'.term.edges do
+        let ps := predsMap.getD tgt #[]
+        predsMap := predsMap.insert tgt (ps.push bid)
+  let mut liveInMap : Std.HashMap BlockId (Std.HashSet VReg) := {}
+  for bid in rpo do
+    liveInMap := liveInMap.insert bid (useMap.getD bid {})
+  let mut liveDirty : Std.HashSet BlockId := {}
+  for bid in postOrder do liveDirty := liveDirty.insert bid
+  for _ in [0:rpo.length + 8] do
+    if liveDirty.isEmpty then break
+    for bid in postOrder do
+      if liveDirty.contains bid then
+        liveDirty := liveDirty.erase bid
+        let mut cur := liveInMap.getD bid {}
+        let startSize := cur.size
+        let killed := defMap.getD bid {}
+        if let some b' := blkMap'.get? bid then
+          for (tgt, args) in b'.term.edges do
+            for a in args do
+              if !killed.contains a then cur := cur.insert a
+            let tgtLive := liveInMap.getD tgt {}
+            let tgtParams : Std.HashSet VReg :=
+              match blkMap.get? tgt with
+              | some tb => tb.params.foldl (fun s p => s.insert p) {}
+              | none => {}
+            for r in tgtLive do
+              if !tgtParams.contains r && !killed.contains r then
+                cur := cur.insert r
+        if cur.size > startSize then
+          liveInMap := liveInMap.insert bid cur
+          for p in predsMap.getD bid #[] do
+            liveDirty := liveDirty.insert p
+  let factPrimary : SymFact → VReg
+    | .isConst r _       => r
+    | .isAlias r _       => r
+    | .isAddOff r _ _    => r
+    | .isStackOff r _    => r
+    | .isCmp r _ _ _     => r
+    | .inRange r _       => r
+  let pruneForTarget (tgt : BlockId) (fs : List SymFact) : List SymFact := Id.run do
+    let mut need := liveInMap.getD tgt {}
+    for _ in [0:4] do
+      let prev := need.size
+      for fact in fs do
+        if need.contains (factPrimary fact) then
+          match fact with
+          | .isAlias _ src => need := need.insert src
+          | .isAddOff _ b _ => need := need.insert b
+          | .isCmp _ _ l rhs => need := (need.insert l).insert rhs
+          | _ => pure ()
+      if need.size == prev then break
+    return fs.filter fun fact => need.contains (factPrimary fact)
   -- 2. Forward dataflow intersection of `SymFact`s (starting empty at block 0)
   let mut inMap : Std.HashMap BlockId (Option (List SymFact)) := ({} : Std.HashMap BlockId (Option (List SymFact))).insert 0 (some [])
   let stepBlockEnd (inF : List SymFact) (b b' : Block) : List SymFact :=
@@ -2568,7 +2724,7 @@ def computeForwardFactCert (f f' : Func) :
         if !tb.params.contains b0 then acc := .isAddOff p b0 o0 :: acc
       if let some so := factsStackOff? endF a then acc := .isStackOff p so :: acc
       return acc
-    paramFacts ++ kept
+    pruneForTarget tb.id (paramFacts ++ kept)
   let joinFacts (widen : Bool) (cur edge : List SymFact) : List SymFact :=
     cur.filterMap fun fact =>
       match fact with
@@ -2576,9 +2732,15 @@ def computeForwardFactCert (f f' : Func) :
         let rEdge := factsRange edge r
         let joined := VRange.join rng rEdge
         if widen then
-          -- Widening phase: keep `.inRange` only when already a fixpoint (`rEdge ⊆ rng`),
-          -- otherwise widen immediately to `top` (`none`) so loops converge in finite steps.
-          if joined == rng then some (.inRange r rng) else none
+          -- Widening phase: keep `.inRange` when already a fixpoint (`rEdge ⊆ rng`); otherwise widen
+          -- monotonically through the finite standard width bounds `u8 → u16 → u32 → top` (`none`).
+          -- `joined ⊋ rng` forces a strictly higher bound each time, so every fact changes at most
+          -- 4 times (loops converge in finite steps) while sub-word / 32-bit bounds survive loops.
+          if joined == rng then some (.inRange r rng)
+          else if joined.hi ≤ VRange.u8.hi then some (.inRange r VRange.u8)
+          else if joined.hi ≤ VRange.u16.hi then some (.inRange r VRange.u16)
+          else if joined.hi ≤ VRange.u32.hi then some (.inRange r VRange.u32)
+          else none
         else
           if joined.lo == 0 && joined.hi == VRange.top.hi then none
           else some (.inRange r joined)
@@ -2601,38 +2763,17 @@ def computeForwardFactCert (f f' : Func) :
         | some (op2, l2, r2) =>
           if decide (op = op2) && factsEq edge l l2 && factsEq edge rhs r2 then some (.isCmp r op l rhs) else none
         | none => none
-  -- Phase 1: exact `VRange.join` fixpoint (preserves exact DAG-joined ranges).
+  -- Phase 1: exact `VRange.join` RPO dirty-bit fixpoint (preserves exact DAG-joined ranges).
+  -- In RPO order, a DAG converges in a single pass, while loops re-run only dirty loop blocks.
   let mut phase1Converged := false
+  let mut dirty : Std.HashSet BlockId := ({} : Std.HashSet BlockId).insert 0
   for _ in [0:f.blocks.size + 4] do
-    let mut changed := false
-    for bid in reach do
-      if let some inF := inMap.getD bid none then
-        if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
-          let endF := stepBlockEnd inF b b'
-          for (tgt, args) in b'.term.edges do
-            if let some tb := blkMap.get? tgt then
-              if tb.params.size == args.size then
-                let edgeF := transferEdge endF tb args
-                match inMap.getD tgt none with
-                | none =>
-                  inMap := inMap.insert tgt (some edgeF)
-                  changed := true
-                | some curF =>
-                  let joined := joinFacts false curF edgeF
-                  if joined != curF then
-                    inMap := inMap.insert tgt (some joined)
-                    changed := true
-    if !changed then
+    if dirty.isEmpty then
       phase1Converged := true
       break
-  -- Phase 2 (widening): if exact `VRange.join` did not stabilize (e.g. ascending/descending
-  -- counting loops like `i := 0; i := i + 1`), widen any still-growing `.inRange` immediately
-  -- to `top` (`none`) while preserving all already-converged DAG ranges and alias/const facts.
-  -- Every update strictly shrinks `inMap` fact lists, guaranteeing a true fixpoint!
-  if !phase1Converged then
-    for _ in [0:f.blocks.size * 4 + 32] do
-      let mut changed := false
-      for bid in reach do
+    for bid in rpo do
+      if dirty.contains bid then
+        dirty := dirty.erase bid
         if let some inF := inMap.getD bid none then
           if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
             let endF := stepBlockEnd inF b b'
@@ -2643,13 +2784,44 @@ def computeForwardFactCert (f f' : Func) :
                   match inMap.getD tgt none with
                   | none =>
                     inMap := inMap.insert tgt (some edgeF)
-                    changed := true
+                    dirty := dirty.insert tgt
                   | some curF =>
-                    let joined := joinFacts true curF edgeF
+                    let joined := joinFacts false curF edgeF
                     if joined != curF then
                       inMap := inMap.insert tgt (some joined)
-                      changed := true
-      if !changed then break
+                      dirty := dirty.insert tgt
+  if dirty.isEmpty then
+    phase1Converged := true
+  -- Phase 2 (widening): if exact `VRange.join` did not stabilize (e.g. ascending/descending
+  -- counting loops like `i := 0, i := i + 1`), widen any still-growing `.inRange` through
+  -- `u8 → u16 → u32 → top` while preserving all already-converged DAG ranges and alias/const facts
+  -- (e.g. `v := x &&& 0xFFFFFFFF` keeps `v ∈ u32` even though the loop-carried `x` goes to `top`).
+  -- Every update either drops a fact or lifts its range to a strictly higher standard bound
+  -- (at most 4 changes per fact), so `inMap` descends a finite-height lattice to a true fixpoint!
+  if !phase1Converged then
+    for bid in rpo do
+      if inMap.contains bid then dirty := dirty.insert bid
+    for _ in [0:f.blocks.size * 8 + 64] do
+      if dirty.isEmpty then break
+      for bid in rpo do
+        if dirty.contains bid then
+          dirty := dirty.erase bid
+          if let some inF := inMap.getD bid none then
+            if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
+              let endF := stepBlockEnd inF b b'
+              for (tgt, args) in b'.term.edges do
+                if let some tb := blkMap.get? tgt then
+                  if tb.params.size == args.size then
+                    let edgeF := transferEdge endF tb args
+                    match inMap.getD tgt none with
+                    | none =>
+                      inMap := inMap.insert tgt (some edgeF)
+                      dirty := dirty.insert tgt
+                    | some curF =>
+                      let joined := joinFacts true curF edgeF
+                      if joined != curF then
+                        inMap := inMap.insert tgt (some joined)
+                        dirty := dirty.insert tgt
   let factMap : List (BlockId × List SymFact) :=
     reach.map fun bid => (bid, (inMap.getD bid none).getD [])
   return (factMap, reach)
@@ -2755,8 +2927,12 @@ private theorem funcSameProgEquiv_of_same_params_blocks {σ : Type} (sys : IRSys
               · rfl
   have hInit : ∀ args mem sp ro, initFuncIRState f1 args mem sp ro = initFuncIRState f2 args mem sp ro := by
     intro args mem sp ro; unfold initFuncIRState; rw [hP]
-  exact ⟨fun fuel args mem sp ro env rv mem' env' h => ⟨fuel, by rw [← hInit, ← hEv]; exact h⟩,
-         fun fuel args mem sp ro env rv mem' env' h => ⟨fuel, by rw [hInit, hEv]; exact h⟩⟩
+  refine ⟨fun fuel args mem sp ro rb env rv mem' env' h => ⟨fuel, ?_⟩,
+         fun fuel args mem sp ro rb env rv mem' env' h => ⟨fuel, ?_⟩⟩
+  · rw [← hInit, ← hEv]
+    exact h
+  · rw [hInit, hEv]
+    exact h
 
 /-- **THEOREM (`validateFuncOptTrace` Soundness)**:
     Every validated trace `fRaw ↦* fOpt` preserves `labelPrefix`, `params.size`, and
@@ -2915,6 +3091,7 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
         rcases hRawMid lbl with ⟨hn1, _⟩ | ⟨h1', h2, hf1', hf2, hPar, hEq⟩
         · rw [hf1] at hn1; cases hn1
         · rw [hf1] at hf1'; cases hf1'; exact ⟨h2, hf2, hPar.symm, fun P => (hEq P).1⟩)
+      rfl
   have hMidToRaw : ∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg midProg sys fuel inputPtr mem sp ro env = .halted rv mem' env' →
       ∃ fuel', evalIRProg rawProg sys fuel' inputPtr mem sp ro env = .halted rv mem' env' :=
@@ -2924,6 +3101,7 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
         rcases hRawMid lbl with ⟨_, hn2⟩ | ⟨h1, h2', hf1, hf2', hPar, hEq⟩
         · rw [hf2] at hn2; cases hn2
         · rw [hf2] at hf2'; cases hf2'; exact ⟨h1, hf1, hPar, fun P => (hEq P).2⟩)
+      rfl
   -- Connect `pruned ↔ optProg` (same entry & helper params/blocks!)
   have hPrOptPair : ∀ (l1 l2 : List Func), l1.length = l2.length →
       (∀ p ∈ l1.zip l2, p.1.labelPrefix = p.2.labelPrefix ∧ p.1.params = p.2.params ∧ p.1.blocks = p.2.blocks) →
@@ -2957,6 +3135,7 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
         rcases hOptPr lbl with ⟨_, hn2⟩ | ⟨h1, h2', hf1, hf2', hPar, hEq⟩
         · rw [hf2] at hn2; cases hn2
         · rw [hf2] at hf2'; cases hf2'; exact ⟨h1, hf1, hPar, fun P => (hEq P).2⟩)
+      (ByteArray.ext hRodata)
   have hOptToPr : ∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg optProg sys fuel inputPtr mem sp ro env = .halted rv mem' env' →
       ∃ fuel', evalIRProg pruned sys fuel' inputPtr mem sp ro env = .halted rv mem' env' :=
@@ -2966,6 +3145,7 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
         rcases hOptPr lbl with ⟨hn1, _⟩ | ⟨h1', h2, hf1', hf2, hPar, hEq⟩
         · rw [hf1] at hn1; cases hn1
         · rw [hf1] at hf1'; cases hf1'; exact ⟨h2, hf2, hPar.symm, fun P => (hEq P).1⟩)
+      (ByteArray.ext hRodata).symm
   -- Compose `rawProg ↔ midProg = pruned ↔ optProg` + `.rodata` and `stackAllocBytes` equality!
   refine ⟨?_, ?_, ByteArray.ext hRodata, hStack⟩
   · intro fuel inputPtr mem sp ro env rv mem' env' h
@@ -3015,7 +3195,7 @@ def witnessRawProg : Program :=
             .constImm 6 0,
             .constImm 7 8,
             .stackAddr 8 (-8),
-            .syscall none "sol_memset_" #[8, 6, 7],  -- 8-byte memset → 1 storeStackImm .b8!
+            .storeStackImm .b8 (-8) 0,
             .load .b8 9 0 0,
             .load .b8 10 0 0,           -- local load-CSE → mov 10, 9!
             .binOp .sub64 11 9 10       -- sub64 of equal regs → constImm 11 0!
@@ -3037,7 +3217,7 @@ def witnessRawProg : Program :=
     rodata := ByteArray.empty }
 
 /-- Concrete optimized program & multi-pass certificate witnessing:
-    - Step 1 (`forwardOpt`): pow2 mul→shift (`binImm .lsh64`), `add 0 → mov`, 8-byte `sol_memset_` → 1 `storeStackImm .b8`,
+    - Step 1 (`forwardOpt`): pow2 mul→shift (`binImm .lsh64`), `add 0 → mov`,
       local load-CSE (`load → mov`), `sub64 x x → constImm 0`, constant branch folding `br 0 → jmp 1`!
     - Step 2 (`dce`): eliminates all dead pure statements (`constImm`, `lsh64`, `mov`, etc.) while PRESERVING
       memory-effecting `storeStackImm` and trapping/aliasing `load`s!
@@ -3113,7 +3293,7 @@ theorem witnessRawProg_certifyLowered :
   decide
 
 /-- **NON-VACUITY WITNESS 2 (`validateOptProgram` Across ForwardOpt + DCE + CFGCleanup + DeadHelperRemoval)**:
-    Verifies a genuine 4-stage optimization (`forwardOpt` pow2 shift + `add 0` + `sol_memset_` inline +
+    Verifies a genuine 4-stage optimization (`forwardOpt` pow2 shift + `add 0` +
     load-CSE + branch folding → `dce` → `cfgCleanup` trampoline collapse + unreachable block pruning →
     `removeDeadHelpers`) completely inside Lean's kernel via `decide` (ZERO `ofReduceBool`/`trustCompiler`)! -/
 theorem witnessRawProg_validateOpt :

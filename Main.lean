@@ -5,7 +5,8 @@
     lake exe lean-svm build <Module> <DeclName> -o <out.so> [--dump-ir] [--dump-asm]
 -/
 import Lean
-import LeanSVM
+import LeanSVM.Compiler.CertifyBase
+import LeanSVM.Compiler.CertificateArtifact
 
 open Lean
 open LeanSVM.Compiler
@@ -18,7 +19,9 @@ private def usage : String :=
   "  lean-svm certify <ModuleName> <EntrypointDecl>\n\n" ++
   "Options:\n" ++
   "  -o <path>         Output Solana sBPF v3 ELF64 .so file path (required for build)\n" ++
-  "  --certify         Emit certified pre-peephole ELF (`validateProgramRefinement = true`, skips unverified peephole)\n" ++
+  "  --certify         Emit certified pre-peephole ELF (spill-safety, source-bound lowering, .text)\n" ++
+  "  --certify-strict  Alias for --certify (full strict certification)\n" ++
+  "  --certify-artifact <path>  Write canonical SHA-256 certificate (implies --certify)\n" ++
   "  --dump-ir         Print raw and optimized SbfIR to stdout\n" ++
   "  --dump-asm        Print generated sBPF v3 assembly to stdout\n" ++
   "  -h, --help        Show this help message\n\n" ++
@@ -33,6 +36,7 @@ def main (args : List String) : IO UInt32 := do
   | [] | ["-h"] | ["--help"] =>
     IO.println usage
     return 0
+  | "certify" :: modStr :: declStr :: ["--certify-strict"]
   | "certify" :: modStr :: declStr :: [] =>
     initSearchPath (← findSysroot)
     let lakeLib : System.FilePath := ".lake/build/lib/lean"
@@ -46,26 +50,42 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"error: failed to import Lean module '{modStr}': {e}"
       IO.eprintln "hint: run `lake build` first so the module .olean is up to date"
       return 1
-    match compileEntrypointCertified env declName {} with
+    match diagnoseStrict env declName {} with
     | .error err =>
-      IO.eprintln s!"certify error ({declStr}): {err}"
+      IO.eprintln s!"certify error ({declStr}): {repr err}"
       return 1
     | .ok res =>
       IO.println res.formatCertStats
       return 0
   | "build" :: modStr :: declStr :: rest =>
     let mut outPath? : Option System.FilePath := none
+    let mut artifactPath? : Option System.FilePath := none
     let mut dumpIR := false
     let mut dumpAsm := false
     let mut certify := false
+    let mut certificationMode := CertificationMode.strict
     let mut cur := rest
     while !cur.isEmpty do
       match cur with
       | "-o" :: p :: tail =>
         outPath? := some ⟨p⟩
         cur := tail
+      | "--certify-artifact" :: p :: tail =>
+        if p.isEmpty || p.startsWith "-" then
+          IO.eprintln "usage error: --certify-artifact requires a path that does not start with '-'"
+          return 1
+        artifactPath? := some ⟨p⟩
+        certify := true
+        cur := tail
+      | ["--certify-artifact"] =>
+        IO.eprintln "usage error: --certify-artifact requires a path"
+        return 1
       | "--certify" :: tail =>
         certify := true
+        cur := tail
+      | "--certify-strict" :: tail =>
+        certify := true
+        certificationMode := .strict
         cur := tail
       | "--dump-ir" :: tail =>
         dumpIR := true
@@ -79,7 +99,9 @@ def main (args : List String) : IO UInt32 := do
         return 1
 
     let some outPath := outPath?
-      | do IO.eprintln "error: missing required -o <output.so> argument"; return 1
+      | do
+          IO.eprintln "error: missing required -o <output.so> argument"
+          return 1
 
     -- Initialize Lean search path including `.lake/build/lib/lean`
     initSearchPath (← findSysroot)
@@ -99,13 +121,17 @@ def main (args : List String) : IO UInt32 := do
 
     let opts : CompileOptions := { dumpIR, dumpAsm }
     if certify then
-      match compileEntrypointCertified env declName opts with
+      match compileEntrypointCertifiedWith certificationMode env declName opts with
       | .error err =>
         IO.eprintln s!"compile error ({declStr}): {err}"
         return 1
       | .ok res =>
         if let some parent := outPath.parent then
           IO.FS.createDirAll parent
+        if let some path := artifactPath? then
+          if let some parent := path.parent then
+            IO.FS.createDirAll parent
+          CertificateArtifact.writeCertificate path res
         IO.FS.writeBinFile outPath res.elfBytes
         if dumpIR then
           IO.println "=== RAW SbfIR ==="

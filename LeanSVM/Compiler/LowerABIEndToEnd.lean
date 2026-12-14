@@ -1129,7 +1129,7 @@ theorem checkCursorNodeABI_sound {ctx n}
             intro ks x ms ic cs hr he
             refine OrdinaryLift.Effects.checkSyscall_sound_framed
               (Bool.and_eq_true_iff.mp hsys).1 x ks ms ic cs ?_ hr
-            intro _ _ _ _ _ _ mc _ _ mem _ mem2 _ hm hcall
+            intro _ _ _ _ _ _ mc _ _ _ mem _ mem2 _ _ _ hm hcall
             have hmeq : mc.mem = mem2 := funext fun a => hm a (he a)
             exact ⟨mem, hmeq ▸ hcall, fun _ _ => rfl⟩
           exact narrow_lift_simulation (computeNarrow_checked ctx.target) hbase

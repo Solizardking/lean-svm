@@ -617,6 +617,33 @@ theorem allocation_correspondence_sites {p : Program} {f : Func} {s : Site}
     rw [hp]
   · rw [source_allocation, hp]
 
+/-- Directed CFG reachability between blocks in `f` (one or more terminator edges). -/
+def blockReachesAux (f : Func) (target : BlockId) :
+    Nat → List BlockId → List BlockId → Bool
+  | 0, _, _ => false
+  | _, [], _ => false
+  | fuel + 1, cur :: rest, visited =>
+    let visited' := cur :: visited
+    let succs := match f.blocks.find? (fun b => b.id == cur) with
+      | some b => b.term.succs.toList
+      | none => []
+    if succs.contains target then true
+    else
+      let fresh := succs.filter fun s => !visited'.contains s && !rest.contains s
+      blockReachesAux f target fuel (fresh ++ rest) visited'
+
+def blockReaches (f : Func) (src dst : BlockId) : Bool :=
+  blockReachesAux f dst (f.blocks.size + 1) [src] []
+
+/-- Intra-procedural strict precedence: `a` executes strictly before `b` in `f` without a CFG
+    cycle back from `b` to `a`. -/
+def locStrictlyBefore (f : Func) (a b : IRLoc) : Bool :=
+  a.helperLabel? == b.helperLabel? &&
+    if a.blockId == b.blockId then
+      a.stmtIdx < b.stmtIdx && !blockReaches f a.blockId a.blockId
+    else
+      blockReaches f a.blockId b.blockId && !blockReaches f b.blockId a.blockId
+
 /-- All certified `rawStackAlloc` sites `(dst, off, align8 bytes)` in the same function as `n`. -/
 def funcAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) :
     List (VReg × Int16 × Nat) :=
@@ -631,11 +658,26 @@ def funcAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) :
       | none => none
     else none
 
+/-- Certified `rawStackAlloc` sites in `f` that strictly precede `n` in execution order. -/
+def prevAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (f : Func) (n : LowerNode) :
+    List (VReg × Int16 × Nat) :=
+  ctx.cert.nodes.toList.filterMap fun m =>
+    if locStrictlyBefore f m.irLoc n.irLoc then
+      match nodeSiteWithFacts? (atLoc ctx.target rf m.irLoc) ctx m with
+      | some site =>
+        if 0 < site.bytes && site.bytes ≤ 4096 &&
+            site.off.toInt + (align8 site.bytes : Int) ≤ 0 then
+          some (site.dst, site.off, align8 site.bytes)
+        else none
+      | none => none
+    else none
+
 /-- An allocation site either starts at frame top (`off = -align8 bytes`) or stacks immediately
-    below another `rawStackAlloc` site in the same function (`prev.off = off + align8 bytes`). -/
-def stackOffsetValid (extraSites : List (VReg × Int16 × Nat)) (site : Site) : Bool :=
+    below a strictly earlier `rawStackAlloc` site in the same function
+    (`prev.off = off + align8 bytes`). -/
+def stackOffsetValid (predSites : List (VReg × Int16 × Nat)) (site : Site) : Bool :=
   decide (site.off.toInt = -(align8 site.bytes : Int)) ||
-    extraSites.any fun e => e.2.1.toInt == site.off.toInt + (align8 site.bytes : Int)
+    predSites.any fun e => e.2.1.toInt == site.off.toInt + (align8 site.bytes : Int)
 
 /-- Syntax evidence is independent of the operational frontier hypothesis. Reservations
 are scanned from the actual function, including zero stores, bounded packed-call ABI slots,
@@ -648,8 +690,9 @@ def checkStackAllocNodeCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode)
     | none => false
     | some s =>
       let extraSites := funcAllocSites rf ctx n
+      let predSites := prevAllocSites rf ctx f n
       checkStackAllocSites ctx.target f site extraSites (.stackAddr site.dst site.off) &&
-        stackOffsetValid extraSites site &&
+        stackOffsetValid predSites site &&
         decide (fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
           s.srcCode = body ∧ NodePreserves ctx n s dst site)
   | _, _, _, _ => false

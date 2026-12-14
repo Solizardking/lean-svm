@@ -154,8 +154,10 @@ def checkSafeSyscallABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
     agreeing outside `x.privateRegion`. Automatic for `log64`, `memset`, `clock`, and empty
     `privateRegion`, and discharged by `LowerSyscallFraming` for PDA and CPI syscalls. -/
 def SyscallRespectsPrivate (x : Input) (ms : MonoState) : Prop :=
-  ∀ dst sym args body env k mc callArgs rv mem host mem2,
+  ∀ dst sym args body env k mc xs callArgs rv mem host mem2,
     ms = .running (.letBind dst (.externCall sym args) body) env k mc →
+    evalAtoms env args = some xs →
+    sysArgs xs = some callArgs →
     MemAgreeOutside x.privateRegion mc.mem mem2 →
     solanaSyscallSem.call sym callArgs mc.mem mc.host = some (rv, mem, host) →
     ∃ mem', solanaSyscallSem.call sym callArgs mem2 mc.host = some (rv, mem', host) ∧
@@ -204,7 +206,7 @@ theorem checkSha256ABI_sound (ctx : LowerCtx) (n : LowerNode)
   apply lift_simulation (compute_checked ctx.target)
   intro ks x ms ic cs hr hsha
   apply OrdinaryLift.Effects.checkSyscall_sound_at hc x ks ms ic cs hr
-  intro dst sym args body env k mc rv mem host hcode hms rs heval hlen hcall
+  intro dst sym args body env k mc rv mem host hcode hms rs heval hlen _ hcall
   simp only [hcode, Bool.and_eq_true, beq_iff_eq] at hs
   obtain ⟨rfl, hlen3⟩ := hs
   have hrlen : rs.length = 3 := hlen.symm.trans hlen3
@@ -859,15 +861,18 @@ theorem checkSafeSyscallABI_scratch_sim {priv : Input → Ptr → Prop} {ctx n}
       (.running code env k (rebaseMach ic.env.stackSp mc)) ic cs :=
     ⟨c0, e0, kont0, mach0, he0, hc0, hk0.1, hd0, hf0, hb0, hl0, hm0, hh0, hsp0, hro0, hv0, hj0⟩
   have hfacts := hk0.2
-  have hframed : ∀ dst sym args body env' k' mc' callArgs rv mem host mem2,
+  have hframed : ∀ dst sym args body env' k' mc' xs callArgs rv mem host mem2,
       MonoState.running code env k (rebaseMach ic.env.stackSp mc) =
         .running (.letBind dst (.externCall sym args) body) env' k' mc' →
+      evalAtoms env' args = some xs →
+      sysArgs xs = some callArgs →
       MemAgreeOutside (priv x) mc'.mem mem2 →
       solanaSyscallSem.call sym callArgs mc'.mem mc'.host = some (rv, mem, host) →
       ∃ mem', solanaSyscallSem.call sym callArgs mem2 mc'.host = some (rv, mem', host) ∧
         MemAgreeOutside (priv x) mem mem' := by
-    intro dst sym args body env' k' mc' callArgs rv mem host mem2 hms' hm hcall
-    injection hms' with hce _ _ hmc'
+    intro dst sym args body env' k' mc' xs callArgs rv mem host mem2 hms' hev hsys hm hcall
+    injection hms' with hce henv _ hmc'
+    subst henv
     subst hmc'
     have hss : SafeSyscall sym := by
       have hsc : SafeCode (.letBind dst (.externCall sym args) body) := by
@@ -883,8 +888,8 @@ theorem checkSafeSyscallABI_scratch_sim {priv : Input → Ptr → Prop} {ctx n}
       rcases orig with ⟨rv0, mem0, host0⟩
       simp only [horig, rebaseCall, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hcall
       obtain ⟨rfl, rfl, rfl⟩ := hcall
-      obtain ⟨mem', hcall2, hm'⟩ := hresp0 dst sym args body env k mc callArgs rv0 mem0 host0 mem2
-        (hce ▸ rfl) hm horig
+      obtain ⟨mem', hcall2, hm'⟩ := hresp0 dst sym args body env k mc xs callArgs rv0 mem0 host0 mem2
+        (hce ▸ rfl) hev hsys hm horig
       refine ⟨mem', ?_, hm'⟩
       rw [syscall_rebase sym callArgs mem2 mc.host ic.env.stackSp hss, hcall2]
       rfl

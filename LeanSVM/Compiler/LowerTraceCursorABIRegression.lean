@@ -402,7 +402,7 @@ private theorem displaced_boundaryLoads (x : Input) (ms : MonoState) :
     have hno := displaced_boundary_no_extern_nodes n hn
     rw [heq] at hno
     exact False.elim hno
-  · intro dst sym args body env k mc callArgs rv mem host mem2 hms2
+  · intro dst sym args body env k mc xs callArgs rv mem host mem2 hms2
     have h1 := hms.symm.trans hms2
     have heq : n.srcCode = .letBind dst (.externCall sym args) body := by
       injection h1
@@ -1081,7 +1081,7 @@ private theorem emptyPrivate_boundaryLoads (ctx : LowerCtx) (x : Input) (ms : Mo
         intro q
         exact ⟨fun _ _ hf => hf, fun _ _ hf => hf, hbv _ _, ih _⟩
     exact hall len.toNat p
-  · intro _ _ _ _ _ _ mc callArgs rv mem host mem2 _ hm hcall
+  · intro _ _ _ _ _ _ mc _ callArgs rv mem host mem2 _ _ _ hm hcall
     have hmeq : mem2 = mc.mem := funext fun a => (hm a id).symm
     subst hmeq
     exact ⟨mem, hcall, fun _ _ => rfl⟩

@@ -617,10 +617,12 @@ theorem allocation_correspondence_sites {p : Program} {f : Func} {s : Site}
     rw [hp]
   · rw [source_allocation, hp]
 
-/-- Directed CFG reachability between blocks in `f` (one or more terminator edges). -/
+/-- Directed CFG reachability between blocks in `f` (one or more terminator edges).
+    Deduplicates successors and only enqueues blocks present in `f.blocks` so fuel
+    `f.blocks.size + 1` is never exhausted by duplicate successors or phantom IDs. -/
 def blockReachesAux (f : Func) (target : BlockId) :
     Nat → List BlockId → List BlockId → Bool
-  | 0, _, _ => false
+  | 0, _, _ => true
   | _, [], _ => false
   | fuel + 1, cur :: rest, visited =>
     let visited' := cur :: visited
@@ -629,20 +631,48 @@ def blockReachesAux (f : Func) (target : BlockId) :
       | none => []
     if succs.contains target then true
     else
-      let fresh := succs.filter fun s => !visited'.contains s && !rest.contains s
+      let fresh := succs.eraseDups.filter fun s =>
+        !visited'.contains s && !rest.contains s && f.blocks.any (fun b => b.id == s)
       blockReachesAux f target fuel (fresh ++ rest) visited'
 
 def blockReaches (f : Func) (src dst : BlockId) : Bool :=
   blockReachesAux f dst (f.blocks.size + 1) [src] []
 
-/-- Intra-procedural strict precedence: `a` executes strictly before `b` in `f` without a CFG
-    cycle back from `b` to `a`. -/
+/-- Directed CFG reachability from `cur` to `target` without passing through `avoid`
+    (zero or more edges). Fail-closed: returns `true` if fuel ever reaches `0`. -/
+def blockReachesAvoidingAux (f : Func) (target avoid : BlockId) :
+    Nat → List BlockId → List BlockId → Bool
+  | 0, _, _ => true
+  | _, [], _ => false
+  | fuel + 1, cur :: rest, visited =>
+    if cur == avoid then blockReachesAvoidingAux f target avoid fuel rest visited
+    else if cur == target then true
+    else
+      let visited' := cur :: visited
+      let succs := match f.blocks.find? (fun b => b.id == cur) with
+        | some b => b.term.succs.toList
+        | none => []
+      let fresh := succs.eraseDups.filter fun s =>
+        s != avoid && !visited'.contains s && !rest.contains s &&
+          f.blocks.any (fun b => b.id == s)
+      blockReachesAvoidingAux f target avoid fuel (fresh ++ rest) visited'
+
+/-- True iff every path from `f`'s entry block to `target` must pass through `dom`. -/
+def blockDominates (f : Func) (dom target : BlockId) : Bool :=
+  match f.blocks[0]? with
+  | some entry => !blockReachesAvoidingAux f target dom (f.blocks.size + 1) [entry.id] []
+  | none => false
+
+/-- Intra-procedural strict precedence: `a` dominates and executes strictly before `b` in `f`
+    without a CFG cycle back from `b` to `a`. -/
 def locStrictlyBefore (f : Func) (a b : IRLoc) : Bool :=
   a.helperLabel? == b.helperLabel? &&
     if a.blockId == b.blockId then
       a.stmtIdx < b.stmtIdx && !blockReaches f a.blockId a.blockId
     else
-      blockReaches f a.blockId b.blockId && !blockReaches f b.blockId a.blockId
+      blockReaches f a.blockId b.blockId &&
+        blockDominates f a.blockId b.blockId &&
+        !blockReaches f b.blockId a.blockId
 
 /-- All certified `rawStackAlloc` sites `(dst, off, align8 bytes)` in the same function as `n`. -/
 def funcAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) :

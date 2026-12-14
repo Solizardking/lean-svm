@@ -11,10 +11,10 @@ inductive CertificationMode where
   | strict
   deriving BEq, DecidableEq
 
-/-- Compatibility uses static spill analysis. Strict proofs require runtime spill admissibility. -/
+/-- Both compatibility and strict certification enforce static spill-write safety (`validateTraceSpillSafe`). -/
 def CertificationMode.checkStaticSpills : CertificationMode → Bool
   | .compat => true
-  | .strict => false
+  | .strict => true
 
 /-- Apply presentation options without changing any certified artifact. -/
 def CertifiedCompileResult.withOptions (r : CertifiedCompileResult) (opts : CompileOptions) :
@@ -163,7 +163,7 @@ def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
 Core compilation errors retain their original message. Later checks report the first rejected stage. -/
 def diagnoseStrict (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
     Except StrictStageError CertifiedCompileResult := do
-  let r ← (compileEntrypointCertifiedCore env entry false).mapError StrictStageError.compileFailed
+  let r ← (compileEntrypointCertifiedCore env entry true).mapError StrictStageError.compileFailed
   let (m, ro) ← diagnoseStrictExtract env entry
   let ev ← diagnoseStrictReplay entry (r.withOptions opts).rawProg m ro
   diagnoseStrictValidate (r.withOptions opts) ev
@@ -241,7 +241,7 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
     (r : CertifiedCompileResult) (h : diagnoseStrict env entry opts = .ok r) :
     compileEntrypointCertifiedStrict env entry opts = .ok r := by
   unfold diagnoseStrict at h
-  cases hc : compileEntrypointCertifiedCore env entry false with
+  cases hc : compileEntrypointCertifiedCore env entry true with
   | error msg => simp [hc, Except.mapError, bind, Except.bind] at h
   | ok c =>
     simp only [hc, Except.mapError, bind, Except.bind] at h
@@ -468,7 +468,7 @@ theorem compileEntrypointCertified_certifies_lower
           LowerScratchObs.LowerRefinesCursorAt priv ev.monoProg ev.rodata r.rawProg x) := by
   unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith at h
   simp only [CertificationMode.checkStaticSpills] at h
-  cases hc : compileEntrypointCertifiedCore env entry false with
+  cases hc : compileEntrypointCertifiedCore env entry true with
   | error msg => simp [hc, bind, Except.bind] at h
   | ok c =>
     simp only [hc, bind, Except.bind] at h

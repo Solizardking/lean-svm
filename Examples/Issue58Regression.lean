@@ -577,6 +577,15 @@ private def readonlyCountBoundary (count : UInt64) : Program :=
 #guard (checkSpillSafety (readonlyCountBoundary 255)).isNone
 #guard (checkSpillSafety (readonlyCountBoundary 256)).isSome
 
+-- Reused overlapping stack arg-pack buffers (percolator-lean#164): a prior higher-offset
+-- `stackAddr` must not clamp a subsequent lower-offset buffer's upper bound below `sp`.
+#guard (checkSpillSafety (straight #[.stackAddr 1 (-16), .stackAddr 2 (-32),
+  .storeImm .b8 2 24 1] 32)).isNone
+#guard (checkSpillSafety (straight #[.stackAddr 1 (-16), .stackAddr 2 (-32),
+  .storeImm .b8 2 32 1] 32)).isSome
+#guard (checkSpillSafety (straight #[.stackAddr 1 (-16), .stackAddr 2 (-32),
+  .storeImm .b8 2 (-8) 1] 32)).isSome
+
 -- Test the actual lowered IR, including the lowerer's inlined cursor arithmetic.
 open Lean Elab Command in
 run_cmd do

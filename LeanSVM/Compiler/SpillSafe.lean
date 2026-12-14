@@ -274,12 +274,9 @@ private def spillCanonical (s : SpillState) (args : Array SpillVal) : Bool := Id
       (match spillRead s (info.shift 16) 8 with
         | .header j true .. => j == k | _ => false)
     | _ => false
-private def spillBox (f : Func) (s : SpillState) (sp off : Int) : SpillVal := Id.run do
-  let mut hi : Int := 0
-  for (_, v) in s.regs do
-    if let .stackPtr bl bh _ _ := v then if sp + off < bl && bh ≤ sp then hi := min hi (bl - sp)
-  return if -(f.stackAllocBytes : Int) ≤ off && off < hi && f.stackAllocBytes ≤ 4096 then
-    .stackPtr (sp + off) (sp + hi) (sp + off) (sp + off) else .unknown
+private def spillBox (f : Func) (sp off : Int) : SpillVal :=
+  if -(f.stackAllocBytes : Int) ≤ off && off < 0 && f.stackAllocBytes ≤ 4096 then
+    .stackPtr (sp + off) sp (sp + off) (sp + off) else .unknown
 private def spillSysWrites (s : SpillState) (sym : String) (args : Array SpillVal) : Option (Array (SpillVal × Nat)) :=
   let a (i : Nat) := args[i]?.getD .unknown
   let fixed (i n : Nat) := some #[(a i, n)]
@@ -380,16 +377,41 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
         | .const n => if n.toNat ≤ 65536 then some (r, n) else none
         | _ => none)
     let first ← spillRequire (blocks.get? 0) "missing entry block"
+    let mut rpo : Std.HashMap BlockId Nat := {}
+    let mut post : Array BlockId := #[]
+    let mut dfsVis : Std.HashMap BlockId Bool := {}
+    let mut dfsStk : Array (BlockId × Bool) := #[(0, false)]
+    while !dfsStk.isEmpty do
+      let (nid, expanded) := dfsStk.back!
+      dfsStk := dfsStk.pop
+      if expanded then
+        post := post.push nid
+      else if !dfsVis.contains nid then
+        dfsVis := dfsVis.insert nid true
+        dfsStk := dfsStk.push (nid, true)
+        if let some nb := blocks.get? nid then
+          for t in nb.term.succs do
+            if !dfsVis.contains t then dfsStk := dfsStk.push (t, false)
+    for i in [:post.size] do
+      rpo := rpo.insert post[post.size - 1 - i]! i
     let mut states := ({} : Std.HashMap (BlockId × Array (VReg × UInt64)) SpillState)
       |>.insert (key first initial) initial
     let mut pending := #[key first initial]
     let mut queued := states.map fun _ _ => true
     let mut results : Array (SpillState × SpillVal) := #[]
-    let mut head := 0
-    while head < pending.size do
-      if head > 65538 * (f.blocks.size + 1) then throw "analysis partition budget exhausted"
-      let k := pending[head]!
-      head := head + 1
+    let mut visited := 0
+    while !pending.isEmpty do
+      if visited > 65538 * (f.blocks.size + 1) then throw "analysis partition budget exhausted"
+      let mut bestIdx := 0
+      let mut bestOrd := rpo.getD pending[0]!.1 0
+      for idx in [1:pending.size] do
+        let ord := rpo.getD pending[idx]!.1 0
+        if ord < bestOrd then
+          bestOrd := ord
+          bestIdx := idx
+      let k := pending[bestIdx]!
+      pending := pending.set! bestIdx pending.back! |>.pop
+      visited := visited + 1
       queued := queued.erase k
       let b ← spillRequire (blocks.get? k.1) "missing block"
       if let some start := states.get? k then
@@ -412,7 +434,7 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
                 |>.getD (.range 0 1)
             | .binOp op _ a c => value := spillEval s op (get a) (get c)
             | .binImm op _ a im => value := spillEval s op (get a) (.const im.toInt64.toUInt64)
-            | .stackAddr _ off => value := spillBox f s sp off.toInt
+            | .stackAddr _ off => value := spillBox f sp off.toInt
             | .load sz _ r off => value := spillRead s ((get r).shift off.toInt) (rodataStride sz)
             | .loadStack sz _ off => value := spillRead s (frame off) (rodataStride sz)
             | .store sz r off v => write := some ((get r).shift off.toInt, rodataStride sz, get v)
@@ -449,8 +471,10 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
             | .call _ label args =>
               let callee ← spillRequire (prog.helpers.find? (·.labelPrefix == label)) "unknown callee"
               unless args.size == callee.params.size do throw "call arity"
+              let hasStackArg := args.any fun a => match get a with
+                | .stackPtr .. | .purePtrBox _ => true | _ => false
               let mut cs : SpillState :=
-                { mem := s.mem, layoutClean := s.layoutClean
+                { mem := if hasStackArg then s.mem else {}, layoutClean := s.layoutClean
                   minAccounts := s.minAccounts, spans := s.spans, cpiTouched := s.cpiTouched }
               for i in [:callee.params.size] do
                 cs := cs.put callee.params[i]! (args[i]?.map get |>.getD .unknown)
@@ -461,9 +485,14 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
                 | .purePtrBox _ => .unknown
                 | _ => v
               for (out, rv) in outs do
+                let mem' :=
+                  if hasStackArg then (out.mem.filter fun k _ => k < sp).map fun _ v => live v
+                  else if out.cpiTouched.size != s.cpiTouched.size || !out.layoutClean then
+                    s.mem.map fun _ v => spillScalar v
+                  else s.mem
                 let ns := { s with regs := s.regs.map (fun _ v => match v with
                                    | .header k true .. => if out.cpiTouched.contains k then spillScalar v else v
-                                   | _ => v), mem := (out.mem.filter fun k _ => k < sp).map fun _ v => live v
+                                   | _ => v), mem := mem'
                                    layoutClean := out.layoutClean,
                                    minAccounts := out.minAccounts, spans := out.spans
                                    cpiTouched := out.cpiTouched }

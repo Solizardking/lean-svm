@@ -19,8 +19,8 @@ private def usage : String :=
   "  lean-svm certify <ModuleName> <EntrypointDecl>\n\n" ++
   "Options:\n" ++
   "  -o <path>         Output Solana sBPF v3 ELF64 .so file path (required for build)\n" ++
-  "  --certify         Emit certified pre-peephole ELF with structural and .text verification\n" ++
-  "  --certify-strict  Also require source-bound lowering validation\n" ++
+  "  --certify         Emit certified pre-peephole ELF (spill-safety, source-bound lowering, .text)\n" ++
+  "  --certify-strict  Alias for --certify (full strict certification)\n" ++
   "  --certify-artifact <path>  Write canonical SHA-256 certificate (implies --certify)\n" ++
   "  --dump-ir         Print raw and optimized SbfIR to stdout\n" ++
   "  --dump-asm        Print generated sBPF v3 assembly to stdout\n" ++
@@ -36,7 +36,8 @@ def main (args : List String) : IO UInt32 := do
   | [] | ["-h"] | ["--help"] =>
     IO.println usage
     return 0
-  | "certify" :: modStr :: declStr :: ["--certify-strict"] =>
+  | "certify" :: modStr :: declStr :: ["--certify-strict"]
+  | "certify" :: modStr :: declStr :: [] =>
     initSearchPath (← findSysroot)
     let lakeLib : System.FilePath := ".lake/build/lib/lean"
     let sp ← searchPathRef.get
@@ -51,27 +52,7 @@ def main (args : List String) : IO UInt32 := do
       return 1
     match diagnoseStrict env declName {} with
     | .error err =>
-      IO.eprintln s!"strict certify error ({declStr}): {repr err}"
-      return 1
-    | .ok res =>
-      IO.println res.formatCertStats
-      return 0
-  | "certify" :: modStr :: declStr :: [] =>
-    initSearchPath (← findSysroot)
-    let lakeLib : System.FilePath := ".lake/build/lib/lean"
-    let sp ← searchPathRef.get
-    searchPathRef.set (lakeLib :: sp)
-    let modName := parseName modStr
-    let declName := parseName declStr
-    let env ← try
-      importModules #[{ module := modName }] {}
-    catch e =>
-      IO.eprintln s!"error: failed to import Lean module '{modStr}': {e}"
-      IO.eprintln "hint: run `lake build` first so the module .olean is up to date"
-      return 1
-    match compileEntrypointCertified env declName {} with
-    | .error err =>
-      IO.eprintln s!"certify error ({declStr}): {err}"
+      IO.eprintln s!"certify error ({declStr}): {repr err}"
       return 1
     | .ok res =>
       IO.println res.formatCertStats
@@ -82,7 +63,7 @@ def main (args : List String) : IO UInt32 := do
     let mut dumpIR := false
     let mut dumpAsm := false
     let mut certify := false
-    let mut certificationMode := CertificationMode.compat
+    let mut certificationMode := CertificationMode.strict
     let mut cur := rest
     while !cur.isEmpty do
       match cur with

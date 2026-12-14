@@ -393,12 +393,12 @@ private theorem bench_writesWithin_all_reads {R : UInt64 → Prop} {m : SolanaM 
 /-- Negative regression: `svm_dispatch_frame h using hv` must fail cleanly (without panics) on
     unknown hypotheses and on unpeelable equalities even when `hv` is resolved. -/
 example {s t : SvmState} {input : Ptr} {specs : List SerializedAccSpec} {len : UInt64}
-    (hv : ValidSerializedInput s input specs len) {m : SolanaM Unit}
+    (_hv : ValidSerializedInput s input specs len) {m : SolanaM Unit}
     (h : m s = .ok () t) (hEq : s = t) : m s = .ok () t ∧ s = t := by
   fail_if_success svm_dispatch_frame missingRun using missingValid
-  fail_if_success svm_dispatch_frame missingRun using hv
-  fail_if_success svm_dispatch_frame h using hv
-  fail_if_success svm_dispatch_frame hEq using hv
+  fail_if_success svm_dispatch_frame missingRun using _hv
+  fail_if_success svm_dispatch_frame h using _hv
+  fail_if_success svm_dispatch_frame hEq using _hv
   exact ⟨h, hEq⟩
 
 end SelfTest

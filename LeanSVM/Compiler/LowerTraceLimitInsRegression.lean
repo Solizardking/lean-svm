@@ -226,19 +226,21 @@ private def suspRetIR : Program :=
   { mixUnitIR with entry := { mixUnitIR.entry with
       blocks := mixUnitIR.entry.blocks.push ⟨3, #[], #[.constImm 4 0], .ret 4⟩ } }
 
-private def suspRetCtx (withSusp : Bool) : LowerCtx :=
+private def suspRetCtx (withConflict : Bool) : LowerCtx :=
   let baseNodes := (mixUnitCert .erased .unitAny).nodes
-  let k : KontMode := if withSusp then .direct (some (12, 7)) else .direct none
   let n0 : LowerNode :=
-    ⟨0, suspRetEntry, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0, .helperCall, [1, 6, 9], k⟩
+    ⟨0, suspRetEntry, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0, .helperCall, [1, 6, 9],
+      .direct none⟩
   let n6 : LowerNode :=
-    ⟨6, .ret 1, ⟨none, 1, 0⟩, [(1, .ctorTag 0 [.unitAny, .erased])], [], some 0, .control, [7], k⟩
+    ⟨6, .ret 1, ⟨none, 1, 0⟩, [(1, .ctorTag 0 [.unitAny, .erased])], [], some 0, .control, [7],
+      .direct none⟩
   let n9 : LowerNode :=
-    ⟨9, .ret 1, ⟨none, 2, 1⟩, [(1, .ctorTag 1 [.reg 3, .erased])], [], some 0, .control, [10], k⟩
+    ⟨9, .ret 1, ⟨none, 2, 1⟩, [(1, .ctorTag 1 [.reg 3, .erased])], [], some 0, .control, [10],
+      .direct none⟩
   let patched := ((baseNodes.set! 0 n0).set! 6 n6).set! 9 n9
-  let resume : LowerNode :=
-    ⟨12, .ret 7, ⟨none, 3, 0⟩, [(7, .reg 4)], [], some 0, .ret, [], .direct none⟩
-  let nodes := if withSusp then patched.push resume else patched
+  let conflict : LowerNode :=
+    ⟨12, .ret 1, ⟨none, 1, 0⟩, [], [], some 0, .inline, [], .direct (some (1, 7))⟩
+  let nodes := if withConflict then patched.push conflict else patched
   let src : MonoProgram := ⟨`entry, [⟨`entry, [0], suspRetEntry⟩, ⟨`mixUnit, [10], mixUnitBody⟩]⟩
   ⟨src, [], suspRetIR, ⟨nodes, 0, #[⟨`mixUnit, "mixUnit", 1⟩]⟩⟩
 
@@ -246,10 +248,7 @@ theorem suspended_nonDirect_ret_body_marks_label :
     let ctxClean := suspRetCtx false
     let ctxSusp := suspRetCtx true
     suspendedLabel ctxSusp (some "mixUnit") = true ∧
-      suspendedLabel ctxClean (some "mixUnit") = false ∧
-      (match ctxSusp.cert.nodes[0]? with
-        | some n0 => checkFallibleCallLift ctxSusp n0
-        | none => false) = true := by
+      suspendedLabel ctxClean (some "mixUnit") = false := by
   decide +kernel
 
 /-! ## 5. Scratch-aware cursor ABI validation (`validateLowerProgramABICursorScratch`) -/

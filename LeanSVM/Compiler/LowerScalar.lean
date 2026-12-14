@@ -1079,17 +1079,16 @@ end LeanSVM.Compiler.LowerScalar
 namespace LeanSVM.Compiler.LowerWidenZeroStep
 
 open LeanSVM.Compiler LeanSVM.Compiler.LowerSource LeanSVM.Compiler.LowerSemantics
-open LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerScalar
+open LeanSVM.Compiler.LowerObservation LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerScalar
 open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerProofs
 open LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
 
-/-- Widen only a certified masked operand, preserving the entire target cursor. -/
-def checkWidenZeroStepCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+/-- Widen only a certified masked operand from an explicit fact list. -/
+def checkWidenZeroStepWithFacts (facts : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .scalar && match n.srcCode, n.succs with
   | .letBind dst (.app fn [x]) body, [j] =>
     match ctx.cert.nodes[j]?, widenMask? fn with
     | some s, some m =>
-      let facts := atLoc ctx.target rf n.irLoc
       decide (findDecl ctx.source fn = none) &&
       decide (s.irLoc = n.irLoc) && decide (s.srcCode = body) &&
       decide (s.callDepth? = n.callDepth?) && decide (s.kont = n.kont) && decide (s.jpMap = n.jpMap) &&
@@ -1099,29 +1098,32 @@ def checkWidenZeroStepCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) 
     | _, _ => false
   | _, _ => false
 
-def checkWidenZeroStep (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkWidenZeroStepCert (computeRegFacts ctx.target) ctx n
-
-/-- The continuation moves only across equal locations and equal continuation metadata. -/
-theorem checkWidenZeroStep_sound_with {K : KontSpec} {P ctx n}
+theorem checkWidenZeroStepWithFacts_step {K : KontSpec} {facts ctx n ks x ms ic cs}
     (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → s.kont = n.kont →
       K ctx n x ic k ks cs → K ctx s x ic k ks cs)
-    (h : checkWidenZeroStep ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
-  simp only [checkWidenZeroStep, checkWidenZeroStepCert, Bool.and_eq_true] at h
+    (h : checkWidenZeroStepWithFacts facts ctx n = true)
+    (hr : StateRelWith K ctx n ks x ms ic cs)
+    (hhere : FactsHold facts ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  simp only [checkWidenZeroStepWithFacts, Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst fn atom body j hcode hsucc =>
     split at h
     next s m hn hw =>
       simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-      obtain ⟨⟨⟨⟨⟨⟨hdecl, hloc⟩, hbody⟩, hdepth⟩, hkont⟩, hjps⟩, hr⟩ := h
-      obtain ⟨r, hr, hmask, hvars⟩ := by
-        simpa only [List.any_eq_true, Bool.and_eq_true] using hr
-      intro ks x ms ic cs hrel _
-      obtain ⟨code, env, k, mc, hms, hc, ⟨hk, hfacts⟩, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
-        hm, hh, hsp, hro, hv, hj⟩ := hrel
-      have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
-      have ha := regsWithFacts_sound hhere hv hr
+      obtain ⟨⟨⟨⟨⟨⟨hdecl, hloc⟩, hbody⟩, hdepth⟩, hkont⟩, hjps⟩, hr'⟩ := h
+      obtain ⟨r, hr', hmask, hvars⟩ := by
+        simpa only [List.any_eq_true, Bool.and_eq_true] using hr'
+      obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+        hm, hh, hsp, hro, hv, hj⟩ := hr
+      have ha := regsWithFacts_sound hhere hv hr'
       have hargs : evalAtoms env [atom] = some [.scalar (ic.st.vregs r)] := by
         simp [evalAtoms, ha]
       have hp := widen_zero_step_hasMask ctx.rodata mc _ r ic.st fn m hw hmask hhere
@@ -1138,7 +1140,7 @@ theorem checkWidenZeroStep_sound_with {K : KontSpec} {P ctx n}
           obtain ⟨rfl, rfl⟩ := heval
           refine ⟨j, by simp [hsucc], s, ks, ic, cs, hn, StackSegs.of_segs (.refl _) cs, ?_⟩
           refine ⟨body, env.bind dst (.scalar (ic.st.vregs r)), k, mc, rfl, hbody.symm,
-            ⟨hmove hloc hkont hk, hfacts⟩, ?_, hloc ▸ hf, hloc ▸ hb,
+            hmove hloc hkont hk, ?_, hloc ▸ hf, hloc ▸ hb,
             ⟨blk, hblk, hloc ▸ hstmts⟩, hm, hh, hsp, hro, ?_, ?_⟩
           · simpa only [hdepth] using hd
           · intro p hp
@@ -1155,6 +1157,25 @@ theorem checkWidenZeroStep_sound_with {K : KontSpec} {P ctx n}
     next => contradiction
   next => contradiction
 
+/-- Widen only a certified masked operand, preserving the entire target cursor. -/
+def checkWidenZeroStepCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkWidenZeroStepWithFacts (atLoc ctx.target rf n.irLoc) ctx n
+
+def checkWidenZeroStep (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkWidenZeroStepCert (computeRegFacts ctx.target) ctx n
+
+/-- The continuation moves only across equal locations and equal continuation metadata. -/
+theorem checkWidenZeroStep_sound_with {K : KontSpec} {P ctx n}
+    (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → s.kont = n.kont →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (h : checkWidenZeroStep ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
+  intro ks x ms ic cs hr _
+  have hr0 := hr
+  obtain ⟨_, _, _, _, _, _, ⟨_, hfacts⟩, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hr0
+  have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
+  exact checkWidenZeroStepWithFacts_step
+    (fun hloc hkont ⟨hk, hfa⟩ => ⟨hmove hloc hkont hk, hfa⟩) h hr hhere
+
 theorem checkWidenZeroStep_sound {P ctx n} (h : checkWidenZeroStep ctx n = true) :
     NodeSimulationWith (withFacts PlainK) P ctx n :=
   checkWidenZeroStep_sound_with (fun hloc hkont hk => by simpa only [PlainK, hkont] using hk) h
@@ -1169,36 +1190,48 @@ open LeanSVM.Compiler.LowerSemantics LeanSVM.Compiler.LowerObservation
 open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
 open LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerWidenZeroStep
 
-/-- Certified operands are enumerated so repeated constants select the emitted register. -/
-def checkScalarFactsCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
+/-- Explicit fact-list scalar checker (usable with `LowerRegFacts` or `LowerNarrowMask`). -/
+def checkScalarWithFactList (facts : List RegFact) (production : Bool) (ctx : LowerCtx)
     (n : LowerNode) : Bool :=
-  checkWidenZeroStepCert rf ctx n || (n.rule == .scalar && match n.srcCode, n.succs with
+  checkWidenZeroStepWithFacts facts ctx n || (n.rule == .scalar && match n.srcCode, n.succs with
   | .letBind dst (.app fn args) body, [j] =>
     match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
     | some s, some f => match findBlock? f.blocks.toList n.irLoc.blockId with
       | some blk =>
-        (planWithFacts production (atLoc ctx.target rf n.irLoc)
-          n.varMap fn args).any fun (sh, a, b) => sliceOk ctx n s dst fn body sh a b blk
+        (planWithFacts production facts n.varMap fn args).any fun (sh, a, b) =>
+          sliceOk ctx n s dst fn body sh a b blk
       | none => false
     | _, _ => false
   | _, _ => false)
 
-def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkScalarFactsCert (computeRegFacts ctx.target) production ctx n
+def checkScalarWithFactListAll (facts : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarWithFactList facts false ctx n || checkScalarWithFactList facts true ctx n
 
-def checkScalarFactsCertAll (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkScalarFactsCert rf false ctx n || checkScalarFactsCert rf true ctx n
-
-def checkScalarFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkScalarFactsCertAll (computeRegFacts ctx.target) ctx n
-
-/-- Every accepted scalar node simulates one source step with a finite local IR slice. -/
-theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n : LowerNode)
-    (h : checkScalarFactsWith production ctx n = true) :
-    NodeSimulationWith (withFacts PlainK) P ctx n := by
-  unfold checkScalarFactsWith checkScalarFactsCert at h
+/-- Single-step soundness of `checkScalarWithFactList` under any continuation preserved by `Flow` and `IRSegs`. -/
+theorem checkScalarWithFactList_step {K : KontSpec} {facts production ctx n ks x ms ic cs}
+    (hmoveZero : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → s.kont = n.kont →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (hmoveSlice : ∀ {s x ic ic' k ks cs},
+      s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + (s.irLoc.stmtIdx - n.irLoc.stmtIdx) } →
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? →
+      Flow n s → IRSegs ctx.target ic ic' →
+      ic'.func = ic.func → ic'.bid = ic.bid →
+      ic'.st.stackPtr = ic.st.stackPtr → ic'.st.mem = ic.st.mem →
+      ic'.env = ic.env →
+      K ctx n x ic k ks cs → K ctx s x ic' k ks cs)
+    (h : checkScalarWithFactList facts production ctx n = true)
+    (hrel : StateRelWith K ctx n ks x ms ic cs)
+    (hhere : FactsHold facts ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  unfold checkScalarWithFactList at h
   obtain hz | h := Bool.or_eq_true_iff.mp h
-  · exact checkWidenZeroStep_sound hz
+  · exact checkWidenZeroStepWithFacts_step hmoveZero hz hrel hhere
   simp only [Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
@@ -1211,10 +1244,8 @@ theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n :
         simp only [sliceOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
         obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdecl, hsafe⟩, hslice⟩, hloc⟩, hnd⟩, ha⟩, hb⟩, hbody⟩, hdepth⟩, hjps⟩,
           hjp⟩, hvars⟩ := h
-        intro ks x ms ic cs hrel _
-        obtain ⟨code, env, k, mc, hms, hc, ⟨hk, hfacts⟩, hd, hf, hb', ⟨blk', hblk', hstmts⟩,
+        obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb', ⟨blk', hblk', hstmts⟩,
           hm, hh, hsp, hro, hv, hj⟩ := hrel
-        have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb' hblk' hstmts
         subst ms
         rw [hc, hcode]
         refine ⟨?_, ?_⟩
@@ -1257,14 +1288,15 @@ theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n :
             rw [Shape.writes_eq] at hch
             have hval := Shape.val sh hsafe a b w1 w2 w3 w4 rd ic.st st' hnd ha hb hev
             obtain ⟨hmem, hsptr, hrod⟩ := hch.fields
+            have hlocS : s.irLoc =
+                { n.irLoc with stmtIdx := n.irLoc.stmtIdx + (s.irLoc.stmtIdx - n.irLoc.stmtIdx) } := by
+              rw [hloc]
+              simp
+            have hhl : s.irLoc.helperLabel? = n.irLoc.helperLabel? := by rw [hloc]
             refine ⟨j, by simp [hsucc], s, ks, _, cs, hn, StackSegs.of_segs hseg cs, ?_⟩
             refine ⟨body, env.bind dst (.scalar (sh.out (ic.st.vregs a) (ic.st.vregs b))), k, mc, rfl,
-              hbody.symm, ?_, hdepth.depth hd, ?_, ?_,
+              hbody.symm, hmoveSlice hlocS hhl hdepth hseg rfl rfl hsptr hmem rfl hk, hdepth.depth hd, ?_, ?_,
               ⟨blk, hblkc, rfl⟩, ?_, hh, ?_, ?_, ?_, ?_⟩
-            · constructor
-              · exact hdepth.move hk
-              · exact StackSegs_preserves_facts (compute_checked ctx.target)
-                  (StackSegs.of_segs hseg cs) hfacts
             · simpa [hloc, IRLoc.func?] using hf
             · simpa [hloc] using hb'
             · simpa [hmem] using hm
@@ -1286,6 +1318,60 @@ theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n :
       next => contradiction
     next => contradiction
   next => contradiction
+
+theorem checkScalarWithFactListAll_step {K : KontSpec} {facts ctx n ks x ms ic cs}
+    (hmoveZero : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → s.kont = n.kont →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (hmoveSlice : ∀ {s x ic ic' k ks cs},
+      s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + (s.irLoc.stmtIdx - n.irLoc.stmtIdx) } →
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? →
+      Flow n s → IRSegs ctx.target ic ic' →
+      ic'.func = ic.func → ic'.bid = ic.bid →
+      ic'.st.stackPtr = ic.st.stackPtr → ic'.st.mem = ic.st.mem →
+      ic'.env = ic.env →
+      K ctx n x ic k ks cs → K ctx s x ic' k ks cs)
+    (h : checkScalarWithFactListAll facts ctx n = true)
+    (hrel : StateRelWith K ctx n ks x ms ic cs)
+    (hhere : FactsHold facts ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  obtain hf | ht := Bool.or_eq_true_iff.mp h
+  · exact checkScalarWithFactList_step hmoveZero hmoveSlice hf hrel hhere
+  · exact checkScalarWithFactList_step hmoveZero hmoveSlice ht hrel hhere
+
+/-- Certified operands are enumerated so repeated constants select the emitted register. -/
+def checkScalarFactsCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
+  checkScalarWithFactList (atLoc ctx.target rf n.irLoc) production ctx n
+
+def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarFactsCert (computeRegFacts ctx.target) production ctx n
+
+def checkScalarFactsCertAll (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarFactsCert rf false ctx n || checkScalarFactsCert rf true ctx n
+
+def checkScalarFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarFactsCertAll (computeRegFacts ctx.target) ctx n
+
+/-- Every accepted scalar node simulates one source step with a finite local IR slice. -/
+theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n : LowerNode)
+    (h : checkScalarFactsWith production ctx n = true) :
+    NodeSimulationWith (withFacts PlainK) P ctx n := by
+  intro ks x ms ic cs hrel _
+  have hrel0 := hrel
+  obtain ⟨_, _, _, _, _, _, ⟨_, hfacts⟩, _, hf, hb', ⟨blk', hblk', hstmts⟩, _⟩ := hrel0
+  have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb' hblk' hstmts
+  exact checkScalarWithFactList_step
+    (fun _ hkont ⟨hk, hfa⟩ => ⟨by simpa only [PlainK, hkont] using hk, hfa⟩)
+    (fun {_ _ _ _ _ _ cs'} _ _ hflow hseg _ _ _ _ _ ⟨hk, hfa⟩ =>
+      ⟨hflow.move hk, StackSegs_preserves_facts (compute_checked ctx.target)
+        (StackSegs.of_segs hseg cs') hfa⟩)
+    h hrel hhere
 
 theorem checkScalarFacts_sound {P} (ctx : LowerCtx) (n : LowerNode)
     (h : checkScalarFacts ctx n = true) :

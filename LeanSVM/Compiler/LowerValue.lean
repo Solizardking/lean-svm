@@ -473,17 +473,35 @@ theorem clobber_rejected :
 
 open LowerRegFacts
 
-/-- A zero-instruction binding may read a certified constant register. -/
+/-- A zero-instruction binding or jump may read a certified constant-equivalent register. -/
 def reuseAtom (facts : List RegFact) (m : VarMap) (a : MonoAtom) (rep : VarRep) : Bool :=
   match rep with
   | .reg r =>
+    let sameImm (r1 : VReg) : Bool :=
+      facts.any fun
+        | .eqImm r' w => r' == r1 && decide (.eqImm r w ∈ facts)
+        | _ => false
     let has (rep : VarRep) := match rep with
       | .constScalar w => decide (.eqImm r w ∈ facts)
+      | .reg r1 => sameImm r1
       | _ => false
     match a with
     | .lit l => has (literalRep l)
     | .var x => m.any (fun p => decide (p.1 = x) && has p.2)
     | .erased => false
+  | .boolReg r =>
+    let sameBoolImm (r1 : VReg) : Bool :=
+      facts.any fun
+        | .eqImm r' w => r' == r1 && (w == 0 || w == 1) && decide (.eqImm r w ∈ facts)
+        | _ => false
+    let has (rep : VarRep) := match rep with
+      | .ctorTag 0 [] => decide (.eqImm r 0 ∈ facts)
+      | .ctorTag 1 [] => decide (.eqImm r 1 ∈ facts)
+      | .boolReg r1 => sameBoolImm r1
+      | _ => false
+    match a with
+    | .var x => m.any (fun p => decide (p.1 = x) && has p.2)
+    | _ => false
   | _ => false
 
 theorem reuse_matches {facts m a rep st env}
@@ -493,33 +511,111 @@ theorem reuse_matches {facts m a rep st env}
   cases rep
   all_goals try simp [reuseAtom] at h
   next r =>
-    have hw : ∃ w, ValueRel m a (.constScalar w) ∧ .eqImm r w ∈ facts := by
-      cases a with
-      | lit l =>
-        dsimp only at h
-        split at h
-        next w he => exact ⟨w, he.symm, of_decide_eq_true h⟩
-        next => contradiction
-      | var x =>
-        dsimp only at h
-        obtain ⟨p, hp, hh⟩ := List.any_eq_true.mp h
-        obtain ⟨hx, hh⟩ := Bool.and_eq_true_iff.mp hh
-        have hx : p.1 = x := of_decide_eq_true hx
-        split at hh
-        next w he =>
-          refine ⟨w, ?_, of_decide_eq_true hh⟩
-          have hp' : p = (x, .constScalar w) := Prod.ext hx he
-          simpa only [ValueRel, hp'] using hp
-        next => contradiction
-      | erased => contradiction
-    obtain ⟨w, hw, hm⟩ := hw
-    obtain ⟨val, he, hv⟩ := value_sound hv hw
-    refine ⟨val, he, ?_⟩
-    have hr := hf _ hm
-    cases val
-    all_goals simp_all [VarRep.Matches, RegFact.Holds]
+    cases a with
+    | lit l =>
+      dsimp only at h
+      have hlit : ∃ w, literalRep l = .constScalar w ∧ .eqImm r w ∈ facts := by
+        cases l
+        all_goals simp only [literalRep] at h ⊢
+        all_goals try contradiction
+        all_goals exact ⟨_, rfl, of_decide_eq_true h⟩
+      obtain ⟨w, hl, hmem⟩ := hlit
+      obtain ⟨val, he, hvm⟩ := value_sound hv (show ValueRel m (.lit l) (.constScalar w) from hl.symm)
+      refine ⟨val, he, ?_⟩
+      have hr : st.vregs r = w := hf _ hmem
+      cases val
+      all_goals simp_all [VarRep.Matches]
+    | var x =>
+      dsimp only at h
+      obtain ⟨p, hp, hh⟩ := List.any_eq_true.mp h
+      obtain ⟨hx, hh⟩ := Bool.and_eq_true_iff.mp hh
+      have hx : p.1 = x := of_decide_eq_true hx
+      obtain ⟨val, hev, hvm⟩ := hv p hp
+      have he : evalAtom env (.var x) = some val := by simpa [evalAtom, hx] using hev
+      refine ⟨val, he, ?_⟩
+      cases hrp : p.2
+      all_goals simp only [hrp] at hh hvm
+      all_goals try contradiction
+      · rename_i r1
+        obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
+        cases f with
+        | eqImm r' w =>
+          obtain ⟨hr1, hr2⟩ := Bool.and_eq_true_iff.mp hfc
+          have hr1 : r' = r1 := eq_of_beq hr1
+          subst hr1
+          have hw1 : st.vregs r' = w := hf _ hfm
+          have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+          cases val
+          all_goals simp_all [VarRep.Matches]
+        | _ => simp at hfc
+      · rename_i w
+        have hr : st.vregs r = w := hf _ (of_decide_eq_true hh)
+        cases val
+        all_goals simp_all [VarRep.Matches]
+    | erased => contradiction
+  next r =>
+    cases a with
+    | var x =>
+      dsimp only at h
+      obtain ⟨p, hp, hh⟩ := List.any_eq_true.mp h
+      obtain ⟨hx, hh⟩ := Bool.and_eq_true_iff.mp hh
+      have hx : p.1 = x := of_decide_eq_true hx
+      obtain ⟨val, hev, hvm⟩ := hv p hp
+      have he : evalAtom env (.var x) = some val := by simpa [evalAtom, hx] using hev
+      refine ⟨val, he, ?_⟩
+      cases hrp : p.2
+      all_goals simp only [hrp] at hh hvm
+      all_goals try contradiction
+      · rename_i r1
+        obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
+        cases f with
+        | eqImm r' w =>
+          obtain ⟨hb, hr2⟩ := Bool.and_eq_true_iff.mp hfc
+          obtain ⟨hr1, _⟩ := Bool.and_eq_true_iff.mp hb
+          have hr1 : r' = r1 := eq_of_beq hr1
+          subst hr1
+          have hw1 : st.vregs r' = w := hf _ hfm
+          have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+          cases val
+          all_goals simp_all [VarRep.Matches]
+        | _ => simp at hfc
+      · rename_i tag fs
+        cases tag with
+        | zero =>
+          cases fs with
+          | nil =>
+            have hr : st.vregs r = 0 := hf _ (of_decide_eq_true hh)
+            cases val with
+            | ctor tag fields =>
+              cases fields with
+              | nil =>
+                simp only [VarRep.Matches] at hvm ⊢
+                obtain ⟨rfl, _⟩ := hvm
+                exact ⟨trivial, Nat.zero_le 1, hr⟩
+              | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hvm
+            | _ => simp [VarRep.Matches] at hvm
+          | cons _ _ => simp at hh
+        | succ t =>
+          cases t with
+          | zero =>
+            cases fs with
+            | nil =>
+              have hr : st.vregs r = 1 := hf _ (of_decide_eq_true hh)
+              cases val with
+              | ctor tag fields =>
+                cases fields with
+                | nil =>
+                  simp only [VarRep.Matches] at hvm ⊢
+                  obtain ⟨rfl, _⟩ := hvm
+                  exact ⟨trivial, Nat.le_refl 1, hr⟩
+                | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hvm
+              | _ => simp [VarRep.Matches] at hvm
+            | cons _ _ => simp at hh
+          | succ _ => simp at hh
+    | lit _ => contradiction
+    | erased => contradiction
 
-def checkReuseCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkReuseWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .val && match n.srcCode, n.succs with
   | .letBind dst (.atom atom) body, [j] =>
     match ctx.cert.nodes[j]? with
@@ -529,22 +625,25 @@ def checkReuseCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :
       decide (s.irLoc = n.irLoc) && decide (Flow n s) &&
       decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) &&
       s.varMap.all (fun p => if p.1 = dst then
-          reuseAtom (atLoc ctx.target rf n.irLoc) n.varMap atom p.2
+          reuseAtom fs n.varMap atom p.2
         else decide (p ∈ n.varMap))
   | _, _ => false
+
+def checkReuseCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkReuseWithFacts (atLoc ctx.target rf n.irLoc) ctx n
 
 def checkReuse (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkReuseCert (computeRegFacts ctx.target) ctx n
 
-/-- The binding checker obtains its register equality from the current semantic facts. -/
-theorem checkReuse_sound {ctx n dst atom body j s st env val}
-    (hc : checkReuse ctx n = true) (hcode : n.srcCode = .letBind dst (.atom atom) body)
+/-- Fact-list parameterized binding checker soundness. -/
+theorem checkReuseWithFacts_sound {fs ctx n dst atom body j s st env val}
+    (hc : checkReuseWithFacts fs ctx n = true) (hcode : n.srcCode = .letBind dst (.atom atom) body)
     (hsucc : n.succs = [j]) (hn : ctx.cert.nodes[j]? = some s)
-    (hf : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) st)
+    (hf : FactsHold fs st)
     (hv : ∀ p ∈ n.varMap, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
     (he : evalAtom env atom = some val) :
     ∀ p ∈ s.varMap, ∃ v, (env.bind dst val).vars p.1 = some v ∧ p.2.Matches st v := by
-  simp only [checkReuse, checkReuseCert, hcode, hsucc, hn, Bool.and_eq_true, decide_eq_true_eq,
+  simp only [checkReuseWithFacts, hcode, hsucc, hn, Bool.and_eq_true, decide_eq_true_eq,
     List.all_eq_true] at hc
   intro p hp
   have hh := hc.2.2 p hp
@@ -558,12 +657,31 @@ theorem checkReuse_sound {ctx n dst atom body j s st env val}
     obtain ⟨v, hev, hm⟩ := hv p (of_decide_eq_true hh)
     exact ⟨v, by simpa [MonoEnv.bind, hd] using hev, hm⟩
 
-theorem reuse_simulation {K : KontSpec} {P ctx n}
+/-- The binding checker obtains its register equality from the current semantic facts. -/
+theorem checkReuse_sound {ctx n dst atom body j s st env val}
+    (hc : checkReuse ctx n = true) (hcode : n.srcCode = .letBind dst (.atom atom) body)
+    (hsucc : n.succs = [j]) (hn : ctx.cert.nodes[j]? = some s)
+    (hf : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) st)
+    (hv : ∀ p ∈ n.varMap, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (he : evalAtom env atom = some val) :
+    ∀ p ∈ s.varMap, ∃ v, (env.bind dst val).vars p.1 = some v ∧ p.2.Matches st v :=
+  checkReuseWithFacts_sound hc hcode hsucc hn hf hv he
+
+theorem reuseWithFacts_step {K : KontSpec} {fs ctx n ks x ms ic cs}
     (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → Flow n s →
       K ctx n x ic k ks cs → K ctx s x ic k ks cs)
-    (h : checkReuse ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
+    (h : checkReuseWithFacts fs ctx n = true)
+    (hr : StateRelWith K ctx n ks x ms ic cs)
+    (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
   have hc := h
-  simp only [checkReuse, checkReuseCert, Bool.and_eq_true] at h
+  simp only [checkReuseWithFacts, Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst atom body j hcode hsucc =>
@@ -572,10 +690,8 @@ theorem reuse_simulation {K : KontSpec} {P ctx n}
     next s hn =>
       simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
       obtain ⟨⟨⟨⟨⟨_, hbody⟩, hloc⟩, hflow⟩, hjps⟩, _⟩ := h
-      intro ks x ms ic cs hr _
-      obtain ⟨code, env, k, mc, hms, hcode', ⟨hk, hfact⟩, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+      obtain ⟨code, env, k, mc, hms, hcode', hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
         hm, hh, hsp, hro, hv, hj⟩ := hr
-      have hhere := cursor_atLoc (hfact ic List.mem_cons_self) hf hb hblk hstmts
       subst ms
       rw [hcode', hcode]
       constructor
@@ -596,13 +712,24 @@ theorem reuse_simulation {K : KontSpec} {P ctx n}
           subst mc'
           refine ⟨j, by simp [hsucc], s, ks, ic, cs, hn, .refl _, ?_⟩
           exact ⟨body, env.bind dst val, k, mc, rfl, hbody.symm,
-            ⟨hmove hloc hflow hk, hfact⟩, hflow.depth hd,
+            hmove hloc hflow hk, hflow.depth hd,
             hloc ▸ hf, hloc ▸ hb, ⟨blk, hblk, hloc ▸ hstmts⟩, hm, hh, hsp, hro,
-            checkReuse_sound hc hcode hsucc hn hhere hv he, jp_subset hjps hj⟩
+            checkReuseWithFacts_sound hc hcode hsucc hn hhere hv he, jp_subset hjps hj⟩
         | letCall heval =>
           cases ha : evalAtom env atom
           all_goals simp [evalRhs, ha] at heval
   next => contradiction
+
+theorem reuse_simulation {K : KontSpec} {P ctx n}
+    (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → Flow n s →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (h : checkReuse ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
+  intro ks x ms ic cs hr _
+  have hr0 := hr
+  obtain ⟨_, _, _, _, _, _, ⟨_, hfact⟩, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hr0
+  have hhere := cursor_atLoc (hfact ic List.mem_cons_self) hf hb hblk hstmts
+  exact reuseWithFacts_step
+    (fun hloc hflow ⟨hk, hf'⟩ => ⟨hmove hloc hflow hk, hf'⟩) h hr hhere
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerValue."
 

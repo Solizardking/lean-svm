@@ -2277,6 +2277,330 @@ theorem branch_swapped_arms_rejected :
       { dn1 with srcCode := .cases 0 [(0, [], armThen), (1, [], armElse)] none } = false := by
   decide
 
+/-! ### Fact-aware join-point jumps (reusing constant-equivalent registers) -/
+
+open LowerRegFacts in
+/-- Check each join argument via exact `ValueRel` or certified constant-register reuse. -/
+def checkFieldsFacts (fs : List RegFact) (m : VarMap) : List MonoAtom → List VarRep → Bool
+  | [], [] => true
+  | a :: args, r :: reps =>
+    (decide (ValueRel m a r) || reuseAtom fs m a r) && checkFieldsFacts fs m args reps
+  | _, _ => false
+
+open LowerRegFacts in
+theorem checkFieldsFacts_length (fs : List RegFact) (m : VarMap) :
+    ∀ (args : List MonoAtom) (reps : List VarRep),
+      checkFieldsFacts fs m args reps = true → args.length = reps.length := by
+  intro args
+  induction args with
+  | nil =>
+    intro reps h
+    cases reps with
+    | nil => rfl
+    | cons _ _ => simp [checkFieldsFacts] at h
+  | cons a args ih =>
+    intro reps h
+    cases reps with
+    | nil => simp [checkFieldsFacts] at h
+    | cons r reps => exact congrArg Nat.succ (ih reps (Bool.and_eq_true_iff.mp h).2)
+
+open LowerRegFacts in
+theorem fieldsFacts_sound {fs : List RegFact} {m : VarMap} {env : MonoEnv} {st : IRState}
+    (hf : FactsHold fs st)
+    (hm : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    {args reps} (h : checkFieldsFacts fs m args reps = true) :
+    ∃ vs, evalAtoms env args = some vs ∧ VarRep.MatchesList st reps vs := by
+  induction args generalizing reps with
+  | nil =>
+    cases reps
+    · exact ⟨[], rfl, True.intro⟩
+    · simp [checkFieldsFacts] at h
+  | cons a args ih =>
+    cases reps with
+    | nil => simp [checkFieldsFacts] at h
+    | cons r reps =>
+      obtain ⟨ha, hs⟩ := Bool.and_eq_true_iff.mp h
+      obtain ⟨v, hv, hr⟩ : ∃ v, evalAtom env a = some v ∧ r.Matches st v := by
+        obtain hval | hreuse := Bool.or_eq_true_iff.mp ha
+        · exact value_sound hm (of_decide_eq_true hval)
+        · exact reuse_matches hreuse hf hm
+      obtain ⟨vs, hvs, hrs⟩ := ih hs
+      exact ⟨v :: vs, by simp [evalAtoms, hv, hvs], hr, hrs⟩
+
+open LowerRegFacts in
+def checkJmpFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode)
+    (j : MonoVar) (args : List MonoAtom) : Bool :=
+  match termAt ctx n, n.jpMap.find? (fun q => q.1 == j) with
+  | some (.jmp tgt irArgs), some q =>
+    n.succs.contains q.2 &&
+    match ctx.cert.nodes[q.2]?, blockAt ctx n tgt with
+    | some s, some tb =>
+      match joinFields ((s.varMap.take args.length).map Prod.snd) tb.params.toList irArgs.toList with
+      | none => false
+      | some fields =>
+        edgeCheck ctx n s tgt irArgs && checkFieldsFacts fs n.varMap args fields &&
+        decide (fields.length = args.length) &&
+        listNoDup ((s.varMap.take args.length).map Prod.fst) &&
+        (s.varMap.drop args.length).all (fun p =>
+          decide (p.1 ∉ (s.varMap.take args.length).map Prod.fst) &&
+          tb.params.toList.all (fun pr => avoids pr p.2))
+    | _, _ => false
+  | _, _ => false
+
+open LowerRegFacts in
+def checkJmpZeroFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode)
+    (j : MonoVar) (args : List MonoAtom) : Bool :=
+  match n.jpMap.find? (fun q => q.1 == j) with
+  | some q =>
+    match ctx.cert.nodes[q.2]? with
+    | some s =>
+      n.succs.contains q.2 && decide (s.irLoc = n.irLoc) && decide (Flow n s) &&
+      checkFieldsFacts fs n.varMap args ((s.varMap.take args.length).map Prod.snd) &&
+      listNoDup ((s.varMap.take args.length).map Prod.fst) &&
+      (s.varMap.drop args.length).all (fun p =>
+        decide (p.1 ∉ (s.varMap.take args.length).map Prod.fst))
+    | none => false
+  | none => false
+
+open LowerRegFacts in
+def checkControlFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .control && match n.srcCode with
+  | .jmp j args => checkJmpFacts fs ctx n j args || checkJmpZeroFacts fs ctx n j args
+  | _ => false
+
+open LowerRegFacts in
+theorem checkJmpFacts_step {K : KontSpec} {fs ctx n j args ks x ms ic cs}
+    (hmove : ∀ {s x ic k ks cs tb tgt irArgs},
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? →
+      Flow n s →
+      n.irLoc.AtCursor ctx.target ic →
+      findBlock? ic.func.blocks.toList tgt = some tb →
+      IRStep ctx.target ic (jumpCursor ic tb tgt irArgs) →
+      K ctx n x ic k ks cs → K ctx s x (jumpCursor ic tb tgt irArgs) k ks cs)
+    (hc : n.srcCode = .jmp j args) (h : checkJmpFacts fs ctx n j args = true)
+    (hrel : StateRelWith K ctx n ks x ms ic cs) (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ i ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[i]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  obtain ⟨code, env, k, mc, hms, hcode, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+    hm, hh, hsp, hro, hv, hj⟩ := hrel
+  subst ms
+  rw [hcode, hc]
+  refine ⟨(fun y hstep => by cases hstep), ?_⟩
+  intro code' env' k' mc' hstep
+  cases hstep with
+  | jmp hJ =>
+    have hJ0 := hJ
+    unfold checkJmpFacts at h
+    cases hT : termAt ctx n with
+    | none => simp [hT] at h
+    | some t =>
+      cases t with
+      | jmp tgt irArgs =>
+        cases hq : n.jpMap.find? (fun q => q.1 == j) with
+        | none => simp [hT, hq] at h
+        | some q =>
+          cases hs : ctx.cert.nodes[q.2]? with
+          | none => simp [hT, hq, hs] at h
+          | some s =>
+            cases hbt : blockAt ctx n tgt with
+            | none => simp [hT, hq, hs, hbt] at h
+            | some tb =>
+              cases hfields : joinFields ((s.varMap.take args.length).map Prod.snd)
+                  tb.params.toList irArgs.toList with
+              | none => simp only [hT, hq, hs, hbt, hfields, Bool.and_false, Bool.false_eq_true] at h
+              | some fields =>
+                simp only [hT, hq, hs, hbt, hfields, Bool.and_eq_true, decide_eq_true_eq,
+                  List.all_eq_true, List.contains_iff_mem] at h
+                obtain ⟨hsucc, ⟨⟨⟨hEdge, hflds⟩, _⟩, hnd⟩, hdrop⟩ := h
+                have hqm : q ∈ n.jpMap := List.mem_of_find?_eq_some hq
+                have hqj : q.1 = j := by simpa using List.find?_some hq
+                have hj0 := hj
+                obtain ⟨tb', hbt', hfind, _, hndp, hprot, hloc, hdep, hstep⟩ :=
+                  edge_run hT rfl hEdge hf hb hblk hstmts
+                have htb : tb' = tb := Option.some.inj (hbt'.symm.trans hbt)
+                subst htb
+                have hhl : s.irLoc.helperLabel? = n.irLoc.helperLabel? := by rw [hloc]
+                have hseg : IRSegs ctx.target ic (jumpCursor ic tb' tgt irArgs) := IRSegs.single hstep
+                have hmem : (jumpCursor ic tb' tgt irArgs).st.mem = ic.st.mem := by
+                  simp [jumpCursor, LowerProofs.bindBlockParams, LowerProofs.bindParallelVals_mem]
+                have hsptr : (jumpCursor ic tb' tgt irArgs).st.stackPtr = ic.st.stackPtr := by
+                  simp [jumpCursor, LowerProofs.bindBlockParams, LowerProofs.bindParallelVals_stackPtr]
+                have hrod2 : (jumpCursor ic tb' tgt irArgs).st.rodataBytes = ic.st.rodataBytes := by
+                  simp [jumpCursor, LowerProofs.bindBlockParams, LowerProofs.bindParallelVals_rodataBytes]
+                refine ⟨q.2, hsucc, s, ks, jumpCursor ic tb' tgt irArgs, cs, hs,
+                  StackSegs.of_segs hseg cs, ?_⟩
+                unfold jmpTarget at hJ
+                cases hfj : env.findJp j with
+                | none => simp [hfj] at hJ
+                | some jp =>
+                  cases hev : evalAtoms env args with
+                  | none => simp [hfj, hev] at hJ
+                  | some xs =>
+                    simp only [hfj, hev, Option.map_eq_some_iff, Prod.mk.injEq] at hJ
+                    obtain ⟨e1, hbind, rfl, rfl⟩ := hJ
+                    cases hj0 with
+                    | mk h1 _ =>
+                      obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, _, hcap⟩ := h1 q hqm
+                      have hfi' : findJpIn env.jps j = some jp0 := hqj ▸ hfi
+                      have hjp : jp0 = jp := Option.some.inj (hfi'.symm.trans hfj)
+                      have hs0 : s0 = s := Option.some.inj (hn0.symm.trans hs)
+                      subst hjp
+                      subst hs0
+                      obtain ⟨vs, hevs, hml⟩ := fieldsFacts_sound hhere hv hflds
+                      have hvs : vs = xs := Option.some.inj (hevs.symm.trans hev)
+                      subst hvs
+                      have hlen : jp0.params.length = args.length :=
+                        (bindAll_length _ _ _ _ hbind).trans
+                          ((matchesList_length _ _ hml).symm.trans
+                            (checkFieldsFacts_length _ _ _ _ hflds).symm)
+                      rw [hlen] at hpar
+                      have hndps : listNoDup jp0.params = true := hpar ▸ hnd
+                      have htake : s0.varMap.take args.length =
+                          jp0.params.zip ((s0.varMap.take args.length).map Prod.snd) := by
+                        rw [← hpar]
+                        exact (zip_fst_snd _).symm
+                      have hpost := joinFields_matches _ _ _ _ _ hfields
+                        (bpv_zip ic.st.vregs tb'.params.toList irArgs.toList ic.st hndp) hml
+                      refine ⟨jp0.body, e1, k, mc, rfl, hb0.symm,
+                        hmove hhl hdep ⟨hf, hb, blk, hblk, hstmts⟩ hfind hstep hk, hdep.depth hd,
+                        by simpa [hloc, IRLoc.func?, jumpCursor] using hf, by simp [hloc, jumpCursor],
+                        ⟨tb', hfind, by simp [hloc, jumpCursor]⟩,
+                        by simpa [hmem] using hm, hh, by simpa [hsptr] using hsp,
+                        by simpa [hrod2] using hro, ?_, ?_⟩
+                      · intro p hp
+                        have hsplit : p ∈ s0.varMap.take args.length ∨ p ∈ s0.varMap.drop args.length := by
+                          rw [← List.mem_append, List.take_append_drop]
+                          exact hp
+                        rcases hsplit with ht | hdr
+                        · rw [htake] at ht
+                          exact bindAll_zip_matches jp0.params _ vs _ e1 hbind hndps hpost p.1 p.2 ht
+                        · have hdp := hdrop p hdr
+                          have hpn : p.1 ∉ jp0.params := hpar ▸ hdp.1
+                          obtain ⟨val, hjv, hmt⟩ := hcap p (List.mem_of_mem_drop hdr) hpn
+                          exact ⟨val, (bindAll_not_mem jp0.params vs _ e1 hbind hpn).trans hjv,
+                            matches_bbp tb'.params irArgs ic.st hdp.2 hmt⟩
+                      · have hjr := JpEnvRel.jmp hj hqm (by simpa only [hqj] using hJ0) hs
+                        exact jp_bbp tb'.params irArgs hprot hjr
+      | _ => simp [hT] at h
+
+open LowerRegFacts in
+theorem checkJmpZeroFacts_step {K : KontSpec} {fs ctx n j args ks x ms ic cs}
+    (hmoveZero : ∀ {s x ic k ks cs},
+      s.irLoc = n.irLoc → Flow n s →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (hc : n.srcCode = .jmp j args) (h : checkJmpZeroFacts fs ctx n j args = true)
+    (hrel : StateRelWith K ctx n ks x ms ic cs) (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ i ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[i]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  obtain ⟨code, env, k, mc, hms, hcode, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+    hm, hh, hsp, hro, hv, hj⟩ := hrel
+  subst ms
+  rw [hcode, hc]
+  refine ⟨(fun y hstep => by cases hstep), ?_⟩
+  intro code' env' k' mc' hstep
+  cases hstep with
+  | jmp hJ =>
+    have hJ0 := hJ
+    unfold checkJmpZeroFacts at h
+    cases hq : n.jpMap.find? (fun q => q.1 == j) with
+    | none => simp [hq] at h
+    | some q =>
+      cases hs : ctx.cert.nodes[q.2]? with
+      | none => simp [hq, hs] at h
+      | some s =>
+        simp only [hq, hs, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+          List.contains_iff_mem] at h
+        obtain ⟨⟨⟨⟨⟨hsucc, hloc⟩, hflow⟩, hflds⟩, hnd⟩, hdrop⟩ := h
+        have hqm : q ∈ n.jpMap := List.mem_of_find?_eq_some hq
+        have hqj : q.1 = j := by simpa using List.find?_some hq
+        have hj0 := hj
+        refine ⟨q.2, hsucc, s, ks, ic, cs, hs, .refl _, ?_⟩
+        unfold jmpTarget at hJ
+        cases hfj : env.findJp j with
+        | none => simp [hfj] at hJ
+        | some jp =>
+          cases hev : evalAtoms env args with
+          | none => simp [hfj, hev] at hJ
+          | some xs =>
+            simp only [hfj, hev, Option.map_eq_some_iff, Prod.mk.injEq] at hJ
+            obtain ⟨e1, hbind, rfl, rfl⟩ := hJ
+            cases hj0 with
+            | mk h1 _ =>
+              obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, _, hcap⟩ := h1 q hqm
+              have hfi' : findJpIn env.jps j = some jp0 := hqj ▸ hfi
+              have hjp : jp0 = jp := Option.some.inj (hfi'.symm.trans hfj)
+              have hs0 : s0 = s := Option.some.inj (hn0.symm.trans hs)
+              subst hjp
+              subst hs0
+              obtain ⟨vs, hevs, hml⟩ := fieldsFacts_sound hhere hv hflds
+              have hvs : vs = xs := Option.some.inj (hevs.symm.trans hev)
+              subst hvs
+              have hlen : jp0.params.length = args.length :=
+                (bindAll_length _ _ _ _ hbind).trans
+                  ((matchesList_length _ _ hml).symm.trans
+                    (checkFieldsFacts_length _ _ _ _ hflds).symm)
+              rw [hlen] at hpar
+              have hndps : listNoDup jp0.params = true := hpar ▸ hnd
+              have htake : s0.varMap.take args.length =
+                  jp0.params.zip ((s0.varMap.take args.length).map Prod.snd) := by
+                rw [← hpar]
+                exact (zip_fst_snd _).symm
+              refine ⟨jp0.body, e1, k, mc, rfl, hb0.symm,
+                hmoveZero hloc hflow hk, hflow.depth hd,
+                hloc ▸ hf, hloc ▸ hb, ⟨blk, hblk, hloc ▸ hstmts⟩, hm, hh, hsp, hro, ?_, ?_⟩
+              · intro p hp
+                have hsplit : p ∈ s0.varMap.take args.length ∨ p ∈ s0.varMap.drop args.length := by
+                  rw [← List.mem_append, List.take_append_drop]
+                  exact hp
+                rcases hsplit with ht | hdr
+                · rw [htake] at ht
+                  exact bindAll_zip_matches jp0.params _ vs _ e1 hbind hndps hml p.1 p.2 ht
+                · have hpn : p.1 ∉ jp0.params := hpar ▸ hdrop p hdr
+                  obtain ⟨val, hjv, hmt⟩ := hcap p (List.mem_of_mem_drop hdr) hpn
+                  exact ⟨val, (bindAll_not_mem jp0.params vs _ e1 hbind hpn).trans hjv, hmt⟩
+              · exact JpEnvRel.jmp hj hqm (by simpa only [hqj] using hJ0) hs
+
+open LowerRegFacts in
+theorem checkControlFacts_step {K : KontSpec} {fs ctx n ks x ms ic cs}
+    (hmoveJmp : ∀ {s x ic k ks cs tb tgt irArgs},
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? →
+      Flow n s →
+      n.irLoc.AtCursor ctx.target ic →
+      findBlock? ic.func.blocks.toList tgt = some tb →
+      IRStep ctx.target ic (jumpCursor ic tb tgt irArgs) →
+      K ctx n x ic k ks cs → K ctx s x (jumpCursor ic tb tgt irArgs) k ks cs)
+    (hmoveZero : ∀ {s x ic k ks cs},
+      s.irLoc = n.irLoc → Flow n s →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (h : checkControlFacts fs ctx n = true)
+    (hrel : StateRelWith K ctx n ks x ms ic cs) (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ i ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[i]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  simp only [checkControlFacts, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  cases hc : n.srcCode with
+  | jmp j args =>
+    simp only [hc, Bool.or_eq_true] at h
+    rcases h with hj | hj0
+    · exact checkJmpFacts_step hmoveJmp hc hj hrel hhere
+    · exact checkJmpZeroFacts_step hmoveZero hc hj0 hrel hhere
+  | _ => simp [hc] at h
+
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerControl."
 
 end LeanSVM.Compiler.LowerControl

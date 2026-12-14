@@ -758,7 +758,7 @@ theorem check_sound (ctx : LowerCtx) (n : LowerNode) (h : check ctx n = true) :
   · exact sound false ctx n h
   · exact sound true ctx n h
 
-def checkFactsWithCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
+def checkFactsWithFactList (fs : List RegFact) (production : Bool) (ctx : LowerCtx)
     (n : LowerNode) : Bool :=
   n.rule == .scalar && match n.srcCode, n.succs with
   | .letBind dst (.app fn args) body, [j] =>
@@ -766,7 +766,7 @@ def checkFactsWithCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
     | some s, some f =>
       match findBlock? f.blocks.toList n.irLoc.blockId with
       | some blk =>
-        (planWithFacts production (atLoc ctx.target rf n.irLoc)
+        (planWithFacts production fs
           n.varMap fn args).any fun (sh, a, b) =>
           sliceOk ctx n s dst fn body sh a b blk &&
           decide (∀ sg, modeOf ctx n.irLoc.helperLabel? = some sg →
@@ -780,12 +780,26 @@ def checkFactsWithCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
     | _, _ => false
   | _, _ => false
 
+def checkFactsWithCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
+  checkFactsWithFactList (atLoc ctx.target rf n.irLoc) production ctx n
+
 def checkFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkFactsWithCert (computeRegFacts ctx.target) production ctx n
 
-theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
-    (h : checkFactsWith production ctx n = true) : NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
-  simp only [checkFactsWith, checkFactsWithCert, Bool.and_eq_true] at h
+theorem facts_step_abi {fs : List RegFact} {production : Bool} {ctx : LowerCtx} {n : LowerNode}
+    {ks x ms ic cs}
+    (h : checkFactsWithFactList fs production ctx n = true)
+    (hrel : StateRelWith abiK ctx n ks x ms ic cs)
+    (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith abiK ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  simp only [checkFactsWithFactList, Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst fn args body j hcode hsucc =>
@@ -800,10 +814,8 @@ theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
         simp only [sliceOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
         obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdecl, hsafe⟩, hslice⟩, hloc⟩, hnd⟩, ha⟩, hb⟩, hbody⟩, hdepth⟩, hjps⟩,
           hjp⟩, hvars⟩ := h
-        intro ks x ms ic cs hrel _
-        obtain ⟨code, env, k, mc, hms, hc, ⟨hk, hfacts⟩, hd, hf, hb', ⟨blk', hblk', hstmts⟩,
+        obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb', ⟨blk', hblk', hstmts⟩,
           hm, hh, hsp, hro, hv, hj⟩ := hrel
-        have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb' hblk' hstmts
         subst ms
         rw [hc, hcode]
         refine ⟨?_, ?_⟩
@@ -850,21 +862,18 @@ theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
             refine ⟨body, env.bind dst (.scalar (sh.out (ic.st.vregs a) (ic.st.vregs b))), k, mc, rfl,
               hbody.symm, ?_, hdepth.depth hd, ?_, ?_,
               ⟨blk, hblkc, rfl⟩, ?_, hh, ?_, ?_, ?_, ?_⟩
-            · constructor
-              · change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) _ s.irLoc.helperLabel? s.kont k ks cs
-                have hlabel : s.irLoc.helperLabel? = n.irLoc.helperLabel? := by simp [hloc]
-                rw [hlabel, hdepth.1]
-                apply ABIFramesScoped.transport hk
-                  (guarded_eval _ ic _ st' n.irLoc hrest halu hev ⟨hf, hb', blk, hblkc, hstmts⟩
-                    (by simpa only [Shape.stmts_length] using hguard))
-                intro sg hsg
-                have hav : ∀ w ∈ sh.writes w1 w2 w3 w4 rd, avoids w (.reg sg.out) = true := by
-                  intro w hw
-                  have hn : w ≠ sg.out := fun he => hout sg hsg (he ▸ hw)
-                  simpa [avoids] using hn
-                exact (hch.matches (.reg sg.out) (.scalar (ic.st.vregs sg.out)) hav rfl).symm
-              · exact StackSegs_preserves_facts (compute_checked ctx.target)
-                  (StackSegs.of_segs hseg cs) hfacts
+            · change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) _ s.irLoc.helperLabel? s.kont k ks cs
+              have hlabel : s.irLoc.helperLabel? = n.irLoc.helperLabel? := by simp [hloc]
+              rw [hlabel, hdepth.1]
+              apply ABIFramesScoped.transport hk
+                (guarded_eval _ ic _ st' n.irLoc hrest halu hev ⟨hf, hb', blk, hblkc, hstmts⟩
+                  (by simpa only [Shape.stmts_length] using hguard))
+              intro sg hsg
+              have hav : ∀ w ∈ sh.writes w1 w2 w3 w4 rd, avoids w (.reg sg.out) = true := by
+                intro w hw
+                have hn : w ≠ sg.out := fun he => hout sg hsg (he ▸ hw)
+                simpa [avoids] using hn
+              exact (hch.matches (.reg sg.out) (.scalar (ic.st.vregs sg.out)) hav rfl).symm
             · simpa [hloc, IRLoc.func?] using hf
             · simpa [hloc] using hb'
             · simpa [hmem] using hm
@@ -886,6 +895,20 @@ theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
       next => contradiction
     next => contradiction
   next => contradiction
+
+theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
+    (h : checkFactsWith production ctx n = true) : NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
+  intro ks x ms ic cs hrel _
+  obtain ⟨hr, hfacts⟩ := withFacts_rel.mp hrel
+  have hr0 := hr
+  obtain ⟨_, _, _, _, _, _, _, _, hf, hb', ⟨blk', hblk', hstmts⟩, _⟩ := hr0
+  have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb' hblk' hstmts
+  obtain ⟨ht, hn⟩ := facts_step_abi h hr hhere
+  refine ⟨ht, ?_⟩
+  intro code' env' k' mc' hstep
+  obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ := hn code' env' k' mc' hstep
+  exact ⟨j, hj, n', ks', ic', cs', hnode, hseg,
+    withFacts_rel.mpr ⟨hr', StackSegs_preserves_facts (compute_checked ctx.target) hseg hfacts⟩⟩
 
 
 theorem checkWidenZeroStep_sound_abi {ctx n}

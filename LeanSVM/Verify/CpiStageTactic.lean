@@ -134,14 +134,13 @@ structure CpiStagePlan where
   layout : Ptr → Ptr → CpiBufLayout
   ixWriter : Ptr → SolanaM Unit := fun _ => pure ()
   signerWriter : Ptr → SolanaM Ptr := fun _ => pure 0
-  signerCount : Ptr := 0
 
 /-- Canonical `metasFirst` plan with optional instruction-data and PDA-signer writers. -/
 def CpiStagePlan.metasFirst (reserve : UInt64) (program : AccountView) (entries : List MetaEntry)
     (views : List AccountView) (ix : Ptr → ByteSlice) (ixWriter : Ptr → SolanaM Unit := fun _ => pure ())
     (signerWriter : Ptr → SolanaM Ptr := fun _ => pure 0) (signerCount : Ptr := 0) : CpiStagePlan :=
   ⟨reserve, .metasFirst, program, entries, views, ix,
-    fun buf groups => metasFirstLayout buf entries views groups signerCount, ixWriter, signerWriter, signerCount⟩
+    fun buf groups => metasFirstLayout buf entries views groups signerCount, ixWriter, signerWriter⟩
 
 /-- Execute staging (`stackAlloc` + writers + `marshalLayout`) and optional `sysInvokeSignedC`. -/
 @[inline] def CpiStagePlan.stage (P : CpiStagePlan) : SolanaM (Ptr × Ptr) := do
@@ -398,28 +397,28 @@ end PostCpiCommit
 macro "svm_span_disjoint_ranges" : tactic => `(tactic| (
   simp only [spanDisjointRanges_append, spanDisjointRanges_cons, spanDisjointRanges_nil, and_true, true_and]
   all_goals (first | trivial | svm_disjoint_ptrs)))
-local macro "svm_fast_assump" : tactic => `(tactic| (
+macro "svm_fast_assump" : tactic => `(tactic| (
   try dsimp only [UInt64.reduceToNat]
   with_reducible assumption))
-local macro "svm_pda_budget" : tactic => `(tactic| exact ScratchConfined.budget_sub
+macro "svm_pda_budget" : tactic => `(tactic| exact ScratchConfined.budget_sub
   (CpiScratchBudget.of_room (by svm_fast_assump) (by first | svm_fast_assump | omega))
   (by first | svm_fast_assump | decide | omega))
-local macro "svm_len_arith" : tactic => `(tactic| (
+macro "svm_len_arith" : tactic => `(tactic| (
   simp only [List.length_cons, List.length_nil]
   decide))
-local macro "svm_pda " t:term : tactic => `(tactic| (
+macro "svm_pda " t:term : tactic => `(tactic| (
   with_reducible apply $t
   svm_pda_budget))
-local macro "svm_scratch_confined" : tactic => `(tactic| first
+macro "svm_scratch_confined" : tactic => `(tactic| first
   | svm_fast_assump | with_reducible exact ScratchConfined.pure _
   | svm_pda ScratchConfined.writePdaSigner1 | svm_pda ScratchConfined.writePdaSigner2
   | svm_pda ScratchConfined.writePdaSigner3 | svm_pda ScratchConfined.writePdaSigner4)
-local macro "svm_proj " t:term : tactic => `(tactic| (
+macro "svm_proj " t:term : tactic => `(tactic| (
   with_reducible apply $t
   all_goals (first | svm_fast_assump | rfl)))
-local macro "svm_stage_goals" : tactic => `(tactic|
+macro "svm_stage_goals" : tactic => `(tactic|
   all_goals (first | svm_fast_assump | decide | svm_scratch_confined | svm_len_arith | omega))
-local macro "svm_stage_goals_gen" : tactic => `(tactic|
+macro "svm_stage_goals_gen" : tactic => `(tactic|
   all_goals (first | svm_fast_assump | exact (fun _ => rfl) | decide | svm_scratch_confined | svm_len_arith | omega))
 
 /-- Close `CpiScratchBudget`, `MetasReady`, `InfosReady`, `IxHdrReady`, `AccMemEq`, `memEqOutside`,
@@ -445,26 +444,28 @@ macro_rules
       | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stageAndInvoke_metasFirst_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
           svm_stage_goals))
-      | (obtain ⟨rfl, $h:ident⟩ := (by
+      | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stage_metasFirst_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
-          svm_stage_goals))
+          svm_stage_goals)
+         obtain ⟨rfl, $h:ident⟩ := $h)
       | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stageAndInvoke_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
           svm_stage_goals_gen))
-      | (obtain ⟨rfl, $h:ident⟩ := (by
+      | (replace $h:ident := (by
           with_reducible refine CpiStagePlan.stage_spec $h ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
-          svm_stage_goals_gen)))
+          svm_stage_goals_gen)
+         obtain ⟨rfl, $h:ident⟩ := $h))
 
-local macro "svm_commit_proj " t:term : tactic => `(tactic| (
+macro "svm_commit_proj " t:term : tactic => `(tactic| (
   apply $t
   all_goals (first | assumption | decide)))
-local macro "svm_commit_field " t:term : tactic => `(tactic| (
+macro "svm_commit_field " t:term : tactic => `(tactic| (
   apply $t
   all_goals (first | assumption | svm_span_disjoint_ranges | omega)))
-local macro "svm_commit_frame " t:term : tactic => `(tactic| (
+macro "svm_commit_frame " t:term : tactic => `(tactic| (
   apply $t
   all_goals (first | assumption | svm_disjoint_ptrs | omega)))
-local macro "svm_commit_wr " t:term : tactic => `(tactic| (
+macro "svm_commit_wr " t:term : tactic => `(tactic| (
   apply $t
   all_goals (first | assumption | omega)))
 

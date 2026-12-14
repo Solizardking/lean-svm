@@ -369,6 +369,12 @@ Provides `WitnessStepCert`, `commitTx_step_exec`, `WitnessChain` (`.nil`/`.cons`
 **C29. Multi-opcode dispatch & pointer-disjointness framing tactic (`LeanSVM.Verify.DispatchFrameTactic`; `import LeanSVM.Verify`).**
 Provides `DisjointIntervals`, `memEqOutside_read{U8,U32,U64,Pubkey,ByteArray}`, `memEqOutside_of_writesWithin`, `commitTx_slot_readback_of_writesWithin`, `dispatch_opcode_peel`, and tactics `svm_disjoint_ptrs` + `svm_dispatch_frame` (multi-opcode 4-field framing in ~5.5k heartbeats).
 
+**C30. Generic CPI staging & post-CPI commit tactic (`LeanSVM.Verify.CpiStageTactic`; `import LeanSVM.Verify`).**
+Provides `ScratchConfined`, `CpiStagePlan`/`CpiStageFrame`/`CpiInvokeOutcome` (`stage_spec`, `stage_metasFirst_spec`, `stageAndInvoke_spec`, `stageAndInvoke_metasFirst_spec`), `cpi_commitTx_{multiSlot_frame,singleSlot_frame,dirty_unchanged_u64,dirty_unchanged_pubkey}`, and tactics `svm_stage_cpi` (~1.1k hb) + `svm_cpi_commit` (~8.2k hb).
+
+**C31. Chain-trace invariant & non-interference tactic (`LeanSVM.Verify.ChainInvTactic`; `import LeanSVM.Verify`).**
+Provides `ChainInvBundle`, `VaultSolvencyInv`, `TraceInvCert` (auto-discharging `tick` and `externalTx` for owner-scoped NI & PDA vault solvency), `twoProg_trace_preserves`, and tactics `svm_chain_inv` (5–95 hb) + `svm_trace_step` (51 hb).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -490,7 +496,9 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
 - **Deterministic doc-anchor updates on batched LOC merges:** When landing multiple LOC-compression commits sequentially, update shifted `file.lean#L<old>` anchors in `README.md`/`AUDIT_CORE.md` via exact unique string-replacement + `scripts/check_docs.py` instead of `git apply` patches (which break on adjacent hunk context drift).
 - **Check worker `last_act` & transcript size periodically:** A 5-line transcript telemetry check (`full_KB`, `turns`, `last_act`) catches silent zombie `#eval` spins (`last_act > 15m` with no active `lake build`) and runaway context hogs (`>5 MB` / `>1,500` turns) early so stalled workers are killed and replaced with bounded 1–3 file replacements.
 - **Pin-match `.lake/build` across worktrees on dependency bumps:** When bumping an upstream dependency pin (e.g., `lean-svm`), build ONCE in the primary repo and refresh worker worktrees from that warm `.lake/build` (`cp -a --reflink=auto`) — or keep LOC workers pinned at their existing warm rev for untouched files — to avoid 15–20 min cold dependency rebuilds per worker.
-- **1-file cap & 2–3-pass stop rule for `flash` high-ROI kit adoption:** Once upstream `LeanSVM.Verify.*` kits are built, `flash` delivers strong $/LOC ROI on **single-file (2k–4k LOC)** mechanical kit adoption (`SlotFrameAuto`/`OwnerNiAuto`/`CpiCommitAuto`/`QueueDrainAuto`/`SharePoolAuto`/`CertifiedProgramAuto`/`MultiAccountFrameAuto`) on a separate quota pool, whereas Medium remains superior for multi-file architectural abstractions and open-ended proofs. Stop after **2–3 `flash` passes** per file: diminishing returns and context bloat dominate past pass 3 — land the achieved compression or lift remaining repeated patterns into an upstream `LeanSVM.Verify.*` kit instead of looping.
+- **1-file cap & 2–3-pass stop rule for `flash` high-ROI kit adoption:** Once upstream `LeanSVM.Verify.*` kits are built, `flash` delivers strong $/LOC ROI on **single-file (1.5k–4k LOC)** mechanical kit adoption (`SlotFrameAuto`/`OwnerNiAuto`/`CpiCommitAuto`/`QueueDrainAuto`/`SharePoolAuto`/`CertifiedProgramAuto`/`MultiAccountFrameAuto`/`DispatchFrameTactic`/`WitnessExecTactic`/`CpiStageTactic`/`ChainInvTactic`) on a separate quota pool, whereas Medium remains superior for multi-file architectural abstractions and open-ended proofs. Stop after **2–3 `flash` passes** (~250 steps) per file: diminishing returns and context bloat dominate past pass 3 — land the achieved compression or lift remaining repeated patterns into an upstream `LeanSVM.Verify.*` kit instead of looping.
+- **Exclude umbrella modules from incremental importer builds:** When verifying a leaf file plus its direct importers with `lake build --wfail`, ALWAYS exclude repo-wide umbrella files (e.g. `TypedHygieneCheck`, `Percolator.lean`, `Examples.lean`) — accidentally including an umbrella module triggers a 15-minute full-repo rebuild (`10+ GB` RAM) per worker.
+- **Kill and swap context hogs past ~1,000 steps:** If an iterative worker crosses ~1,000 steps (>3 MB / >150k cached tokens per turn), kill it and spawn a fresh 0-context finisher over the edits already on disk; it finishes the last 1–2 errors in <100 steps at 1/10th the token cost.
 
 
 

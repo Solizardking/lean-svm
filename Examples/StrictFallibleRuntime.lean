@@ -144,8 +144,8 @@ theorem writeU64_meta (s : SvmState) (p : Ptr) (v : UInt64) :
     (s.writeU64 p v).toMeta = s.toMeta := rfl
 
 def evilOutput (x : Input) : Output :=
-  let d := Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8
-  let ix := Proofs.loadBytes x.initMem (x.ptr + 8 + 16) .b8
+  let d := x.ptr + 8 + 64
+  let ix := x.ptr + 8 + 128
   let mode := Proofs.loadBytes x.initMem (d + 48) .b8
   let req := Proofs.loadBytes x.initMem (ix + 24) .b8
   let qty := Proofs.loadBytes x.initMem (ix + 48) .b8
@@ -174,7 +174,7 @@ theorem evil_mono_zero (x : Input)
 
 theorem evil_mono_mode0 (x : Input)
     (hn : Proofs.loadBytes x.initMem (x.ptr + 8) .b8 ≠ 0)
-    (hm : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 = 0)
+    (hm : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 = 0)
  :
     MonoHalts evilMono [] x (evilOutput x) := by
   simp only [evilOutput, hn, hm, ↓reduceIte]
@@ -190,8 +190,8 @@ theorem evil_mono_mode0 (x : Input)
 
 theorem evil_mono_mode2 (x : Input)
     (hn : Proofs.loadBytes x.initMem (x.ptr + 8) .b8 ≠ 0)
-    (hm : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 ≠ 0)
-    (h2 : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 = 2)
+    (hm : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 ≠ 0)
+    (h2 : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 = 2)
  :
     MonoHalts evilMono [] x (evilOutput x) := by
   simp only [evilOutput, hn, h2, ↓reduceIte]
@@ -210,8 +210,8 @@ theorem evil_mono_mode2 (x : Input)
 
 theorem evil_mono_other (x : Input)
     (hn : Proofs.loadBytes x.initMem (x.ptr + 8) .b8 ≠ 0)
-    (hm : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 ≠ 0)
-    (h2 : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 ≠ 2)
+    (hm : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 ≠ 0)
+    (h2 : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 ≠ 2)
  :
     MonoHalts evilMono [] x (evilOutput x) := by
   simp only [evilOutput, hn, hm, h2, ↓reduceIte]
@@ -229,16 +229,16 @@ theorem evil_mono_other (x : Input)
 theorem evil_mono (x : Input) : MonoHalts evilMono [] x (evilOutput x) := by
   by_cases hn : Proofs.loadBytes x.initMem (x.ptr + 8) .b8 = 0
   · exact evil_mono_zero x hn
-  · by_cases hm : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 = 0
+  · by_cases hm : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 = 0
     · exact evil_mono_mode0 x hn hm
-    · by_cases h2 : Proofs.loadBytes x.initMem (Proofs.loadBytes x.initMem (x.ptr + 8 + 8) .b8 + 48) .b8 = 2
+    · by_cases h2 : Proofs.loadBytes x.initMem (x.ptr + 8 + 64 + 48) .b8 = 2
       · exact evil_mono_mode2 x hn hm h2
       · exact evil_mono_other x hn hm h2
 
 def evilModel (ptr : Ptr) (s : SvmState) : UInt64 × SvmState :=
   let p := ptr + 8
-  let d := s.readU64 (p + 8)
-  let ix := s.readU64 (p + 16)
+  let d := p + 64
+  let ix := p + 128
   let mode := s.readU64 (d + 48)
   let req := s.readU64 (ix + 24)
   let qty := s.readU64 (ix + 48)
@@ -271,7 +271,7 @@ def evilAfterCheck (d ix : UInt64) : SolanaM Unit := do
 
 theorem evil_prefix (p : Ptr) (s : SvmState) :
     handleEvil p s = (SolanaM.require (s.readU64 p != 0) Err.invalidInstructionData >>= fun _ =>
-      evilAfterCheck (s.readU64 (p + 8)) (s.readU64 (p + 16))) s := rfl
+      evilAfterCheck (p + 64) (p + 128)) s := rfl
 
 theorem conditional_apply {α β : Type} (p : Prop) [Decidable p] (f g : α → β) (a : α) :
     (if p then f else g) a = if p then f a else g a := by
@@ -303,7 +303,7 @@ theorem evil_run_zero (ptr : Ptr) (s : SvmState)
 
 theorem evil_run_mode0 (ptr : Ptr) (s : SvmState)
     (hn : s.readU64 (ptr + 8) ≠ 0)
-    (hm : s.readU64 (s.readU64 (ptr + 8 + 8) + 48) = 0)
+    (hm : s.readU64 (ptr + 8 + 64 + 48) = 0)
  : SolanaM.runEntry (evilEntry ptr) s = evilModel ptr s := by
   simp only [evilModel, hn, hm, ↓reduceIte]
   unfold evilEntry SolanaM.runEntry
@@ -316,7 +316,7 @@ theorem evil_run_mode0 (ptr : Ptr) (s : SvmState)
 
 theorem evil_run_mode2 (ptr : Ptr) (s : SvmState)
     (hn : s.readU64 (ptr + 8) ≠ 0)
-    (h2 : s.readU64 (s.readU64 (ptr + 8 + 8) + 48) = 2)
+    (h2 : s.readU64 (ptr + 8 + 64 + 48) = 2)
  : SolanaM.runEntry (evilEntry ptr) s = evilModel ptr s := by
   simp only [evilModel, hn, h2, ↓reduceIte]
   unfold evilEntry SolanaM.runEntry
@@ -329,8 +329,8 @@ theorem evil_run_mode2 (ptr : Ptr) (s : SvmState)
 
 theorem evil_run_other (ptr : Ptr) (s : SvmState)
     (hn : s.readU64 (ptr + 8) ≠ 0)
-    (hm : s.readU64 (s.readU64 (ptr + 8 + 8) + 48) ≠ 0)
-    (h2 : s.readU64 (s.readU64 (ptr + 8 + 8) + 48) ≠ 2)
+    (hm : s.readU64 (ptr + 8 + 64 + 48) ≠ 0)
+    (h2 : s.readU64 (ptr + 8 + 64 + 48) ≠ 2)
  : SolanaM.runEntry (evilEntry ptr) s = evilModel ptr s := by
   simp only [evilModel, hn, hm, h2, ↓reduceIte]
   unfold evilEntry SolanaM.runEntry
@@ -344,9 +344,9 @@ theorem evil_run_other (ptr : Ptr) (s : SvmState)
 theorem evil_run (ptr : Ptr) (s : SvmState) : SolanaM.runEntry (evilEntry ptr) s = evilModel ptr s := by
   by_cases hn : s.readU64 (ptr + 8) = 0
   · exact evil_run_zero ptr s hn
-  · by_cases hm : s.readU64 (s.readU64 (ptr + 8 + 8) + 48) = 0
+  · by_cases hm : s.readU64 (ptr + 8 + 64 + 48) = 0
     · exact evil_run_mode0 ptr s hn hm
-    · by_cases h2 : s.readU64 (s.readU64 (ptr + 8 + 8) + 48) = 2
+    · by_cases h2 : s.readU64 (ptr + 8 + 64 + 48) = 2
       · exact evil_run_mode2 ptr s hn h2
       · exact evil_run_other ptr s hn hm h2
 
@@ -835,12 +835,6 @@ def evilPoint5 : Point :=
 def evilPoint6 : Point :=
   (successors evilStrict.optProg evilStrict.helperCerts evilPoint5).getD 0 evilPoint5
 
-def evilPoint7 : Point :=
-  (successors evilStrict.optProg evilStrict.helperCerts evilPoint6).getD 0 evilPoint6
-
-def evilPoint8 : Point :=
-  (successors evilStrict.optProg evilStrict.helperCerts evilPoint7).getD 0 evilPoint7
-
 def evilPoint9 : Point :=
   (successors evilStrict.optProg evilStrict.helperCerts evilPoint4).getD 1 evilPoint4
 
@@ -888,8 +882,6 @@ def evilPoints : List Point := [
   evilPoint4,
   evilPoint5,
   evilPoint6,
-  evilPoint7,
-  evilPoint8,
   evilPoint9,
   evilPoint10,
   evilPoint11,
@@ -1271,18 +1263,6 @@ theorem evilPoint5_closed : ∀ q ∈ successors evilStrict.optProg evilStrict.h
 theorem evilPoint6_closed : ∀ q ∈ successors evilStrict.optProg evilStrict.helperCerts evilPoint6,
     q ∈ evilPoints := by
   rw [show successors evilStrict.optProg evilStrict.helperCerts evilPoint6 =
-    [evilPoint7] from rfl]
-  graph_closed1
-
-theorem evilPoint7_closed : ∀ q ∈ successors evilStrict.optProg evilStrict.helperCerts evilPoint7,
-    q ∈ evilPoints := by
-  rw [show successors evilStrict.optProg evilStrict.helperCerts evilPoint7 =
-    [evilPoint8] from rfl]
-  graph_closed1
-
-theorem evilPoint8_closed : ∀ q ∈ successors evilStrict.optProg evilStrict.helperCerts evilPoint8,
-    q ∈ evilPoints := by
-  rw [show successors evilStrict.optProg evilStrict.helperCerts evilPoint8 =
     [] from rfl]
   graph_closed0
 
@@ -1455,8 +1435,6 @@ theorem evil_runtime :
       | exact evilPoint4_closed
       | exact evilPoint5_closed
       | exact evilPoint6_closed
-      | exact evilPoint7_closed
-      | exact evilPoint8_closed
       | exact evilPoint9_closed
       | exact evilPoint10_closed
       | exact evilPoint11_closed
@@ -1673,7 +1651,7 @@ theorem fallible_emission :
 
 /-- The production strict fixture has an inhabited exact-byte runtime outcome. -/
 theorem evil_runtime_outcome : FixtureOutcome evilStrict Err.invalidInstructionData runtimeState
-    "8acba9c883a51cb8476a7fa94fe77c357f49ab5743b5a80a5d49dca1c48eb2d9" := by
+    "3704ee7f872a1da2f638bccfa73e096312072db8376a2d282613b0a7d86a6467" := by
   have hs : SourceCorrespondence evilEntry evilStrictEvidence.monoProg evilStrictEvidence.rodata := by
     exact evil_correspondence
   have hl : (if evilStrictEvidence.cursorScratch then

@@ -80,3 +80,4 @@ import LeanSVM.Verify.MultiAccountFrameAuto
 import LeanSVM.Verify.WitnessExecTactic
 import LeanSVM.Verify.DispatchFrameTactic
 import LeanSVM.Verify.CpiStageTactic
+import LeanSVM.Verify.ChainInvTactic

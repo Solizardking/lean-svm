@@ -376,7 +376,7 @@ open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "MyProtocol.")
 ```
 
-Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.sound]` axioms. For witness records, also `Hygiene.auditRecordLinkage` / `auditRecordLinkageMulti` / `auditWitnessStructures` (every non-exempt field of a witness structure must be projected/constrained). See `LeanSVM/Verify/HygieneCheck.lean` for the SDK's own run. Rules: no `decide +kernel` on `SolanaM`/dispatch execution, no heartbeat bumps, `-DwarningAsError=true`.
+Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.sound]` axioms. For witness records, also `Hygiene.auditRecordLinkage` / `auditRecordLinkageMulti` / `auditWitnessStructures` (every non-exempt field of a witness structure must be projected/constrained). See `LeanSVM/Verify/HygieneCheck.lean` for the SDK's own run. Rules: no `decide +kernel` on universal `SolanaM`/dispatch proofs (permitted only for concrete non-vacuity witness certificates via `WitnessExecTactic` and closed constant/disjointness facts), no heartbeat bumps, `-DwarningAsError=true`.
 
 ### 3.5 Module Map & Full API Reference
 

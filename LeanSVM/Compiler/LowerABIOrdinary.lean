@@ -48,6 +48,17 @@ private theorem matches_regs {s t : IRState} (h : s.vregs = t.vregs) (r : VarRep
     ∀ v, r.Matches s v → r.Matches t v := by
   induction r using VarRep.rec
     (motive_2 := fun rs => ∀ vs, VarRep.MatchesList s rs vs → VarRep.MatchesList t rs vs)
+  case unitAny =>
+    intro v hv
+    exact hv
+  case joinedStruct tag okRep errReg ih =>
+    intro v hv
+    by_cases hz : s.vregs tag = 0
+    · simp only [VarRep.Matches, ← h, hz, ite_true] at hv ⊢
+      obtain ⟨payload, rfl, hok⟩ := hv
+      exact ⟨payload, rfl, ih payload hok⟩
+    · simp only [VarRep.Matches, ← h, hz, ite_false] at hv ⊢
+      exact hv
   all_goals intros
   all_goals rename_i v hv
   all_goals cases v
@@ -58,8 +69,8 @@ private theorem jp_regs {ctx : LowerCtx} {jm js} {s t : IRState} (h : s.vregs = 
   | mk hv _ ih =>
     refine .mk ?_ (fun q hq jp n hf hn => ih q hq jp n hf hn h)
     intro q hq
-    obtain ⟨jp, n, hf, hn, hb, hp, hv⟩ := hv q hq
-    refine ⟨jp, n, hf, hn, hb, hp, ?_⟩
+    obtain ⟨jp, n, hf, hn, hb, hp, hlive, hv⟩ := hv q hq
+    refine ⟨jp, n, hf, hn, hb, hp, hlive, ?_⟩
     intro p hpm hnot
     obtain ⟨v, he, hm⟩ := hv p hpm hnot
     exact ⟨v, he, matches_regs h p.2 v hm⟩
@@ -500,8 +511,10 @@ theorem checkBranch_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {d 
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
+      | unitAny => simp [hl] at h
       | joinedStep _ _ => simp [hl] at h
       | joinedPair _ _ _ => simp [hl] at h
+      | joinedStruct _ _ _ => simp [hl] at h
       | ctorTag _ _ => simp [hl] at h
 
 
@@ -797,8 +810,10 @@ theorem checkFold_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar}
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
+      | unitAny => simp [hl] at h
       | joinedStep _ _ => simp [hl] at h
       | joinedPair _ _ _ => simp [hl] at h
+      | joinedStruct _ _ _ => simp [hl] at h
 
 
 theorem checkJp_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {ps : List MonoVar}
@@ -840,10 +855,27 @@ theorem checkJp_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {ps : List 
                 | some e =>
                   simp only [hq2, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
                     Bool.or_eq_true] at he
-                  obtain ⟨⟨⟨⟨⟨⟨hes, _⟩, _⟩, hfst⟩, hall⟩, _⟩, _⟩ := he
-                  refine ⟨⟨ps, jb, env.vars, env.jps⟩, e, ?_, rfl, hes, hfst, ?_⟩
+                  obtain ⟨⟨⟨⟨⟨⟨hes, _⟩, _⟩, hfst⟩, hall⟩, hlocE⟩, hjbk⟩ := he
+                  refine ⟨⟨ps, jb, env.vars, env.jps⟩, e, ?_, rfl, hes, hfst, ?_, ?_⟩
                   · rw [hqj]
                     exact findJpIn_head j _ _
+                  · intro f0 blk0 hf0 hb0
+                    have hhl : e.irLoc.helperLabel? = n.irLoc.helperLabel? := by
+                      have h1 := congrArg IRLoc.helperLabel? hlocE
+                      exact h1
+                    have hfn : n.irLoc.func? ctx.target = some f0 := by
+                      unfold IRLoc.func? at hf0 ⊢
+                      rwa [← hhl]
+                    have hba : blockAt ctx n e.irLoc.blockId = some blk0 := by
+                      simp [blockAt, hfn, hb0]
+                    rw [hba] at hjbk
+                    have hlen := joinFields_live_count _ _ _ _ (of_decide_eq_true hjbk)
+                    have hmap : ((e.varMap.take ps.length).filter (fun p => p.2.isLive)).length =
+                        (((e.varMap.take ps.length).map Prod.snd).filter VarRep.isLive).length := by
+                      rw [List.filter_map]
+                      simp [Function.comp_def]
+                    rw [hmap]
+                    simpa only [Array.length_toList] using hlen
                   · intro p hp hpn
                     rcases hall p hp with hpp | hpp
                     · exact absurd hpp (by simpa using hpn)
@@ -851,8 +883,8 @@ theorem checkJp_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {ps : List 
               · have hqn : q ∈ n.jpMap := by
                   have he := hjps q hq
                   simpa [hqj] using he
-                obtain ⟨jp, n', hfi, hn', hb', hpar, hcap⟩ := h1 q hqn
-                exact ⟨jp, n', (findJpIn_tail j q.1 _ _ hqj).trans hfi, hn', hb', hpar, hcap⟩
+                obtain ⟨jp, n', hfi, hn', hb', hpar, hlive, hcap⟩ := h1 q hqn
+                exact ⟨jp, n', (findJpIn_tail j q.1 _ _ hqj).trans hfi, hn', hb', hpar, hlive, hcap⟩
             · intro q hq jp n' hfi hn'
               by_cases hqj : q.1 = j
               · have he := hjps q hq
@@ -930,7 +962,7 @@ theorem checkJmp_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {j : M
                     obtain ⟨e1, hbind, rfl, rfl⟩ := hJ
                     cases hj0 with
                     | mk h1 h2 =>
-                      obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, hcap⟩ := h1 q hqm
+                      obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, _, hcap⟩ := h1 q hqm
                       have hfi' : findJpIn env.jps j = some jp0 := hqj ▸ hfi
                       have hjp : jp0 = jp := Option.some.inj (hfi'.symm.trans hfj)
                       have hs0 : s0 = s := Option.some.inj (hn0.symm.trans hs)
@@ -968,6 +1000,75 @@ theorem checkJmp_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {j : M
                       · have hjr := JpEnvRel.jmp hj hqm (by simpa only [hqj] using hJ0) hs
                         exact jp_bbp tb'.params irArgs hprot hjr
       | _ => simp [hT] at h
+
+theorem checkJmpZero_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {args : List MonoAtom}
+    (hc : n.srcCode = .jmp j args) (h : checkJmpZero ctx n j args = true) :
+    NodeSimulation ctx n := by
+  refine sim_intro (fun v hv => nomatch hc.symm.trans hv) ?_
+  intro ks x env k mc ic cs hrel code' env' k' mc' hstep
+  rw [hc] at hstep
+  cases hstep with
+  | jmp hJ =>
+    have hJ0 := hJ
+    unfold checkJmpZero at h
+    cases hq : n.jpMap.find? (fun q => q.1 == j) with
+    | none => simp [hq] at h
+    | some q =>
+      cases hs : ctx.cert.nodes[q.2]? with
+      | none => simp [hq, hs] at h
+      | some s =>
+        simp only [hq, hs, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+          List.contains_iff_mem] at h
+        obtain ⟨⟨⟨⟨⟨hsucc, hloc⟩, hflow⟩, hflds⟩, hnd⟩, hdrop⟩ := h
+        have hqm : q ∈ n.jpMap := List.mem_of_find?_eq_some hq
+        have hqj : q.1 = j := by simpa using List.find?_some hq
+        obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩, hm, hh, hsp,
+          hro, hv, hj⟩ := (id hrel)
+        cases hms
+        have hj0 := hj
+        refine ⟨q.2, hsucc, s, ks, ic, cs, hs, .refl _, ?_⟩
+        unfold jmpTarget at hJ
+        cases hfj : env.findJp j with
+        | none => simp [hfj] at hJ
+        | some jp =>
+          cases hev : evalAtoms env args with
+          | none => simp [hfj, hev] at hJ
+          | some xs =>
+            simp only [hfj, hev, Option.map_eq_some_iff, Prod.mk.injEq] at hJ
+            obtain ⟨e1, hbind, rfl, rfl⟩ := hJ
+            cases hj0 with
+            | mk h1 h2 =>
+              obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, _, hcap⟩ := h1 q hqm
+              have hfi' : findJpIn env.jps j = some jp0 := hqj ▸ hfi
+              have hjp : jp0 = jp := Option.some.inj (hfi'.symm.trans hfj)
+              have hs0 : s0 = s := Option.some.inj (hn0.symm.trans hs)
+              subst hjp
+              subst hs0
+              obtain ⟨vs, hevs, hml⟩ := fields_sound' hv hflds
+              have hvs : vs = xs := Option.some.inj (hevs.symm.trans hev)
+              subst hvs
+              have hlen : jp0.params.length = args.length :=
+                (bindAll_length _ _ _ _ hbind).trans
+                  ((matchesList_length _ _ hml).symm.trans
+                    (checkFields_length _ _ _ hflds).symm)
+              rw [hlen] at hpar
+              have hndps : listNoDup jp0.params = true := hpar ▸ hnd
+              have htake : s0.varMap.take args.length =
+                  jp0.params.zip ((s0.varMap.take args.length).map Prod.snd) := by
+                rw [← hpar]
+                exact (zip_fst_snd _).symm
+              refine same_rel hrel hloc hflow hb0.symm ?_ ?_
+              · intro p hp
+                have hsplit : p ∈ s0.varMap.take args.length ∨ p ∈ s0.varMap.drop args.length := by
+                  rw [← List.mem_append, List.take_append_drop]
+                  exact hp
+                rcases hsplit with ht | hdr
+                · rw [htake] at ht
+                  exact bindAll_zip_matches jp0.params _ vs _ e1 hbind hndps hml p.1 p.2 ht
+                · have hpn : p.1 ∉ jp0.params := hpar ▸ hdrop p hdr
+                  obtain ⟨val, hjv, hmt⟩ := hcap p (List.mem_of_mem_drop hdr) hpn
+                  exact ⟨val, (bindAll_not_mem jp0.params vs _ e1 hbind hpn).trans hjv, hmt⟩
+              · exact JpEnvRel.jmp hj hqm (by simpa only [hqj] using hJ0) hs
 
 theorem joinedArm_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {payload : VReg}
     {ps : List MonoVar} {body : MonoCode} {tgt : BlockId}
@@ -1122,6 +1223,84 @@ theorem checkJoinedPairCases_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard c
     next => contradiction
   next => contradiction
 
+theorem joinedStructOkArm_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n]
+    {okRep : VarRep} {payload : MonoVal} {ps : List MonoVar} {body : MonoCode} {tgt : BlockId}
+    {ks : List CallFrameRel} {x : Input} {env env' : MonoEnv} {k : MonoKont}
+    {mc : MonoMach} {ic : IRCursor} {cs : List IRCursor} {t : Term}
+    (hA : joinedStructOkArm ctx n okRep ps body tgt = true)
+    (hrel : StateRel ctx n ks x (.running n.srcCode env k mc) ic cs)
+    (hokm : okRep.Matches ic.st payload)
+    (hbind : bindAll env ps [payload, .erased] = some env')
+    (hT : termAt ctx n = some t) (hE : evalIRTerm t ic.st = .jump tgt #[]) :
+    ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+      StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+      StateRel ctx n' ks' x (.running body env' k mc) ic' cs' := by
+  simp only [joinedStructOkArm, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at hA
+  obtain ⟨⟨hnd, _⟩, i, hi, ha⟩ := hA
+  split at ha
+  next s tb hn htb =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ha
+    obtain ⟨⟨⟨⟨hbody, hparams⟩, hedge⟩, hjpsub⟩, hvars⟩ := ha
+    have hrel0 := hrel
+    obtain ⟨_, _, _, _, hms, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _, _, _, _, hv, hj⟩ := hrel0
+    cases hms
+    obtain ⟨tb', htb', hfind, _, _, hprot, hloc, hflow, hstep⟩ :=
+      edge_run hT hE hedge hf hb hblk hstmts
+    cases Option.some.inj (htb.symm.trans htb')
+    have hst : (jumpCursor ic tb tgt #[]).st = ic.st := by
+      simp [jumpCursor, hparams, bindBlockParams_empty]
+    refine ⟨i, hi, s, ks, _, cs, hn, StackSegs.of_segs (IRSegs.single hstep) cs, ?_⟩
+    refine jump_rel hrel hfind hloc hflow hbody.symm ?_ ?_
+      (.single_checked JumpGuard.departure ⟨hf, hb, blk, hblk, hstmts⟩ hstep)
+    · intro p hp
+      rw [hst]
+      by_cases hmem : p.1 ∈ ps
+      · have hzip := hvars p hp
+        simp only [hmem, ↓reduceIte, decide_eq_true_eq] at hzip
+        exact bindAll_zip_matches ps [okRep, .erased] [payload, .erased]
+          env env' hbind hnd ⟨hokm, True.intro, True.intro⟩ p.1 p.2 hzip
+      · have hmem' := hvars p hp
+        simp only [hmem, ↓reduceIte, decide_eq_true_eq] at hmem'
+        obtain ⟨v, he, hm⟩ := hv p hmem'
+        exact ⟨v, (bindAll_not_mem ps _ env env' hbind hmem).trans he, hm⟩
+    · rw [hst, bindAll_jps env ps _ env' hbind]
+      exact jp_subset hjpsub hj
+  next => contradiction
+
+theorem checkJoinedStructCases_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n]
+    (h : checkJoinedStructCases ctx n = true) : NodeSimulation ctx n := by
+  unfold checkJoinedStructCases at h
+  split at h
+  next d ps okBody qs errBody hc =>
+    split at h
+    next tag okRep errReg r imm ok ys err ns hl ht =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨⟨⟨rfl, rfl, rfl, rfl⟩, hok⟩, herr⟩ := h
+      refine sim_intro (fun v hv => nomatch hc.symm.trans hv) ?_
+      intro ks x env k mc ic cs hr code' env' k' mc' hs
+      have hr0 := hr
+      obtain ⟨_, _, _, _, hms, _, _, _, _, _, _, _, _, _, _, hv, _⟩ := hr0
+      cases hms
+      obtain ⟨v, he, hm⟩ := hv _ (lookup_mem hl)
+      rw [hc] at hs
+      cases hs with
+      | casesTake htake =>
+        have hzext : signExt32 0 = 0 := rfl
+        by_cases hz : ic.st.vregs tag = 0
+        · simp only [VarRep.Matches, hz, ↓reduceIte] at hm
+          obtain ⟨payload, rfl, hokm⟩ := hm
+          simp [casesTarget, he, selectAlt] at htake
+          obtain ⟨e, hb, rfl, rfl⟩ := htake
+          exact joinedStructOkArm_sound hok hr hokm hb ht
+            (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+        · simp only [VarRep.Matches, hz, ↓reduceIte] at hm
+          subst v
+          simp [casesTarget, he, selectAlt] at htake
+          obtain ⟨e, hb, rfl, rfl⟩ := htake
+          exact joinedArm_sound herr hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+    next => contradiction
+  next => contradiction
+
 theorem checkFoldedJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n]
     (h : checkFoldedJoinedStepCases ctx n = true) : NodeSimulation ctx n := by
   unfold checkFoldedJoinedStepCases at h
@@ -1223,15 +1402,44 @@ theorem checkFoldedBoolJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode} [J
     next => contradiction
   next => contradiction
 
+theorem checkFoldedStaticJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n]
+    (h : checkFoldedStaticJoinedStepCases ctx n = true) : NodeSimulation ctx n := by
+  unfold checkFoldedStaticJoinedStepCases at h
+  split at h
+  next d alts dflt hc =>
+    split at h
+    next tag pay b tgt args hl hb ht =>
+      obtain ⟨hshape, hArm⟩ := Bool.and_eq_true_iff.mp h
+      obtain ⟨_, rfl, _⟩ := of_decide_eq_true hshape
+      split at hArm
+      next armTag ps body hfind =>
+        refine sim_intro (fun v hv => nomatch hc.symm.trans hv) ?_
+        intro ks x env k mc ic cs hr code' env' k' mc' hs
+        have hr0 := hr
+        obtain ⟨_, _, _, _, hms, _, _, _, _, _, _, _, _, _, _, hv, _⟩ := hr0
+        cases hms
+        obtain ⟨v, he, hm⟩ := hv _ (lookup_mem hl)
+        obtain ⟨a, rfl, hval⟩ := ctor_pair_match hm
+        rw [hc] at hs
+        cases hs with
+        | casesTake htake =>
+          simp [casesTarget, he, selectAlt, hfind] at htake
+          obtain ⟨e, hbind, rfl, rfl⟩ := htake
+          exact joinedStructOkArm_sound hArm hr hval hbind ht rfl
+      next => contradiction
+    next => contradiction
+  next => contradiction
+
 def checkControl (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .control &&
   match n.srcCode with
   | .cases d alts dflt =>
-    checkFoldedBoolJoinedStepCases ctx n ||
-      (checkFoldedJoinedStepCases ctx n || checkJoinedStepCases ctx n || checkJoinedPairCases ctx n) ||
+    (checkFoldedBoolJoinedStepCases ctx n || checkFoldedStaticJoinedStepCases ctx n) ||
+      (checkFoldedJoinedStepCases ctx n || checkJoinedStepCases ctx n ||
+        checkJoinedPairCases ctx n || checkJoinedStructCases ctx n) ||
       (checkFold ctx n d alts dflt || checkBranch ctx n d alts dflt || checkSwitchChain ctx n d alts dflt)
   | .jp j ps jb body => checkJp ctx n j ps jb body
-  | .jmp j args => checkJmp ctx n j args
+  | .jmp j args => checkJmp ctx n j args || checkJmpZero ctx n j args
   | _ => false
 
 theorem checkControl_sound (ctx : LowerCtx) (n : LowerNode) [JumpGuard ctx n]
@@ -1241,11 +1449,13 @@ theorem checkControl_sound (ctx : LowerCtx) (n : LowerNode) [JumpGuard ctx n]
   cases hc : n.srcCode with
   | cases d alts dflt =>
     simp only [hc, Bool.or_eq_true] at h
-    rcases h with (h | ((h | h) | h)) | (h | h) | h
+    rcases h with ((h | h) | (((h | h) | h) | h)) | (h | h) | h
     · exact checkFoldedBoolJoinedStepCases_sound h
+    · exact checkFoldedStaticJoinedStepCases_sound h
     · exact checkFoldedJoinedStepCases_sound h
     · exact checkJoinedStepCases_sound h
     · exact checkJoinedPairCases_sound h
+    · exact checkJoinedStructCases_sound h
     · exact checkFold_sound hc h
     · exact checkBranch_sound hc h
     · exact checkSwitchChain_sound hc h
@@ -1253,8 +1463,10 @@ theorem checkControl_sound (ctx : LowerCtx) (n : LowerNode) [JumpGuard ctx n]
     simp only [hc] at h
     exact checkJp_sound hc h
   | jmp j args =>
-    simp only [hc] at h
-    exact checkJmp_sound hc h
+    simp only [hc, Bool.or_eq_true] at h
+    rcases h with h | h
+    · exact checkJmp_sound hc h
+    · exact checkJmpZero_sound hc h
   | letBind _ _ _ => simp [hc] at h
   | ret _ => simp [hc] at h
   | unreach => simp [hc] at h
@@ -1278,9 +1490,11 @@ private theorem resolve_target {rep : VarRep} {st : IRState} {val : MonoVal}
   cases rep with
   | joinedStep _ _ => simp [resolveBody, repTag?] at hr
   | joinedPair _ _ _ => simp [resolveBody, repTag?] at hr
+  | joinedStruct _ _ _ => simp [resolveBody, repTag?] at hr
   | reg _ => simp [resolveBody, repTag?] at hr
   | boolReg _ => simp [resolveBody, repTag?] at hr
   | erased => simp [resolveBody, repTag?] at hr
+  | unitAny => simp [resolveBody, repTag?] at hr
   | constScalar v =>
     cases val with
     | scalar a =>
@@ -2460,6 +2674,17 @@ private theorem matches_regs {a b : IRState} (h : a.vregs = b.vregs) (rep : VarR
     ∀ v, rep.Matches a v → rep.Matches b v := by
   induction rep using VarRep.rec
     (motive_2 := fun rs => ∀ vs, VarRep.MatchesList a rs vs → VarRep.MatchesList b rs vs)
+  case unitAny =>
+    intro v hv
+    exact hv
+  case joinedStruct tag okRep errReg ih =>
+    intro v hv
+    by_cases hz : a.vregs tag = 0
+    · simp only [VarRep.Matches, ← h, hz, ite_true] at hv ⊢
+      obtain ⟨payload, rfl, hok⟩ := hv
+      exact ⟨payload, rfl, ih payload hok⟩
+    · simp only [VarRep.Matches, ← h, hz, ite_false] at hv ⊢
+      exact hv
   all_goals intros
   all_goals rename_i v hv
   all_goals cases v
@@ -2470,8 +2695,8 @@ private theorem jp_regs {ctx jm js a b} (h : a.vregs = b.vregs) (hj : JpEnvRel c
   | mk hv hj ih =>
     refine .mk ?_ (fun q hq jp n hf hn => ih q hq jp n hf hn h)
     intro q hq
-    obtain ⟨jp, n, hf, hn, hb, hp, hm⟩ := hv q hq
-    refine ⟨jp, n, hf, hn, hb, hp, ?_⟩
+    obtain ⟨jp, n, hf, hn, hb, hp, hlive, hm⟩ := hv q hq
+    refine ⟨jp, n, hf, hn, hb, hp, hlive, ?_⟩
     intro p hpm hnot
     obtain ⟨v, he, hv⟩ := hm p hpm hnot
     exact ⟨v, he, matches_regs h p.2 v hv⟩

@@ -222,14 +222,14 @@ def loadStateUnshadowed (shape : DisplacedClockShape) : MonoAtom → Bool
   | .lit _ => false
 
 /-- Check register preservation, displaced layout geometry, ABI separation, and pointer non-escape. -/
-def checkDisplacedClock (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkDisplacedClockCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .mem && n.callDepth?.isSome &&
   match n.succs, displacedClockSite? ctx n with
   | [j], some (shape, f, rPtr, off, dRc, rSlot) =>
     match ctx.cert.nodes[j]? with
     | none => false
     | some s =>
-      let fs := atLoc ctx.target (computeRegFacts ctx.target) n.irLoc
+      let fs := atLoc ctx.target rf n.irLoc
       let site : Site := ⟨40, off, rPtr, [], []⟩
       let optAvoids (r? : Option VReg) (rep : VarRep) : Bool :=
         match r? with
@@ -277,6 +277,9 @@ def checkDisplacedClock (ctx : LowerCtx) (n : LowerNode) : Bool :=
         if p.1 = shape.slotVar then decide (p.2 = .reg rSlot)
         else decide (p ∈ n.varMap) && avoids rPtr p.2 && avoids rSlot p.2 && optAvoids dRc p.2)
   | _, _ => false
+
+def checkDisplacedClock (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkDisplacedClockCert (computeRegFacts ctx.target) ctx n
 
 /-- Scratch-aware cursor relation under `withFacts LowerABIEndToEnd.abiK` and arbitrary private region `priv`. -/
 def ScratchRel (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNode)
@@ -481,6 +484,16 @@ private theorem matches_regs_eq {a b : IRState} (h : a.vregs = b.vregs) (rep : V
     ∀ v, rep.Matches a v → rep.Matches b v := by
   induction rep using VarRep.rec
     (motive_2 := fun rs => ∀ vs, VarRep.MatchesList a rs vs → VarRep.MatchesList b rs vs)
+  case unitAny =>
+    intro v hv
+    exact hv
+  case joinedStruct tag okRep errReg ih =>
+    intro v hv
+    by_cases hz : a.vregs tag = 0
+    · simp only [VarRep.Matches, ← h, hz, ite_true] at hv ⊢
+      obtain ⟨p, hp, hm⟩ := hv
+      exact ⟨p, hp, ih p hm⟩
+    · simpa only [VarRep.Matches, ← h, hz, ite_false] using hv
   all_goals intros
   all_goals rename_i v hv
   all_goals cases v
@@ -492,8 +505,8 @@ private theorem jp_regs_eq {ctx jm js a b} (h : a.vregs = b.vregs) (hj : JpEnvRe
   | mk hv hj ih =>
     refine .mk ?_ (fun q hq jp n hf hn => ih q hq jp n hf hn h)
     intro q hq
-    obtain ⟨jp, n, hf, hn, hb, hp, hm⟩ := hv q hq
-    refine ⟨jp, n, hf, hn, hb, hp, ?_⟩
+    obtain ⟨jp, n, hf, hn, hb, hp, hlive, hm⟩ := hv q hq
+    refine ⟨jp, n, hf, hn, hb, hp, hlive, ?_⟩
     intro p hpm hnot
     obtain ⟨v, he, hv⟩ := hm p hpm hnot
     exact ⟨v, he, matches_regs_eq h p.2 v hv⟩
@@ -569,7 +582,7 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkDisplacedClock ctx n = true) :
     ScratchNodeSim priv ctx n := by
-  unfold checkDisplacedClock at h
+  unfold checkDisplacedClock checkDisplacedClockCert at h
   simp only [Bool.and_eq_true] at h
   obtain ⟨⟨hrule, hdepth⟩, hbody⟩ := h
   cases hsucc : n.succs with

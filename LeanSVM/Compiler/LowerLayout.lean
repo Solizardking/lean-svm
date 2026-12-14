@@ -310,7 +310,6 @@ theorem copy_ok : checkLayout (valueContext copyNode copySucc #[.mov 2 1]) copyN
   simp [checkLayout, valueContext, copyNode, copySucc, layoutNode, isLayout, action?,
     IRLoc.func?, findBlock?, Action.write, Action.input, checkResult, VarMap.lookup?,
     avoids, jpProtected, jpClosure]
-  decide
 
 theorem copy_simulation : NodeSimulation (valueContext copyNode copySucc #[.mov 2 1]) copyNode :=
   checkLayout_sound _ _ copy_ok

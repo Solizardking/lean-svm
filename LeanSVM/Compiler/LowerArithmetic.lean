@@ -467,6 +467,7 @@ mutual
 def avoidsB (r : VReg) : VarRep → Bool
   | .joinedStep t p => r != t && r != p
   | .joinedPair t x y => r != t && r != x && r != y
+  | .joinedStruct t ok e => r != t && r != e && avoidsB r ok
   | .reg s | .boolReg s => r != s
   | .ctorTag _ fs => avoidsListB r fs
   | _ => true

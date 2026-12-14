@@ -409,13 +409,27 @@ def blockReservationsProg (p : Program) (f : Func) (s : Site) : Nat → List Stm
       | _ => stmtReservations s (.stackAddr d off) ++ blockReservationsProg p f s fuel rest
   | fuel + 1, stmt :: rest => stmtReservations s stmt ++ blockReservationsProg p f s fuel rest
 
-/-- Program-aware IR reservation scan preserving the single-exemption guarantee. -/
+/-- Strip leading entry-block zero-initialization stores (`storeStackImm .b8 off 0`)
+    when `bb0` has no incoming edges. -/
+def dropEntryZeroPrefix (f : Func) : List Stmt → List Stmt
+  | .storeStackImm .b8 off 0 :: rest =>
+    if decide (slotInFrame f off) then dropEntryZeroPrefix f rest
+    else .storeStackImm .b8 off 0 :: rest
+  | stmts => stmts
+
+/-- Program-aware IR reservation scan preserving the single-exemption guarantee.
+    When entry block `bb0` has no incoming edges, its entry-only zero-initialization prologue
+    executes strictly before the function body and is excluded from live slot collisions. -/
 def irReservationsProg (p : Program) (f : Func) (s : Site) : List Int16 :=
   let stmts := f.blocks.toList.flatMap (fun b => b.stmts.toList)
   let selected := stmts.filter (fun stmt => match stmt with
     | .stackAddr d off => d == s.dst && off == s.off
     | _ => false)
-  f.blocks.toList.flatMap (fun b => blockReservationsProg p f s b.stmts.size b.stmts.toList) ++
+  let entryNoLoop := f.blocks.toList.all fun b => !b.term.succs.toList.contains 0
+  f.blocks.toList.flatMap (fun b =>
+    let body := if b.id == 0 && entryNoLoop then dropEntryZeroPrefix f b.stmts.toList
+      else b.stmts.toList
+    blockReservationsProg p f s body.length body) ++
     if selected.length ≤ 1 then [] else [s.off]
 
 def reservationsProg (p : Program) (f : Func) (s : Site) : List Int16 :=

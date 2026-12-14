@@ -41,9 +41,12 @@ inductive VarRep where
   | joinedStep (tag payload : VReg)
   /-- Zero selects ok with pair `(v1, v2)`, nonzero selects err with scalar `v1`. -/
   | joinedPair (tag v1 v2 : VReg)
+  /-- Zero selects ok with structured payload `okRep`, nonzero selects err with scalar `errReg`. -/
+  | joinedStruct (tag : VReg) (okRep : VarRep) (errReg : VReg)
   | constScalar (v : UInt64)
   | constNat (n : Nat)
   | erased
+  | unitAny
   | ctorTag (tag : Nat) (fields : List VarRep)
 
 /-- Pure finite association list from source variables to their IR representation. -/
@@ -176,12 +179,18 @@ def VarRep.Matches (st : IRState) : VarRep → MonoVal → Prop
       v = .ctor 0 [.ctor LowerSource.pairTag [.scalar (st.vregs v1), .scalar (st.vregs v2)], .erased]
     else
       v = .ctor 1 [.scalar (st.vregs v1), .erased]
+  | .joinedStruct tag okRep errReg, v =>
+    if st.vregs tag = 0 then
+      ∃ payload, v = .ctor 0 [payload, .erased] ∧ VarRep.Matches st okRep payload
+    else
+      v = .ctor 1 [.scalar (st.vregs errReg), .erased]
   | .boolReg r, .scalar v => st.vregs r = v ∧ (v = 0 ∨ v = 1)
   | .boolReg r, .ctor t fs => fs = [] ∧ t ≤ 1 ∧ st.vregs r = UInt64.ofNat t
   | .reg r, .scalar v => st.vregs r = v
   | .constScalar a, .scalar v => a = v
   | .constNat a, .nat b => a = b
   | .erased, .erased => True
+  | .unitAny, v => v = .erased ∨ v = .ctor 0 []
   | .ctorTag t fs, .ctor t' vs => t = t' ∧ VarRep.MatchesList st fs vs
   | _, _ => False
 
@@ -196,16 +205,25 @@ end
 def findJpIn (jps : List (MonoVar × MonoJp)) (j : MonoVar) : Option MonoJp :=
   (jps.find? (fun p => p.1 == j)).map (·.2)
 
+/-- Whether a variable representation occupies runtime state (i.e., is not erased). -/
+def VarRep.isLive : VarRep → Bool
+  | .erased => false
+  | _ => true
+
 /-- Join-point correspondence, recursive through the captured environments: every active join
     point resolves to a source closure whose body is the srcCode of its certificate node, whose
     parameters are represented by the leading entries of that node's `varMap` in order, whose
-    captured variables match under `st`, and whose captured join points `jp.jps` are in turn
-    related to that node's `jpMap`. -/
+    live parameter count matches the target block's IR parameters, whose captured variables match
+    under `st`, and whose captured join points `jp.jps` are in turn related to that node's `jpMap`. -/
 inductive JpEnvRel (ctx : LowerCtx) :
     List (MonoVar × Nat) → List (MonoVar × MonoJp) → IRState → Prop
   | mk {jpMap : List (MonoVar × Nat)} {jps : List (MonoVar × MonoJp)} {st : IRState} :
       (∀ q ∈ jpMap, ∃ jp n', findJpIn jps q.1 = some jp ∧ ctx.cert.nodes[q.2]? = some n' ∧
         n'.srcCode = jp.body ∧ (n'.varMap.take jp.params.length).map Prod.fst = jp.params ∧
+        (∀ f blk, n'.irLoc.func? ctx.target = some f →
+          findBlock? f.blocks.toList n'.irLoc.blockId = some blk →
+          ((n'.varMap.take jp.params.length).filter (fun p => p.2.isLive)).length =
+            blk.params.size) ∧
         ∀ e ∈ n'.varMap, e.1 ∉ jp.params → ∃ val, jp.vars e.1 = some val ∧ e.2.Matches st val) →
       (∀ q ∈ jpMap, ∀ jp n', findJpIn jps q.1 = some jp → ctx.cert.nodes[q.2]? = some n' →
         JpEnvRel ctx n'.jpMap jp.jps st) →
@@ -220,6 +238,7 @@ mutual
 def avoids (r : VReg) : VarRep → Bool
   | .joinedStep tag payload => r != tag && r != payload
   | .joinedPair tag v1 v2 => r != tag && r != v1 && r != v2
+  | .joinedStruct tag okRep errReg => r != tag && r != errReg && avoids r okRep
   | .reg s | .boolReg s => r != s
   | .ctorTag _ fs => avoidsFields r fs
   | _ => true
@@ -234,12 +253,24 @@ end
   | nil => rfl
   | cons f fs ih => simp [avoidsFields, ih]
 
+/-- Worklist traversal for `jpClosure`, stopping immediately once the frontier is empty. -/
+def jpClosureAux (ctx : LowerCtx) : Nat → List Nat → List Nat → List Nat
+  | 0, _, seen => seen
+  | _ + 1, [], seen => seen
+  | fuel + 1, i :: rest, seen =>
+    let children := match ctx.cert.nodes[i]? with
+      | none => []
+      | some n => (n.jpMap.map Prod.snd).filter (fun j => !seen.contains j)
+    let added := children.eraseDups
+    jpClosureAux ctx fuel (added ++ rest) (added ++ seen)
+
 /-- Compute a finite join-point closure, retaining cycles without recursive unfolding. -/
 def jpClosure (ctx : LowerCtx) (roots : List (MonoVar × Nat)) : List Nat :=
-  Nat.repeat (fun ids => (ids ++ ids.flatMap (fun i =>
-    match ctx.cert.nodes[i]? with
-    | none => []
-    | some n => n.jpMap.map Prod.snd)).eraseDups) ctx.cert.nodes.size (roots.map Prod.snd)
+  match roots with
+  | [] => []
+  | _ =>
+    let init := (roots.map Prod.snd).eraseDups
+    jpClosureAux ctx (ctx.cert.nodes.size + init.length) init init
 
 /-- A closed finite set of join nodes whose captured representations avoid the write. -/
 def jpProtected (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) : Prop :=
@@ -1434,6 +1465,12 @@ theorem nested_outer_rel (st : IRState) :
     have hq' : q = (1, 0) := List.mem_singleton.mp hq
     subst hq'
     exact ⟨nestedOuter, nestedNodeOuter, rfl, rfl, rfl, rfl,
+      (fun f blk hf hb => by
+        have hfe : f = witnessTarget.entry := Option.some.inj hf.symm
+        subst hfe
+        have hbe : blk = witnessBlk := Option.some.inj hb.symm
+        subst hbe
+        rfl),
       fun e he => absurd he (by simp [nestedNodeOuter])⟩
   · intro q hq jp n' hf hn
     have hq' : q = (1, 0) := List.mem_singleton.mp hq
@@ -1452,10 +1489,22 @@ theorem nested_env_rel (st : IRState) :
     rcases List.mem_cons.mp hq with h | h
     · subst h
       exact ⟨nestedInner, nestedNodeInner, rfl, rfl, rfl, rfl,
+        (fun f blk hf hb => by
+          have hfe : f = witnessTarget.entry := Option.some.inj hf.symm
+          subst hfe
+          have hbe : blk = witnessBlk := Option.some.inj hb.symm
+          subst hbe
+          rfl),
         fun e he => absurd he (by simp [nestedNodeInner])⟩
     · have h' : q = (1, 0) := List.mem_singleton.mp h
       subst h'
       exact ⟨nestedOuter, nestedNodeOuter, rfl, rfl, rfl, rfl,
+        (fun f blk hf hb => by
+          have hfe : f = witnessTarget.entry := Option.some.inj hf.symm
+          subst hfe
+          have hbe : blk = witnessBlk := Option.some.inj hb.symm
+          subst hbe
+          rfl),
         fun e he => absurd he (by simp [nestedNodeOuter])⟩
   · intro q hq jp n' hf hn
     rcases List.mem_cons.mp hq with h | h

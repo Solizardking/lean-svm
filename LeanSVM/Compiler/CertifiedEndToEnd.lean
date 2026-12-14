@@ -37,12 +37,13 @@ theorem strict_checks (env : Lean.Environment) (entry : Lean.Name)
 Legacy certificates need no scratch obligations. The containment preserves the public observation policy. -/
 def LowerEvidence.RefinementConditions (t : LowerEvidence) (raw : Program) (x : Input) : Prop :=
   LowerEndToEnd.validateLowerProgram t.monoProg t.rodata raw t.lowerCert = true ∨
-    ∃ priv : Input → Ptr → Prop,
-      LowerABIEndToEnd.ReachableScratchAt priv ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x ∧
-      (∀ state, LowerSemantics.MonoStepStar t.monoProg t.rodata
-        (LowerSemantics.MonoState.init t.monoProg x) state →
-        LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } state) ∧
-      (∀ addr, priv x addr → x.privateRegion addr)
+    (t.cursorScratch = false ∧
+      ∃ priv : Input → Ptr → Prop,
+        LowerABIEndToEnd.ReachableScratchAt priv ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x ∧
+        (∀ state, LowerSemantics.MonoStepStar t.monoProg t.rodata
+          (LowerSemantics.MonoState.init t.monoProg x) state →
+          LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } state) ∧
+        (∀ addr, priv x addr → x.privateRegion addr))
 
 /-- Every strict-certified ELF refines its extracted source, under source correspondence
     and the explicit runtime representation and machine admissibility obligations. -/
@@ -62,7 +63,7 @@ theorem compileEntrypointCertified_refines
     (hr : SolanaM.runEntry (f x.ptr) s = (code, s')) :
     CertifiedImage r.elfBytes r.insns r.optProg.rodata ∧
       ∃ z, MachineHalts r.insns r.optProg.rodata x z ∧ OutputRep x z code s' := by
-  obtain ⟨ev, hev, _, _, hv, _⟩ :=
+  obtain ⟨ev, hev, _, _, hv, _, _⟩ :=
     Proofs.compileEntrypointCertified_certifies_lower env entry opts r hc
   have hevt : ev = t := Option.some.inj (hev.symm.trans ht)
   subst ev
@@ -76,11 +77,14 @@ theorem compileEntrypointCertified_refines
   have hlow : ∃ priv : Input → Ptr → Prop,
       LowerScratchObs.LowerRefinesOutsideAt priv t.monoProg t.rodata r.rawProg x ∧
       (∀ addr, priv x addr → x.privateRegion addr) := by
-    rcases hlower with hlegacy | ⟨priv, hscratch, haccess, hprivate⟩
+    rcases hlower with hlegacy | ⟨hpol, priv, hscratch, haccess, hprivate⟩
     · exact ⟨LowerScratchObs.EmptyPrivate,
         LowerScratchObs.lowerRefines_weaken
           (LowerEndToEnd.validateLowerProgram_sound _ _ _ _ hlegacy) _ x, fun _ h => False.elim h⟩
-    · exact ⟨priv, LowerABIEndToEnd.validateLowerProgramABI_sound_at _ _ _ _ priv x hv hscratch haccess,
+    · have hv' : LowerABIEndToEnd.validateLowerProgramABI
+          t.monoProg t.rodata r.rawProg t.lowerCert = true := by
+        simpa [hpol] using hv
+      exact ⟨priv, LowerABIEndToEnd.validateLowerProgramABI_sound_at _ _ _ _ priv x hv' hscratch haccess,
         hprivate⟩
   obtain ⟨priv, hl, hprivate⟩ := hlow
   obtain ⟨y, hy, hrep⟩ := hs x s hi code s' hr

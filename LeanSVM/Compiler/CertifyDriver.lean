@@ -109,7 +109,17 @@ def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
     if OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert then
       if ProgramEndToEnd.validateMachineProgram r.optProg r.entryCert r.helperCerts then
         if CertifiedElf.checkCertifiedImage r then
-          .ok { r with lowerEvidence? := some ev, translationValid := true }
+          .ok { r with lowerEvidence? := some { ev with cursorScratch := false }, translationValid := true }
+        else .error .imageCheckFailed
+      else .error .machineValidateFailed
+    else .error (.compileFailed "optimizer validation failed")
+  else if LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata r.rawProg
+      ev.lowerCert then
+    if OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert then
+      if ProgramEndToEnd.validateMachineProgram r.optProg r.entryCert r.helperCerts then
+        if CertifiedElf.checkCertifiedImage r then
+          .ok { r with lowerEvidence? := some { ev with cursorScratch := true }
+                       translationValid := true }
         else .error .imageCheckFailed
       else .error .machineValidateFailed
     else .error (.compileFailed "optimizer validation failed")
@@ -147,7 +157,7 @@ theorem diagnoseStrictReplay_emit (env : Environment) (entry : Name) (p : Progra
     (hx : LowerExtract.extractForLower env entry = .ok (m, ro))
     (hr : diagnoseStrictReplay entry p m ro = .ok ev)
     (hv : LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert = true) :
-    LowerTrace.emit env entry p = .ok ev := by
+    LowerTrace.emit env entry p = .ok { ev with cursorScratch := false } := by
   unfold diagnoseStrictReplay at hr
   cases he : LowerTrace.emitRaw entry p m ro with
   | error msg => simp [he, Except.mapError] at hr
@@ -155,6 +165,22 @@ theorem diagnoseStrictReplay_emit (env : Environment) (entry : Name) (p : Progra
     simp only [he, Except.mapError, Except.ok.injEq] at hr
     subst ev
     simp only [LowerTrace.emit, hx, bind, Except.bind, he, hv, ↓reduceIte, pure, Except.pure]
+
+theorem diagnoseStrictReplay_emit_cursor (env : Environment) (entry : Name) (p : Program)
+    (m : LowerSource.MonoProgram) (ro : LowerSemantics.MonoRodata) (ev : LowerEvidence)
+    (hx : LowerExtract.extractForLower env entry = .ok (m, ro))
+    (hr : diagnoseStrictReplay entry p m ro = .ok ev)
+    (hne : LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert = false)
+    (hv : LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata p ev.lowerCert = true) :
+    LowerTrace.emit env entry p = .ok { ev with cursorScratch := true } := by
+  unfold diagnoseStrictReplay at hr
+  cases he : LowerTrace.emitRaw entry p m ro with
+  | error msg => simp [he, Except.mapError] at hr
+  | ok raw =>
+    simp only [he, Except.mapError, Except.ok.injEq] at hr
+    subst ev
+    simp only [LowerTrace.emit, hx, bind, Except.bind, he, hne, hv, Bool.false_eq_true,
+      ↓reduceIte, pure, Except.pure]
 
 /-- Diagnostic success is exactly an unchanged strict success, including its entire result. -/
 theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opts : CompileOptions)
@@ -193,7 +219,27 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
               · cases h
             · cases h
           · cases h
-        · cases h
+        · rename_i hne
+          split at h
+          · rename_i hlc
+            split at h
+            · split at h
+              · rename_i hm
+                split at h
+                · rename_i hi
+                  have he := diagnoseStrictReplay_emit_cursor env entry _ m ro ev
+                    (diagnoseStrictExtract_ok env entry m ro hx) hr
+                    (Bool.eq_false_iff.mpr hne) hlc
+                  unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith
+                  simp only [CertificationMode.checkStaticSpills]
+                  simp only [hc, bind, Except.bind, he, Except.mapError]
+                  simp only [hm, hi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  cases h
+                  rfl
+                · cases h
+              · cases h
+            · cases h
+          · cases h
 
 def CertifiedCompileResult.formatCertStats (r : CertifiedCompileResult) : String :=
   r.toCompileResult.formatStats ++
@@ -324,12 +370,27 @@ theorem compileEntrypointCertified_certifies_lower
     ∃ ev : LowerEvidence,
       r.lowerEvidence? = some ev ∧ r.translationValid = true ∧
       LowerExtract.extractForLower env entry = .ok (ev.monoProg, ev.rodata) ∧
-      LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert = true ∧
-      (∀ priv, LowerABIEndToEnd.ReachableScratch priv ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ →
-        (∀ x s, LowerSemantics.MonoStepStar ev.monoProg ev.rodata
-          (LowerSemantics.MonoState.init ev.monoProg x) s →
-          LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) →
-        LowerScratchObs.LowerRefinesOutside priv ev.monoProg ev.rodata r.rawProg) := by
+      (if ev.cursorScratch then
+        LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata r.rawProg ev.lowerCert
+      else
+        LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert) = true ∧
+      (ev.cursorScratch = false →
+        ∀ priv, LowerABIEndToEnd.ReachableScratch priv ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ →
+          (∀ x s, LowerSemantics.MonoStepStar ev.monoProg ev.rodata
+            (LowerSemantics.MonoState.init ev.monoProg x) s →
+            LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) →
+          LowerScratchObs.LowerRefinesOutside priv ev.monoProg ev.rodata r.rawProg) ∧
+      (ev.cursorScratch = true →
+        ∀ priv x, LowerABIEndToEnd.ReachableScratchAt priv
+            ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ x →
+          (∀ s, LowerSemantics.MonoStepStar ev.monoProg ev.rodata
+            (LowerSemantics.MonoState.init ev.monoProg x) s →
+            LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) →
+          LowerABIEndToEnd.Cursor.ReachableFrontierAt
+            ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ x →
+          LowerABIEndToEnd.ReachableDisplacedClockAt priv
+            ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ x →
+          LowerScratchObs.LowerRefinesCursorAt priv ev.monoProg ev.rodata r.rawProg x) := by
   unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith at h
   simp only [CertificationMode.checkStaticSpills] at h
   cases hc : compileEntrypointCertifiedCore env entry false with
@@ -346,8 +407,18 @@ theorem compileEntrypointCertified_certifies_lower
         · cases h
         · cases h
           have hv := LowerTrace.emit_valid env entry _ ev hev
-          exact ⟨ev, rfl, rfl, LowerTrace.emit_extracted env entry _ ev hev, hv,
-            fun priv hs ha => LowerABIEndToEnd.validateLowerProgramABI_sound _ _ _ _ priv hv hs ha⟩
+          refine ⟨ev, rfl, rfl, LowerTrace.emit_extracted env entry _ ev hev, hv, ?_, ?_⟩
+          · intro hp priv hs ha
+            have hv' : LowerABIEndToEnd.validateLowerProgramABI
+                ev.monoProg ev.rodata c.rawProg ev.lowerCert = true := by
+              simpa [hp, CertifiedCompileResult.withOptions] using hv
+            exact LowerABIEndToEnd.validateLowerProgramABI_sound _ _ _ _ priv hv' hs ha
+          · intro hp priv x hs ha hf hclk
+            have hv' : LowerABIEndToEnd.validateLowerProgramABICursorScratch
+                ev.monoProg ev.rodata c.rawProg ev.lowerCert = true := by
+              simpa [hp, CertifiedCompileResult.withOptions] using hv
+            exact LowerABIEndToEnd.validateLowerProgramABICursorScratch_sound_at
+              _ _ _ _ priv x hv' hs ha hf hclk
 
 end LeanSVM.Compiler.Proofs
 

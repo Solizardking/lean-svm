@@ -54,8 +54,10 @@ theorem joined_bool_bind_params_pair (pTag pPay aTag aPay : VReg) (hne : pTag â‰
       | boolReg _ => rfl
       | constNat _ => rfl
       | erased => rfl
+      | unitAny => rfl
       | joinedStep _ _ => rfl
       | joinedPair _ _ _ => rfl
+      | joinedStruct _ _ _ => rfl
     have hb : (okResultRep true aPay).Matches st v :=
       payloadReturn_sound hc hmode hf hm
     have hb' : (VarRep.boolReg aPay).Matches st v := by

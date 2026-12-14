@@ -559,8 +559,7 @@ theorem checkPairJoinOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
                   arm.hdr.tagParam arm.hdr.val1Param arm.hdr.val2Param val hnd ha hb hm
             · obtain ⟨val, hval, hm⟩ := hsave p hp he
               exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (hguarded.2 _ (.head ht))⟩
-          · rw [htjp]
-            exact JpEnvRel.nil _ _ _
+          · exact htjp out (hguarded.2 _ (.head ht))
   next => contradiction
 
 theorem checkPairJoinErrReturn_sound (ctx : LowerCtx) (n : LowerNode)
@@ -678,8 +677,7 @@ theorem checkPairJoinErrReturn_sound (ctx : LowerCtx) (n : LowerNode)
                   arm.hdr.tagParam arm.hdr.val1Param arm.hdr.val2Param val hnd ha hpad hm
             · obtain ⟨val, hval, hm⟩ := hsave p hp he
               exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (hguarded.2 _ (.head ht))⟩
-          · rw [htjp]
-            exact JpEnvRel.nil _ _ _
+          · exact htjp out (hguarded.2 _ (.head ht))
   next => contradiction
 
 theorem checkPairJoinReturn_sound (ctx : LowerCtx) (n : LowerNode)

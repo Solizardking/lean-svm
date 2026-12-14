@@ -14,11 +14,13 @@ mutual
 private def repEq : VarRep → VarRep → Bool
   | .joinedStep a b, .joinedStep c d => a == c && b == d
   | .joinedPair a b c, .joinedPair d e f => a == d && b == e && c == f
+  | .joinedStruct a b c, .joinedStruct d e f => a == d && repEq b e && c == f
   | .reg a, .reg b => a == b
   | .boolReg a, .boolReg b => a == b
   | .constScalar a, .constScalar b => a == b
   | .constNat a, .constNat b => a == b
   | .erased, .erased => true
+  | .unitAny, .unitAny => true
   | .ctorTag a xs, .ctorTag b ys => a == b && repsEq xs ys
   | _, _ => false
 private def repsEq : List VarRep → List VarRep → Bool
@@ -203,6 +205,20 @@ theorem matches_write (r : VReg) (w : UInt64) (st : IRState) (rep : VarRep) :
   case joinedPair t x y v ha hm =>
     have hn : r ≠ t ∧ r ≠ x ∧ r ≠ y := by simpa [avoids, Bool.and_eq_true, and_assoc] using ha
     simpa [VarRep.Matches, IRState.setVReg, Ne.symm hn.1, Ne.symm hn.2.1, Ne.symm hn.2.2] using hm
+  case unitAny v _ hm => exact hm
+  case joinedStruct t okRep e ih v ha hm =>
+    have hn : r ≠ t ∧ r ≠ e ∧ avoids r okRep = true := by
+      simpa [avoids, Bool.and_eq_true, and_assoc] using ha
+    have hrt : (st.setVReg r w).vregs t = st.vregs t := by
+      simp [IRState.setVReg, Ne.symm hn.1]
+    have hre : (st.setVReg r w).vregs e = st.vregs e := by
+      simp [IRState.setVReg, Ne.symm hn.2.1]
+    by_cases hzero : st.vregs t = 0
+    · simp only [VarRep.Matches, hrt, hzero, ite_true] at hm ⊢
+      obtain ⟨payload, hv, hok⟩ := hm
+      exact ⟨payload, hv, ih payload hn.2.2 hok⟩
+    · simp only [VarRep.Matches, hrt, hre, hzero, ite_false] at hm ⊢
+      exact hm
   case boolReg s v ha hm =>
     cases v
     all_goals simp_all [avoids, VarRep.Matches, IRState.setVReg, Ne.symm]
@@ -238,11 +254,11 @@ theorem jp_write {ctx : LowerCtx} {r : VReg} {roots : List (MonoVar × Nat)}
   | @mk jm js st hv hj ih =>
     refine .mk ?_ ?_
     · intro q hq
-      obtain ⟨jp, n, hfind, hn, hb, hparams, hvars⟩ := hv q hq
+      obtain ⟨jp, n, hfind, hn, hb, hparams, hlive, hvars⟩ := hv q hq
       obtain ⟨n', hn', hs, _⟩ := hc _ (hr q hq)
       have he : n' = n := Option.some.inj (hn'.symm.trans hn)
       subst n'
-      refine ⟨jp, n, hfind, hn, hb, hparams, ?_⟩
+      refine ⟨jp, n, hfind, hn, hb, hparams, hlive, ?_⟩
       intro p hpm hnot
       obtain ⟨v, he, hm⟩ := hvars p hpm hnot
       exact ⟨v, he, matches_write r w st p.2 v (hs p hpm) hm⟩
@@ -503,7 +519,7 @@ theorem reuse_matches {facts m a rep st env}
     cases val
     all_goals simp_all [VarRep.Matches, RegFact.Holds]
 
-def checkReuse (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkReuseCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .val && match n.srcCode, n.succs with
   | .letBind dst (.atom atom) body, [j] =>
     match ctx.cert.nodes[j]? with
@@ -513,9 +529,12 @@ def checkReuse (ctx : LowerCtx) (n : LowerNode) : Bool :=
       decide (s.irLoc = n.irLoc) && decide (Flow n s) &&
       decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) &&
       s.varMap.all (fun p => if p.1 = dst then
-          reuseAtom (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) n.varMap atom p.2
+          reuseAtom (atLoc ctx.target rf n.irLoc) n.varMap atom p.2
         else decide (p ∈ n.varMap))
   | _, _ => false
+
+def checkReuse (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkReuseCert (computeRegFacts ctx.target) ctx n
 
 /-- The binding checker obtains its register equality from the current semantic facts. -/
 theorem checkReuse_sound {ctx n dst atom body j s st env val}
@@ -525,7 +544,7 @@ theorem checkReuse_sound {ctx n dst atom body j s st env val}
     (hv : ∀ p ∈ n.varMap, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
     (he : evalAtom env atom = some val) :
     ∀ p ∈ s.varMap, ∃ v, (env.bind dst val).vars p.1 = some v ∧ p.2.Matches st v := by
-  simp only [checkReuse, hcode, hsucc, hn, Bool.and_eq_true, decide_eq_true_eq,
+  simp only [checkReuse, checkReuseCert, hcode, hsucc, hn, Bool.and_eq_true, decide_eq_true_eq,
     List.all_eq_true] at hc
   intro p hp
   have hh := hc.2.2 p hp
@@ -544,7 +563,7 @@ theorem reuse_simulation {K : KontSpec} {P ctx n}
       K ctx n x ic k ks cs → K ctx s x ic k ks cs)
     (h : checkReuse ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
   have hc := h
-  simp only [checkReuse, Bool.and_eq_true] at h
+  simp only [checkReuse, checkReuseCert, Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst atom body j hcode hsucc =>

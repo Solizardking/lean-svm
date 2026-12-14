@@ -201,8 +201,7 @@ theorem checkScalarJoinReturn_sound (ctx : LowerCtx) (n : LowerNode)
               simpa only [out, hparams] using scalar_match ic.st r q val hm
             · obtain ⟨val, hval, hm⟩ := hsave p hp he
               exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (hguarded.2 _ (.head ht))⟩
-          · rw [htjp]
-            exact JpEnvRel.nil _ _ _
+          · exact htjp out (hguarded.2 _ (.head ht))
   next => contradiction
 
 end LeanSVM.Compiler.LowerScalarJoin

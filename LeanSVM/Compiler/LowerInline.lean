@@ -16,7 +16,7 @@ open LeanSVM.Compiler.LowerValue LeanSVM.Compiler.LowerLayout
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
 def stable : VarRep → Bool
-  | .constScalar _ | .constNat _ | .erased => true
+  | .constScalar _ | .constNat _ | .erased | .unitAny => true
   | _ => false
 
 theorem stable_sound {r : VarRep} {v : MonoVal} {st : IRState}
@@ -42,8 +42,9 @@ def savedRegs (keep : VReg → Bool) : VarRep → Bool
   | .reg r | .boolReg r => keep r
   | .joinedStep tag payload => keep tag && keep payload
   | .joinedPair tag v1 v2 => keep tag && keep v1 && keep v2
+  | .joinedStruct tag okRep errReg => keep tag && keep errReg && savedRegs keep okRep
   | .ctorTag _ fs => savedFields keep fs
-  | .constScalar _ | .constNat _ | .erased => true
+  | .constScalar _ | .constNat _ | .erased | .unitAny => true
 
 def savedFields (keep : VReg → Bool) : List VarRep → Bool
   | [] => true
@@ -76,6 +77,19 @@ theorem savedRegs_matches {keep : VReg → Bool} {a b : IRState}
     obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.mp hs
     obtain ⟨ht, hv1⟩ := Bool.and_eq_true_iff.mp h1
     simpa only [VarRep.Matches, he tag ht, he v1 hv1, he v2 h2] using hm
+  case unitAny =>
+    intro v _ hm
+    exact hm
+  case joinedStruct tag okRep errReg ih =>
+    intro v hs hm
+    obtain ⟨h1, hok⟩ := Bool.and_eq_true_iff.mp hs
+    obtain ⟨ht, herr⟩ := Bool.and_eq_true_iff.mp h1
+    by_cases hzero : a.vregs tag = 0
+    · simp only [VarRep.Matches, he tag ht, hzero, ite_true] at hm ⊢
+      obtain ⟨payload, hv, hmp⟩ := hm
+      exact ⟨payload, hv, ih payload hok hmp⟩
+    · simp only [VarRep.Matches, he tag ht, he errReg herr, hzero, ite_false] at hm ⊢
+      exact hm
   all_goals intros
   all_goals rename_i v hs hm
   all_goals cases v
@@ -177,92 +191,274 @@ private theorem future_preserves {p : Program} {a b : IRCursor} {r : VReg}
     obtain ⟨hv2, hf2, hs2⟩ := ih2 hf1 hs1
     exact ⟨hv2.trans hv1, hf2, hs2⟩
 
-/-- A point records the remaining suffix, so the resume index is checked exactly. -/
-abbrev ScopePoint := BlockId × List Stmt
-
-local instance : BEq ScopePoint := ⟨fun a b => decide (a = b)⟩
-local instance : LawfulBEq ScopePoint where
-  eq_of_beq := of_decide_eq_true
-  rfl := decide_eq_true rfl
-
-/-- Possible local successors, with the resume point as an absorbing boundary. -/
-def scopeNext (f : Func) (resume point : ScopePoint) : List ScopePoint :=
-  if point = resume then [] else
-  match point.2 with
-  | _ :: rest => [(point.1, rest)]
-  | [] => match findBlock? f.blocks.toList point.1 with
-    | none => []
-    | some b => b.term.succs.toList.filterMap fun bid =>
-      (findBlock? f.blocks.toList bid).map fun tb => (bid, tb.stmts.toList)
-
-/-- Discovery is only a hint. `checkScopePoint` independently checks closure and writes. -/
-def scopeRegion (f : Func) (resume start : ScopePoint) : List ScopePoint := Id.run do
-  let mut region := [start]
-  let fuel := f.blocks.toList.foldl (fun n b => n + b.stmts.size + 1) 1
+/-- Block-level CFG discovery from `(startBid, startIdx)` up to absorbing `(stopBid, stopIdx)`.
+    Discovery is only a hint. `checkScopeClosed` and `checkScopeReg` independently check
+    closure and register preservation. -/
+def scopeBlocks (f : Func) (startBid : BlockId) (startIdx : Nat)
+    (stopBid : BlockId) (stopIdx : Nat) : List BlockId := Id.run do
+  if startBid == stopBid && startIdx ≤ stopIdx then
+    return []
+  let maxId := f.blocks.toList.foldl (fun m b => max m b.id) 0
+  let mut idxTbl : Array (Option Block) := Array.replicate (maxId + 1) none
+  for b in f.blocks.toList.reverse do
+    idxTbl := idxTbl.set! b.id (some b)
+  let some sb := (idxTbl[startBid]?.join) | return []
+  let mut seen : Array Bool := Array.replicate (maxId + 1) false
+  let mut queue : List BlockId := []
+  let mut acc : List BlockId := []
+  for tgt in sb.term.succs do
+    if tgt ≤ maxId && !(seen[tgt]?.getD false) then
+      seen := seen.set! tgt true
+      acc := tgt :: acc
+      if tgt != stopBid then
+        queue := tgt :: queue
+  let fuel := f.blocks.size + 1
   for _ in [:fuel] do
-    let next := region.flatMap (scopeNext f resume)
-    let expanded := next.foldl (fun ids point => if point ∈ ids then ids else point :: ids) region
-    if expanded.length == region.length then return region
-    region := expanded
-  return region
+    match queue with
+    | [] => return acc
+    | bid :: rest =>
+      queue := rest
+      if let some b := idxTbl[bid]?.join then
+        for tgt in b.term.succs do
+          if tgt ≤ maxId && !(seen[tgt]?.getD false) then
+            seen := seen.set! tgt true
+            acc := tgt :: acc
+            if tgt != stopBid then
+              queue := tgt :: queue
+  return acc
 
-/-- Every entered block's parameter writes belong to its incoming edge, including resume edges. -/
-def checkScopePoint (f : Func) (resume : ScopePoint) (region : List ScopePoint)
-    (r : VReg) (point : ScopePoint) : Bool :=
-  if point = resume then true else
-  match point.2 with
-  | s :: rest => decide (s.defReg? ≠ some r ∧ (point.1, rest) ∈ region)
-  | [] => match findBlock? f.blocks.toList point.1 with
+/-- Every outgoing CFG edge of `bid` lands in an existing block contained in `blocks`. -/
+def checkBlockExits (f : Func) (blocks : List BlockId) (bid : BlockId) : Bool :=
+  match findBlock? f.blocks.toList bid with
+  | none => false
+  | some b => b.term.succs.toList.all fun tgt =>
+      (findBlock? f.blocks.toList tgt).isSome && blocks.contains tgt
+
+/-- Independent block-level CFG closure check up to the absorbing resume cursor. -/
+def checkScopeClosed (f : Func) (startBid : BlockId) (startIdx : Nat)
+    (stopBid : BlockId) (stopIdx : Nat) (blocks : List BlockId) : Bool :=
+  let startClosed :=
+    if startBid == stopBid && startIdx ≤ stopIdx then true
+    else checkBlockExits f blocks startBid
+  startClosed && blocks.all fun bid =>
+    if bid == stopBid then true else checkBlockExits f blocks bid
+
+/-- Check that `r` is never written in statements `[lo, hi)` (or `[lo, end)` if `hi? = none`). -/
+def checkBlockStmtsReg (b : Block) (lo : Nat) (hi? : Option Nat) (r : VReg) : Bool :=
+  let slice := match hi? with
+    | none => b.stmts.toList.drop lo
+    | some hi => (b.stmts.toList.drop lo).take (hi - lo)
+  slice.all fun s => decide (s.defReg? ≠ some r)
+
+/-- Independent per-register write-freedom check over the closed block scope. -/
+def checkScopeReg (f : Func) (startBid : BlockId) (startIdx : Nat)
+    (stopBid : BlockId) (stopIdx : Nat) (blocks : List BlockId) (r : VReg) : Bool :=
+  let startOk := match findBlock? f.blocks.toList startBid with
     | none => false
-    | some b => b.term.succs.toList.all fun bid =>
-      match findBlock? f.blocks.toList bid with
-      | none => false
-      | some tb => decide (r ∉ tb.params.toList ∧ (bid, tb.stmts.toList) ∈ region)
+    | some sb =>
+      let hi? := if startBid == stopBid && startIdx ≤ stopIdx then some stopIdx else none
+      checkBlockStmtsReg sb startIdx hi? r
+  startOk && blocks.all fun bid =>
+    match findBlock? f.blocks.toList bid with
+    | none => false
+    | some b =>
+      decide (r ∉ b.params.toList) &&
+        checkBlockStmtsReg b 0 (if bid == stopBid then some stopIdx else none) r
 
-private theorem scope_step {p : Program} {f : Func} {resume : ScopePoint}
-    {region : List ScopePoint} {r : VReg} {a b : IRCursor}
-    (hc : ∀ point ∈ region, checkScopePoint f resume region r point = true)
-    (hf : a.func = f) (hm : (a.bid, a.stmts) ∈ region)
-    (hn : (a.bid, a.stmts) ≠ resume) (hs : IRStep p a b) :
-    b.st.vregs r = a.st.vregs r ∧ b.func = f ∧ (b.bid, b.stmts) ∈ region := by
-  have h := hc _ hm
-  rw [checkScopePoint, ite_eq_right hn] at h
+/-- Semantic invariant for cursors inside a block-level scope up to `(stopBid, stopIdx)`. -/
+def InScope (f : Func) (startBid : BlockId) (startIdx : Nat)
+    (stopBid : BlockId) (stopIdx : Nat) (blocks : List BlockId)
+    (bid : BlockId) (ss : List Stmt) : Prop :=
+  ∃ b, findBlock? f.blocks.toList bid = some b ∧
+    ∃ i, i ≤ b.stmts.size ∧ ss = b.stmts.toList.drop i ∧
+      ((bid = startBid ∧ startIdx ≤ i ∧ (bid = stopBid → startIdx ≤ stopIdx → i ≤ stopIdx)) ∨
+       (bid ∈ blocks ∧ (bid = stopBid → i ≤ stopIdx)))
+
+private theorem drop_cons_facts {xs : List Stmt} {i : Nat} {s : Stmt} {rest : List Stmt}
+    (hd : xs.drop i = s :: rest) :
+    i < xs.length ∧ xs[i]? = some s ∧ xs.drop (i + 1) = rest := by
+  have hilt : i < xs.length := Nat.lt_of_not_ge fun hge => by
+    rw [List.drop_eq_nil_of_le hge] at hd
+    cases hd
+  have hcons : xs.drop i = xs[i] :: xs.drop (i + 1) := List.drop_eq_getElem_cons hilt
+  rw [hcons] at hd
+  have hinj := List.cons.inj hd
+  refine ⟨hilt, ?_, hinj.2⟩
+  rw [List.getElem?_eq_getElem hilt, hinj.1]
+
+private theorem mem_take_drop_of_drop_cons {xs : List Stmt} {i lo hi : Nat} {s : Stmt}
+    {rest : List Stmt} (hd : xs.drop i = s :: rest) (hlo : lo ≤ i) (hhi : i < hi) :
+    s ∈ (xs.drop lo).take (hi - lo) := by
+  obtain ⟨hilt, hget, _⟩ := drop_cons_facts hd
+  rw [List.getElem?_eq_getElem hilt] at hget
+  have hs : xs[i] = s := Option.some.inj hget
+  have hidx : i - lo < ((xs.drop lo).take (hi - lo)).length := by
+    rw [List.length_take, List.length_drop]
+    omega
+  have hval : ((xs.drop lo).take (hi - lo))[i - lo]'hidx = s := by
+    rw [List.getElem_take, List.getElem_drop]
+    simpa [Nat.add_sub_cancel' hlo] using hs
+  exact hval ▸ List.getElem_mem hidx
+
+private theorem mem_drop_of_drop_cons {xs : List Stmt} {i lo : Nat} {s : Stmt}
+    {rest : List Stmt} (hd : xs.drop i = s :: rest) (hlo : lo ≤ i) : s ∈ xs.drop lo := by
+  obtain ⟨hilt, _, _⟩ := drop_cons_facts hd
+  have hlen : (xs.drop lo).length ≤ xs.length - lo := by
+    rw [List.length_drop]
+    omega
+  simpa [List.take_of_length_le hlen] using mem_take_drop_of_drop_cons hd hlo hilt
+
+private theorem scope_cons_step {f : Func} {startBid stopBid : BlockId}
+    {startIdx stopIdx : Nat} {blocks : List BlockId} {r : VReg} {rb : Block}
+    {bid : BlockId} {s : Stmt} {rest : List Stmt}
+    (hstop : findBlock? f.blocks.toList stopBid = some rb)
+    (hstopLe : stopIdx ≤ rb.stmts.size)
+    (hreg : checkScopeReg f startBid startIdx stopBid stopIdx blocks r = true)
+    (hin : InScope f startBid startIdx stopBid stopIdx blocks bid (s :: rest))
+    (hne : (bid, s :: rest) ≠ (stopBid, rb.stmts.toList.drop stopIdx)) :
+    s.defReg? ≠ some r ∧ InScope f startBid startIdx stopBid stopIdx blocks bid rest := by
+  obtain ⟨b, hb, i, hile, hdrop, hcase⟩ := hin
+  obtain ⟨hilt, _, hnext⟩ := drop_cons_facts hdrop.symm
+  have hltSize : i < b.stmts.size := by simpa using hilt
+  obtain ⟨hstartOk, hblksOk⟩ := Bool.and_eq_true_iff.mp hreg
+  have hneIdx : bid = stopBid → i ≠ stopIdx := by
+    intro hbe hie
+    apply hne
+    have hbe' : b = rb := Option.some.inj ((hbe ▸ hb).symm.trans hstop)
+    subst hbe
+    subst hbe'
+    subst hie
+    exact Prod.ext rfl hdrop
+  rcases hcase with ⟨hbid, hge, hbd⟩ | ⟨hmem, hbd⟩
+  · subst bid
+    rw [hb] at hstartOk
+    by_cases hsame : startBid = stopBid ∧ startIdx ≤ stopIdx
+    · have hcond : (startBid == stopBid && startIdx ≤ stopIdx) = true := by
+        simp [hsame.1, hsame.2]
+      have hiltStop : i < stopIdx := Nat.lt_of_le_of_ne (hbd hsame.1 hsame.2) (hneIdx hsame.1)
+      have hsMem := mem_take_drop_of_drop_cons hdrop.symm hge hiltStop
+      simp only [hcond, ↓reduceIte, checkBlockStmtsReg, List.all_eq_true, decide_eq_true_eq] at hstartOk
+      refine ⟨hstartOk s hsMem, b, hb, i + 1, hltSize, hnext.symm, Or.inl ⟨rfl, by omega, ?_⟩⟩
+      intro _ _
+      exact hiltStop
+    · have hcond : (startBid == stopBid && startIdx ≤ stopIdx) = false := by
+        simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]
+        by_cases h1 : startBid = stopBid
+        · exact Or.inr (fun h2 => hsame ⟨h1, h2⟩)
+        · exact Or.inl h1
+      have hsMem := mem_drop_of_drop_cons hdrop.symm hge
+      simp only [hcond, Bool.false_eq_true, ↓reduceIte, checkBlockStmtsReg, List.all_eq_true,
+        decide_eq_true_eq] at hstartOk
+      refine ⟨hstartOk s hsMem, b, hb, i + 1, hltSize, hnext.symm, Or.inl ⟨rfl, by omega, ?_⟩⟩
+      intro h1 h2
+      exact absurd ⟨h1, h2⟩ hsame
+  · have hblk := List.all_eq_true.mp hblksOk bid hmem
+    rw [hb] at hblk
+    obtain ⟨_, hstmts⟩ := Bool.and_eq_true_iff.mp hblk
+    by_cases hsame : bid = stopBid
+    · have hiltStop : i < stopIdx := Nat.lt_of_le_of_ne (hbd hsame) (hneIdx hsame)
+      have hsMem := mem_take_drop_of_drop_cons hdrop.symm (Nat.zero_le i) hiltStop
+      simp only [hsame, beq_self_eq_true, ↓reduceIte, checkBlockStmtsReg, List.all_eq_true,
+        decide_eq_true_eq] at hstmts
+      refine ⟨hstmts s (by simpa using hsMem), b, hb, i + 1, hltSize, hnext.symm,
+        Or.inr ⟨hmem, fun _ => hiltStop⟩⟩
+    · have hneq : (bid == stopBid) = false := beq_false_of_ne hsame
+      have hsMem := mem_drop_of_drop_cons hdrop.symm (Nat.zero_le i)
+      simp only [hneq, Bool.false_eq_true, ↓reduceIte, checkBlockStmtsReg, List.all_eq_true,
+        decide_eq_true_eq] at hstmts
+      refine ⟨hstmts s (by simpa using hsMem), b, hb, i + 1, hltSize, hnext.symm,
+        Or.inr ⟨hmem, fun h => absurd h hsame⟩⟩
+
+private theorem scope_step {p : Program} {f : Func} {startBid stopBid : BlockId}
+    {startIdx stopIdx : Nat} {blocks : List BlockId} {r : VReg} {rb : Block}
+    {a b : IRCursor}
+    (hstop : findBlock? f.blocks.toList stopBid = some rb)
+    (hstopLe : stopIdx ≤ rb.stmts.size)
+    (hclosed : checkScopeClosed f startBid startIdx stopBid stopIdx blocks = true)
+    (hreg : checkScopeReg f startBid startIdx stopBid stopIdx blocks r = true)
+    (hf : a.func = f) (hm : InScope f startBid startIdx stopBid stopIdx blocks a.bid a.stmts)
+    (hn : (a.bid, a.stmts) ≠ (stopBid, rb.stmts.toList.drop stopIdx)) (hs : IRStep p a b) :
+    b.st.vregs r = a.st.vregs r ∧ b.func = f ∧
+      InScope f startBid startIdx stopBid stopIdx blocks b.bid b.stmts := by
   cases hs with
   | plain he _ hex =>
-    rw [he] at h
-    obtain ⟨hd, ht⟩ := of_decide_eq_true h
-    exact ⟨evalIRStmt_vreg_of_defReg_ne _ _ _ r hd hex, hf, ht⟩
+    rw [he] at hm hn
+    obtain ⟨hd, hin⟩ := scope_cons_step hstop hstopLe hreg hm hn
+    exact ⟨evalIRStmt_vreg_of_defReg_ne _ _ _ r hd hex, hf, hin⟩
   | syscall he _ =>
-    rw [he] at h
-    obtain ⟨hd, ht⟩ := of_decide_eq_true h
-    exact ⟨hostResult_preserves hd, hf, ht⟩
+    rw [he] at hm hn
+    obtain ⟨hd, hin⟩ := scope_cons_step hstop hstopLe hreg hm hn
+    exact ⟨hostResult_preserves hd, hf, hin⟩
   | call he _ _ _ _ _ =>
-    rw [he] at h
-    obtain ⟨hd, ht⟩ := of_decide_eq_true h
-    exact ⟨hostResult_preserves hd, hf, ht⟩
+    rw [he] at hm hn
+    obtain ⟨hd, hin⟩ := scope_cons_step hstop hstopLe hreg hm hn
+    exact ⟨hostResult_preserves hd, hf, hin⟩
   | @jump c blk tb tgt args he hb hj ht _ =>
-    rw [he] at h
-    have hb' : findBlock? f.blocks.toList a.bid = some blk := hf ▸ hb
+    rw [he] at hm hn
+    obtain ⟨blk', hblk', i, hile, hdrop, hcase⟩ := hm
+    have hblkEq : blk' = blk := Option.some.inj (hblk'.symm.trans (hf ▸ hb))
+    subst blk'
+    have hisize : i = blk.stmts.size := by
+      have hlen := congrArg List.length hdrop
+      simp only [List.length_nil, List.length_drop, Array.length_toList] at hlen
+      omega
+    rw [hisize] at hdrop hcase
+    obtain ⟨hstartClosed, hblksClosed⟩ := Bool.and_eq_true_iff.mp hclosed
+    have hexit : checkBlockExits f blocks a.bid = true := by
+      rcases hcase with ⟨hbid, hge, hbd⟩ | ⟨hmem, hbd⟩
+      · have hnotSame : ¬(a.bid = stopBid ∧ startIdx ≤ stopIdx) := by
+          intro ⟨hbe, hle⟩
+          apply hn
+          have hblkStop : blk = rb := Option.some.inj ((hbe ▸ hblk').symm.trans hstop)
+          have hle1 : blk.stmts.size ≤ stopIdx := hbd hbe hle
+          have heqIdx : blk.stmts.size = stopIdx := Nat.le_antisymm hle1 (hblkStop ▸ hstopLe)
+          refine Prod.ext hbe ?_
+          rw [← heqIdx, ← hblkStop]
+          exact hdrop
+        rw [← hbid] at hstartClosed
+        have hcond : (a.bid == stopBid && startIdx ≤ stopIdx) = false := by
+          simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]
+          by_cases h1 : a.bid = stopBid
+          · exact Or.inr (fun h2 => hnotSame ⟨h1, h2⟩)
+          · exact Or.inl h1
+        rw [hcond] at hstartClosed
+        simpa using hstartClosed
+      · have hneStop : a.bid ≠ stopBid := by
+          intro hbe
+          apply hn
+          have hblkStop : blk = rb := Option.some.inj ((hbe ▸ hblk').symm.trans hstop)
+          have heqIdx : blk.stmts.size = stopIdx := Nat.le_antisymm (hbd hbe) (hblkStop ▸ hstopLe)
+          refine Prod.ext hbe ?_
+          rw [← heqIdx, ← hblkStop]
+          exact hdrop
+        have hbc := List.all_eq_true.mp hblksClosed a.bid hmem
+        simpa [beq_false_of_ne hneStop] using hbc
+    rw [checkBlockExits, hblk'] at hexit
+    have hsucc := List.all_eq_true.mp hexit tgt (jump_target hj)
+    have htgtMem : tgt ∈ blocks := by
+      have hcont := (Bool.and_eq_true_iff.mp hsucc).2
+      exact List.contains_iff_mem.mp hcont
     have ht' : findBlock? f.blocks.toList tgt = some tb := hf ▸ ht
-    rw [hb'] at h
-    have hh := List.all_eq_true.mp h tgt (jump_target hj)
-    rw [ht'] at hh
-    obtain ⟨hp, hm⟩ := of_decide_eq_true hh
-    refine ⟨?_, hf, hm⟩
+    have hblkReg := List.all_eq_true.mp (Bool.and_eq_true_iff.mp hreg).2 tgt htgtMem
+    rw [ht'] at hblkReg
+    have hp : r ∉ tb.params.toList := of_decide_eq_true (Bool.and_eq_true_iff.mp hblkReg).1
+    refine ⟨?_, hf, tb, ht', 0, Nat.zero_le _, by simp, Or.inr ⟨htgtMem, fun _ => Nat.zero_le _⟩⟩
     apply bindParallelVals_vregs_not_mem
     intro v w hv heq
     exact hp (heq ▸ (List.of_mem_zip hv).1)
 
-/-- A checked, closed region preserves registers until the first matching resume, inclusive. -/
+/-- A checked, closed block scope preserves registers until the first matching resume, inclusive. -/
 theorem future_preservesTo {ctx : LowerCtx} {resume : IRLoc} {f : Func} {rb : Block}
-    {region : List ScopePoint} {r : VReg} {a b : IRCursor}
+    {startBid : BlockId} {startIdx : Nat} {blocks : List BlockId} {r : VReg} {a b : IRCursor}
     (hfun : resume.func? ctx.target = some f)
     (hblock : findBlock? f.blocks.toList resume.blockId = some rb)
-    (hc : ∀ point ∈ region,
-      checkScopePoint f (resume.blockId, rb.stmts.toList.drop resume.stmtIdx) region r point = true)
-    (hf : a.func = f) (hm : (a.bid, a.stmts) ∈ region)
+    (hstopLe : resume.stmtIdx ≤ rb.stmts.size)
+    (hclosed : checkScopeClosed f startBid startIdx resume.blockId resume.stmtIdx blocks = true)
+    (hreg : checkScopeReg f startBid startIdx resume.blockId resume.stmtIdx blocks r = true)
+    (hf : a.func = f) (hm : InScope f startBid startIdx resume.blockId resume.stmtIdx blocks a.bid a.stmts)
     (h : InlineFutureTo ctx.target resume a b) :
-    b.st.vregs r = a.st.vregs r ∧ b.func = f ∧ (b.bid, b.stmts) ∈ region := by
+    b.st.vregs r = a.st.vregs r ∧ b.func = f ∧
+      InScope f startBid startIdx resume.blockId resume.stmtIdx blocks b.bid b.stmts := by
   induction h with
   | refl => exact ⟨rfl, hf, hm⟩
   | @step a mid b hn hs _ ih =>
@@ -271,7 +467,7 @@ theorem future_preservesTo {ctx : LowerCtx} {resume : IRLoc} {f : Func} {rb : Bl
       have hb : a.bid = resume.blockId := congrArg Prod.fst he
       have ht : a.stmts = rb.stmts.toList.drop resume.stmtIdx := congrArg Prod.snd he
       exact hn ⟨hf ▸ hfun, hb, rb, by simpa [hf, hb] using hblock, ht⟩
-    obtain ⟨he, hf', hm'⟩ := scope_step hc hf hm hne hs
+    obtain ⟨he, hf', hm'⟩ := scope_step hblock hstopLe hclosed hreg hf hm hne hs
     obtain ⟨he', hf'', hm''⟩ := ih hf' hm'
     exact ⟨he'.trans he, hf'', hm''⟩
   | @call a dst lbl args rest rv mem host hn hs =>
@@ -280,33 +476,31 @@ theorem future_preservesTo {ctx : LowerCtx} {resume : IRLoc} {f : Func} {rb : Bl
       have hb : a.bid = resume.blockId := congrArg Prod.fst he
       have ht : a.stmts = rb.stmts.toList.drop resume.stmtIdx := congrArg Prod.snd he
       exact hn ⟨hf ▸ hfun, hb, rb, by simpa [hf, hb] using hblock, ht⟩
-    have hc' := hc _ hm
-    rw [checkScopePoint, ite_eq_right hne, hs] at hc'
-    obtain ⟨hd, ht⟩ := of_decide_eq_true hc'
-    exact ⟨hostResult_preserves hd, hf, ht⟩
+    rw [hs] at hm hne
+    obtain ⟨hd, hin⟩ := scope_cons_step hblock hstopLe hreg hm hne
+    exact ⟨hostResult_preserves hd, hf, hin⟩
   | trans _ _ ih ih' =>
     obtain ⟨he, hf', hm'⟩ := ih hf hm
     obtain ⟨he', hf'', hm''⟩ := ih' hf' hm'
     exact ⟨he'.trans he, hf'', hm''⟩
 
-/-- Scope discovery and independent closure checking are repeated for each captured register. -/
-def scopedReg (ctx : LowerCtx) (n t : LowerNode) (r : VReg) : Bool :=
-  decide (n.irLoc.helperLabel? = t.irLoc.helperLabel?) &&
-  match n.irLoc.func? ctx.target with
-  | none => false
-  | some f => match findBlock? f.blocks.toList n.irLoc.blockId,
-      findBlock? f.blocks.toList t.irLoc.blockId with
-    | some nb, some tb =>
-      let start := (n.irLoc.blockId, nb.stmts.toList.drop n.irLoc.stmtIdx)
-      let stop := (t.irLoc.blockId, tb.stmts.toList.drop t.irLoc.stmtIdx)
-      let region := scopeRegion f stop start
-      decide (n.irLoc.stmtIdx ≤ nb.stmts.size ∧ t.irLoc.stmtIdx ≤ tb.stmts.size ∧ start ∈ region) &&
-        region.all (checkScopePoint f stop region r)
-    | _, _ => false
-
-/-- Recursively preserve all captured registers only until this call's matching resume node. -/
+/-- Recursively preserve all captured registers only until this call's matching resume node.
+    Block discovery and CFG closure run once per `(n, t)` pair rather than once per register. -/
 def savedTo (ctx : LowerCtx) (n t : LowerNode) (rep : VarRep) : Bool :=
-  savedRegs (scopedReg ctx n t) rep
+  if savedRegs (fun _ => false) rep then true
+  else
+    decide (n.irLoc.helperLabel? = t.irLoc.helperLabel?) &&
+    match n.irLoc.func? ctx.target with
+    | none => false
+    | some f => match findBlock? f.blocks.toList n.irLoc.blockId,
+        findBlock? f.blocks.toList t.irLoc.blockId with
+      | some nb, some tb =>
+        let blocks := scopeBlocks f n.irLoc.blockId n.irLoc.stmtIdx t.irLoc.blockId t.irLoc.stmtIdx
+        decide (n.irLoc.stmtIdx ≤ nb.stmts.size ∧ t.irLoc.stmtIdx ≤ tb.stmts.size) &&
+          checkScopeClosed f n.irLoc.blockId n.irLoc.stmtIdx t.irLoc.blockId t.irLoc.stmtIdx blocks &&
+          savedRegs (checkScopeReg f n.irLoc.blockId n.irLoc.stmtIdx
+            t.irLoc.blockId t.irLoc.stmtIdx blocks) rep
+      | _, _ => false
 
 /-- A pending capture transports across one step before its own resume cursor. -/
 theorem savedTo_step {ctx : LowerCtx} {target : IRLoc} {a b : IRCursor} {rep v}
@@ -322,25 +516,36 @@ theorem savedTo_sound {ctx : LowerCtx} {n t : LowerNode} {ic : IRCursor}
     (hl : ∃ blk, findBlock? ic.func.blocks.toList ic.bid = some blk ∧
       ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) : InlineSavedTo ctx t.irLoc ic rep v := by
   intro c hc
-  apply savedRegs_matches (keep := scopedReg ctx n t) (a := ic.st) (b := c.st) ?_ rep v h hm
-  intro r hr
-  obtain ⟨blk, hblk, hs⟩ := hl
-  obtain ⟨hlabel, hr⟩ := Bool.and_eq_true_iff.mp hr
-  have hlabel := of_decide_eq_true hlabel
-  have hfun : t.irLoc.func? ctx.target = some ic.func := by
-    simpa only [IRLoc.func?, ← hlabel] using hf
-  simp only [hf, ← hb, hblk] at hr
-  cases ht : findBlock? ic.func.blocks.toList t.irLoc.blockId with
-  | none => simp [ht] at hr
-  | some tb =>
-    simp only [ht] at hr
-    obtain ⟨hstart, hall⟩ := Bool.and_eq_true_iff.mp hr
-    obtain ⟨_, _, hmem⟩ := of_decide_eq_true hstart
-    have hm' : (ic.bid, ic.stmts) ∈
-        scopeRegion ic.func (t.irLoc.blockId, tb.stmts.toList.drop t.irLoc.stmtIdx)
-          (ic.bid, blk.stmts.toList.drop n.irLoc.stmtIdx) := by
-      simpa only [← hs] using hmem
-    exact (future_preservesTo hfun ht (List.all_eq_true.mp hall) rfl hm' hc).1
+  unfold savedTo at h
+  split at h
+  next hno =>
+    exact savedRegs_matches (keep := fun _ => false) (fun _ hr => Bool.noConfusion hr) rep v hno hm
+  next =>
+    obtain ⟨blk, hblk, hs⟩ := hl
+    obtain ⟨hlabel, h⟩ := Bool.and_eq_true_iff.mp h
+    have hlabel := of_decide_eq_true hlabel
+    have hfun : t.irLoc.func? ctx.target = some ic.func := by
+      simpa only [IRLoc.func?, ← hlabel] using hf
+    simp only [hf, ← hb, hblk] at h
+    cases ht : findBlock? ic.func.blocks.toList t.irLoc.blockId with
+    | none => simp [ht] at h
+    | some tb =>
+      simp only [ht] at h
+      obtain ⟨h1, hregs⟩ := Bool.and_eq_true_iff.mp h
+      obtain ⟨hbounds, hclosed⟩ := Bool.and_eq_true_iff.mp h1
+      obtain ⟨hstartLe, hstopLe⟩ := of_decide_eq_true hbounds
+      have hin : InScope ic.func ic.bid n.irLoc.stmtIdx t.irLoc.blockId t.irLoc.stmtIdx
+          (scopeBlocks ic.func ic.bid n.irLoc.stmtIdx t.irLoc.blockId t.irLoc.stmtIdx)
+          ic.bid ic.stmts :=
+        ⟨blk, hblk, n.irLoc.stmtIdx, hstartLe, hs,
+          Or.inl ⟨rfl, Nat.le_refl _, fun _ hle => hle⟩⟩
+      apply savedRegs_matches
+        (keep := checkScopeReg ic.func ic.bid n.irLoc.stmtIdx
+          t.irLoc.blockId t.irLoc.stmtIdx
+          (scopeBlocks ic.func ic.bid n.irLoc.stmtIdx t.irLoc.blockId t.irLoc.stmtIdx))
+        (a := ic.st) (b := c.st) ?_ rep v hregs hm
+      intro r hr
+      exact (future_preservesTo hfun ht hstopLe hclosed hr rfl hin hc).1
 
 theorem saved_sound {ctx : LowerCtx} {n : LowerNode} {ic : IRCursor}
     {rep : VarRep} {v : MonoVal}
@@ -855,8 +1060,10 @@ theorem checkTailParams_getElem {cm sm : VarMap} {ps : List MonoVar}
               | constNat a2 => simp [hl] at h
               | boolReg _ => simp [hl] at h
               | erased => simp [hl] at h
+              | unitAny => simp [hl] at h
               | joinedStep _ _ => simp [hl] at h
               | joinedPair _ _ _ => simp [hl] at h
+              | joinedStruct _ _ _ => simp [hl] at h
               | ctorTag a2 a3 => simp [hl] at h
           | succ i =>
             simp only [List.getElem?_cons_succ] at hpi hai hphi hii
@@ -961,89 +1168,39 @@ theorem tail_params_match {cm sm : VarMap} {env : MonoEnv} {st st' : IRState}
       hLenA hNoDupHdr).1 i hi_hdr
     exact hbindlookup.trans hsir
 
-/-- Positional live bindings and source-only erased bindings for a recursive edge. -/
+/-- Positional live bindings, flattened structs, and source-only erased bindings for a recursive edge. -/
 def checkLoopParams (cm sm : VarMap) (ps : List MonoVar) (args : List MonoAtom)
     (hps irs : List VReg) : Bool := Id.run do
   let some rs := LowerHelpers.Support.argumentReps cm args irs | return false
   let some bm := LowerHelpers.Support.bindReps [] ps rs | return false
+  let some im := LowerHelpers.Support.bindReps [] hps (irs.map VarRep.reg) | return false
   return decide (ps.length = args.length ∧ hps.length = irs.length ∧
-    (∀ p ∈ ps, ∃ q ∈ sm, q.1 = p) ∧
-    ∀ q ∈ sm, (q.2 = .erased ∧ bm.lookup? q.1 = some .erased) ∨
-      ∃ i ∈ List.range hps.length, ∃ hp ∈ hps, ∃ ir ∈ irs,
-        hps[i]? = some hp ∧ irs[i]? = some ir ∧
-        q.2 = .reg hp ∧ bm.lookup? q.1 = some (.reg ir))
+    (∀ p ∈ ps, ∃ q ∈ sm, q.1 = p)) &&
+    sm.all (fun q => match bm.lookup? q.1 with
+      | some sr => LowerHelpers.Support.repMatchesMap im q.2 sr
+      | none => false)
 
-/-- Rebind only live representations, retaining erased source positions. -/
-def loopReps : List VarRep → List VReg → Option (List VarRep)
-  | [], [] => some []
-  | .erased :: rs, hs => (loopReps rs hs).map (.erased :: ·)
-  | .reg _ :: rs, h :: hs => (loopReps rs hs).map (.reg h :: ·)
-  | _, _ => none
-
-/-- Replay and the independent checker share the erased-aware parameter binder. -/
+/-- Replay and the independent checker share the erased-and-struct-aware parameter binder. -/
 def loopParams? (cm : VarMap) (ps : List MonoVar) (args : List MonoAtom)
     (hps irs : List VReg) : Option VarMap := do
   let rs ← LowerHelpers.Support.argumentReps cm args irs
-  let hs ← loopReps rs hps
+  let hs ← LowerHelpers.Support.rebindFlatAll rs hps
   let sm ← LowerHelpers.Support.bindReps [] ps hs
   let sm := sm.reverse
   if checkLoopParams cm sm ps args hps irs then some sm else none
 
-theorem argumentReps_live_length {cm : VarMap} {args irs rs}
-    (h : LowerHelpers.Support.argumentReps cm args irs = some rs) :
-    (rs.filter (fun r => r != .erased)).length = irs.length := by
-  induction args generalizing irs rs with
-  | nil =>
-    cases irs
-    · cases h
-      rfl
-    · contradiction
-  | cons a args ih =>
-    simp only [LowerHelpers.Support.argumentReps] at h
-    split at h
-    · obtain ⟨rs', hr, rfl⟩ := Option.map_eq_some_iff.mp h
-      simpa using ih hr
-    · split at h
-      next ir irs =>
-        split at h
-        · obtain ⟨rs', hr, rfl⟩ := Option.map_eq_some_iff.mp h
-          simpa using congrArg Nat.succ (ih hr)
-        · contradiction
-      next => contradiction
-
-theorem checkLoopParams_live_length {cm sm ps args hps irs}
+theorem checkLoopParams_length {cm sm ps args hps irs}
     (h : checkLoopParams cm sm ps args hps irs = true) :
-    hps.length = irs.length ∧ ∀ rs, LowerHelpers.Support.argumentReps cm args irs = some rs →
-      (rs.filter (fun r => r != .erased)).length = hps.length := by
+    hps.length = irs.length := by
   unfold checkLoopParams at h
   dsimp only [Id.run, Bind.bind, Pure.pure] at h
   split at h
   all_goals try contradiction
   split at h
   all_goals try contradiction
-  have hlen := (of_decide_eq_true h).2.1
-  exact ⟨hlen, fun rs hr => (argumentReps_live_length hr).trans hlen.symm⟩
-
-theorem checkLoopParams_erased_preserved {cm sm ps args hps irs}
-    (h : checkLoopParams cm sm ps args hps irs = true) :
-    ∀ rs bm, LowerHelpers.Support.argumentReps cm args irs = some rs →
-      LowerHelpers.Support.bindReps [] ps rs = some bm →
-      (∀ q ∈ sm, q.2 = .erased ↔ bm.lookup? q.1 = some .erased) ∧
-      (∀ p ∈ ps, bm.lookup? p = some .erased → (p, .erased) ∈ sm) := by
-  intro rs bm hr hb
-  simp only [checkLoopParams, hr, hb] at h
-  have hh := of_decide_eq_true h
-  have heq : ∀ q ∈ sm, q.2 = .erased ↔ bm.lookup? q.1 = some .erased := by
-    intro q hq
-    rcases hh.2.2.2 q hq with ⟨he, hl⟩ | ⟨i, _, hp, _, ir, _, _, _, he, hl⟩
-    · simp [he, hl]
-    · simp [he, hl]
-  refine ⟨heq, ?_⟩
-  intro p hp hl
-  obtain ⟨q, hq, hk⟩ := hh.2.2.1 p hp
-  have hv := (heq q hq).mpr (by simpa only [hk] using hl)
-  have hpair : q = (p, .erased) := Prod.ext hk hv
-  exact hpair ▸ hq
+  split at h
+  all_goals try contradiction
+  exact (of_decide_eq_true (Bool.and_eq_true_iff.mp h).1).2.1
 
 theorem checkLoopParams_sound {cm sm : VarMap} {env : MonoEnv} {st : IRState}
     {ps args} {hps irs : Array VReg}
@@ -1061,24 +1218,34 @@ theorem checkLoopParams_sound {cm sm : VarMap} {env : MonoEnv} {st : IRState}
   split at h
   all_goals try contradiction
   rename_i bm hb
-  have hh := of_decide_eq_true h
+  split at h
+  all_goals try contradiction
+  rename_i im him
+  obtain ⟨hh, hall⟩ := Bool.and_eq_true_iff.mp h
+  have hh := of_decide_eq_true hh
   have heval := LowerHelpers.Support.arguments_sound hm hr
   have hbind := LowerHelpers.Support.bind_source st hb
   change bindAll MonoEnv.empty ps _ = some _ at hbind
+  have hlen : hps.size = irs.size := by simpa using hh.2.1
+  have hbound : ∀ r s, im.lookup? r = some (.reg s) →
+      (LowerProofs.bindBlockParams hps irs st).vregs r = st.vregs s := by
+    apply LowerHelpers.Support.bindReps_reg_sound (m := []) (ps := hps.toList) (rs := irs.toList)
+      (fun _ _ hnil => by simp [VarMap.lookup?] at hnil) ?_ him
+    intro i hi p r hp hr'
+    have hi' : i < hps.size := by simpa using hi
+    have hpi : hps.toList[i] = p := (List.getElem?_eq_some_iff.mp hp).2
+    have hri : irs.toList[i]'(by simpa [hlen] using hi') = r := (List.getElem?_eq_some_iff.mp hr').2
+    have hv := (ProgramRefinement.bindBlockParams_lookup st hps irs hlen hn).1 i hi'
+    simpa only [← hpi, ← hri] using hv
   refine ⟨_, _, heval, hbind, ?_⟩
   intro q hq
-  rcases hh.2.2.2 q hq with ⟨he, hl⟩ | ⟨i, _, hp, _, ir, _, hhp, hir, he, hl⟩
-  · refine ⟨.erased, ?_, ?_⟩
-    · simp [LowerHelpers.Support.symbolicEnv, hl, LowerHelpers.Support.value]
-    · simp [he, VarRep.Matches]
-  · refine ⟨.scalar (st.vregs ir), ?_, ?_⟩
-    · simp [LowerHelpers.Support.symbolicEnv, hl, LowerHelpers.Support.value, LowerHelpers.Support.word]
-    · rw [he]
-      obtain ⟨hi, hpi⟩ := List.getElem?_eq_some_iff.mp hhp
-      obtain ⟨_, hii⟩ := List.getElem?_eq_some_iff.mp hir
-      have hlen : hps.size = irs.size := by simpa using hh.2.1
-      have hv := (ProgramRefinement.bindBlockParams_lookup st hps irs hlen hn).1 i hi
-      simpa only [VarRep.Matches, hpi, hii] using hv
+  have hqall := List.all_eq_true.mp hall q hq
+  cases hbm : bm.lookup? q.1 with
+  | none => simp [hbm] at hqall
+  | some sr =>
+    simp only [hbm] at hqall
+    refine ⟨LowerHelpers.Support.value st sr, by simp [LowerHelpers.Support.symbolicEnv, hbm], ?_⟩
+    exact LowerHelpers.Support.repMatchesMap_sound hbound q.2 sr hqall
 
 /-- View of the first value binding after an outlined recursive preheader. -/
 def headerView (n s : LowerNode) (dst : MonoVar) : LowerNode :=
@@ -1088,7 +1255,15 @@ def headerView (n s : LowerNode) (dst : MonoVar) : LowerNode :=
     kont := s.kont
     rule := .val }
 
-/-- The preheader consumes no source step. Its first value binding supplies that step. -/
+/-- View of a leading join-point binder after an outlined recursive preheader. -/
+def jpHeaderView (n s : LowerNode) : LowerNode :=
+  { n with
+    irLoc := { s.irLoc with stmtIdx := 0 }
+    varMap := s.varMap
+    kont := s.kont
+    rule := .control }
+
+/-- The preheader consumes no source step. Its first binding or join-point binder supplies that step. -/
 def checkRecursiveHeader (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.srcCode, n.succs with
   | .letBind dst _ _, [j] => Id.run do
@@ -1105,7 +1280,22 @@ def checkRecursiveHeader (ctx : LowerCtx) (n : LowerNode) : Bool :=
       (∀ q ∈ v.varMap, q.1 ∈ n.varMap.map Prod.fst)) &&
       checkLoopParams n.varMap v.varMap (n.varMap.map Prod.fst)
         (n.varMap.map (fun q => MonoAtom.var q.1)) hdr.params.toList irs.toList &&
-      checkValue ctx v
+      (checkValue ctx v || LowerScalar.checkScalar ctx { v with rule := .scalar })
+  | .jp jVar jps jb body, [j] => Id.run do
+    let some s := ctx.cert.nodes[j]? | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some blk := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let some hdr := findBlock? f.blocks.toList s.irLoc.blockId | return false
+    let .jmp tgt irs := blk.term | return false
+    let v := jpHeaderView n s
+    return decide (n.jpMap = [] ∧ n.kont = .direct n.kont.site ∧ s.kont.site = n.kont.site ∧
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧ n.irLoc.stmtIdx = blk.stmts.size ∧
+      tgt = s.irLoc.blockId ∧ listNoDup hdr.params.toList = true ∧
+      (n.varMap.map Prod.fst).Nodup ∧
+      (∀ q ∈ v.varMap, q.1 ∈ n.varMap.map Prod.fst)) &&
+      checkLoopParams n.varMap v.varMap (n.varMap.map Prod.fst)
+        (n.varMap.map (fun q => MonoAtom.var q.1)) hdr.params.toList irs.toList &&
+      LowerControl.checkJp ctx v jVar jps jb body
   | _, _ => false
 
 theorem header_values {cm sm : VarMap} {env : MonoEnv} {st : IRState} {hps irs : Array VReg}
@@ -1171,7 +1361,7 @@ theorem checkRecursiveHeader_sound : RuleSound checkRecursiveHeader := by
     have hh' : findBlock? ic.func.blocks.toList tgt = some hdr := by
       rw [hff, htarget]
       exact hh
-    have hlen := (checkLoopParams_live_length hparams).1
+    have hlen := checkLoopParams_length hparams
     have hsize : hdr.params.size = irs.size := by simpa using hlen
     let out := { ic with
       bid := tgt
@@ -1194,7 +1384,75 @@ theorem checkRecursiveHeader_sound : RuleSound checkRecursiveHeader := by
       · simpa [out, LowerProofs.bindBlockParams] using hro
       · rw [show (headerView n s dst).jpMap = [] from hjp]
         exact JpEnvRel.nil _ _ _
-    obtain ⟨ha, hb⟩ := checkValue_sound ctx _ hval ks x ms out cs hr'
+    have ⟨ha, hb⟩ :=
+      match Bool.or_eq_true_iff.mp hval with
+      | Or.inl hv0 => checkValue_sound ctx _ hv0 ks x ms out cs hr'
+      | Or.inr hs0 => LowerScalar.checkScalar_sound ctx _ hs0 ks x ms out cs hr'
+    constructor
+    · intro y hy
+      obtain ⟨ic', z, hz, hret, hobs⟩ := ha y hy
+      exact ⟨ic', z, hjump.trans hz, hret, hobs⟩
+    · intro c e k m hm
+      obtain ⟨j', hj', n', ks', ic', cs', hn', hseg, hrel⟩ := hb c e k m hm
+      exact ⟨j', hj', n', ks', ic', cs', hn', (StackSegs.of_segs hjump cs).trans hseg, hrel⟩
+  next jVar jps jb body j hcode hsucc =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i s hs
+    split at h
+    all_goals try contradiction
+    rename_i f hf
+    split at h
+    all_goals try contradiction
+    rename_i blk hb
+    split at h
+    all_goals try contradiction
+    rename_i hdr hh
+    split at h
+    all_goals try contradiction
+    rename_i tgt irs ht
+    obtain ⟨hpre, hjpCheck⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨hshape, hparams⟩ := Bool.and_eq_true_iff.mp hpre
+    obtain ⟨hjp, hmode, hsite, hlabel, hidx, htarget, hn, hp, hkeys⟩ := of_decide_eq_true hshape
+    intro ks x ms ic cs hr
+    obtain ⟨code, env, k, mc, he, hc, hk, hd, hfunc, hbid,
+      ⟨blk0, hb0, hstmts⟩, hm, hen, hsp, hro, hv, hj⟩ := hr
+    have hff : ic.func = f := Option.some.inj (hfunc.symm.trans hf)
+    have hbb : blk0 = blk := by
+      apply Option.some.inj
+      rw [hff, hbid] at hb0
+      exact hb0.symm.trans hb
+    subst blk0
+    have hempty : ic.stmts = [] := by simp [hstmts, hidx]
+    have hh' : findBlock? ic.func.blocks.toList tgt = some hdr := by
+      rw [hff, htarget]
+      exact hh
+    have hlen := checkLoopParams_length hparams
+    have hsize : hdr.params.size = irs.size := by simpa using hlen
+    let out := { ic with
+      bid := tgt
+      stmts := hdr.stmts.toList
+      st := LowerProofs.bindBlockParams hdr.params irs ic.st }
+    have hjump : IRSegs ctx.target ic out := IRSegs.single
+      (.jump hempty hb0 (by simp [ht, evalIRTerm]) hh' (by simpa using hsize.symm))
+    have hv' := header_values hv hparams hn hp hkeys
+    have hr' : StateRel ctx (jpHeaderView n s) ks x ms out cs := by
+      refine ⟨code, env, k, mc, he, hc, ?_, hd, ?_, ?_, ⟨hdr, hh', ?_⟩,
+        ?_, hen, ?_, ?_, hv', ?_⟩
+      · apply KontRel.start hsite
+        rw [← hmode]
+        exact hk.transport (.of_segs hjump)
+      · simpa [jpHeaderView, IRLoc.func?, hlabel] using hfunc
+      · exact htarget
+      · simp [jpHeaderView, out]
+      · simpa [out, LowerProofs.bindBlockParams] using hm
+      · simpa [out, LowerProofs.bindBlockParams] using hsp
+      · simpa [out, LowerProofs.bindBlockParams] using hro
+      · rw [show (jpHeaderView n s).jpMap = [] from hjp]
+        exact JpEnvRel.nil _ _ _
+    obtain ⟨ha, hb⟩ := LowerControl.checkJp_sound
+      (show (jpHeaderView n s).srcCode = .jp jVar jps jb body from hcode) hjpCheck ks x ms out cs hr'
     constructor
     · intro y hy
       obtain ⟨ic', z, hz, hret, hobs⟩ := ha y hy

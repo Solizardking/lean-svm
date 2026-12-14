@@ -99,12 +99,14 @@ theorem payloadReturn_sound {boolMode facts rep r st v}
         · simp [VarRep.MatchesList] at hm
   | constNat _ => simp [checkPayloadReturn] at hc
   | erased => simp [checkPayloadReturn] at hc
+  | unitAny => simp [checkPayloadReturn] at hc
   | joinedStep _ _ => simp [checkPayloadReturn] at hc
   | joinedPair _ _ _ => simp [checkPayloadReturn] at hc
+  | joinedStruct _ _ _ => simp [checkPayloadReturn] at hc
 
 /- Scalarized successful steps retain their erased state field. -/
 def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg)
-    (boolMode : Bool := false) (erasedMode : Bool := false) : Prop :=
+    (boolMode : Bool := false) (erasedMode : Bool := false) (unitMode : Bool := false) : Prop :=
   s.srcCode = (match n.srcCode with | .letBind _ _ b => b | c => c) ∧
   s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 } ∧
   (s.callDepth? = none ∨ s.callDepth? = n.callDepth?) ∧
@@ -112,14 +114,15 @@ def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (r
   (∃ p ∈ s.varMap, p.1 = dst) ∧
   (∀ p ∈ s.varMap, if p.1 = dst then
     if erasedMode then p.2 = .ctorTag 0 [.erased, .erased]
+    else if unitMode then p.2 = .ctorTag 0 [.ctorTag 0 [], .erased]
     else ∃ r, rd = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased]
     else p ∈ n.varMap) ∧
   (∀ r ∈ rd.toList,
     (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
 
 instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg)
-    (boolMode erasedMode : Bool) :
-    Decidable (scalarizedOkResumeSafe ctx n s dst rd boolMode erasedMode) := by
+    (boolMode erasedMode unitMode : Bool) :
+    Decidable (scalarizedOkResumeSafe ctx n s dst rd boolMode erasedMode unitMode) := by
   unfold scalarizedOkResumeSafe
   infer_instance
 /-- Exact declaration-to-label binding, positional scalar arguments, erased parameters,
@@ -146,11 +149,9 @@ def checkHelperCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
       c.jpMap = [] ∧ c.kont.site = none ∧ Flow n s ∧ resumeSafe ctx n s dst rd ∧
       (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∧
       (∀ p ∈ n.varMap, p.1 ≠ dst → p ∈ s.varMap) ∧ n.jpMap = s.jpMap) &&
-      c.varMap.all (fun p => match p.2 with
-        | .reg r => decide (sm.lookup? p.1 = some ((im.lookup? r).getD (.constScalar 0)) ∧
-            (im.lookup? r).getD (.constScalar 0) ≠ .erased)
-        | .erased => decide (sm.lookup? p.1 = some .erased)
-        | _ => false)
+      c.varMap.all (fun p => match sm.lookup? p.1 with
+        | some sr => repMatchesMap im p.2 sr
+        | none => false)
   | _, _ => false
 /-- Every accepted helper call pushes the real IR frame and establishes callee correspondence. -/
 theorem checkHelperCall_sound : RuleSound checkHelperCall := by
@@ -274,31 +275,22 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
         · simpa [calleeInit, initFuncIRState] using hro
         · intro p hp
           have hvp := hv p hp
-          cases hr : p.2 with
-          | reg r =>
-            simp only [hr, decide_eq_true_eq] at hvp
-            refine ⟨value ic.st ((im.lookup? r).getD (.constScalar 0)), ?_, ?_⟩
-            · simp [symbolicEnv, hvp.1]
-            · rw [value_word ic.st hvp.2]
-              have hi := bind_regs ic.st
-                { vregs := fun _ => 0, mem := ic.st.mem,
-                  stackPtr := ic.st.stackPtr + 4096,
-                  rodataBase := ic.st.rodataBase, rodataBytes := ic.st.rodataBytes }
-                (m := []) (ps := callee.params.toList)
-                (rs := regs.toList.map VarRep.reg) (by
-                  intro reg
-                  rfl) him r
-              simpa [calleeInit, initFuncIRState, VarRep.Matches,
-                List.map_map, Function.comp_def, word] using hi
-          | erased =>
-            simp only [hr, decide_eq_true_eq] at hvp
-            exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
-          | constScalar => simp [hr] at hvp
-          | constNat => simp [hr] at hvp
-          | boolReg => simp [hr] at hvp
-          | joinedStep => simp [hr] at hvp
-          | joinedPair => simp [hr] at hvp
-          | ctorTag => simp [hr] at hvp
+          cases hsm' : sm.lookup? p.1 with
+          | none => simp [hsm'] at hvp
+          | some sr =>
+            simp only [hsm'] at hvp
+            refine ⟨value ic.st sr, by simp [symbolicEnv, hsm'], ?_⟩
+            apply repMatchesMap_sound (im := im) ?_ p.2 sr hvp
+            intro r s hrs'
+            have hi := bind_regs ic.st
+              { vregs := fun _ => 0, mem := ic.st.mem,
+                stackPtr := ic.st.stackPtr + 4096,
+                rodataBase := ic.st.rodataBase, rodataBytes := ic.st.rodataBytes }
+              (m := []) (ps := callee.params.toList)
+              (rs := regs.toList.map VarRep.reg) (by
+                intro reg
+                rfl) him r
+            simpa [calleeInit, initFuncIRState, List.map_map, Function.comp_def, hrs', word] using hi
         · rw [hj]
           exact JpEnvRel.nil _ _ _
 /-- Only a scalar register or its immediate materialization may feed a helper return. -/

@@ -19,34 +19,41 @@ open LeanSVM.Compiler.LowerRegFacts
 
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
-/-- Complete syntax dispatcher. The ABI composition below checks which lifts are available. -/
-def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
+/-- Complete syntax dispatcher with precomputed register facts. -/
+def validateLowerNodeABICert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.rule with
-  | .val => LowerValue.checkValue ctx n || LowerValue.checkReuse ctx n
+  | .val => LowerValue.checkValue ctx n || LowerValue.checkReuseCert rf ctx n
   | .layout => LowerBoolMaterialize.checkBoolCtorMaterialize ctx n ||
       (LowerLayout.checkLayout ctx n || checkLayoutABI ctx n)
-  | .scalar => LowerScalar.checkScalar ctx n || LowerScalar.checkScalarFacts ctx n
+  | .scalar => LowerScalar.checkScalar ctx n || LowerScalar.checkScalarFactsCertAll rf ctx n
   | .arith => false
-  | .mem => LowerMemory.checkMemory ctx n || LowerStackAlloc.checkStackAllocNode ctx n
+  | .mem => LowerMemory.checkMemory ctx n ||
+      LowerStackAlloc.checkStackAllocNodeWithFacts (atLoc ctx.target rf n.irLoc) ctx n
   | .syscall => LowerEffects.checkSyscall ctx n
   | .rodata => LowerRodata.checkRodataGet ctx n
   | .control => LowerControl.checkControl ctx n
-  | .ret => LowerReturn.checkReturn ctx n
+  | .ret => LowerReturn.checkReturn ctx n ||
+      LowerReturn.checkReturnFacts (atLoc ctx.target rf n.irLoc) ctx n
   | .zeroFold => LowerFold.checkZeroFold ctx n
-  | .inline => InlineLift.checkBoolJoinedStepReturn ctx n
-      (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ||
+  | .inline =>
       (LowerInline.checkInline ctx n || LowerInline.checkTailCall ctx n ||
       LowerInline.checkInlineRet ctx n || InlineLift.checkInlineRet ctx n ||
       ScopedInlineLift.checkInlineBody ctx n || ScopedInlineLift.checkInlineLoopEntry ctx n ||
       LowerTailWrapper.checkTailWrapper ctx n || LowerScalarJoin.checkScalarJoinReturn ctx n ||
-      LowerPairJoinReturn.checkPairJoinReturn ctx n)
+      LowerPairJoinReturn.checkPairJoinReturn ctx n ||
+      LowerStructJoinReturn.checkStructJoinReturn ctx n) ||
+      InlineLift.checkBoolJoinedStepReturn ctx n (atLoc ctx.target rf n.irLoc)
   | .helperCall => checkScalarizedOkResume ctx n || checkScalarHelperPrefix ctx n || checkFallibleCall ctx n
   | .helperRet => LowerHelpers.checkHelperReturn ctx n
   | .argPack => checkArgPack ctx n
   | .fallibleRet =>
-    checkScalarizedOkReturn ctx n (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ||
-      checkFallibleReturn ctx n
+    checkFallibleReturn ctx n ||
+      checkScalarizedOkReturn ctx n (atLoc ctx.target rf n.irLoc)
   | .arithDiamond => LowerArithmetic.checkArithmeticDiamond ctx n
+
+/-- Complete syntax dispatcher. The ABI composition below checks which lifts are available. -/
+def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  validateLowerNodeABICert (computeRegFacts ctx.target) ctx n
 
 /-! Cursor-aware composition keeps intermediate memory exact and records both host cursors.
 The explicit frontier obligation concerns source reachability, rather than a semantic conclusion. -/
@@ -152,8 +159,11 @@ theorem site_tail {ctx n site dst sizeAtom stateAtom body} {ic : IRCursor} {blk 
       rw [List.drop_add_one_eq_tail_drop, ht]
       rfl
 
+def checkAllocCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkStackAllocNodeWithFacts (atLoc ctx.target rf n.irLoc) ctx n && n.callDepth?.isSome
+
 def checkAlloc (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkStackAllocNode ctx n && n.callDepth?.isSome
+  checkAllocCert (computeRegFacts ctx.target) ctx n
 
 theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkAlloc ctx n = true) : SimulationFacts ctx n := by
@@ -484,7 +494,7 @@ theorem checkNode_sound {ctx n} (hn : n ∈ ctx.cert.nodes.toList) (h : checkNod
     · exact ordinaryNode_sound hn ho
     · apply Or.inl
       apply ordinary (reuse_simulation (K := PlainK) (fun hloc hflow hk => ?_) hr)
-      · simp only [checkReuse] at hr
+      · simp only [checkReuse, checkReuseCert] at hr
         split at hr
         next dst atom body j hcode _ => simp [hcode, SafeCode, SafeRhs]
         next => simp at hr
@@ -523,11 +533,14 @@ def checkABICore (ctx : LowerCtx) (n : LowerNode)
         (checkBaseABI ctx n && checkLayoutABI ctx n))
     | .scalar => ScalarLift.check ctx n
     | .mem => MemoryLift.check ctx n
-    | .helperCall => checkScalarizedOkResume ctx n || (checkSuspendedCall ctx n ||
-        (checkBaseABI ctx n && (checkScalarHelperCallABI ctx n || checkFallibleCall ctx n)))
+    | .helperCall => checkScalarizedOkResume ctx n || checkSuspendedCall ctx n ||
+        checkFallibleCallLift ctx n ||
+        (checkBaseABI ctx n && (checkScalarHelperCallABI ctx n || checkFallibleCall ctx n))
     | .helperRet => checkScalarReturnLift ctx n || (checkBaseABI ctx n && checkHelperReturnABI ctx n)
-    | .argPack => checkBaseABI ctx n && checkArgPack ctx n
-    | .fallibleRet => checkScalarizedOkReturn ctx n || (checkBaseABI ctx n && checkFallibleReturn ctx n)
+    | .argPack => checkSuspendedArgPackScalar ctx n || checkFallibleCallLift ctx n ||
+        (checkBaseABI ctx n && checkArgPack ctx n)
+    | .fallibleRet => checkScalarizedOkReturn ctx n || checkFallibleReturnLift ctx n ||
+        (checkBaseABI ctx n && checkFallibleReturn ctx n)
     | .ret => checkBaseABI ctx n && LowerReturn.checkReturn ctx n
     | .control => checkControlABI ctx n
     | .zeroFold => OrdinaryLift.Fold.checkZeroFold ctx n
@@ -537,7 +550,8 @@ def checkABICore (ctx : LowerCtx) (n : LowerNode)
     | .inline => InlineLift.checkInline ctx n || InlineLift.checkTailCall ctx n ||
         InlineLift.checkInlineRet ctx n || LowerTailWrapper.checkTailWrapper ctx n ||
         LowerScalarJoin.checkScalarJoinReturn ctx n ||
-        LowerPairJoinReturn.checkPairJoinReturn ctx n
+        LowerPairJoinReturn.checkPairJoinReturn ctx n ||
+        LowerStructJoinReturn.checkStructJoinReturn ctx n
     | _ => false
 
 theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
@@ -559,18 +573,21 @@ theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
   | scalar => exact ScalarLift.check_sound ctx n (by simpa [checkABICore, hr] using h)
   | mem => exact MemoryLift.sound ctx n (by simpa [checkABICore, hr] using h)
   | helperCall =>
-    have hc : checkScalarizedOkResume ctx n || (checkSuspendedCall ctx n ||
-        (checkBaseABI ctx n && (checkScalarHelperCallABI ctx n || checkFallibleCall ctx n))) = true := by
+    have hc : ((checkScalarizedOkResume ctx n || checkSuspendedCall ctx n) ||
+        checkFallibleCallLift ctx n) ||
+        (checkBaseABI ctx n && (checkScalarHelperCallABI ctx n || checkFallibleCall ctx n)) = true := by
       simpa [checkABICore, hr] using h
-    obtain hok | hc := Bool.or_eq_true_iff.mp hc
-    · exact checkScalarizedOkResume_sound ctx n hok
-    · obtain hnew | hc := Bool.or_eq_true_iff.mp hc
-      · exact checkSuspendedCall_sound ctx n hnew
-      · obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
-        apply base_simulation hg
-        obtain hs | hf := Bool.or_eq_true_iff.mp hc
-        · exact checkScalarHelperCallABI_sound ctx n hn hs
-        · exact scratch_simulation (checkFallibleCall_sound ctx n hn hf)
+    obtain hlift | hc := Bool.or_eq_true_iff.mp hc
+    · obtain h0 | hfl := Bool.or_eq_true_iff.mp hlift
+      · obtain hok | hsc := Bool.or_eq_true_iff.mp h0
+        · exact checkScalarizedOkResume_sound ctx n hok
+        · exact checkSuspendedCall_sound ctx n hsc
+      · exact checkFallibleCallLift_sound ctx n hn hfl
+    · obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
+      apply base_simulation hg
+      obtain hs | hf := Bool.or_eq_true_iff.mp hc
+      · exact checkScalarHelperCallABI_sound ctx n hn hs
+      · exact scratch_simulation (checkFallibleCall_sound ctx n hn hf)
   | helperRet =>
     have hc : checkScalarReturnLift ctx n || (checkBaseABI ctx n && checkHelperReturnABI ctx n) = true := by
       simpa [checkABICore, hr] using h
@@ -579,15 +596,23 @@ theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
     · obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
       exact base_simulation hg (checkHelperReturnABI_sound ctx n hkind hc)
   | argPack =>
-    have hc : checkBaseABI ctx n && checkArgPack ctx n = true := by
+    have hc : (checkSuspendedArgPackScalar ctx n || checkFallibleCallLift ctx n) ||
+        (checkBaseABI ctx n && checkArgPack ctx n) = true := by
       simpa [checkABICore, hr] using h
-    obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
-    exact base_simulation hg (scratch_simulation (checkArgPack_sound ctx n hn hc))
+    obtain hlift | hc := Bool.or_eq_true_iff.mp hc
+    · obtain hs | hf := Bool.or_eq_true_iff.mp hlift
+      · exact checkSuspendedArgPackScalar_sound ctx n hn hs
+      · exact checkFallibleCallLift_sound ctx n hn hf
+    · obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
+      exact base_simulation hg (scratch_simulation (checkArgPack_sound ctx n hn hc))
   | fallibleRet =>
-    have hc : checkScalarizedOkReturn ctx n || (checkBaseABI ctx n && checkFallibleReturn ctx n) = true := by
+    have hc : (checkScalarizedOkReturn ctx n || checkFallibleReturnLift ctx n) ||
+        (checkBaseABI ctx n && checkFallibleReturn ctx n) = true := by
       simpa [checkABICore, hr] using h
-    obtain hok | hc := Bool.or_eq_true_iff.mp hc
-    · exact checkScalarizedOkReturn_sound ctx n hok
+    obtain hlift | hc := Bool.or_eq_true_iff.mp hc
+    · obtain hok | hfl := Bool.or_eq_true_iff.mp hlift
+      · exact checkScalarizedOkReturn_sound ctx n hok
+      · exact checkFallibleReturnLift_sound ctx n hfl
     · obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
       exact base_simulation hg (scratch_simulation (checkFallibleReturn_sound ctx n hc))
   | ret =>
@@ -609,39 +634,88 @@ theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
     exact ordinary_simulation (OrdinaryLift.Effects.sound ctx n
       (by simpa [checkABICore, hr] using h))
   | inline =>
-    have hc : ((((InlineLift.checkInline ctx n || InlineLift.checkTailCall ctx n) ||
+    have hc : (((((InlineLift.checkInline ctx n || InlineLift.checkTailCall ctx n) ||
         InlineLift.checkInlineRet ctx n) || LowerTailWrapper.checkTailWrapper ctx n) ||
         LowerScalarJoin.checkScalarJoinReturn ctx n) ||
-        LowerPairJoinReturn.checkPairJoinReturn ctx n = true := by
+        LowerPairJoinReturn.checkPairJoinReturn ctx n) ||
+        LowerStructJoinReturn.checkStructJoinReturn ctx n = true := by
       simpa [checkABICore, hr] using h
-    obtain hprev0 | hpj := Bool.or_eq_true_iff.mp hc
-    · obtain hprev | hsj := Bool.or_eq_true_iff.mp hprev0
-      · obtain hprev2 | htw := Bool.or_eq_true_iff.mp hprev
-        · obtain hentry | hret := Bool.or_eq_true_iff.mp hprev2
-          · obtain hi | ht := Bool.or_eq_true_iff.mp hentry
-            · exact InlineLift.checkInline_sound ctx n hi
-            · exact InlineLift.checkInlineLoopBackEdge_sound ctx n ht
-          · exact InlineLift.checkInlineLoopExit_sound ctx n hkind hret
-        · exact LowerTailWrapper.checkTailWrapper_sound ctx n htw
-      · exact LowerScalarJoin.checkScalarJoinReturn_sound ctx n hsj
-    · exact LowerPairJoinReturn.checkPairJoinReturn_sound ctx n hpj
+    obtain hprev00 | hstj := Bool.or_eq_true_iff.mp hc
+    · obtain hprev0 | hpj := Bool.or_eq_true_iff.mp hprev00
+      · obtain hprev | hsj := Bool.or_eq_true_iff.mp hprev0
+        · obtain hprev2 | htw := Bool.or_eq_true_iff.mp hprev
+          · obtain hentry | hret := Bool.or_eq_true_iff.mp hprev2
+            · obtain hi | ht := Bool.or_eq_true_iff.mp hentry
+              · exact InlineLift.checkInline_sound ctx n hi
+              · exact InlineLift.checkInlineLoopBackEdge_sound ctx n ht
+            · exact InlineLift.checkInlineLoopExit_sound ctx n hkind hret
+          · exact LowerTailWrapper.checkTailWrapper_sound ctx n htw
+        · exact LowerScalarJoin.checkScalarJoinReturn_sound ctx n hsj
+      · exact LowerPairJoinReturn.checkPairJoinReturn_sound ctx n hpj
+    · exact LowerStructJoinReturn.checkStructJoinReturn_sound ctx n hstj
   | _ => simp [checkABICore, hr] at h
 
 /-- The ABI continuation includes facts about the actual operational stack. -/
 abbrev certifiedK := withFacts abiK
 
-def checkABICoreFacts (ctx : LowerCtx) (n : LowerNode)
+/-- Fact-aware entry return soundness for error registers proven non-zero by `RegFacts`. -/
+theorem checkReturnABIFacts_sound (ctx : LowerCtx) (n : LowerNode)
+    (_hg : checkBaseABI ctx n = true)
+    (h : LowerReturn.checkReturnFacts (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ctx n = true) :
+    NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
+  intro ks x ms ic cs hr _
+  obtain ⟨hr, hfacts⟩ := withFacts_rel.mp hr
+  have hhere : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st := by
+    obtain ⟨_, _, _, _, _, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hr
+    exact cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
+  obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, hblk,
+    hm, hh, hsp, hro, hv, hj⟩ := hr
+  have hdepth : n.callDepth? = some 0 := by
+    have ht := h
+    simp only [LowerReturn.checkReturnFacts, Bool.and_eq_true, decide_eq_true_eq] at ht
+    exact ht.1.1.2
+  have hkont : n.kont = .direct none := by
+    have ht := h
+    simp only [LowerReturn.checkReturnFacts, Bool.and_eq_true, decide_eq_true_eq] at ht
+    exact ht.1.1.1.2
+  have hzero : ks = [] := List.length_eq_zero_iff.mp (hd 0 hdepth)
+  subst ks
+  change ABIFramesScoped ctx x _ ic n.irLoc.helperLabel? n.kont k [] cs at hk
+  rw [hkont] at hk
+  cases hk with
+  | base hfr _ _ =>
+    have hknil : k = [] := List.length_eq_zero_iff.mp (Frames.length hfr)
+    subst k
+    have hcs := (LowerHelperABI.abi_empty hfr).2
+    subst cs
+    have hp : StateRel ctx n [] x ms ic [] :=
+      ⟨code, env, [], mc, hms, hc, hkont ▸ KontRel.nil, hd, hf, hb, hblk,
+        hm, hh, hsp, hro, hv, hj⟩
+    have hs := LowerReturn.checkReturnFacts_sound _ ctx n h [] x ms ic [] hp hhere
+    refine ⟨hs.1, ?_⟩
+    intro code' env' k' mc' hstep
+    exact False.elim (hs.2 code' env' k' mc' hstep)
+
+def checkABICoreFactsCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode)
     (policy : ObservationPolicy := .exactHost) : Bool :=
   match policy with
   | .allocationCursor => Cursor.checkNode ctx n
-  | .exactHost => (checkABICore ctx n || LowerValue.checkReuse ctx n || ScalarLift.checkFacts ctx n) ||
-      (checkScalarizedOkReturn ctx n (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ||
-        InlineLift.checkBoolJoinedStepReturn ctx n (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc))
+  | .exactHost =>
+      (checkABICore ctx n || LowerValue.checkReuseCert rf ctx n || ScalarLift.checkFactsCert rf ctx n) ||
+      (checkScalarizedOkReturn ctx n (atLoc ctx.target rf n.irLoc) ||
+        InlineLift.checkBoolJoinedStepReturn ctx n (atLoc ctx.target rf n.irLoc) ||
+        (checkBaseABI ctx n &&
+          LowerReturn.checkReturnFacts (atLoc ctx.target rf n.irLoc) ctx n))
+
+def checkABICoreFacts (ctx : LowerCtx) (n : LowerNode)
+    (policy : ObservationPolicy := .exactHost) : Bool :=
+  checkABICoreFactsCert (computeRegFacts ctx.target) ctx n policy
 
 theorem checkABICoreFacts_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true) (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkABICoreFacts ctx n = true) :
     NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
+  unfold checkABICoreFacts checkABICoreFactsCert at h
   obtain hold | hret := Bool.or_eq_true_iff.mp h
   ·
     obtain ho | hf := Bool.or_eq_true_iff.mp hold
@@ -650,9 +724,12 @@ theorem checkABICoreFacts_sound (ctx : LowerCtx) (n : LowerNode)
       · apply reuse_simulation (K := abiK) (fun hloc hflow hk => ?_) hr
         simpa only [abiK, abiScopedK, hloc, hflow.1] using hk
     · exact ScalarLift.checkFacts_sound ctx n hf
-  · obtain hs | hb := Bool.or_eq_true_iff.mp hret
-    · exact checkScalarizedOkReturnFacts_sound ctx n hs
-    · exact InlineLift.checkBoolJoinedStepReturnFacts_sound ctx n hb
+  · obtain hret0 | hrf := Bool.or_eq_true_iff.mp hret
+    · obtain hs | hb := Bool.or_eq_true_iff.mp hret0
+      · exact checkScalarizedOkReturnFacts_sound ctx n hs
+      · exact InlineLift.checkBoolJoinedStepReturnFacts_sound ctx n hb
+    · obtain ⟨hg, hr⟩ := Bool.and_eq_true_iff.mp hrf
+      exact checkReturnABIFacts_sound ctx n hg hr
 
 /-- Exact ABI simulations also satisfy cursor observations when no call reserves private words. -/
 def checkNoScratch (ctx : LowerCtx) : Bool :=
@@ -663,15 +740,18 @@ def checkNoScratch (ctx : LowerCtx) : Bool :=
 
 theorem checkNoScratch_sound {ctx : LowerCtx} (h : checkNoScratch ctx = true) (x : Input)
     (ms : MonoState) : ABIScratch ctx x ms := by
-  intro code env k mc _ n hn _ _ call mode hc hm _ off hoff
+  intro code env k mc _ n hn _ _ _ _ call mode hc hm _ off hoff
   have he := List.all_eq_true.mp h n hn
   simp only [hc, hm, decide_eq_true_eq] at he
   rw [he] at hoff
   contradiction
 
 /-- Check an exact-frontier `rawStackAlloc` node under `certifiedK` (`withFacts abiK`). -/
+def checkAllocABICert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  Cursor.checkAllocCert rf ctx n && pendingNotAt ctx n.kont.site n.irLoc
+
 def checkAllocABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  Cursor.checkAlloc ctx n && pendingNotAt ctx n.kont.site n.irLoc
+  checkAllocABICert (computeRegFacts ctx.target) ctx n
 
 private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkAllocABI ctx n = true) :
@@ -790,12 +870,15 @@ theorem allocationABI_sound {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
   exact allocationABI_core (priv := EmptyPrivate) hn h ks x ms ic cs hr hready
 
 /-- Cursor-aware ABI node gate under `certifiedK` (`withFacts abiK`) with exact memory. -/
-def checkCursorNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkAllocABI ctx n ||
+def checkCursorNodeABICert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkAllocABICert rf ctx n ||
     (decide (LowerStackAlloc.Cursor.SafeCode n.srcCode) &&
-      ((validateLowerNodeABI ctx n && checkABICoreFacts ctx n) ||
+      ((validateLowerNodeABICert rf ctx n && checkABICoreFactsCert rf ctx n) ||
         LowerCursorDisplaced.checkSafeSyscallABI ctx n)) ||
     Cursor.checkFoldedReturn ctx n
+
+def checkCursorNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkCursorNodeABICert (computeRegFacts ctx.target) ctx n
 
 private theorem foldedReturnABI_sound {ctx n} (h : Cursor.checkFoldedReturn ctx n = true) :
     Cursor.TerminalWith certifiedK ctx n := by
@@ -877,6 +960,7 @@ theorem checkCursorNodeABI_sound {ctx n}
     (hscratch : checkNoScratch ctx = true)
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkCursorNodeABI ctx n = true) :
     Cursor.SimulationWith certifiedK ctx n ∨ Cursor.TerminalWith certifiedK ctx n := by
+  unfold checkCursorNodeABI checkCursorNodeABICert at h
   obtain h1 | hfold := Bool.or_eq_true_iff.mp h
   · obtain halloc | habi := Bool.or_eq_true_iff.mp h1
     · exact Or.inl (allocationABI_sound hn halloc)
@@ -895,19 +979,24 @@ theorem checkCursorNodeABI_sound {ctx n}
 
 /-- Whole-program cursor-aware ABI validator with exact memory (`EmptyPrivate`) and
     full `certifiedK` (`withFacts abiK`) helper/inline/join lifts. -/
-def validateCursorProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
+def validateCursorProgramABICert (rf : RegFactsCert) (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) : Bool :=
   checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
     checkRodataCert p p.rodataTables && checkFunctionKinds p &&
     checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
     checkNoScratch ⟨m, ro, p, cert⟩ &&
-    cert.nodes.toList.all (checkCursorNodeABI ⟨m, ro, p, cert⟩)
+    cert.nodes.toList.all (checkCursorNodeABICert rf ⟨m, ro, p, cert⟩)
+
+def validateCursorProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
+    (cert : LowerCert) : Bool :=
+  validateCursorProgramABICert (computeRegFacts p) m ro p cert
 
 theorem validateCursorProgramABI_sound_at {m ro p cert x}
     (h : validateCursorProgramABI m ro p cert = true)
     (hr : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
     LowerRefinesCursorAt EmptyPrivate m ro p x := by
-  simp only [validateCursorProgramABI, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [validateCursorProgramABI, validateCursorProgramABICert, Bool.and_eq_true,
+    List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, _⟩, hscratch⟩, hnodes⟩ := h
   exact Cursor.composeWith (K := certifiedK) (withFacts_empty LowerABIEndToEnd.abi_empty)
     ⟨m, ro, p, cert⟩
@@ -915,26 +1004,33 @@ theorem validateCursorProgramABI_sound_at {m ro p cert x}
     (fun n hn => checkCursorNodeABI_sound hkind hscratch hn (hnodes n hn)) x hr
 
 /-- Preserve the legacy validator and additionally accept the proven ABI core. -/
-def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
+def validateLowerProgramABICert (rf : RegFactsCert) (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) (policy : ObservationPolicy := .exactHost) : Bool :=
-  checkRegFacts p (computeRegFacts p) && match policy with
+  checkRegFacts p rf && match policy with
   | .allocationCursor =>
       Cursor.validateProgram m ro p cert ||
-      validateCursorProgramABI m ro p cert ||
+      validateCursorProgramABICert rf m ro p cert ||
       (checkNoScratch ⟨m, ro, p, cert⟩ &&
         (LowerEndToEnd.validateLowerProgram m ro p cert ||
       (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
         checkRodataCert p p.rodataTables && checkFunctionKinds p &&
         checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
         cert.nodes.toList.all (fun n =>
-          validateLowerNodeABI ⟨m, ro, p, cert⟩ n && checkABICoreFacts ⟨m, ro, p, cert⟩ n))))
+          validateLowerNodeABICert rf ⟨m, ro, p, cert⟩ n &&
+            checkABICoreFactsCert rf ⟨m, ro, p, cert⟩ n))))
   | .exactHost =>
     LowerEndToEnd.validateLowerProgram m ro p cert ||
       (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
         checkRodataCert p p.rodataTables && checkFunctionKinds p &&
         checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
         cert.nodes.toList.all (fun n =>
-          validateLowerNodeABI ⟨m, ro, p, cert⟩ n && checkABICoreFacts ⟨m, ro, p, cert⟩ n))
+          validateLowerNodeABICert rf ⟨m, ro, p, cert⟩ n &&
+            checkABICoreFactsCert rf ⟨m, ro, p, cert⟩ n))
+
+def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
+    (cert : LowerCert) (policy : ObservationPolicy := .exactHost) : Bool :=
+  let rf := computeRegFacts p
+  validateLowerProgramABICert rf m ro p cert policy
 
 /-- Scratch ownership for the source states reachable from one actual runtime input. -/
 def ReachableScratchAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : Input) : Prop :=
@@ -954,6 +1050,7 @@ theorem validateLowerProgramABI_sound_at (m : MonoProgram) (ro : MonoRodata) (p 
       LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
     LowerRefinesOutsideAt priv m ro p x := by
   intro y hsource
+  unfold validateLowerProgramABI validateLowerProgramABICert at h
   obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
   obtain hlegacy | habi := Bool.or_eq_true_iff.mp h
   · exact lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound m ro p cert hlegacy) priv x y hsource
@@ -978,6 +1075,7 @@ theorem validateLowerProgramABI_stackAlloc_sound_at (m : MonoProgram) (ro : Mono
     (h : validateLowerProgramABI m ro p cert .allocationCursor = true)
     (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
     LowerRefinesCursorAt EmptyPrivate m ro p x := by
+  unfold validateLowerProgramABI validateLowerProgramABICert at h
   obtain ⟨hf, hc⟩ := Bool.and_eq_true_iff.mp h
   obtain hcur | hexact := Bool.or_eq_true_iff.mp hc
   · obtain hlegacy | habi := Bool.or_eq_true_iff.mp hcur
@@ -1003,17 +1101,21 @@ theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : P
   exact validateLowerProgramABI_sound_at m ro p cert priv x h (hscratch x) (haccess x)
 
 /-- Node gate for scratch-aware cursor validation with ABI scratch and displaced clock regions. -/
-def checkCursorScratchNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  LowerCursorDisplaced.checkDisplacedClock ctx n ||
-    checkAllocABI ctx n ||
+def checkCursorScratchNodeCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  LowerCursorDisplaced.checkDisplacedClockCert rf ctx n ||
+    checkAllocABICert rf ctx n ||
     (decide (LowerStackAlloc.Cursor.SafeCode n.srcCode) &&
-      ((validateLowerNodeABI ctx n && checkABICoreFacts ctx n) ||
+      ((validateLowerNodeABICert rf ctx n && checkABICoreFactsCert rf ctx n) ||
         LowerCursorDisplaced.checkSafeSyscallABI ctx n))
+
+def checkCursorScratchNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkCursorScratchNodeCert (computeRegFacts ctx.target) ctx n
 
 theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
     (hkind : checkFunctionKinds ctx.target = true)
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkCursorScratchNode ctx n = true) :
     LowerCursorDisplaced.ScratchNodeSim priv ctx n := by
+  unfold checkCursorScratchNode checkCursorScratchNodeCert at h
   obtain h1 | habi := Bool.or_eq_true_iff.mp h
   · obtain hdisp | halloc := Bool.or_eq_true_iff.mp h1
     · exact LowerCursorDisplaced.displacedClock_sim hn hdisp
@@ -1029,12 +1131,13 @@ theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
     together with displaced 40-byte clock-buffer stack allocations strictly below `-16..-8`. -/
 def validateLowerProgramABICursorScratch (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) : Bool :=
-  checkRegFacts p (computeRegFacts p) &&
-    (validateLowerProgramABI m ro p cert .allocationCursor ||
+  let rf := computeRegFacts p
+  checkRegFacts p rf &&
+    (validateLowerProgramABICert rf m ro p cert .allocationCursor ||
       (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
         checkRodataCert p p.rodataTables && checkFunctionKinds p &&
         checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
-        cert.nodes.toList.all (checkCursorScratchNode ⟨m, ro, p, cert⟩)))
+        cert.nodes.toList.all (checkCursorScratchNodeCert rf ⟨m, ro, p, cert⟩)))
 
 /-- Reachable displaced-clock buffer readiness for one runtime input under privacy policy `priv`. -/
 def ReachableDisplacedClockAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : Input) : Prop :=
@@ -1052,6 +1155,7 @@ theorem validateLowerProgramABICursorScratch_sound_at (m : MonoProgram) (ro : Mo
     (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x)
     (hclock : ReachableDisplacedClockAt priv ⟨m, ro, p, cert⟩ x) :
     LowerRefinesCursorAt priv m ro p x := by
+  unfold validateLowerProgramABICursorScratch at h
   obtain ⟨_, hmain⟩ := Bool.and_eq_true_iff.mp h
   obtain hcur | hdisp := Bool.or_eq_true_iff.mp hmain
   · exact LowerCursorScratchCompose.lowerRefinesCursorAt_mono

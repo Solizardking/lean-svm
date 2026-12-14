@@ -770,12 +770,15 @@ theorem strict_certification_evidence
     (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions) (r : CertifiedCompileResult)
     (hc : compileEntrypointCertifiedStrict env entry opts = .ok r) :
     ∃ t a, r.lowerEvidence? = some t ∧
-      LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata r.rawProg t.lowerCert = true ∧
+      (if t.cursorScratch then
+        LowerABIEndToEnd.validateLowerProgramABICursorScratch t.monoProg t.rodata r.rawProg t.lowerCert
+      else
+        LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata r.rawProg t.lowerCert) = true ∧
       validateMachineProgram r.optProg r.entryCert r.helperCerts = true ∧
       checkElfImage r.elfBytes r.insns r.optProg.rodata = true ∧
       a.elfBytes = r.elfBytes ∧ a.sha256Hex = sha256Hex r.elfBytes ∧
       ArtifactBinding a r.insns r.optProg.rodata := by
-  obtain ⟨t, ht, _, _, hl, _⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
+  obtain ⟨t, ht, _, _, hl, _, _⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
   obtain ⟨hm, hi⟩ := CertifiedEndToEnd.strict_checks env entry opts r hc
   obtain ⟨a, he, hb⟩ := artifact_of_certifiedImage (checkCertifiedImage_sound r hi)
   exact ⟨t, a, ht, hl, hm, hi, he, hb.1.trans (congrArg sha256Hex he), hb⟩
@@ -798,7 +801,10 @@ theorem abiObservationInput_account_visible {p ec hs x}
 The source and runtime obligations are independent of any compiler environment equation. -/
 theorem strict_runtime_outcome_of_checked
     {r : CertifiedCompileResult} {t : LowerEvidence} {f : Entrypoint}
-    (hv : LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata r.rawProg t.lowerCert = true)
+    (hv : (if t.cursorScratch then
+      LowerABIEndToEnd.validateLowerProgramABICursorScratch t.monoProg t.rodata r.rawProg t.lowerCert
+    else
+      LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata r.rawProg t.lowerCert) = true)
     (ho : OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert = true)
     (hm : validateMachineProgram r.optProg r.entryCert r.helperCerts = true)
     (hg : CertifiedElf.checkCertifiedImage r = true)
@@ -817,11 +823,14 @@ theorem strict_runtime_outcome_of_checked
   obtain ⟨priv, hl, hprivate⟩ : ∃ priv : Input → Ptr → Prop,
       LowerRefinesOutsideAt priv t.monoProg t.rodata r.rawProg xa ∧
       (∀ addr, priv xa addr → xa.privateRegion addr) := by
-    rcases hlower with hlegacy | ⟨priv, hscratch, haccess, hprivate⟩
+    rcases hlower with hlegacy | ⟨hpol, priv, hscratch, haccess, hprivate⟩
     · exact ⟨EmptyPrivate,
         lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound _ _ _ _ hlegacy) _ xa,
         fun _ h => False.elim h⟩
-    · exact ⟨priv, LowerABIEndToEnd.validateLowerProgramABI_sound_at _ _ _ _ priv xa hv hscratch haccess,
+    · have hv' : LowerABIEndToEnd.validateLowerProgramABI
+          t.monoProg t.rodata r.rawProg t.lowerCert = true := by
+        simpa [hpol] using hv
+      exact ⟨priv, LowerABIEndToEnd.validateLowerProgramABI_sound_at _ _ _ _ priv xa hv' hscratch haccess,
         hprivate⟩
   obtain ⟨y, hy, hrep⟩ := hs xa s hi rc post hr
   have hsep : ∀ addr, ¬ xa.privateRegion addr →
@@ -865,7 +874,7 @@ theorem strict_runtime_outcome
       (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = post.mem addr) ∧
       (∀ n, (machineRun r.insns r.optProg.rodata n (initState x)).status ≠ .trapped) ∧
       (∀ other, MachineHalts r.insns r.optProg.rodata x other → other = z) := by
-  obtain ⟨ev, hev, _, _, hv, _⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
+  obtain ⟨ev, hev, _, _, hv, _, _⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
   have hevt : ev = t := Option.some.inj (hev.symm.trans ht)
   subst ev
   have ho := (compileEntrypointCertifiedWith_certifies_all .strict env entry opts r hc).2.1

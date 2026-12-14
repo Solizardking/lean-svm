@@ -102,6 +102,17 @@ private theorem matches_regs {s t : IRState} (h : s.vregs = t.vregs) (r : VarRep
     ∀ v, r.Matches s v → r.Matches t v := by
   induction r using VarRep.rec
     (motive_2 := fun rs => ∀ vs, VarRep.MatchesList s rs vs → VarRep.MatchesList t rs vs)
+  case unitAny =>
+    intro v hv
+    exact hv
+  case joinedStruct tag okRep errReg ih =>
+    intro v hv
+    by_cases hz : s.vregs tag = 0
+    · simp only [VarRep.Matches, ← h, hz, ite_true] at hv ⊢
+      obtain ⟨payload, rfl, hok⟩ := hv
+      exact ⟨payload, rfl, ih payload hok⟩
+    · simp only [VarRep.Matches, ← h, hz, ite_false] at hv ⊢
+      exact hv
   all_goals intros
   all_goals rename_i v hv
   all_goals cases v
@@ -112,8 +123,8 @@ private theorem jp_regs {ctx : LowerCtx} {jm js} {s t : IRState} (h : s.vregs = 
   | mk hv _ ih =>
     refine .mk ?_ (fun q hq jp n hf hn => ih q hq jp n hf hn h)
     intro q hq
-    obtain ⟨jp, n, hf, hn, hb, hp, hv⟩ := hv q hq
-    refine ⟨jp, n, hf, hn, hb, hp, ?_⟩
+    obtain ⟨jp, n, hf, hn, hb, hp, hlive, hv⟩ := hv q hq
+    refine ⟨jp, n, hf, hn, hb, hp, hlive, ?_⟩
     intro p hpm hnot
     obtain ⟨v, he, hm⟩ := hv p hpm hnot
     exact ⟨v, he, matches_regs h p.2 v hm⟩

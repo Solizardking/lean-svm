@@ -579,6 +579,7 @@ mutual
 def avK (r : VReg) : VarRep → Bool
   | .joinedStep t p => r != t && r != p
   | .joinedPair t x y => r != t && r != x && r != y
+  | .joinedStruct t ok e => r != t && r != e && avK r ok
   | .reg s | .boolReg s => r != s
   | .ctorTag _ fs => avKs r fs
   | _ => true
@@ -1083,12 +1084,12 @@ open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerProofs
 open LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
 
 /-- Widen only a certified masked operand, preserving the entire target cursor. -/
-def checkWidenZeroStep (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkWidenZeroStepCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .scalar && match n.srcCode, n.succs with
   | .letBind dst (.app fn [x]) body, [j] =>
     match ctx.cert.nodes[j]?, widenMask? fn with
     | some s, some m =>
-      let facts := atLoc ctx.target (computeRegFacts ctx.target) n.irLoc
+      let facts := atLoc ctx.target rf n.irLoc
       decide (findDecl ctx.source fn = none) &&
       decide (s.irLoc = n.irLoc) && decide (s.srcCode = body) &&
       decide (s.callDepth? = n.callDepth?) && decide (s.kont = n.kont) && decide (s.jpMap = n.jpMap) &&
@@ -1098,12 +1099,15 @@ def checkWidenZeroStep (ctx : LowerCtx) (n : LowerNode) : Bool :=
     | _, _ => false
   | _, _ => false
 
+def checkWidenZeroStep (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkWidenZeroStepCert (computeRegFacts ctx.target) ctx n
+
 /-- The continuation moves only across equal locations and equal continuation metadata. -/
 theorem checkWidenZeroStep_sound_with {K : KontSpec} {P ctx n}
     (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → s.kont = n.kont →
       K ctx n x ic k ks cs → K ctx s x ic k ks cs)
     (h : checkWidenZeroStep ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
-  simp only [checkWidenZeroStep, Bool.and_eq_true] at h
+  simp only [checkWidenZeroStep, checkWidenZeroStepCert, Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst fn atom body j hcode hsucc =>
@@ -1166,25 +1170,33 @@ open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerCertificate LeanSVM.Co
 open LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerWidenZeroStep
 
 /-- Certified operands are enumerated so repeated constants select the emitted register. -/
-def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkWidenZeroStep ctx n || (n.rule == .scalar && match n.srcCode, n.succs with
+def checkScalarFactsCert (rf : RegFactsCert) (production : Bool) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
+  checkWidenZeroStepCert rf ctx n || (n.rule == .scalar && match n.srcCode, n.succs with
   | .letBind dst (.app fn args) body, [j] =>
     match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
     | some s, some f => match findBlock? f.blocks.toList n.irLoc.blockId with
       | some blk =>
-        (planWithFacts production (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc)
+        (planWithFacts production (atLoc ctx.target rf n.irLoc)
           n.varMap fn args).any fun (sh, a, b) => sliceOk ctx n s dst fn body sh a b blk
       | none => false
     | _, _ => false
   | _, _ => false)
 
+def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarFactsCert (computeRegFacts ctx.target) production ctx n
+
+def checkScalarFactsCertAll (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarFactsCert rf false ctx n || checkScalarFactsCert rf true ctx n
+
 def checkScalarFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkScalarFactsWith false ctx n || checkScalarFactsWith true ctx n
+  checkScalarFactsCertAll (computeRegFacts ctx.target) ctx n
 
 /-- Every accepted scalar node simulates one source step with a finite local IR slice. -/
 theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n : LowerNode)
     (h : checkScalarFactsWith production ctx n = true) :
     NodeSimulationWith (withFacts PlainK) P ctx n := by
+  unfold checkScalarFactsWith checkScalarFactsCert at h
   obtain hz | h := Bool.or_eq_true_iff.mp h
   · exact checkWidenZeroStep_sound hz
   simp only [Bool.and_eq_true] at h

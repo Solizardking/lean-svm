@@ -1,4 +1,5 @@
 import LeanSVM.Compiler.LowerLayout
+import LeanSVM.Compiler.LowerRegFacts
 import LeanSVM.Verify.Hygiene
 
 namespace LeanSVM.Compiler.LowerReturn
@@ -37,6 +38,8 @@ private theorem exitValue_sound {st : IRState} {rep : VarRep} {v : MonoVal} {a :
   cases rep with
   | joinedStep _ _ => simp [exitValue] at h
   | joinedPair _ _ _ => simp [exitValue] at h
+  | joinedStruct _ _ _ => simp [exitValue] at h
+  | unitAny => simp [exitValue] at h
   | boolReg _ => simp [exitValue] at h
   | reg r =>
     cases v
@@ -362,6 +365,117 @@ theorem checkReturn_sound : RuleSound checkReturn := by
             have hr' : a.eval ic.st = _ := Option.some.inj (by simpa [hvv, hentry] using hr)
             obtain ⟨c, hseg, hret⟩ := hrun
             exact ⟨c, ⟨a.eval ic.st, ic.st.mem, ic.env⟩, hseg, hret,
+              hr'.symm, hhost.symm, hmem⟩
+        · intro code' env' k' mc' hs
+          cases hs
+      next => contradiction
+    next => contradiction
+  next => contradiction
+
+/-- Direct return of an error register known by `RegFacts` to equal a non-zero constant. -/
+def checkNonZeroError (facts : List LowerRegFacts.RegFact) (ss : List Stmt) (t : Term)
+    (r : VReg) : Bool :=
+  match ss, t with
+  | [], .ret s => r == s && facts.any fun
+      | .eqImm r' w => r' == r && w != 0
+      | _ => false
+  | _, _ => false
+
+private theorem nonZeroError_run {p : Program} {ic : IRCursor} {blk : Block}
+    {facts : List LowerRegFacts.RegFact} {r : VReg}
+    (hb : findBlock? ic.func.blocks.toList ic.bid = some blk)
+    (hfacts : LowerRegFacts.FactsHold facts ic.st)
+    (h : checkNonZeroError facts ic.stmts blk.term r = true) :
+    ∃ c, IRSegs p ic c ∧ c.Ret ((ExitValue.error r).eval ic.st) ic.st.mem ic.env := by
+  unfold checkNonZeroError at h
+  split at h
+  next a0 s hs ht =>
+    obtain ⟨hreq, hany⟩ := Bool.and_eq_true_iff.mp h
+    have hrs : r = s := by simpa using hreq
+    subst s
+    obtain ⟨f, hfmem, hfok⟩ := List.any_eq_true.mp hany
+    have hhold := hfacts f hfmem
+    cases f with
+    | eqImm r' w =>
+      obtain ⟨hrr, hne⟩ := Bool.and_eq_true_iff.mp hfok
+      have hr' : r' = r := by simpa using hrr
+      have hw : (w == 0) = false := by simpa [bne] using hne
+      subst r'
+      change ic.st.vregs r = w at hhold
+      have hz : (ic.st.vregs r == 0) = false := by simpa [hhold] using hw
+      refine ⟨ic, .refl _, hs, blk, hb, ?_, rfl, rfl⟩
+      simp [ht, evalIRTerm, ExitValue.eval, hz]
+    | isBit _ => simp at hfok
+    | masked _ _ => simp at hfok
+  next => contradiction
+
+/-- Fact-aware entry return check for error registers known non-zero by `RegFacts`. -/
+def checkReturnFacts (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .ret && decide (n.kont = .direct none) &&
+  decide (n.callDepth? = some 0) && decide (n.irLoc.helperLabel? = none) &&
+  match n.srcCode with
+  | .ret x =>
+    match n.varMap.lookup? x, n.irLoc.func? ctx.target with
+    | some rep, some f =>
+      f.isEntry &&
+      match exitValue rep, findBlock? f.blocks.toList n.irLoc.blockId with
+      | some (.error r), some b =>
+        checkNonZeroError facts (b.stmts.toList.drop n.irLoc.stmtIdx) b.term r
+      | _, _ => false
+    | _, _ => false
+  | _ => false
+
+theorem checkReturnFacts_sound (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx)
+    (n : LowerNode) (h : checkReturnFacts facts ctx n = true) :
+    ∀ ks input ms ic cs, StateRel ctx n ks input ms ic cs →
+      LowerRegFacts.FactsHold facts ic.st →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          ObsEq input y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) → False) := by
+  simp only [checkReturnFacts, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨_, hmode⟩, hd⟩, _⟩, h⟩ := h
+  split at h
+  next x hc =>
+    split at h
+    next rep f hv hf =>
+      obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
+      split at h
+      next r b ha hb =>
+        intro ks input ms ic cs hrel hfacts
+        obtain ⟨code, env, k, mc, hms, hcode, hk, hdepth, hfunc, hbid,
+          ⟨blk, hblk, hstmts⟩, hmem, hhost, hsp, hro, hvars, hjp⟩ := hrel
+        have hks : ks = [] := List.length_eq_zero_iff.mp (hdepth 0 hd)
+        subst ks
+        rw [hmode] at hk
+        cases hk
+        have heq : f = ic.func := Option.some.inj (hf.symm.trans hfunc)
+        subst f
+        rw [← hbid] at hb
+        have heq : b = blk := Option.some.inj (hb.symm.trans hblk)
+        subst b
+        have hrun : ∃ c, IRSegs ctx.target ic c ∧
+            c.Ret ((ExitValue.error r).eval ic.st) ic.st.mem ic.env := by
+          rw [← hstmts] at h
+          exact nonZeroError_run hblk hfacts h
+        have hmemvar : (x, rep) ∈ n.varMap := by
+          unfold VarMap.lookup? at hv
+          obtain ⟨p, hp, he⟩ := Option.map_eq_some_iff.mp hv
+          have hx : p.1 = x := by simpa using List.find?_some hp
+          have hp' : p = (x, rep) := Prod.ext hx he
+          exact hp' ▸ List.mem_of_find?_eq_some hp
+        obtain ⟨v, hvv, hm⟩ := hvars (x, rep) hmemvar
+        have hentry := exitValue_sound ha hm
+        subst ms
+        rw [hcode, hc]
+        refine ⟨?_, ?_⟩
+        · intro y hy
+          cases hy with
+          | retTop hr =>
+            have hr' : (ExitValue.error r).eval ic.st = _ :=
+              Option.some.inj (by simpa [hvv, hentry] using hr)
+            obtain ⟨c, hseg, hret⟩ := hrun
+            exact ⟨c, ⟨(ExitValue.error r).eval ic.st, ic.st.mem, ic.env⟩, hseg, hret,
               hr'.symm, hhost.symm, hmem⟩
         · intro code' env' k' mc' hs
           cases hs

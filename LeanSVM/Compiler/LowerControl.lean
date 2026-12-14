@@ -1050,6 +1050,8 @@ def joinFields : List VarRep → List VReg → List VReg → Option (List VarRep
     if r = b then (joinFields fs bp ar).map (.reg a :: ·) else none
   | .boolReg r :: fs, b :: bp, a :: ar =>
     if r = b then (joinFields fs bp ar).map (.boolReg a :: ·) else none
+  | .joinedStep t p :: fs, bt :: bp :: bps, at' :: ap :: ars =>
+    if t = bt ∧ p = bp then (joinFields fs bps ars).map (.joinedStep at' ap :: ·) else none
   | _, _, _ => none
 
 /-- Expanded fields match the entry layout after the corresponding parallel register writes. -/
@@ -1124,12 +1126,41 @@ theorem joinFields_matches {st post : IRState} : ∀ (fs : List VarRep) (bp ar :
               · intro b a ha
                 exact hz b a (List.mem_cons_of_mem _ ha)
           next he => simp at h
+    | joinedStep t p =>
+      cases bp with
+      | nil => simp [joinFields] at h
+      | cons bt bp =>
+        cases bp with
+        | nil => simp [joinFields] at h
+        | cons bp' bps =>
+          cases ar with
+          | nil => simp [joinFields] at h
+          | cons at' ar =>
+            cases ar with
+            | nil => simp [joinFields] at h
+            | cons ap ars =>
+              simp only [joinFields] at h
+              split at h
+              next he =>
+                obtain ⟨rfl, rfl⟩ := he
+                obtain ⟨rest, hr, rfl⟩ := Option.map_eq_some_iff.mp h
+                cases vs with
+                | nil => simp [VarRep.MatchesList] at hm
+                | cons v vs =>
+                  refine ⟨?_, ih bps ars rest vs hr ?_ hm.2⟩
+                  · have hv := hm.1
+                    have h1 := hz t at' (List.mem_cons_self ..)
+                    have h2 := hz p ap (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+                    simpa only [VarRep.Matches, h1, h2] using hv
+                  · intro b a ha
+                    exact hz b a (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ ha))
+              next => simp at h
     | _ => simp [joinFields] at h
 
 theorem joinFields_live_count :
     ∀ (fs : List VarRep) (bp ar : List VReg) (out : List VarRep),
       joinFields fs bp ar = some out →
-      (fs.filter VarRep.isLive).length = bp.length := by
+      (fs.map VarRep.slotWidth).sum = bp.length := by
   intro fs
   induction fs with
   | nil =>
@@ -1143,7 +1174,7 @@ theorem joinFields_live_count :
     | erased =>
       simp only [joinFields, Option.map_eq_some_iff] at h
       obtain ⟨rest, hr, _⟩ := h
-      simpa [VarRep.isLive] using ih bp ar rest hr
+      simpa [VarRep.slotWidth] using ih bp ar rest hr
     | reg r =>
       cases bp with
       | nil => simp [joinFields] at h
@@ -1154,8 +1185,9 @@ theorem joinFields_live_count :
           simp only [joinFields] at h
           split at h
           · obtain ⟨rest, hr, _⟩ := Option.map_eq_some_iff.mp h
-            simp only [List.filter_cons, VarRep.isLive, ↓reduceIte, List.length_cons]
-            exact congrArg Nat.succ (ih bp ar rest hr)
+            have hih := ih bp ar rest hr
+            simp only [List.map_cons, List.sum_cons, VarRep.slotWidth, List.length_cons]
+            omega
           · simp at h
     | boolReg r =>
       cases bp with
@@ -1167,9 +1199,30 @@ theorem joinFields_live_count :
           simp only [joinFields] at h
           split at h
           · obtain ⟨rest, hr, _⟩ := Option.map_eq_some_iff.mp h
-            simp only [List.filter_cons, VarRep.isLive, ↓reduceIte, List.length_cons]
-            exact congrArg Nat.succ (ih bp ar rest hr)
+            have hih := ih bp ar rest hr
+            simp only [List.map_cons, List.sum_cons, VarRep.slotWidth, List.length_cons]
+            omega
           · simp at h
+    | joinedStep t p =>
+      cases bp with
+      | nil => simp [joinFields] at h
+      | cons bt bp =>
+        cases bp with
+        | nil => simp [joinFields] at h
+        | cons bp' bps =>
+          cases ar with
+          | nil => simp [joinFields] at h
+          | cons at' ar =>
+            cases ar with
+            | nil => simp [joinFields] at h
+            | cons ap ars =>
+              simp only [joinFields] at h
+              split at h
+              · obtain ⟨rest, hr, _⟩ := Option.map_eq_some_iff.mp h
+                have hih := ih bps ars rest hr
+                simp only [List.map_cons, List.sum_cons, VarRep.slotWidth, List.length_cons]
+                omega
+              · simp at h
     | _ => simp [joinFields] at h
 
 /-- The join entry node `i` is the body `jb`, sits at statement `0` of an existing block whose
@@ -1264,10 +1317,10 @@ theorem checkJp_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {ps : List 
                       simp [blockAt, hfn, hb0]
                     rw [hba] at hjbk
                     have hlen := joinFields_live_count _ _ _ _ (of_decide_eq_true hjbk)
-                    have hmap : ((e.varMap.take ps.length).filter (fun p => p.2.isLive)).length =
-                        (((e.varMap.take ps.length).map Prod.snd).filter VarRep.isLive).length := by
-                      rw [List.filter_map]
-                      simp [Function.comp_def]
+                    have hmap : ((e.varMap.take ps.length).map (fun p => p.2.slotWidth)).sum =
+                        (((e.varMap.take ps.length).map Prod.snd).map VarRep.slotWidth).sum := by
+                      rw [List.map_map]
+                      rfl
                     rw [hmap]
                     simpa only [Array.length_toList] using hlen
                   · intro p hp hpn
@@ -2662,6 +2715,202 @@ theorem checkControlFacts_step {K : KontSpec} {fs ctx n ks x ms ic cs}
     · exact checkJmpFacts_step hmoveJmp hc hj hrel hhere
     · exact checkJmpZeroFacts_step hmoveZero hc hj0 hrel hhere
   | _ => simp [hc] at h
+
+open LowerRegFacts in
+/-- A trailing `constImm d _` statement before a jump does not clobber any live variable or
+    captured join environment of `n`. -/
+def constImmSafe (ctx : LowerCtx) (n : LowerNode) (s : Stmt) : Bool :=
+  match s with
+  | .constImm d _ =>
+    n.varMap.all (fun p => avoids d p.2) && decide (jpProtected ctx d n.jpMap)
+  | _ => false
+
+open LowerRegFacts in
+/-- Fact-aware join-point jump preceded by a non-empty suffix of fresh `constImm` statements
+    (e.g. materializing a `joinedStep` constructor tag before `jmp`). -/
+def checkJmpConstFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode)
+    (j : MonoVar) (args : List MonoAtom) : Bool :=
+  match blockAt ctx n n.irLoc.blockId with
+  | none => false
+  | some blk =>
+    decide (n.irLoc.stmtIdx < blk.stmts.size) &&
+    let rem := blk.stmts.toList.drop n.irLoc.stmtIdx
+    rem.all (constImmSafe ctx n) &&
+    let nEnd : LowerNode := { n with irLoc := { n.irLoc with stmtIdx := blk.stmts.size } }
+    checkJmpFacts (transferBlock fs rem) ctx nEnd j args
+
+open LowerRegFacts in
+private theorem constImmPrefix_run {K : KontSpec} {ctx : LowerCtx} {n : LowerNode}
+    {x} {k : MonoKont} {ks} {cs : List IRCursor}
+    {env : MonoEnv} {blk : Block} {f : Func}
+    (hf : n.irLoc.func? ctx.target = some f)
+    (hblk : findBlock? f.blocks.toList n.irLoc.blockId = some blk)
+    (hstepConst : ∀ {idx : Nat} {ic : IRCursor} {d : VReg} {w : UInt64} {rest : List Stmt},
+      n.irLoc.stmtIdx ≤ idx →
+      idx < blk.stmts.size →
+      ({ n.irLoc with stmtIdx := idx } : IRLoc).AtCursor ctx.target ic →
+      ic.stmts = .constImm d w :: rest →
+      IRStep ctx.target ic { ic with stmts := rest, st := ic.st.setVReg d w } →
+      constImmSafe ctx n (.constImm d w) = true →
+      K ctx n x ic k ks cs →
+      K ctx n x { ic with stmts := rest, st := ic.st.setVReg d w } k ks cs)
+    (rem : List Stmt) :
+    ∀ {idx : Nat} {fs : List RegFact} {ic : IRCursor},
+      n.irLoc.stmtIdx ≤ idx →
+      blk.stmts.toList.drop idx = rem →
+      ic.func = f →
+      ic.bid = n.irLoc.blockId →
+      ic.stmts = rem →
+      rem.all (constImmSafe ctx n) = true →
+      FactsHold fs ic.st →
+      (∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic.st val) →
+      JpEnvRel ctx n.jpMap env.jps ic.st →
+      K ctx n x ic k ks cs →
+      ∃ ic1 : IRCursor,
+        IRSegs ctx.target ic ic1 ∧
+        ic1.func = ic.func ∧ ic1.bid = ic.bid ∧ ic1.stmts = [] ∧
+        ic1.st.mem = ic.st.mem ∧ ic1.env = ic.env ∧
+        ic1.st.stackPtr = ic.st.stackPtr ∧ ic1.st.rodataBytes = ic.st.rodataBytes ∧
+        FactsHold (transferBlock fs rem) ic1.st ∧
+        (∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic1.st val) ∧
+        JpEnvRel ctx n.jpMap env.jps ic1.st ∧
+        K ctx n x ic1 k ks cs := by
+  induction rem with
+  | nil =>
+    intro idx fs ic _ _ _ _ hst _ hf0 hv hj hk
+    exact ⟨ic, .refl ic, rfl, rfl, hst, rfl, rfl, rfl, rfl, hf0, hv, hj, hk⟩
+  | cons s rest ih =>
+    intro idx fs ic hge hdrop hfu hbid hst hall hf0 hv hj hk
+    simp only [List.all_cons, Bool.and_eq_true] at hall
+    obtain ⟨hsafe, hrest⟩ := hall
+    have hlt : idx < blk.stmts.size := by
+      apply Nat.lt_of_not_le
+      intro hnot
+      have hge' : blk.stmts.toList.length ≤ idx := by simpa using hnot
+      have hnil : blk.stmts.toList.drop idx = [] := List.drop_eq_nil_of_le hge'
+      rw [hdrop] at hnil
+      cases hnil
+    have hdrop' : blk.stmts.toList.drop (idx + 1) = rest := by
+      have htail := congrArg List.tail hdrop
+      rw [← List.drop_one, List.drop_drop] at htail
+      simpa using htail
+    have hat : ({ n.irLoc with stmtIdx := idx } : IRLoc).AtCursor ctx.target ic :=
+      ⟨by simpa [IRLoc.func?, hfu] using hf, hbid,
+        ⟨blk, by simpa [hfu, hbid] using hblk, hst.trans hdrop.symm⟩⟩
+    cases s with
+    | constImm d w =>
+      have hstep : IRStep ctx.target ic { ic with stmts := rest, st := ic.st.setVReg d w } :=
+        IRStep.plain hst rfl rfl
+      have hf' : FactsHold (transferStmt fs (.constImm d w)) (ic.st.setVReg d w) :=
+        transfer_sound hf0 (by simp [evalIRStmt])
+      have hsafe0 := hsafe
+      simp only [constImmSafe, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hsafe
+      obtain ⟨hav, hprot⟩ := hsafe
+      have hv' : ∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧
+          p.2.Matches (ic.st.setVReg d w) val := by
+        intro p hp
+        obtain ⟨val, hev, hvm⟩ := hv p hp
+        exact ⟨val, hev, matches_write d w ic.st p.2 val (hav p hp) hvm⟩
+      have hj' : JpEnvRel ctx n.jpMap env.jps (ic.st.setVReg d w) :=
+        jp_write hprot hj w
+      have hk' := hstepConst hge hlt hat hst hstep hsafe0 hk
+      obtain ⟨ic1, hseg, hfu1, hbid1, hst1, hmem1, hhost1, hsp1, hro1, hf1, hv1, hj1, hk1⟩ :=
+        ih (ic := { ic with stmts := rest, st := ic.st.setVReg d w })
+          (Nat.le_succ_of_le hge) hdrop' hfu hbid rfl hrest hf' hv' hj' hk'
+      exact ⟨ic1, IRSegs.trans (IRSegs.single hstep) hseg, hfu1, hbid1, hst1,
+        hmem1, hhost1, hsp1, hro1, hf1, hv1, hj1, hk1⟩
+    | _ => simp [constImmSafe] at hsafe
+
+open LowerRegFacts in
+theorem checkJmpConstFacts_step {K : KontSpec} {fs ctx n j args ks x ms ic cs}
+    (hstepConst : ∀ {blk : Block} {idx : Nat} {ic : IRCursor} {d : VReg} {w : UInt64}
+      {rest : List Stmt} {k : MonoKont},
+      blockAt ctx n n.irLoc.blockId = some blk →
+      n.irLoc.stmtIdx ≤ idx →
+      idx < blk.stmts.size →
+      blk.stmts.toList[idx]? = some (.constImm d w) →
+      ({ n.irLoc with stmtIdx := idx } : IRLoc).AtCursor ctx.target ic →
+      IRStep ctx.target ic { ic with stmts := rest, st := ic.st.setVReg d w } →
+      K ctx n x ic k ks cs →
+      K ctx n x { ic with stmts := rest, st := ic.st.setVReg d w } k ks cs)
+    (hsetIdx : ∀ {idx : Nat} {ic : IRCursor} {k : MonoKont},
+      K ctx n x ic k ks cs →
+      K ctx { n with irLoc := { n.irLoc with stmtIdx := idx } } x ic k ks cs)
+    (hmove : ∀ {blk s x ic k ks cs tb tgt irArgs},
+      blockAt ctx n n.irLoc.blockId = some blk →
+      n.irLoc.stmtIdx < blk.stmts.size →
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? →
+      Flow { n with irLoc := { n.irLoc with stmtIdx := blk.stmts.size } } s →
+      ({ n with irLoc := { n.irLoc with stmtIdx := blk.stmts.size } } : LowerNode).irLoc.AtCursor
+        ctx.target ic →
+      findBlock? ic.func.blocks.toList tgt = some tb →
+      IRStep ctx.target ic (jumpCursor ic tb tgt irArgs) →
+      K ctx { n with irLoc := { n.irLoc with stmtIdx := blk.stmts.size } } x ic k ks cs →
+      K ctx s x (jumpCursor ic tb tgt irArgs) k ks cs)
+    (hc : n.srcCode = .jmp j args) (h : checkJmpConstFacts fs ctx n j args = true)
+    (hrel : StateRelWith K ctx n ks x ms ic cs) (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ i ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[i]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  unfold checkJmpConstFacts at h
+  cases hblk? : blockAt ctx n n.irLoc.blockId with
+  | none => simp [hblk?] at h
+  | some blk =>
+    have h' : n.irLoc.stmtIdx < blk.stmts.size ∧
+        (blk.stmts.toList.drop n.irLoc.stmtIdx).all (constImmSafe ctx n) = true ∧
+        checkJmpFacts (transferBlock fs (blk.stmts.toList.drop n.irLoc.stmtIdx)) ctx
+          { n with irLoc := { n.irLoc with stmtIdx := blk.stmts.size } } j args = true := by
+      simpa only [hblk?, Bool.and_eq_true, decide_eq_true_eq] using h
+    obtain ⟨hlt, hall, hjmp⟩ := h'
+    obtain ⟨code, env, k, mc, hms, hcode, hk, hd, hf, hb, ⟨blk0, hblk0, hstmts⟩,
+      hm, hh, hsp, hro, hv, hj⟩ := hrel
+    have hblk0' : findBlock? ic.func.blocks.toList n.irLoc.blockId = some blk0 := by
+      rwa [← hb]
+    have hba0 : blockAt ctx n n.irLoc.blockId = some blk0 := by
+      simp [blockAt, hf, hblk0']
+    have hblkeq : blk = blk0 := Option.some.inj (hblk?.symm.trans hba0)
+    subst hblkeq
+    obtain ⟨ic1, hseg1, hfu1, hbid1, hst1, hmem1, hhost1, hsp1, hro1, hf1, hv1, hj1, hk1⟩ :=
+      constImmPrefix_run hf hblk0'
+        (fun {idx ic0 d w rest} hge hlt0 hat hst0 hstep _ hk0 => by
+          have hget : blk.stmts.toList[idx]? = some (.constImm d w) := by
+            obtain ⟨b', hb', hst'⟩ := hat.2.2
+            have hfu' : ic0.func = ic.func := Option.some.inj (hat.1.symm.trans hf)
+            have hbid' : ic0.bid = n.irLoc.blockId := hat.2.1
+            rw [hfu', hbid'] at hb'
+            have hb'eq : b' = blk := Option.some.inj (hb'.symm.trans hblk0')
+            subst b'
+            have hdr : List.drop idx blk.stmts.toList = .constImm d w :: rest :=
+              hst'.symm.trans hst0
+            have h0 := congrArg List.head? hdr
+            simpa [List.head?_drop] using h0
+          exact hstepConst hblk? hge hlt0 hget hat hstep hk0)
+        (blk.stmts.toList.drop n.irLoc.stmtIdx) (Nat.le_refl _) rfl rfl hb hstmts hall hhere
+        hv hj hk
+    let nEnd : LowerNode := { n with irLoc := { n.irLoc with stmtIdx := blk.stmts.size } }
+    have hrel1 : StateRelWith K ctx nEnd ks x ms ic1 cs := by
+      refine ⟨code, env, k, mc, hms, hcode, hsetIdx hk1, hd, ?_, ?_, ⟨blk, ?_, ?_⟩,
+        hmem1.symm ▸ hm, hhost1.trans hh, hsp1.trans hsp, hro1.trans hro, hv1, hj1⟩
+      · simpa [nEnd, IRLoc.func?, hfu1] using hf
+      · exact hbid1.trans hb
+      · rw [hfu1, hbid1]
+        exact hblk0
+      · simp [nEnd, hst1]
+    have hres := checkJmpFacts_step (K := K) (n := nEnd)
+      (fun hhl hflow hat hfind hstep hk0 => hmove hblk? hlt hhl hflow hat hfind hstep hk0)
+      hc hjmp hrel1 hf1
+    constructor
+    · intro y hs
+      obtain ⟨ic', z, hseg2, hret, hobs⟩ := hres.1 y hs
+      exact ⟨ic', z, IRSegs.trans hseg1 hseg2, hret, hobs⟩
+    · intro code' env' k' mc' hs
+      obtain ⟨i, hi, n', ks', ic', cs', hni, hseg2, hrel2⟩ := hres.2 code' env' k' mc' hs
+      exact ⟨i, hi, n', ks', ic', cs', hni,
+        StackSegs.trans (StackSegs.of_segs hseg1 cs) hseg2, hrel2⟩
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerControl."
 

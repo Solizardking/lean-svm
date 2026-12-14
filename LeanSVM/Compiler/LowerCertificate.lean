@@ -210,11 +210,17 @@ def VarRep.isLive : VarRep → Bool
   | .erased => false
   | _ => true
 
+/-- Number of IR block-parameter registers consumed by a join-point variable representation. -/
+def VarRep.slotWidth : VarRep → Nat
+  | .erased => 0
+  | .joinedStep _ _ => 2
+  | _ => 1
+
 /-- Join-point correspondence, recursive through the captured environments: every active join
     point resolves to a source closure whose body is the srcCode of its certificate node, whose
     parameters are represented by the leading entries of that node's `varMap` in order, whose
-    live parameter count matches the target block's IR parameters, whose captured variables match
-    under `st`, and whose captured join points `jp.jps` are in turn related to that node's `jpMap`. -/
+    total IR parameter width matches the target block's IR parameters, whose captured variables
+    match under `st`, and whose captured join points `jp.jps` are in turn related to `n'.jpMap`. -/
 inductive JpEnvRel (ctx : LowerCtx) :
     List (MonoVar × Nat) → List (MonoVar × MonoJp) → IRState → Prop
   | mk {jpMap : List (MonoVar × Nat)} {jps : List (MonoVar × MonoJp)} {st : IRState} :
@@ -222,7 +228,7 @@ inductive JpEnvRel (ctx : LowerCtx) :
         n'.srcCode = jp.body ∧ (n'.varMap.take jp.params.length).map Prod.fst = jp.params ∧
         (∀ f blk, n'.irLoc.func? ctx.target = some f →
           findBlock? f.blocks.toList n'.irLoc.blockId = some blk →
-          ((n'.varMap.take jp.params.length).filter (fun p => p.2.isLive)).length =
+          ((n'.varMap.take jp.params.length).map (fun p => p.2.slotWidth)).sum =
             blk.params.size) ∧
         ∀ e ∈ n'.varMap, e.1 ∉ jp.params → ∃ val, jp.vars e.1 = some val ∧ e.2.Matches st val) →
       (∀ q ∈ jpMap, ∀ jp n', findJpIn jps q.1 = some jp → ctx.cert.nodes[q.2]? = some n' →

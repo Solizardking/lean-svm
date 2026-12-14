@@ -186,17 +186,19 @@ theorem JpSavedTo.nil (ctx : LowerCtx) (resume : IRLoc) (ic : IRCursor)
     (jps : List (MonoVar × MonoJp)) : JpSavedTo ctx resume ic [] jps :=
   fun c _ => JpEnvRel.nil ctx jps c.st
 
-/-- Minimum prefix length of `m` containing `k` live (non-erased) entries. -/
+/-- Minimum prefix length of `m` whose total `slotWidth` is `k`. -/
 def livePrefixLen : VarMap → Nat → Nat
   | _, 0 => 0
   | [], _ + 1 => 0
   | p :: rest, k + 1 =>
-    if p.2.isLive then 1 + livePrefixLen rest k
-    else 1 + livePrefixLen rest (k + 1)
+    let w := p.2.slotWidth
+    if w == 0 then 1 + livePrefixLen rest (k + 1)
+    else if k + 1 < w then 0
+    else 1 + livePrefixLen rest (k + 1 - w)
 
 theorem livePrefixLen_le :
     ∀ (m : VarMap) (k n : Nat),
-      ((m.take n).filter (fun p => p.2.isLive)).length = k →
+      ((m.take n).map (fun p => p.2.slotWidth)).sum = k →
       livePrefixLen m k ≤ n := by
   intro m
   induction m with
@@ -213,19 +215,25 @@ theorem livePrefixLen_le :
       | zero => simp at h
       | succ n' =>
         simp only [livePrefixLen]
-        by_cases hl : p.2.isLive = true
-        · simp only [hl, ite_true]
-          have h' : ((rest.take n').filter (fun q => q.2.isLive)).length = k' := by
-            simp [List.take_succ_cons, hl] at h
-            exact h
-          have hle := ih k' n' h'
-          omega
-        · have hlf : p.2.isLive = false := Bool.eq_false_iff.mpr hl
-          simp only [hlf, Bool.false_eq_true, ite_false]
-          have h' : ((rest.take n').filter (fun q => q.2.isLive)).length = k' + 1 := by
-            simpa [List.take_succ_cons, List.filter_cons, hlf] using h
+        by_cases hw : p.2.slotWidth = 0
+        · simp only [hw, beq_self_eq_true, ↓reduceIte]
+          have h' : ((rest.take n').map (fun q => q.2.slotWidth)).sum = k' + 1 := by
+            simpa [List.take_succ_cons, hw] using h
           have hle := ih (k' + 1) n' h'
           omega
+        · have hne : (p.2.slotWidth == 0) = false := beq_false_of_ne hw
+          simp only [hne, Bool.false_eq_true, ↓reduceIte]
+          split
+          · exact Nat.zero_le _
+          · next hge =>
+            have h' : ((rest.take n').map (fun q => q.2.slotWidth)).sum =
+                k' + 1 - p.2.slotWidth := by
+              have hs : p.2.slotWidth +
+                  ((rest.take n').map (fun q => q.2.slotWidth)).sum = k' + 1 := by
+                simpa [List.take_succ_cons] using h
+              omega
+            have hle := ih (k' + 1 - p.2.slotWidth) n' h'
+            omega
 
 private theorem mem_take_mono {α : Type} {xs : List α} {x : α} :
     ∀ {a b : Nat}, a ≤ b → x ∈ xs.take a → x ∈ xs.take b := by

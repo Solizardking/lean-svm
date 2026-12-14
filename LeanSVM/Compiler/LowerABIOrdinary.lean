@@ -870,10 +870,10 @@ theorem checkJp_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {ps : List 
                       simp [blockAt, hfn, hb0]
                     rw [hba] at hjbk
                     have hlen := joinFields_live_count _ _ _ _ (of_decide_eq_true hjbk)
-                    have hmap : ((e.varMap.take ps.length).filter (fun p => p.2.isLive)).length =
-                        (((e.varMap.take ps.length).map Prod.snd).filter VarRep.isLive).length := by
-                      rw [List.filter_map]
-                      simp [Function.comp_def]
+                    have hmap : ((e.varMap.take ps.length).map (fun p => p.2.slotWidth)).sum =
+                        (((e.varMap.take ps.length).map Prod.snd).map VarRep.slotWidth).sum := by
+                      rw [List.map_map]
+                      rfl
                     rw [hmap]
                     simpa only [Array.length_toList] using hlen
                   · intro p hp hpn

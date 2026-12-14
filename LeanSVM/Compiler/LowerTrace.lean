@@ -867,7 +867,8 @@ private def joinedResume (p : Program) (facts : LowerRegFacts.RegFactsCert)
           if z == (k == 0) then
             return (⟨loc.helperLabel?, tgt, 0⟩,
               .ctorTag k [LowerHelpers.okResultRep boolMode payload, .erased])
-  some (⟨loc.helperLabel?, tgt, 0⟩, .joinedStep tag payload)
+  some (⟨loc.helperLabel?, tgt, 0⟩,
+    if boolMode then .joinedStruct tag (.boolReg payload) payload else .joinedStep tag payload)
 
 /-- Recognize either arm of a 3-register pair-valued inline return join. -/
 private def pairJoinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option (IRLoc × VarRep) :=
@@ -954,15 +955,23 @@ private inductive JoinSlot where
   | erased
   | reg
   | boolReg
+  | joinedStep
   deriving DecidableEq, BEq
+
+private def JoinSlot.width : JoinSlot → Nat
+  | .erased => 0
+  | .reg | .boolReg => 1
+  | .joinedStep => 2
 
 private def joinSlotOfRep : VarRep → JoinSlot
   | .erased => .erased
   | .boolReg _ => .boolReg
+  | .joinedStep _ _ => .joinedStep
   | _ => .reg
 
 private def mergeSlot : JoinSlot → JoinSlot → JoinSlot
   | .erased, .erased => .erased
+  | .joinedStep, _ | _, .joinedStep => .joinedStep
   | .boolReg, _ | _, .boolReg => .boolReg
   | .reg, _ | _, .reg => .reg
 
@@ -1008,7 +1017,8 @@ private def inferMasks (exact : Bool) :
           (kps.zip (bs.map fun
             | .erased => VarRep.erased
             | .boolReg => VarRep.boolReg 0
-            | .reg => VarRep.reg 0)) ++
+            | .reg => VarRep.reg 0
+            | .joinedStep => VarRep.joinedStep 0 0)) ++
             vars.filter (fun q => !kps.contains q.1)
         else vars
       | none => vars
@@ -1044,16 +1054,34 @@ private def inferMasks (exact : Bool) :
     | none => []
   | _ + 1, _, _ => []
 
+private def usesAsSvmStep (v : MonoVar) : Nat → MonoCode → Bool
+  | 0, _ => false
+  | fuel + 1, .letBind dst _ body => dst != v && usesAsSvmStep v fuel body
+  | fuel + 1, .jp _ ps jb body =>
+    (!ps.contains v && usesAsSvmStep v fuel jb) || usesAsSvmStep v fuel body
+  | fuel + 1, .cases discr alts dflt =>
+    if discr == v then
+      match alts, dflt with
+      | [(0, [_, _], _), (1, [_, _], _)], none => true
+      | _, _ => false
+    else
+      alts.any (fun (_, ps, b) => !ps.contains v && usesAsSvmStep v fuel b) ||
+        dflt.any (usesAsSvmStep v fuel)
+  | _ + 1, _ => false
+
 private def incomingJoinMask (j : MonoVar) (exact : Bool)
     (fuel : Nat) (vars : VarMap) (body : MonoCode) : Option (List JoinSlot) :=
   (inferMasks exact fuel vars body).findSome? fun p => if p.1 == j then some p.2 else none
 
-/-- Downgrade specific `.boolReg` slot indices to `.reg` after `checkJmp` reports a mismatch. -/
-private def downgradeBoolSlots (bs : List JoinSlot) (badIdxs : List Nat) : List JoinSlot :=
+/-- Toggle specific `.boolReg`/`.reg` slot indices after `checkJmp` reports a polarity mismatch. -/
+private def flipBoolSlots (bs : List JoinSlot) (badIdxs : List Nat) : List JoinSlot :=
   bs.zipIdx.map fun (s, i) =>
-    match s with
-    | .boolReg => if i ∈ badIdxs then .reg else .boolReg
-    | other => other
+    if i ∈ badIdxs then
+      match s with
+      | .boolReg => .reg
+      | .reg => .boolReg
+      | other => other
+    else s
 
 /-- Assign registers only to live source positions, rejecting any leftover or missing slot. -/
 private def joinReps : List JoinSlot → List VReg → Option (List VarRep)
@@ -1061,6 +1089,7 @@ private def joinReps : List JoinSlot → List VReg → Option (List VarRep)
   | .erased :: mask, regs => (joinReps mask regs).map (.erased :: ·)
   | .reg :: mask, r :: regs => (joinReps mask regs).map (.reg r :: ·)
   | .boolReg :: mask, r :: regs => (joinReps mask regs).map (.boolReg r :: ·)
+  | .joinedStep :: mask, t :: p :: regs => (joinReps mask regs).map (.joinedStep t p :: ·)
   | _, _ => none
 
 /-- Handle user-defined function application (`abiCall`, `scalarCall`, recursive loop entry,
@@ -1834,8 +1863,20 @@ def replay (source : MonoProgram) (p : Program) :
     | .jp j ps jb body =>
       let id := reserved
       let f ← requireSome "missing replay join function" (loc.func? p)
-      let mask := incomingJoinMask j true 512 vars body <|> incomingJoinMask j false 512 vars body
-      let liveArity := mask.map (fun bs => (bs.filter (· != .erased)).length)
+      let rawMask := incomingJoinMask j true 512 vars body <|> incomingJoinMask j false 512 vars body
+      let mask : Option (List JoinSlot) := match rawMask with
+        | some bs =>
+          if bs.length == ps.length then
+            some ((ps.zip bs).map fun (p, s) =>
+              match s with
+              | .reg => if usesAsSvmStep p 64 jb then JoinSlot.joinedStep else .reg
+              | other => other)
+          else some bs
+        | none =>
+          if ps.any (fun p => usesAsSvmStep p 64 jb) then
+            some (ps.map fun p => if usesAsSvmStep p 64 jb then JoinSlot.joinedStep else .reg)
+          else none
+      let liveArity := mask.map (fun bs => bs.foldl (fun acc s => acc + s.width) 0)
       let prune := (← get).pruneJoins && usesJoin j 512 body
       let ordered (arity : Nat) : List Block :=
         let compatible := f.blocks.toList.filter (fun b => b.params.size == arity)
@@ -1846,7 +1887,7 @@ def replay (source : MonoProgram) (p : Program) :
           inc ++ compatible.filter (fun b => (NatTrie.getAux 16 incSet b.id).isNone)
         else compatible
       let candidates := (match liveArity with
-        | some arity => if arity < ps.length then ordered arity else []
+        | some arity => if arity != ps.length then ordered arity else []
         | none => []) ++ ordered ps.length
       let curNodes := (← get).nodes
       let usedBids := jpMap.filterMap fun q =>
@@ -1894,17 +1935,18 @@ def replay (source : MonoProgram) (p : Program) :
           return id
         match mask with
         | some bs =>
-          if bs.length == ps.length && (bs.filter (· != .erased)).length == blk.params.size then
-            let boolCount := (bs.filter (· == .boolReg)).length
-            if boolCount == 0 then
+          if bs.length == ps.length && bs.foldl (fun acc s => acc + s.width) 0 == blk.params.size then
+            let liveCount := blk.params.size
+            if liveCount == 0 then
               let reps ← requireSome "replay join erased arity" (joinReps bs blk.params.toList)
               tryReps reps
             else
               let saved ← get
               let mut curMask := bs
               let mut curSt := saved
+              let mut flipped : List Nat := []
               let mut bestErr : Option (String × ReplayState) := none
-              for _ in List.range (boolCount + 1) do
+              for _ in List.range (liveCount + 1) do
                 let reps ← requireSome "replay join erased arity" (joinReps curMask blk.params.toList)
                 let attemptSt := {
                   curSt with
@@ -1919,8 +1961,8 @@ def replay (source : MonoProgram) (p : Program) :
                     | none => some (msg, failed)
                     | some (pm, pf) =>
                       if failed.progress > pf.progress then some (msg, failed) else some (pm, pf)
-                  let badIdxs := failed.failedBoolSlots.filterMap fun q =>
-                    if q.1 == sid then some q.2 else none
+                  let badIdxs := (failed.failedBoolSlots.filterMap fun q =>
+                    if q.1 == sid then some q.2 else none).filter (fun i => !(i ∈ flipped))
                   curSt := {
                     saved with
                     joinAttempts := failed.joinAttempts
@@ -1934,8 +1976,9 @@ def replay (source : MonoProgram) (p : Program) :
                     jpBlockHints := mergeHints failed.jpBlockHints curSt.jpBlockHints
                   }
                   if badIdxs.isEmpty then break
-                  let nextMask := downgradeBoolSlots curMask badIdxs
+                  let nextMask := flipBoolSlots curMask badIdxs
                   if nextMask == curMask then break
+                  flipped := mergeVars badIdxs flipped
                   curMask := nextMask
               match bestErr with
               | some (msg, failed) =>
@@ -1978,7 +2021,8 @@ def replay (source : MonoProgram) (p : Program) :
         else if isBasicZeroJmp then (false, true)
         else
           let narrowFs := LowerNarrowMask.regFactsAtLocNarrowWith narrowOuts p narrowCert loc
-          if LowerControl.checkJmpFacts narrowFs ctx n j args then (true, true)
+          if LowerControl.checkJmpFacts narrowFs ctx n j args ||
+              LowerControl.checkJmpConstFacts narrowFs ctx n j args then (true, true)
           else (false, LowerControl.checkJmpZeroFacts narrowFs ctx n j args)
       unless isAnyJmp do
         if let some en := ctx.cert.nodes[entry]? then
@@ -2032,12 +2076,10 @@ def replay (source : MonoProgram) (p : Program) :
             let paramReps := en.varMap.take args.length
             if paramReps.length == args.length then
               let mismatched := (args.zip paramReps).zipIdx.filterMap fun ((a, (_, pRep)), idx) =>
-                match pRep with
-                | .boolReg _ =>
-                  match (atomRep vars a).toOption with
-                  | some (.reg _) => some (sid, idx)
-                  | _ => none
-                | _ => none
+                match pRep, (atomRep vars a).toOption with
+                | .boolReg _, some (.reg _) => some (sid, idx)
+                | .reg _, some (.boolReg _) => some (sid, idx)
+                | _, _ => none
               if !mismatched.isEmpty then
                 modify fun st => { st with failedBoolSlots := mergeSlots mismatched st.failedBoolSlots }
         throw "replay jump rejected"
@@ -2150,12 +2192,12 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
         let cert : LowerCert := ⟨(finish st).nodes, root, st.helpers⟩
         let ctx : LowerCtx := ⟨m, ro, p, cert⟩
         let allocOk := cert.nodes.all fun n =>
-          match n.srcCode with
-          | .letBind _ (.app `LeanSVM.rawStackAlloc _) _ =>
+          match n.rule, n.srcCode with
+          | .mem, .letBind _ (.app `LeanSVM.rawStackAlloc _) _ =>
             LowerStackAlloc.checkStackAllocNodeCert st.regFacts ctx n ||
               LowerCursorDisplaced.checkDisplacedClockCert st.regFacts ctx n ||
               LowerCursorDisplacedBranched.checkBranchedClockCert st.regFacts ctx n
-          | _ => true
+          | _, _ => true
         if allocOk then .ok ⟨m, ro, cert, false⟩
         else .error "replay stack allocation rejected"
     | _ => .error "replay entry must be unary"

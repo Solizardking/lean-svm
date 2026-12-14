@@ -742,7 +742,7 @@ theorem findEqImm_sound {fs w r st} (hf : FactsHold fs st)
   | nil => simp [findEqImm] at h
   | cons f fs ih =>
     cases f with
-    | isBit _ | masked _ _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
+    | neZero _ | isBit _ | masked _ _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
       exact ih (fun f hm => hf f (List.mem_cons_of_mem _ hm)) (by simpa [findEqImm] using h)
     | eqImm a v =>
       by_cases he : v = w

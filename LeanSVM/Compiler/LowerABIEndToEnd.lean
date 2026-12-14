@@ -23,6 +23,22 @@ open LeanSVM.Compiler.LowerNarrowMask
 
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
+/-- Check that no trailing `constImm` before a jump writes the helper's ABI out-pointer, and that
+    every intermediate cursor location in the suffix avoids pending inline resumes. -/
+def checkJmpConstABISafe (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match LowerControl.blockAt ctx n n.irLoc.blockId with
+  | none => false
+  | some blk =>
+    let outOk := match modeOf ctx n.irLoc.helperLabel? with
+      | none => true
+      | some sg =>
+        (blk.stmts.toList.drop n.irLoc.stmtIdx).all fun
+          | .constImm d _ => d != sg.out
+          | _ => true
+    let pendOk := (List.range (blk.stmts.size - n.irLoc.stmtIdx + 1)).all fun off =>
+      pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + off }
+    outOk && pendOk
+
 /-- Narrow-fact node checker for arg-pack / join masks and constant-equivalent register jumps. -/
 def checkNarrowNodeCertWith (outs : List OutSlotSummary) (nf : NarrowFactsCert)
     (ctx : LowerCtx) (n : LowerNode) : Bool :=
@@ -43,8 +59,14 @@ def checkNarrowNodeCertWith (outs : List OutSlotSummary) (nf : NarrowFactsCert)
       LowerControl.checkJmpZeroFacts fs ctx n j args ||
         (LowerControl.checkJmpFacts fs ctx n j args &&
           OrdinaryLift.checkJumpSafe ctx n &&
-          pendingNotAt ctx n.kont.site n.irLoc)
+          pendingNotAt ctx n.kont.site n.irLoc) ||
+        (LowerControl.checkJmpConstFacts fs ctx n j args &&
+          OrdinaryLift.checkJumpSafe ctx n &&
+          checkJmpConstABISafe ctx n)
     | _ => false
+  | .inline =>
+    let fs := regFactsAtLocNarrowWith outs ctx.target nf n.irLoc
+    InlineLift.checkJoinedStepReturnFacts fs ctx n
   | _ => false
 
 def checkNarrowNodeCert (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
@@ -799,29 +821,92 @@ theorem checkNarrowNode_sound (ctx : LowerCtx) (n : LowerNode)
     all_goals simp only [hcode] at h
     all_goals try contradiction
     next j args =>
-      obtain hz | hj := Bool.or_eq_true_iff.mp h
-      · exact LowerControl.checkJmpZeroFacts_step
-          (fun hloc hflow hk => by simpa only [abiK, abiScopedK, hloc, hflow.1] using hk)
-          hcode hz hrA hhere
-      · obtain ⟨⟨hjmp, hsafe⟩, hpend⟩ := by
-          simpa only [Bool.and_eq_true] using hj
-        refine LowerControl.checkJmpFacts_step
-          (fun {s x ic k ks cs tb tgt irArgs} hhl hflow hat hfind hstep hk => ?_)
+      obtain hz | hjc := Bool.or_eq_true_iff.mp h
+      · obtain hz0 | hj := Bool.or_eq_true_iff.mp hz
+        · exact LowerControl.checkJmpZeroFacts_step
+            (fun hloc hflow hk => by simpa only [abiK, abiScopedK, hloc, hflow.1] using hk)
+            hcode hz0 hrA hhere
+        · obtain ⟨⟨hjmp, hsafe⟩, hpend⟩ := by
+            simpa only [Bool.and_eq_true] using hj
+          refine LowerControl.checkJmpFacts_step
+            (fun {s x ic k ks cs tb tgt irArgs} hhl hflow hat hfind hstep hk => ?_)
+            hcode hjmp hrA hhere
+          unfold abiK abiScopedK at hk ⊢
+          rw [hhl, hflow.1]
+          apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
+          intro sg hsg
+          have hnotmem : sg.out ∉ tb.params.toList := by
+            have hfu := hat.1
+            unfold OrdinaryLift.checkJumpSafe at hsafe
+            rw [hsg, hfu] at hsafe
+            exact of_decide_eq_true (List.all_eq_true.mp hsafe _ (List.mem_of_find?_eq_some hfind))
+          have hav : ∀ pr ∈ tb.params.toList, LowerValue.avoids pr (.reg sg.out) = true := by
+            intro pr hpr
+            have hne : pr ≠ sg.out := fun he => hnotmem (he ▸ hpr)
+            simpa [LowerValue.avoids] using hne
+          exact (LowerControl.matches_bbp _ _ _ hav (v := .scalar (ic.st.vregs sg.out)) rfl).symm
+      · obtain ⟨⟨hjmp, hsafe⟩, hcsafe⟩ := by
+          simpa only [Bool.and_eq_true] using hjc
+        refine LowerControl.checkJmpConstFacts_step
+          (fun {blk idx ic0 d w rest k0} hba hge hlt hget hat hstep hk => ?_)
+          (fun hk => hk)
+          (fun {blk s x ic0 k0 ks cs tb tgt irArgs} hba hlt hhl hflow hat hfind hstep hk => ?_)
           hcode hjmp hrA hhere
-        unfold abiK abiScopedK at hk ⊢
-        rw [hhl, hflow.1]
-        apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
-        intro sg hsg
-        have hnotmem : sg.out ∉ tb.params.toList := by
-          have hfu := hat.1
-          unfold OrdinaryLift.checkJumpSafe at hsafe
-          rw [hsg, hfu] at hsafe
-          exact of_decide_eq_true (List.all_eq_true.mp hsafe _ (List.mem_of_find?_eq_some hfind))
-        have hav : ∀ pr ∈ tb.params.toList, LowerValue.avoids pr (.reg sg.out) = true := by
-          intro pr hpr
-          have hne : pr ≠ sg.out := fun he => hnotmem (he ▸ hpr)
-          simpa [LowerValue.avoids] using hne
-        exact (LowerControl.matches_bbp _ _ _ hav (v := .scalar (ic.st.vregs sg.out)) rfl).symm
+        · unfold checkJmpConstABISafe at hcsafe
+          rw [hba] at hcsafe
+          obtain ⟨hout, hpendAll⟩ := Bool.and_eq_true_iff.mp hcsafe
+          have hoffMem : idx - n.irLoc.stmtIdx ∈
+              List.range (blk.stmts.size - n.irLoc.stmtIdx + 1) := by
+            rw [List.mem_range]
+            omega
+          have hpend : pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := idx } = true := by
+            have hp := List.all_eq_true.mp hpendAll _ hoffMem
+            have heq : n.irLoc.stmtIdx + (idx - n.irLoc.stmtIdx) = idx := by omega
+            simpa only [heq] using hp
+          unfold abiK abiScopedK at hk ⊢
+          apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
+          intro sg hsg
+          rw [hsg] at hout
+          have hmem : Stmt.constImm d w ∈ blk.stmts.toList.drop n.irLoc.stmtIdx := by
+            have hidx : (blk.stmts.toList.drop n.irLoc.stmtIdx)[idx - n.irLoc.stmtIdx]? =
+                some (.constImm d w) := by
+              rw [List.getElem?_drop]
+              have heq : n.irLoc.stmtIdx + (idx - n.irLoc.stmtIdx) = idx := by omega
+              simpa only [heq] using hget
+            exact List.mem_of_getElem? hidx
+          have hne : d ≠ sg.out := by
+            have hd := List.all_eq_true.mp hout _ hmem
+            simpa using hd
+          simp [IRState.setVReg, hne.symm]
+        · unfold checkJmpConstABISafe at hcsafe
+          rw [hba] at hcsafe
+          obtain ⟨_, hpendAll⟩ := Bool.and_eq_true_iff.mp hcsafe
+          have hoffMem : blk.stmts.size - n.irLoc.stmtIdx ∈
+              List.range (blk.stmts.size - n.irLoc.stmtIdx + 1) := by
+            rw [List.mem_range]
+            omega
+          have hpend : pendingNotAt ctx n.kont.site
+              { n.irLoc with stmtIdx := blk.stmts.size } = true := by
+            have hp := List.all_eq_true.mp hpendAll _ hoffMem
+            have heq : n.irLoc.stmtIdx + (blk.stmts.size - n.irLoc.stmtIdx) =
+                blk.stmts.size := by omega
+            simpa only [heq] using hp
+          unfold abiK abiScopedK at hk ⊢
+          rw [hhl, hflow.1]
+          apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
+          intro sg hsg
+          have hnotmem : sg.out ∉ tb.params.toList := by
+            have hfu : n.irLoc.func? ctx.target = some ic0.func := by
+              simpa [IRLoc.func?] using hat.1
+            unfold OrdinaryLift.checkJumpSafe at hsafe
+            rw [hsg, hfu] at hsafe
+            exact of_decide_eq_true (List.all_eq_true.mp hsafe _ (List.mem_of_find?_eq_some hfind))
+          have hav : ∀ pr ∈ tb.params.toList, LowerValue.avoids pr (.reg sg.out) = true := by
+            intro pr hpr
+            have hne : pr ≠ sg.out := fun he => hnotmem (he ▸ hpr)
+            simpa [LowerValue.avoids] using hne
+          exact (LowerControl.matches_bbp _ _ _ hav (v := .scalar (ic0.st.vregs sg.out)) rfl).symm
+  · exact InlineLift.checkJoinedStepReturnFacts_step h hrA hhere
 
 def checkABICoreFactsCertWith (outs : List OutSlotSummary) (rf : RegFactsCert)
     (nf : NarrowFactsCert) (ctx : LowerCtx) (n : LowerNode)

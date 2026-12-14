@@ -109,7 +109,7 @@ theorem hasMaskNarrow_sound {fs r m st} (hf : NarrowFactsHold fs st)
       rcases hh with hh | hh
       · simp [hh]
       · simpa [hh] using hw
-    | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ => simp at hm
+    | neZero _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ => simp at hm
   | stackBase _ _ => simp at hm
   | stackSlot _ _ => simp at hm
   | packSlot _ _ _ => simp at hm
@@ -200,7 +200,7 @@ theorem entailsNarrowFact_sound {fs : List NarrowFact} {st : IRState} {f : Narro
       exact hasMaskNarrow_sound hf he
     | isBit r =>
       exact bit_of_mask1 (hasMaskNarrow_sound hf he)
-    | eqImm _ _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
+    | eqImm _ _ | neZero _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
       exact hf _ (List.contains_iff_mem.mp he)
   | stackBase r base => exact hf _ (List.contains_iff_mem.mp he)
   | stackSlot off m => exact hasStackSlotMask_sound hf he
@@ -593,7 +593,7 @@ theorem keepStackStore8_sound {fs : List NarrowFact} {st : IRState} {off : Int16
   cases f with
   | reg rf =>
     cases rf with
-    | eqImm _ _ | isBit _ | masked _ _ | stackPtrOff _ _ => exact hh
+    | eqImm _ _ | neZero _ | isBit _ | masked _ _ | stackPtrOff _ _ => exact hh
     | stackSlotMask _ _ | packMask _ _ _ => simp [RegFact.isMem] at hkeep
   | stackBase r base => exact hh
   | stackSlot o mask =>
@@ -915,24 +915,39 @@ structure NarrowEdge where
   extra : List NarrowFact := []
   deriving Repr
 
+private def narrowNeZeroExtra (fs : List NarrowFact) (r : VReg) : List NarrowFact :=
+  .reg (.neZero r) :: (if hasMaskNarrow fs r 1 then narrowKnown r 1 else [])
+
+private theorem narrowNeZeroExtra_sound {fs : List NarrowFact} {r : VReg} {st : IRState}
+    (hf : NarrowFactsHold fs st) (hne : st.vregs r ≠ 0) :
+    NarrowFactsHold (narrowNeZeroExtra fs r) st := by
+  intro f hmem
+  simp only [narrowNeZeroExtra, List.mem_cons] at hmem
+  rcases hmem with rfl | hmem
+  · exact hne
+  · split at hmem
+    next hbit =>
+      exact narrowKnown_sound (bit_ne_zero_eq_one (hasMaskNarrow_sound hf hbit) hne) f hmem
+    next => cases hmem
+
 private def narrowCmpTrueExtra (fs : List NarrowFact) (op : CmpOp) (r : VReg) (k : Int32) :
     List NarrowFact :=
   match op with
   | .eq => narrowKnown r (signExt32 k)
-  | .ne => if k == 0 && hasMaskNarrow fs r 1 then narrowKnown r 1 else []
+  | .ne => if k == 0 then narrowNeZeroExtra fs r else []
   | _ => []
 
 private def narrowCmpFalseExtra (fs : List NarrowFact) (op : CmpOp) (r : VReg) (k : Int32) :
     List NarrowFact :=
   match op with
   | .ne => narrowKnown r (signExt32 k)
-  | .eq => if k == 0 && hasMaskNarrow fs r 1 then narrowKnown r 1 else []
+  | .eq => if k == 0 then narrowNeZeroExtra fs r else []
   | _ => []
 
 def narrowEdges (fs : List NarrowFact) : Term → List NarrowEdge
   | .jmp b a => [⟨b, a, []⟩]
   | .br r t ta e ea =>
-    [⟨t, ta, if hasMaskNarrow fs r 1 then narrowKnown r 1 else []⟩,
+    [⟨t, ta, narrowNeZeroExtra fs r⟩,
      ⟨e, ea, narrowKnown r 0⟩]
   | .brCmp _ _ _ t ta e ea => [⟨t, ta, []⟩, ⟨e, ea, []⟩]
   | .brCmpImm op r k t ta e ea =>
@@ -954,12 +969,7 @@ theorem narrowEdge_sound {fs : List NarrowFact} {t : Term} {st : IRState} {b arg
     next hne =>
       cases h
       refine ⟨_, List.mem_cons_self, rfl, rfl, ?_⟩
-      dsimp only
-      split
-      next hbit =>
-        have hne' : st.vregs r ≠ 0 := by simpa using hne
-        exact narrowKnown_sound (bit_ne_zero_eq_one (hasMaskNarrow_sound hf hbit) hne')
-      next => exact hn
+      exact narrowNeZeroExtra_sound hf (by simpa using hne)
     next hz =>
       cases h
       refine ⟨⟨b, args, narrowKnown r 0⟩, by simp [narrowEdges], rfl, rfl, ?_⟩
@@ -983,14 +993,13 @@ theorem narrowEdge_sound {fs : List NarrowFact} {t : Term} {st : IRState} {b arg
       | ne =>
         dsimp only [narrowCmpTrueExtra]
         split
-        next hne =>
-          obtain ⟨hk0, hbit⟩ := Bool.and_eq_true_iff.mp hne
+        next hk0 =>
           have hk0 : k = 0 := eq_of_beq hk0
           subst hk0
           have hnz : st.vregs r ≠ 0 := by
             have h0 : signExt32 (0 : Int32) = 0 := by decide
             simpa [CmpOp.evalU64, h0] using hc
-          exact narrowKnown_sound (bit_ne_zero_eq_one (hasMaskNarrow_sound hf hbit) hnz)
+          exact narrowNeZeroExtra_sound hf hnz
         next => exact hn
       | _ => exact hn
     next hc =>
@@ -1002,14 +1011,13 @@ theorem narrowEdge_sound {fs : List NarrowFact} {t : Term} {st : IRState} {b arg
       | eq =>
         dsimp only [narrowCmpFalseExtra]
         split
-        next heq =>
-          obtain ⟨hk0, hbit⟩ := Bool.and_eq_true_iff.mp heq
+        next hk0 =>
           have hk0 : k = 0 := eq_of_beq hk0
           subst hk0
           have hnz : st.vregs r ≠ 0 := by
             have h0 : signExt32 (0 : Int32) = 0 := by decide
             simpa [CmpOp.evalU64, h0] using hc
-          exact narrowKnown_sound (bit_ne_zero_eq_one (hasMaskNarrow_sound hf hbit) hnz)
+          exact narrowNeZeroExtra_sound hf hnz
         next => exact hn
       | _ => exact hn
   | ret r => cases h

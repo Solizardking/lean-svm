@@ -8,6 +8,7 @@ open LeanSVM SBPF Compiler Proofs LowerProofs LowerIRBridge LowerCertificate
 /-- Finite register and intra-block ABI-pack mask assertions. -/
 inductive RegFact where
   | eqImm (r : VReg) (w : UInt64)
+  | neZero (r : VReg)
   | isBit (r : VReg)
   | masked (r : VReg) (mask : UInt64)
   | stackPtrOff (r : VReg) (off : Int16)
@@ -16,11 +17,11 @@ inductive RegFact where
   deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
 
 def RegFact.reg : RegFact → VReg
-  | .eqImm r _ | .isBit r | .masked r _ | .stackPtrOff r _ | .packMask r _ _ => r
+  | .eqImm r _ | .neZero r | .isBit r | .masked r _ | .stackPtrOff r _ | .packMask r _ _ => r
   | .stackSlotMask _ _ => 0
 
 def RegFact.reg? : RegFact → Option VReg
-  | .eqImm r _ | .isBit r | .masked r _ | .stackPtrOff r _ | .packMask r _ _ => some r
+  | .eqImm r _ | .neZero r | .isBit r | .masked r _ | .stackPtrOff r _ | .packMask r _ _ => some r
   | .stackSlotMask _ _ => none
 
 def RegFact.isMem : RegFact → Bool
@@ -33,6 +34,7 @@ def RegFact.isBlockLocal : RegFact → Bool
 
 def RegFact.atReg : RegFact → VReg → RegFact
   | .eqImm _ w, r => .eqImm r w
+  | .neZero _, r => .neZero r
   | .isBit _, r => .isBit r
   | .masked _ m, r => .masked r m
   | .stackPtrOff _ off, r => .stackPtrOff r off
@@ -42,6 +44,7 @@ def RegFact.atReg : RegFact → VReg → RegFact
 def RegFact.Holds (f : RegFact) (st : IRState) : Prop :=
   match f with
   | .eqImm r w => st.vregs r = w
+  | .neZero r => st.vregs r ≠ 0
   | .isBit r => st.vregs r = 0 ∨ st.vregs r = 1
   | .masked r m => st.vregs r &&& m = st.vregs r
   | .stackPtrOff r off => st.vregs r = st.stackPtr + signExt16 off
@@ -109,13 +112,13 @@ theorem hasMask_sound {fs r m st} (hf : FactsHold fs st)
     rcases hh with hh | hh
     · simp [hh]
     · simpa [hh] using hw
-  | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ => simp at hm
+  | neZero _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ => simp at hm
 
 theorem factImplied_sound {fs : List RegFact} {f : RegFact} {st : IRState}
     (h : FactsHold fs st) (hi : factImplied fs f = true) : f.Holds st := by
   cases f with
   | masked r m => exact hasMask_sound h hi
-  | eqImm _ _ | isBit _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
+  | eqImm _ _ | neZero _ | isBit _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
     exact h _ (of_decide_eq_true hi)
 
 /-- Only one, strongest canonical mask is emitted for an AND result. -/
@@ -253,6 +256,9 @@ theorem holds_congr {f : RegFact} {a b : IRState}
   | eqImm r w =>
     have hr := he r rfl
     simp [RegFact.Holds, hr]
+  | neZero r =>
+    have hr := he r rfl
+    simp [RegFact.Holds, hr]
   | isBit r =>
     have hr := he r rfl
     simp [RegFact.Holds, hr]
@@ -332,6 +338,10 @@ theorem copy_sound {fs : List RegFact} {a b : IRState} {d s : VReg}
   cases g with
   | stackSlotMask _ _ => simp [RegFact.reg?] at hs
   | eqImm r w =>
+    have hs : r = s := by simpa [RegFact.reg?] using hs
+    subst hs
+    simpa [RegFact.Holds, RegFact.atReg, he] using hv
+  | neZero r =>
     have hs : r = s := by simpa [RegFact.reg?] using hs
     subst hs
     simpa [RegFact.Holds, RegFact.atReg, he] using hv
@@ -479,7 +489,7 @@ theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
             (st.vregs src) hdisj
           simpa [RegFact.Holds, IRState.setMem, hld] using hv
         | packMask _ _ _ => simp at hcond
-        | eqImm _ _ | isBit _ | masked _ _ | stackPtrOff _ _ =>
+        | eqImm _ _ | neZero _ | isBit _ | masked _ _ | stackPtrOff _ _ =>
           simpa [RegFact.Holds, IRState.setMem] using hv
       · intro f hf
         obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
@@ -646,12 +656,24 @@ structure Edge where
   extra : List RegFact := []
   deriving Repr
 
+private def cmpTrueExtra (op : CmpOp) (r : VReg) (k : Int32) : List RegFact :=
+  match op with
+  | .eq => known r (signExt32 k)
+  | .ne => if k == 0 then [.neZero r] else []
+  | _ => []
+
+private def cmpFalseExtra (op : CmpOp) (r : VReg) (k : Int32) : List RegFact :=
+  match op with
+  | .ne => known r (signExt32 k)
+  | .eq => if k == 0 then [.neZero r] else []
+  | _ => []
+
 def edges : Term → List Edge
   | .jmp b a => [⟨b, a, []⟩]
-  | .br _ t ta e ea | .brCmp _ _ _ t ta e ea => [⟨t, ta, []⟩, ⟨e, ea, []⟩]
+  | .br r t ta e ea => [⟨t, ta, [.neZero r]⟩, ⟨e, ea, known r 0⟩]
+  | .brCmp _ _ _ t ta e ea => [⟨t, ta, []⟩, ⟨e, ea, []⟩]
   | .brCmpImm op r k t ta e ea =>
-    [⟨t, ta, if op = .eq then known r (signExt32 k) else []⟩,
-     ⟨e, ea, if op = .ne then known r (signExt32 k) else []⟩]
+    [⟨t, ta, cmpTrueExtra op r k⟩, ⟨e, ea, cmpFalseExtra op r k⟩]
   | _ => []
 
 theorem edge_sound {t : Term} {st : IRState} {b args}
@@ -659,39 +681,68 @@ theorem edge_sound {t : Term} {st : IRState} {b args}
     ∃ edge ∈ edges t, edge.target = b ∧ edge.args = args ∧ FactsHold edge.extra st := by
   have hn : FactsHold [] st := by simp [FactsHold]
   cases t with
-  | jmp b a => cases h
-               exact ⟨⟨b, args, []⟩, by simp [edges], rfl, rfl, hn⟩
-  | br r t ta e ea | brCmp op l r t ta e ea =>
+  | jmp b a =>
+    cases h
+    exact ⟨⟨b, args, []⟩, by simp [edges], rfl, rfl, hn⟩
+  | br r t ta e ea =>
+    simp only [evalIRTerm] at h
+    split at h
+    next hne =>
+      cases h
+      refine ⟨_, List.mem_cons_self, rfl, rfl, ?_⟩
+      intro f hf
+      have hf : f = .neZero r := List.mem_singleton.mp hf
+      subst hf
+      simpa [RegFact.Holds] using hne
+    next hz =>
+      cases h
+      refine ⟨_, List.mem_cons_of_mem _ List.mem_cons_self, rfl, rfl, ?_⟩
+      exact known_sound (by simpa using hz)
+  | brCmp op l r t ta e ea =>
     simp only [evalIRTerm] at h
     split at h
     all_goals cases h
-    all_goals first
-      | exact ⟨_, List.mem_cons_self, rfl, rfl, hn⟩
-      | exact ⟨⟨b, args, []⟩, by simp [edges], rfl, rfl, hn⟩
+    · exact ⟨_, List.mem_cons_self, rfl, rfl, hn⟩
+    · exact ⟨⟨b, args, []⟩, by simp [edges], rfl, rfl, hn⟩
   | brCmpImm op r k t ta e ea =>
     simp only [evalIRTerm] at h
     split at h
     next hc =>
       cases h
       refine ⟨_, List.mem_cons_self, rfl, rfl, ?_⟩
-      dsimp only
-      split
-      next hop =>
-        have hop : op = .eq := by simpa using hop
-        subst op
-        exact known_sound (by simpa [CmpOp.evalU64] using hc)
-      next => exact hn
+      cases op with
+      | eq => exact known_sound (by simpa [CmpOp.evalU64] using hc)
+      | ne =>
+        dsimp only [cmpTrueExtra]
+        split
+        next hk0 =>
+          have hk0 : k = 0 := eq_of_beq hk0
+          subst hk0
+          have h0 : signExt32 (0 : Int32) = 0 := by decide
+          intro f hf
+          have hf : f = .neZero r := List.mem_singleton.mp hf
+          subst hf
+          simpa [RegFact.Holds, CmpOp.evalU64, h0] using hc
+        next => exact hn
+      | _ => exact hn
     next hc =>
       cases h
-      refine ⟨⟨b, args, if op = .ne then known r (signExt32 k) else []⟩,
-        by simp [edges], rfl, rfl, ?_⟩
-      dsimp only
-      split
-      next hop =>
-        have hop : op = .ne := by simpa using hop
-        subst op
-        exact known_sound (by simpa [CmpOp.evalU64] using hc)
-      next => exact hn
+      refine ⟨_, List.mem_cons_of_mem _ List.mem_cons_self, rfl, rfl, ?_⟩
+      cases op with
+      | ne => exact known_sound (by simpa [CmpOp.evalU64] using hc)
+      | eq =>
+        dsimp only [cmpFalseExtra]
+        split
+        next hk0 =>
+          have hk0 : k = 0 := eq_of_beq hk0
+          subst hk0
+          have h0 : signExt32 (0 : Int32) = 0 := by decide
+          intro f hf
+          have hf : f = .neZero r := List.mem_singleton.mp hf
+          subst hf
+          simpa [RegFact.Holds, CmpOp.evalU64, h0] using hc
+        next => exact hn
+      | _ => exact hn
   | ret r => cases h
   | unreach => cases h
 

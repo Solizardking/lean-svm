@@ -473,16 +473,82 @@ theorem clobber_rejected :
 
 open LowerRegFacts
 
+/-- Register `r` is known to equal `1`, either directly via `.eqImm r 1` or because it is
+    non-zero (`.neZero r`) and boolean-valued (`.isBit r` or tracked as `.boolReg r` in `m`). -/
+def isKnownOne (facts : List RegFact) (m : VarMap) (r : VReg) : Bool :=
+  decide (.eqImm r 1 ∈ facts) ||
+    (decide (.neZero r ∈ facts) &&
+      (decide (.isBit r ∈ facts) || m.any (fun p => p.2 == .boolReg r)))
+
+theorem isKnownOne_sound {facts m r st} {env : MonoEnv}
+    (h : isKnownOne facts m r = true) (hf : FactsHold facts st)
+    (hv : ∀ p ∈ m, ∃ val, env.vars p.1 = some val ∧ p.2.Matches st val) :
+    st.vregs r = 1 := by
+  rcases Bool.or_eq_true_iff.mp h with heq | hnz
+  · exact hf _ (of_decide_eq_true heq)
+  · obtain ⟨hnz, hbit⟩ := Bool.and_eq_true_iff.mp hnz
+    have hne : st.vregs r ≠ 0 := hf _ (of_decide_eq_true hnz)
+    have h01 : st.vregs r = 0 ∨ st.vregs r = 1 := by
+      rcases Bool.or_eq_true_iff.mp hbit with hb | hm
+      · exact hf _ (of_decide_eq_true hb)
+      · obtain ⟨p, hp, hbr⟩ := List.any_eq_true.mp hm
+        have hbr : p.2 = .boolReg r := eq_of_beq hbr
+        obtain ⟨val, _, hvm⟩ := hv p hp
+        rw [hbr] at hvm
+        cases val with
+        | scalar v =>
+          simp only [VarRep.Matches] at hvm
+          simpa [hvm.1] using hvm.2
+        | ctor tag fields =>
+          cases fields with
+          | nil =>
+            simp only [VarRep.Matches] at hvm
+            obtain ⟨_, hle, hval⟩ := hvm
+            cases tag with
+            | zero => exact Or.inl hval
+            | succ t =>
+              cases t with
+              | zero => exact Or.inr hval
+              | succ _ => omega
+          | cons _ _ => simp [VarRep.Matches] at hvm
+        | _ => simp [VarRep.Matches] at hvm
+    rcases h01 with h0 | h1
+    · exact absurd h0 hne
+    · exact h1
+
+/-- Register `r` is known to be non-zero, via `.neZero r` or `.eqImm r w` with `w ≠ 0`. -/
+def isKnownNeZero (facts : List RegFact) (r : VReg) : Bool :=
+  decide (.neZero r ∈ facts) ||
+    facts.any fun
+      | .eqImm r' w => r' == r && w != 0
+      | _ => false
+
+theorem isKnownNeZero_sound {facts r st}
+    (h : isKnownNeZero facts r = true) (hf : FactsHold facts st) : st.vregs r ≠ 0 := by
+  rcases Bool.or_eq_true_iff.mp h with hnz | heq
+  · exact hf _ (of_decide_eq_true hnz)
+  · obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp heq
+    cases f with
+    | eqImm r' w =>
+      obtain ⟨hr, hw⟩ := Bool.and_eq_true_iff.mp hfc
+      have hr : r' = r := eq_of_beq hr
+      subst hr
+      have hw : w ≠ 0 := by simpa using hw
+      have hst : st.vregs r' = w := hf _ hfm
+      simpa [hst] using hw
+    | _ => simp at hfc
+
 /-- A zero-instruction binding or jump may read a certified constant-equivalent register. -/
 def reuseAtom (facts : List RegFact) (m : VarMap) (a : MonoAtom) (rep : VarRep) : Bool :=
   match rep with
   | .reg r =>
     let sameImm (r1 : VReg) : Bool :=
+      (isKnownOne facts m r1 && isKnownOne facts m r) ||
       facts.any fun
         | .eqImm r' w => r' == r1 && decide (.eqImm r w ∈ facts)
         | _ => false
     let has (rep : VarRep) := match rep with
-      | .constScalar w => decide (.eqImm r w ∈ facts)
+      | .constScalar w => decide (.eqImm r w ∈ facts) || (w == 1 && isKnownOne facts m r)
       | .reg r1 => sameImm r1
       | _ => false
     match a with
@@ -491,18 +557,77 @@ def reuseAtom (facts : List RegFact) (m : VarMap) (a : MonoAtom) (rep : VarRep) 
     | .erased => false
   | .boolReg r =>
     let sameBoolImm (r1 : VReg) : Bool :=
+      (isKnownOne facts m r1 && isKnownOne facts m r) ||
       facts.any fun
         | .eqImm r' w => r' == r1 && (w == 0 || w == 1) && decide (.eqImm r w ∈ facts)
         | _ => false
     let has (rep : VarRep) := match rep with
       | .ctorTag 0 [] => decide (.eqImm r 0 ∈ facts)
-      | .ctorTag 1 [] => decide (.eqImm r 1 ∈ facts)
+      | .ctorTag 1 [] => isKnownOne facts m r
       | .boolReg r1 => sameBoolImm r1
+      | .reg r1 => (r1 == r && hasMask facts r 1) || sameBoolImm r1
+      | _ => false
+    match a with
+    | .var x => m.any (fun p => decide (p.1 = x) && has p.2)
+    | _ => false
+  | .joinedStep tr pr =>
+    let has (rep : VarRep) := match rep with
+      | .ctorTag 0 [.reg r1, .erased] => r1 == pr && decide (.eqImm tr 0 ∈ facts)
+      | .ctorTag 1 [.reg r1, .erased] => r1 == pr && isKnownNeZero facts tr
+      | .ctorTag 0 [.constScalar w, .erased] =>
+        decide (.eqImm tr 0 ∈ facts) && decide (.eqImm pr w ∈ facts)
+      | .ctorTag 1 [.constScalar w, .erased] =>
+        isKnownNeZero facts tr && decide (.eqImm pr w ∈ facts)
       | _ => false
     match a with
     | .var x => m.any (fun p => decide (p.1 = x) && has p.2)
     | _ => false
   | _ => false
+
+private theorem bit_of_and_one {w : UInt64} (h : w &&& 1 = w) : w = 0 ∨ w = 1 := by
+  have hle : w.toNat < 2 := by
+    have hnat : (w &&& 1).toNat = w.toNat := congrArg UInt64.toNat h
+    rw [UInt64.toNat_and] at hnat
+    have h1 : (1 : UInt64).toNat = 1 := rfl
+    rw [h1] at hnat
+    have hle1 : w.toNat &&& 1 ≤ 1 := Nat.and_le_right
+    omega
+  by_cases h0 : w.toNat = 0
+  · left
+    apply UInt64.toNat_inj.mp
+    exact h0
+  · right
+    apply UInt64.toNat_inj.mp
+    change w.toNat = 1
+    omega
+
+private theorem joinedStep_ctor_matches {st : IRState} {tr pr : VReg} {tag : Nat} {val : MonoVal}
+    {r0 : VarRep}
+    (hvm : (VarRep.ctorTag tag [r0, .erased]).Matches st val)
+    (htag : (tag = 0 ∧ st.vregs tr = 0) ∨ (tag = 1 ∧ st.vregs tr ≠ 0))
+    (hpay : ∀ v0, r0.Matches st v0 → v0 = .scalar (st.vregs pr)) :
+    (VarRep.joinedStep tr pr).Matches st val := by
+  cases val with
+  | ctor t' vs =>
+    cases vs with
+    | nil => simp [VarRep.Matches, VarRep.MatchesList] at hvm
+    | cons v0 vs1 =>
+      cases vs1 with
+      | nil => simp [VarRep.Matches, VarRep.MatchesList] at hvm
+      | cons v1 vs2 =>
+        cases vs2 with
+        | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hvm
+        | nil =>
+          obtain ⟨rfl, hm0, hm1, _⟩ := hvm
+          cases v1 with
+          | erased =>
+            have hv0 := hpay v0 hm0
+            subst hv0
+            rcases htag with ⟨rfl, h0⟩ | ⟨rfl, hne⟩
+            · simp [VarRep.Matches, h0]
+            · simp [VarRep.Matches, hne]
+          | _ => simp [VarRep.Matches] at hm1
+  | _ => simp [VarRep.Matches] at hvm
 
 theorem reuse_matches {facts m a rep st env}
     (h : reuseAtom facts m a rep = true) (hf : FactsHold facts st)
@@ -514,15 +639,19 @@ theorem reuse_matches {facts m a rep st env}
     cases a with
     | lit l =>
       dsimp only at h
-      have hlit : ∃ w, literalRep l = .constScalar w ∧ .eqImm r w ∈ facts := by
+      have hlit : ∃ w, literalRep l = .constScalar w ∧ st.vregs r = w := by
         cases l
         all_goals simp only [literalRep] at h ⊢
         all_goals try contradiction
-        all_goals exact ⟨_, rfl, of_decide_eq_true h⟩
-      obtain ⟨w, hl, hmem⟩ := hlit
+        all_goals
+          rcases Bool.or_eq_true_iff.mp h with hmem | h1
+          · exact ⟨_, rfl, hf _ (of_decide_eq_true hmem)⟩
+          · obtain ⟨hw1, hk1⟩ := Bool.and_eq_true_iff.mp h1
+            have hw1' := eq_of_beq hw1
+            exact ⟨_, rfl, (isKnownOne_sound hk1 hf hv).trans hw1'.symm⟩
+      obtain ⟨w, hl, hr⟩ := hlit
       obtain ⟨val, he, hvm⟩ := value_sound hv (show ValueRel m (.lit l) (.constScalar w) from hl.symm)
       refine ⟨val, he, ?_⟩
-      have hr : st.vregs r = w := hf _ hmem
       cases val
       all_goals simp_all [VarRep.Matches]
     | var x =>
@@ -537,19 +666,29 @@ theorem reuse_matches {facts m a rep st env}
       all_goals simp only [hrp] at hh hvm
       all_goals try contradiction
       · rename_i r1
-        obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
-        cases f with
-        | eqImm r' w =>
-          obtain ⟨hr1, hr2⟩ := Bool.and_eq_true_iff.mp hfc
-          have hr1 : r' = r1 := eq_of_beq hr1
-          subst hr1
-          have hw1 : st.vregs r' = w := hf _ hfm
-          have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+        rcases Bool.or_eq_true_iff.mp hh with h1 | hh
+        · obtain ⟨h1a, h1b⟩ := Bool.and_eq_true_iff.mp h1
+          have hw1 : st.vregs r1 = 1 := isKnownOne_sound h1a hf hv
+          have hw2 : st.vregs r = 1 := isKnownOne_sound h1b hf hv
           cases val
           all_goals simp_all [VarRep.Matches]
-        | _ => simp at hfc
+        · obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
+          cases f with
+          | eqImm r' w =>
+            obtain ⟨hr1, hr2⟩ := Bool.and_eq_true_iff.mp hfc
+            have hr1 : r' = r1 := eq_of_beq hr1
+            subst hr1
+            have hw1 : st.vregs r' = w := hf _ hfm
+            have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+            cases val
+            all_goals simp_all [VarRep.Matches]
+          | _ => simp at hfc
       · rename_i w
-        have hr : st.vregs r = w := hf _ (of_decide_eq_true hh)
+        have hr : st.vregs r = w := by
+          rcases Bool.or_eq_true_iff.mp hh with hmem | h1
+          · exact hf _ (of_decide_eq_true hmem)
+          · obtain ⟨hw1, hk1⟩ := Bool.and_eq_true_iff.mp h1
+            exact (isKnownOne_sound hk1 hf hv).trans (eq_of_beq hw1).symm
         cases val
         all_goals simp_all [VarRep.Matches]
     | erased => contradiction
@@ -567,18 +706,51 @@ theorem reuse_matches {facts m a rep st env}
       all_goals simp only [hrp] at hh hvm
       all_goals try contradiction
       · rename_i r1
-        obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
-        cases f with
-        | eqImm r' w =>
-          obtain ⟨hb, hr2⟩ := Bool.and_eq_true_iff.mp hfc
-          obtain ⟨hr1, _⟩ := Bool.and_eq_true_iff.mp hb
-          have hr1 : r' = r1 := eq_of_beq hr1
+        rcases Bool.or_eq_true_iff.mp hh with hsame | hsb
+        · obtain ⟨hr1, hmask⟩ := Bool.and_eq_true_iff.mp hsame
+          have hr1 : r1 = r := eq_of_beq hr1
           subst hr1
-          have hw1 : st.vregs r' = w := hf _ hfm
-          have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+          have hbit : st.vregs r1 = 0 ∨ st.vregs r1 = 1 := bit_of_and_one (hasMask_sound hf hmask)
           cases val
           all_goals simp_all [VarRep.Matches]
-        | _ => simp at hfc
+        · rcases Bool.or_eq_true_iff.mp hsb with h1 | hh
+          · obtain ⟨h1a, h1b⟩ := Bool.and_eq_true_iff.mp h1
+            have hw1 : st.vregs r1 = 1 := isKnownOne_sound h1a hf hv
+            have hw2 : st.vregs r = 1 := isKnownOne_sound h1b hf hv
+            cases val
+            all_goals simp_all [VarRep.Matches]
+          · obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
+            cases f with
+            | eqImm r' w =>
+              obtain ⟨hb, hr2⟩ := Bool.and_eq_true_iff.mp hfc
+              obtain ⟨hr1, hw01⟩ := Bool.and_eq_true_iff.mp hb
+              have hr1 : r' = r1 := eq_of_beq hr1
+              subst hr1
+              have hw1 : st.vregs r' = w := hf _ hfm
+              have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+              have hw01 : w = 0 ∨ w = 1 := by simpa using hw01
+              cases val
+              all_goals simp_all [VarRep.Matches]
+            | _ => simp at hfc
+      · rename_i r1
+        rcases Bool.or_eq_true_iff.mp hh with h1 | hh
+        · obtain ⟨h1a, h1b⟩ := Bool.and_eq_true_iff.mp h1
+          have hw1 : st.vregs r1 = 1 := isKnownOne_sound h1a hf hv
+          have hw2 : st.vregs r = 1 := isKnownOne_sound h1b hf hv
+          cases val
+          all_goals simp_all [VarRep.Matches]
+        · obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hh
+          cases f with
+          | eqImm r' w =>
+            obtain ⟨hb, hr2⟩ := Bool.and_eq_true_iff.mp hfc
+            obtain ⟨hr1, _⟩ := Bool.and_eq_true_iff.mp hb
+            have hr1 : r' = r1 := eq_of_beq hr1
+            subst hr1
+            have hw1 : st.vregs r' = w := hf _ hfm
+            have hw2 : st.vregs r = w := hf _ (of_decide_eq_true hr2)
+            cases val
+            all_goals simp_all [VarRep.Matches]
+          | _ => simp at hfc
       · rename_i tag fs
         cases tag with
         | zero =>
@@ -600,7 +772,7 @@ theorem reuse_matches {facts m a rep st env}
           | zero =>
             cases fs with
             | nil =>
-              have hr : st.vregs r = 1 := hf _ (of_decide_eq_true hh)
+              have hr : st.vregs r = 1 := isKnownOne_sound hh hf hv
               cases val with
               | ctor tag fields =>
                 cases fields with
@@ -612,6 +784,54 @@ theorem reuse_matches {facts m a rep st env}
               | _ => simp [VarRep.Matches] at hvm
             | cons _ _ => simp at hh
           | succ _ => simp at hh
+    | lit _ => contradiction
+    | erased => contradiction
+  next tr pr =>
+    cases a with
+    | var x =>
+      dsimp only at h
+      obtain ⟨p, hp, hh⟩ := List.any_eq_true.mp h
+      obtain ⟨hx, hh⟩ := Bool.and_eq_true_iff.mp hh
+      have hx : p.1 = x := of_decide_eq_true hx
+      obtain ⟨val, hev, hvm⟩ := hv p hp
+      have he : evalAtom env (.var x) = some val := by simpa [evalAtom, hx] using hev
+      refine ⟨val, he, ?_⟩
+      split at hh
+      · rename_i reg0 hrp
+        rw [hrp] at hvm
+        obtain ⟨hreq, htr0⟩ := Bool.and_eq_true_iff.mp hh
+        have hreq : reg0 = pr := eq_of_beq hreq
+        subst hreq
+        refine joinedStep_ctor_matches hvm (Or.inl ⟨rfl, hf _ (of_decide_eq_true htr0)⟩) ?_
+        intro v0 hm0
+        cases v0
+        all_goals simp_all [VarRep.Matches]
+      · rename_i reg0 hrp
+        rw [hrp] at hvm
+        obtain ⟨hreq, htrnz⟩ := Bool.and_eq_true_iff.mp hh
+        have hreq : reg0 = pr := eq_of_beq hreq
+        subst hreq
+        refine joinedStep_ctor_matches hvm (Or.inr ⟨rfl, isKnownNeZero_sound htrnz hf⟩) ?_
+        intro v0 hm0
+        cases v0
+        all_goals simp_all [VarRep.Matches]
+      · rename_i w0 hrp
+        rw [hrp] at hvm
+        obtain ⟨htr0, hprw⟩ := Bool.and_eq_true_iff.mp hh
+        have hpr : st.vregs pr = w0 := hf _ (of_decide_eq_true hprw)
+        refine joinedStep_ctor_matches hvm (Or.inl ⟨rfl, hf _ (of_decide_eq_true htr0)⟩) ?_
+        intro v0 hm0
+        cases v0
+        all_goals simp_all [VarRep.Matches]
+      · rename_i w0 hrp
+        rw [hrp] at hvm
+        obtain ⟨htrnz, hprw⟩ := Bool.and_eq_true_iff.mp hh
+        have hpr : st.vregs pr = w0 := hf _ (of_decide_eq_true hprw)
+        refine joinedStep_ctor_matches hvm (Or.inr ⟨rfl, isKnownNeZero_sound htrnz hf⟩) ?_
+        intro v0 hm0
+        cases v0
+        all_goals simp_all [VarRep.Matches]
+      · cases hh
     | lit _ => contradiction
     | erased => contradiction
 

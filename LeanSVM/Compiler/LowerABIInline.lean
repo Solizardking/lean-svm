@@ -1920,6 +1920,384 @@ theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
   next => contradiction
 
 
+/-- Check that `payRep` matches the scalar value already in `payload` under certified facts `fs`. -/
+def payloadMatchesReg (fs : List RegFact) (payRep : VarRep) (payload : VReg) : Bool :=
+  match payRep with
+  | .reg r1 =>
+    r1 == payload ||
+      fs.any fun
+        | .eqImm r' w => r' == r1 && decide (.eqImm payload w ∈ fs)
+        | _ => false
+  | .constScalar w => decide (.eqImm payload w ∈ fs)
+  | _ => false
+
+theorem payloadMatchesReg_sound {fs payRep payload st v}
+    (h : payloadMatchesReg fs payRep payload = true) (hf : FactsHold fs st)
+    (hm : payRep.Matches st v) : (VarRep.reg payload).Matches st v := by
+  cases payRep with
+  | reg r1 =>
+    rcases Bool.or_eq_true_iff.mp h with heq | hsame
+    · have heq : r1 = payload := eq_of_beq heq
+      subst heq
+      exact hm
+    · obtain ⟨f, hfm, hfc⟩ := List.any_eq_true.mp hsame
+      cases f with
+      | eqImm r' w =>
+        obtain ⟨hr1, hpay⟩ := Bool.and_eq_true_iff.mp hfc
+        have hr1 : r' = r1 := eq_of_beq hr1
+        subst hr1
+        have hw1 : st.vregs r' = w := hf _ hfm
+        have hw2 : st.vregs payload = w := hf _ (of_decide_eq_true hpay)
+        cases v
+        all_goals simp_all [VarRep.Matches]
+      | _ => simp at hfc
+  | constScalar w =>
+    have hw : st.vregs payload = w := hf _ (of_decide_eq_true h)
+    cases v
+    all_goals simp_all [VarRep.Matches]
+  | _ => simp [payloadMatchesReg] at h
+
+/-- Check that `payRep` matches `.boolReg payload` under certified facts `fs`. -/
+def payloadMatchesBoolReg (fs : List RegFact) (payRep : VarRep) (payload : VReg) : Bool :=
+  match payRep with
+  | .boolReg r1 => r1 == payload
+  | .reg r1 => r1 == payload && hasMask fs payload 1
+  | .ctorTag 0 [] => decide (.eqImm payload 0 ∈ fs)
+  | .ctorTag 1 [] => decide (.eqImm payload 1 ∈ fs)
+  | _ => false
+
+theorem payloadMatchesBoolReg_sound {fs payRep payload st v}
+    (h : payloadMatchesBoolReg fs payRep payload = true) (hf : FactsHold fs st)
+    (hm : payRep.Matches st v) : (VarRep.boolReg payload).Matches st v := by
+  cases payRep with
+  | boolReg r1 =>
+    have heq : r1 = payload := eq_of_beq h
+    subst heq
+    exact hm
+  | reg r1 =>
+    obtain ⟨heq, hmask⟩ := Bool.and_eq_true_iff.mp h
+    have heq : r1 = payload := eq_of_beq heq
+    subst r1
+    have hm1 := hasMask_sound hf hmask
+    have hbit : st.vregs payload = 0 ∨ st.vregs payload = 1 := by
+      have hnat : (st.vregs payload &&& 1).toNat = (st.vregs payload).toNat :=
+        congrArg UInt64.toNat hm1
+      rw [UInt64.toNat_and] at hnat
+      have h1 : (1 : UInt64).toNat = 1 := rfl
+      rw [h1] at hnat
+      have hle1 : (st.vregs payload).toNat &&& 1 ≤ 1 := Nat.and_le_right
+      by_cases h0 : (st.vregs payload).toNat = 0
+      · exact Or.inl (UInt64.toNat_inj.mp h0)
+      · exact Or.inr (UInt64.toNat_inj.mp (show (st.vregs payload).toNat = (1 : UInt64).toNat by omega))
+    cases v
+    all_goals simp_all [VarRep.Matches]
+  | ctorTag t fs' =>
+    cases t with
+    | zero =>
+      cases fs' with
+      | nil =>
+        have h0 : st.vregs payload = 0 := hf _ (of_decide_eq_true h)
+        cases v with
+        | ctor t' vs =>
+          cases vs with
+          | nil =>
+            obtain ⟨rfl, _⟩ := hm
+            exact ⟨rfl, Nat.zero_le 1, h0⟩
+          | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hm
+        | _ => simp [VarRep.Matches] at hm
+      | cons _ _ => simp [payloadMatchesBoolReg] at h
+    | succ t =>
+      cases t with
+      | zero =>
+        cases fs' with
+        | nil =>
+          have h1 : st.vregs payload = 1 := hf _ (of_decide_eq_true h)
+          cases v with
+          | ctor t' vs =>
+            cases vs with
+            | nil =>
+              obtain ⟨rfl, _⟩ := hm
+              exact ⟨rfl, Nat.le_refl 1, h1⟩
+            | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hm
+          | _ => simp [VarRep.Matches] at hm
+        | cons _ _ => simp [payloadMatchesBoolReg] at h
+      | succ _ => simp [payloadMatchesBoolReg] at h
+  | _ => simp [payloadMatchesBoolReg] at h
+
+/-- Fact-aware joined-step return accepting constant-scalar, constant-equivalent, or
+    `joinedStruct tagReg (.boolReg payloadReg) payloadReg` bool payloads. -/
+def checkJoinedStepReturnFactsSyntax (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.kont, n.srcCode with
+  | .direct (some (j, dst)), .ret v => Id.run do
+    let some t := ctx.cert.nodes[j]? | return false
+    let some (.ctorTag tag [payRep, .erased]) := n.varMap.lookup? v | return false
+    let some rep := t.varMap.lookup? dst | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let .jmp target args := b.term | return false
+    let [tagArg, payload] := args.toList | return false
+    let some tb := findBlock? f.blocks.toList target | return false
+    let [tagReg, payloadReg] := tb.params.toList | return false
+    let isBoolStruct := rep == .joinedStruct tagReg (.boolReg payloadReg) payloadReg
+    let payOk :=
+      if isBoolStruct && tag == 0 then payloadMatchesBoolReg fs payRep payload
+      else payloadMatchesReg fs payRep payload
+    return payOk && decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
+      imm = (if tag = 0 then 0 else 1) ∧ tagArg = tr ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
+      args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
+      t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
+      (rep = .joinedStep tagReg payloadReg ∨
+        rep = .ctorTag tag [.reg payloadReg, .erased] ∨
+        rep = .joinedStruct tagReg (.boolReg payloadReg) payloadReg) ∧
+      (∀ p ∈ t.varMap, p.1 = dst → p.2 = rep) ∧
+      ∀ sg ∈ (modeOf ctx n.irLoc.helperLabel?).toList,
+        sg.out ≠ tr ∧ sg.out ≠ tagReg ∧ sg.out ≠ payloadReg)
+  | _, _ => false
+
+def checkJoinedStepReturnFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkJoinedStepReturnFactsSyntax fs ctx n && pendingNotAt ctx n.kont.site n.irLoc &&
+    pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
+
+theorem checkJoinedStepReturnFacts_step {fs ctx n ks x ms ic cs}
+    (h : checkJoinedStepReturnFacts fs ctx n = true)
+    (hrel : StateRelWith abiScopedK ctx n ks x ms ic cs) (hhere : FactsHold fs ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ i ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[i]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith abiScopedK ctx n' ks' x (.running code' env' k' mc') ic' cs') := by
+  unfold checkJoinedStepReturnFacts at h
+  obtain ⟨hfirst, hguardMid⟩ := Bool.and_eq_true_iff.mp h
+  obtain ⟨h, hguard⟩ := Bool.and_eq_true_iff.mp hfirst
+  unfold checkJoinedStepReturnFactsSyntax at h
+  split at h
+  next j dst v hmode hcode =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i t ht
+    split at h
+    all_goals try contradiction
+    rename_i tag payRep hr
+    split at h
+    all_goals try contradiction
+    rename_i rep hdstrep
+    split at h
+    all_goals try contradiction
+    rename_i f hf0
+    split at h
+    all_goals try contradiction
+    rename_i b hb0
+    split at h
+    all_goals try contradiction
+    rename_i tr imm hss
+    split at h
+    all_goals try contradiction
+    rename_i target args hterm
+    split at h
+    all_goals try contradiction
+    rename_i tagArg payload hargs
+    split at h
+    all_goals try contradiction
+    rename_i tb htb
+    split at h
+    all_goals try contradiction
+    rename_i tagReg payloadReg hps
+    obtain ⟨hpay, hdec⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨hj, htag, rfl, htagArg, hne, hregs, hargsEq, hparams, hloc, hrep, hdst, hsafe⟩ :=
+      of_decide_eq_true hdec
+    subst tagArg
+    obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+      hmem, hen, hsp, hro, hv, hjp⟩ := hrel
+    have hff : ic.func = f := Option.some.inj (hf.symm.trans hf0)
+    have hbb : blk = b := by
+      apply Option.some.inj
+      rw [hff, hb] at hblk
+      exact hblk.symm.trans hb0
+    subst blk
+    have hstmts' : ic.stmts = [.constImm tr (if tag = 0 then 0 else 1)] := hstmts.trans hss
+    let mid := { ic with stmts := [], st := ic.st.setVReg tr (if tag = 0 then 0 else 1) }
+    have hfirstStep : IRStep ctx.target ic mid := IRStep.plain hstmts' rfl rfl
+    have hfind : findBlock? ic.func.blocks.toList target = some tb := by
+      rw [hff]
+      exact htb
+    let out : IRCursor :=
+      { mid with
+        bid := target
+        stmts := tb.stmts.toList
+        st := LowerProofs.bindBlockParams tb.params #[tr, payload] mid.st }
+    have hsecond : IRStep ctx.target mid out := by
+      apply IRStep.jump (c := mid) (blk := b) (tb := tb) (args := #[tr, payload]) rfl hblk
+        (by simp [hterm, hargsEq, evalIRTerm]) hfind
+      simp [hparams]
+    have hseg : IRSegs ctx.target ic out := (IRSegs.single hfirstStep).trans (IRSegs.single hsecond)
+    have hguarded : GuardedFuture ctx n.kont.site ic out := by
+      have hg := GuardedFuture.single_checked hguard ⟨hf, hb, b, hblk, hstmts⟩ hfirstStep
+      apply hg.trans
+      apply GuardedFuture.single_checked hguardMid ?_ hsecond
+      refine ⟨hf, hb, b, hblk, ?_⟩
+      change [] = b.stmts.toList.drop (n.irLoc.stmtIdx + 1)
+      have hm : (b.stmts.toList.drop n.irLoc.stmtIdx).drop 1 = [] := by
+        rw [hss]
+        rfl
+      simpa only [List.drop_drop] using hm.symm
+    rw [hmode] at hguarded
+    change ABIFramesScoped ctx x _ _ n.irLoc.helperLabel? n.kont _ _ _ at hk
+    rw [hmode] at hk
+    cases hk with
+    | inline ht' hbody htjp hdepth hsave hrest =>
+      cases Option.some.inj (ht.symm.trans ht')
+      subst ms
+      rw [hc, hcode]
+      refine ⟨?_, ?_⟩
+      · intro y hy
+        cases hy
+      · intro code' env' k' mc' hs
+        cases hs with
+        | retFrame hx =>
+          refine ⟨j, hj, t, ks, out, cs, ht, StackSegs.of_segs hseg cs, ?_⟩
+          refine ⟨_, _, _, _, rfl, hbody.symm, ?_, hdepth, ?_, ?_, ⟨tb, hfind, ?_⟩,
+            ?_, hen, ?_, ?_, ?_, ?_⟩
+          · change ABIFramesScoped ctx x (modeOf ctx t.irLoc.helperLabel?) out t.irLoc.helperLabel?
+              t.kont _ _ _
+            rw [hloc]
+            apply ABIFramesScoped.transport hrest (hguarded.pop ht)
+            intro sg hsg
+            obtain ⟨htr, htag', hpay'⟩ := hsafe sg (by simp [hsg])
+            simp [out, mid, LowerProofs.bindBlockParams, bindParallelVals, hparams, IRState.setVReg,
+              htr, htag', hpay']
+          · rw [hloc]
+            exact hf
+          · rw [hloc]
+          · rw [hloc]
+            rfl
+          · simpa [out, mid, LowerProofs.bindBlockParams, bindParallelVals_mem, IRState.setVReg]
+              using hmem
+          · simpa [out, mid, LowerProofs.bindBlockParams,
+              LowerProofs.bindParallelVals_stackPtr, IRState.setVReg] using hsp
+          · simpa [out, mid, LowerProofs.bindBlockParams, bindParallelVals, IRState.setVReg,
+              hparams] using hro
+          · intro p hp
+            by_cases he : p.1 = dst
+            · obtain ⟨val, hval, hm⟩ := hv _ (lookup_mem hr)
+              refine ⟨val, by simpa [MonoEnv.bind, he] using hx.symm.trans hval, ?_⟩
+              rw [hdst p hp he]
+              rcases hrep with rfl | rfl | rfl
+              · have hpayReg : payloadMatchesReg fs payRep payload = true := by
+                  simpa [show (VarRep.joinedStep tagReg payloadReg ==
+                    VarRep.joinedStruct tagReg (.boolReg payloadReg) payloadReg) = false by
+                      rfl] using hpay
+                have hmReg : (VarRep.ctorTag tag [.reg payload, .erased]).Matches ic.st val := by
+                  cases val with
+                  | ctor t' vs =>
+                    cases vs with
+                    | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                    | cons v0 vs1 =>
+                      cases vs1 with
+                      | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                      | cons v1 vs2 =>
+                        cases vs2 with
+                        | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                        | nil =>
+                          obtain ⟨rfl, hm0, hm1, _⟩ := hm
+                          exact ⟨rfl, payloadMatchesReg_sound hpayReg hhere hm0, hm1, trivial⟩
+                  | _ => simp [VarRep.Matches] at hm
+                simpa only [out, mid, hparams] using
+                  joinedStep_match ic.st tag tr payload tagReg payloadReg htag hne hregs hmReg
+              · have hpayReg : payloadMatchesReg fs payRep payload = true := by
+                  simpa [show (VarRep.ctorTag tag [.reg payloadReg, .erased] ==
+                    VarRep.joinedStruct tagReg (.boolReg payloadReg) payloadReg) = false by
+                      rfl] using hpay
+                have hmReg : (VarRep.ctorTag tag [.reg payload, .erased]).Matches ic.st val := by
+                  cases val with
+                  | ctor t' vs =>
+                    cases vs with
+                    | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                    | cons v0 vs1 =>
+                      cases vs1 with
+                      | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                      | cons v1 vs2 =>
+                        cases vs2 with
+                        | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                        | nil =>
+                          obtain ⟨rfl, hm0, hm1, _⟩ := hm
+                          exact ⟨rfl, payloadMatchesReg_sound hpayReg hhere hm0, hm1, trivial⟩
+                  | _ => simp [VarRep.Matches] at hm
+                simpa only [out, mid, hparams] using
+                  joinedStep_const_match ic.st tag tr payload tagReg payloadReg hne hmReg
+              · rcases htag with rfl | rfl
+                · have hpayBool : payloadMatchesBoolReg fs payRep payload = true := by
+                    simpa using hpay
+                  cases val with
+                  | ctor t' vs =>
+                    cases vs with
+                    | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                    | cons v0 vs1 =>
+                      cases vs1 with
+                      | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                      | cons v1 vs2 =>
+                        cases vs2 with
+                        | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                        | nil =>
+                          obtain ⟨rfl, hm0, hm1, _⟩ := hm
+                          have hv1 : v1 = .erased := by
+                            cases v1
+                            all_goals simp_all [VarRep.Matches]
+                          subst hv1
+                          have hbm := payloadMatchesBoolReg_sound hpayBool hhere hm0
+                          have htagOut : out.st.vregs tagReg = 0 := by
+                            simp [out, mid, LowerProofs.bindBlockParams, bindParallelVals, hparams,
+                              IRState.setVReg, hregs]
+                          have hpayOut : out.st.vregs payloadReg = ic.st.vregs payload := by
+                            simp [out, mid, LowerProofs.bindBlockParams, bindParallelVals, hparams,
+                              IRState.setVReg, hne.symm]
+                          simp only [VarRep.Matches, htagOut, ↓reduceIte]
+                          refine ⟨v0, rfl, ?_⟩
+                          cases v0
+                          all_goals simp_all [VarRep.Matches]
+                  | _ => simp [VarRep.Matches] at hm
+                · have hpayReg : payloadMatchesReg fs payRep payload = true := by
+                    simpa using hpay
+                  cases val with
+                  | ctor t' vs =>
+                    cases vs with
+                    | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                    | cons v0 vs1 =>
+                      cases vs1 with
+                      | nil => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                      | cons v1 vs2 =>
+                        cases vs2 with
+                        | cons _ _ => simp [VarRep.Matches, VarRep.MatchesList] at hm
+                        | nil =>
+                          obtain ⟨rfl, hm0, hm1, _⟩ := hm
+                          have hv1 : v1 = .erased := by
+                            cases v1
+                            all_goals simp_all [VarRep.Matches]
+                          subst hv1
+                          have hrm := payloadMatchesReg_sound hpayReg hhere hm0
+                          have htagOut : out.st.vregs tagReg = 1 := by
+                            simp [out, mid, LowerProofs.bindBlockParams, bindParallelVals, hparams,
+                              IRState.setVReg, hregs]
+                          have hpayOut : out.st.vregs payloadReg = ic.st.vregs payload := by
+                            simp [out, mid, LowerProofs.bindBlockParams, bindParallelVals, hparams,
+                              IRState.setVReg, hne.symm]
+                          have htagNz : out.st.vregs tagReg ≠ 0 := by
+                            rw [htagOut]
+                            decide
+                          cases v0 with
+                          | scalar w =>
+                            simp only [VarRep.Matches] at hrm
+                            simp only [VarRep.Matches, htagNz, ↓reduceIte, hpayOut, hrm]
+                          | _ => simp [VarRep.Matches] at hrm
+                  | _ => simp [VarRep.Matches] at hm
+            · obtain ⟨val, hval, hm⟩ := hsave p hp he
+              exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (hguarded.2 _ (.head ht))⟩
+          · exact htjp out (hguarded.2 _ (.head ht))
+  next => contradiction
+
 /-- A constructor return materializes its tag and joins the caller's two block parameters. -/
 def checkBoolJoinedStepReturnSyntax (ctx : LowerCtx) (n : LowerNode)
     (facts : List RegFact := []) : Bool :=

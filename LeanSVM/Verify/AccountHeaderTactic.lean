@@ -69,6 +69,9 @@ theorem of_memStackOr_data (hv : SpanValid p 88) (hM : MemStackOr s s' (inSpan (
 theorem of_writesWithin {α : Type} {m : SolanaM α} {r : α} (hv : SpanValid p 88)
     (hw : WritesWithin (stackOrRegion W) m) (hok : m s = .ok r s') (hD : ∀ x, inSpan p 88 x → ¬ W x) :
     HdrEq s s' p := of_memStackOr hv (MemStackOr.of_writesWithin hw hok) hD
+theorem of_memEqOutside_data (hv : SpanValid p 88) (hM : memEqOutside s'.mem s.mem (inSpan (accDataPtr p) len)) :
+    HdrEq s s' p := of_memEqOutside (Nat.le_of_lt hv.2) hM fun _ hx =>
+  not_inSpan_of_spansDisjoint (hdr_disj_own_data len hv.2).symm hx
 theorem of_writesWithin_data {α : Type} {m : SolanaM α} {r : α} (hv : SpanValid p 88)
     (hw : WritesWithin (stackOrRegion (inSpan (accDataPtr p) len)) m) (hok : m s = .ok r s') :
     HdrEq s s' p := of_memStackOr_data hv (MemStackOr.of_writesWithin hw hok)
@@ -262,13 +265,16 @@ private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : TacticM (Opt
     let mv ← mkFreshExprSyntheticOpaqueMVar expectedTy
     let mut used := false
     let mut ok := true
-    for g in ← withTransparency .reducible (mv.mvarId!.apply (← mkConstWithFreshMVarLevels nm)) do
-      if ok && !(← g.isAssigned) then
-        if !used && (← eqRed (← instantiateMVars (← g.getType)) hTy) then
-          g.assign hPf
-          used := true
-        else if !(← Tactic.run g (evalTactic (← `(tactic| first | rfl | assumption | decide | omega)))).isEmpty then
-          ok := false
+    let gs ← withTransparency .reducible (mv.mvarId!.apply (← mkConstWithFreshMVarLevels nm))
+    for g in gs do
+      if !used && !(← g.isAssigned) && (← eqRed (← instantiateMVars (← g.getType)) hTy) then
+        g.assign hPf
+        used := true
+    if used then
+      for g in gs do
+        if ok && !(← g.isAssigned) then
+          if !(← Tactic.run g (evalTactic (← `(tactic| first | rfl | assumption | decide | omega)))).isEmpty then
+            ok := false
     let pf ← instantiateMVars mv
     if ok && used && !pf.hasSorry && !pf.hasMVar then return some pf
   catch _ => pure ()
@@ -277,7 +283,8 @@ private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : TacticM (Opt
 private def stepCands (isAll : Bool) (hd : Option Name) : Array Name := match isAll, hd with
   | true, some ``MemStackOr => #[``AllHeadersPreserved.of_memStackOr_data, ``AllHeadersPreserved.of_memStackOr_slotData]
   | false, some ``MemStackOr => #[``HdrEq.of_memStackOr_data, ``HdrEq.of_memStackOr_disj, ``HdrEq.of_memStackOr]
-  | _, some ``memEqOutside => #[if isAll then ``AllHeadersPreserved.of_memEqOutside_data else ``HdrEq.of_memEqOutside]
+  | true, some ``memEqOutside => #[``AllHeadersPreserved.of_memEqOutside_data]
+  | false, some ``memEqOutside => #[``HdrEq.of_memEqOutside_data, ``HdrEq.of_memEqOutside]
   | _, some ``MemBelowBoundOr =>
     #[if isAll then ``AllHeadersPreserved.of_memBelowBoundOr_data else ``HdrEq.of_memBelowBoundOr]
   | _, some ``MemBelowSpOr => #[if isAll then ``AllHeadersPreserved.of_memBelowSpOr_data else ``HdrEq.of_memBelowSpOr]
@@ -301,7 +308,8 @@ private def frameEndpoints? (ty : Expr) : Option (Expr × Expr) :=
     if t.consumeMData.isConstOf ``SvmState then some (l, r) else (memOw l).bind fun x => (memOw r).map (x, ·)
   | _ => none
 private def bfsChain? (isAll : Bool) (sSrc sDst : Expr) (mkRel : Expr → Expr → MetaM Expr)
-    (mkR : Expr → MetaM Expr) (symmNm transNm : Name) : TacticM (Option Expr) := do
+    (mkR : Expr → MetaM Expr) (symmNm transNm : Name) (bundle? : Option Expr := none) :
+    TacticM (Option Expr) := do
   if ← eqRed sSrc sDst then return some (← mkR sSrc)
   let mkEdge a b hPf : TacticM (Option Expr) := do
     let (tgt, rev, hTy) := (← mkRel a b, ← mkRel b a, (← instantiateMVars (← inferType hPf)).consumeMData)
@@ -309,6 +317,14 @@ private def bfsChain? (isAll : Bool) (sSrc sDst : Expr) (mkRel : Expr → Expr �
     if ← eqRed hTy rev then return some (← mkAppM symmNm #[hPf])
     for nm in stepCands isAll hTy.getAppFn.constName? do
       if let some pf ← tryApplyEdge? nm hPf hTy tgt then return some pf
+    if !isAll then
+      if let some bd := bundle? then
+        if (hTy.find? (· == bd)).isSome then
+          let allTy ← mkAppM ``AllHeadersPreserved #[bd, a, b]
+          for nm in stepCands true hTy.getAppFn.constName? do
+            if let some ap ← tryApplyEdge? nm hPf hTy allTy then
+              if let some pf ← tryApplyEdge? ``AllHeadersPreserved.at_slot ap allTy tgt then
+                return some pf
     return none
   let mut edges : Array (Expr × Expr × Expr) := #[]
   let lctx ← getLCtx
@@ -323,11 +339,15 @@ private def bfsChain? (isAll : Bool) (sSrc sDst : Expr) (mkRel : Expr → Expr �
       if rhs.isAppOfArity ``SvmStep.ok 3 && lhs.isApp then
         let (s1, s2) := (lhs.appArg!, rhs.appArg!)
         for w in wws do if ← eqRed (← instantiateMVars w.type).appArg! lhs.appFn! then
-          try
-            let pf ← withTransparency .reducible (mkAppM ``MemStackOr.of_writesWithin #[w.toExpr, d.toExpr])
-            if let some e ← mkEdge s1 s2 pf then
-              edges := (edges.push (s1, s2, e)).push (s2, s1, ← mkAppM symmNm #[e])
-          catch _ => pure ()
+          let pfDirect := mkAppN w.toExpr #[s1, rhs.getAppArgs[1]!, s2, d.toExpr]
+          if let some e ← mkEdge s1 s2 pfDirect then
+            edges := (edges.push (s1, s2, e)).push (s2, s1, ← mkAppM symmNm #[e])
+          else
+            try
+              let pf ← withTransparency .reducible (mkAppM ``MemStackOr.of_writesWithin #[w.toExpr, d.toExpr])
+              if let some e ← mkEdge s1 s2 pf then
+                edges := (edges.push (s1, s2, e)).push (s2, s1, ← mkAppM symmNm #[e])
+            catch _ => pure ()
   let mut vis : Array Expr := #[sSrc]
   let mut q : Array (Expr × Expr) := #[(sSrc, ← mkR sSrc)]
   let mut hd := 0
@@ -345,11 +365,13 @@ private def findAllHdrs? (b s1 s2 : Expr) : TacticM (Option Expr) :=
   bfsChain? true s1 s2 (fun a c => mkAppM ``AllHeadersPreserved #[b, a, c])
     (fun s => mkAppM ``AllHeadersPreserved.refl #[b, s]) ``AllHeadersPreserved.symm ``AllHeadersPreserved.trans
 private def findHdrEq? (p s1 s2 : Expr) : TacticM (Option Expr) := do
-  if p.isAppOfArity ``TxSlotBundle.slotPtr 8 then
-    if let some ap ← p.getAppArgs[6]?.bindM (findAllHdrs? · s1 s2) then
+  let bundle? : Option Expr := if p.isAppOfArity ``TxSlotBundle.slotPtr 8 then p.getAppArgs[6]? else none
+  if let some bd := bundle? then
+    if let some ap ← findAllHdrs? bd s1 s2 then
       let ty ← mkAppM ``HdrEq #[s1, s2, p]
       if let some pf ← tryApplyEdge? ``AllHeadersPreserved.at_slot ap (← inferType ap) ty then return some pf
-  bfsChain? false s1 s2 (fun a c => mkAppM ``HdrEq #[a, c, p]) (mkAppM ``HdrEq.refl #[·, p]) ``HdrEq.symm ``HdrEq.trans
+  bfsChain? false s1 s2 (fun a c => mkAppM ``HdrEq #[a, c, p])
+    (mkAppM ``HdrEq.refl #[·, p]) ``HdrEq.symm ``HdrEq.trans bundle?
 private partial def solveConj (leaf : Expr → TacticM Bool) : TacticM Bool := do
   for g in ← getGoals do
     setGoals [g]
@@ -483,13 +505,31 @@ elab "svm_acct_bind" : tactic => focus do
         (congrTheorems := ← getSimpCongrTheorems)
     let closed ← solveConj fun tgt => do
       if ← hdrFrameLeaf tgt then return true
-      try match (← simpGoal (← getMainGoal) ctx).1 with
-        | none => replaceMainGoal []
-                  return true
-        | some (_, g') => replaceMainGoal [g']
-                          evalTactic (← `(tactic| first | rfl | assumption))
-                          return (← getGoals).isEmpty
-      catch _ => return false
+      let trySimp : TacticM Bool := do
+        try match (← simpGoal (← getMainGoal) ctx).1 with
+          | none => replaceMainGoal []
+                    return true
+          | some (_, g') => replaceMainGoal [g']
+                            evalTactic (← `(tactic| first | rfl | assumption))
+                            return (← getGoals).isEmpty
+        catch _ => return false
+      let s0 ← saveState
+      if ← trySimp then return true
+      restoreState s0
+      if let some (_, lhs, _) := tgt.eq? then
+        if let some (s, p, proj) ← parseHdrRead? lhs then
+          if p.isAppOfArity ``TxSlotBundle.slotPtr 8 then
+            if let some bd := p.getAppArgs[6]? then
+              let sPre ← mkAppM ``TxSlotBundle.sPre #[bd]
+              if !(← eqRed s sPre) then
+                if let some hHdr ← findHdrEq? p sPre s then
+                  try
+                    let eqPf ← mkAppM proj #[← mkAppM ``HdrEq.symm #[hHdr]]
+                    let r ← (← getMainGoal).rewrite (← getMainTarget) eqPf
+                    replaceMainGoal [← (← getMainGoal).replaceTargetEq r.eNew r.eqProof]
+                    return ← trySimp
+                  catch _ => pure ()
+      return false
     unless closed do throwError "svm_acct_bind: could not close account-binding goal"
   catch e => restoreState saved
              throw e

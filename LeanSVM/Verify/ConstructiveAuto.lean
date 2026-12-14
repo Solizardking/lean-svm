@@ -1208,14 +1208,64 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     rw [memReadU64_eq_readU64, readU64_of_eqHi above h.1 h.noWrap]
   have sourceBal : memReadU64 pre.mem (src.dataPtr + 64) = splBalance s src := read64 _ sb
   have destBal : memReadU64 pre.mem (dst.dataPtr + 64) = splBalance s dst := read64 _ db
-  have callee := defaultCpiHandler_splTransferChecked_succeeds pre.mem inv si mi di ai []
+  have hAuthRes : ∃ ai',
+      ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr) = some ai' ∧
+      ai'.keyPtr = auth.keyPtr ∧ cpiCalleeIsSigner pre.mem inv 3 ai' = true := by
+    have mkSigner (a : AccountView) (p : Ptr) (ha : a ∈ [src, mint, dst, auth])
+        (e : memEq32 pre.mem a.keyPtr auth.keyPtr = true) :
+        a.keyPtr = auth.keyPtr ∧ cpiCalleeIsSigner pre.mem inv 3 (expectedCpiInfo s p a) = true := by
+      have same := input.canonical a ha auth (by simp) ((keyEq _ _ (hdr _ ha) authH).mp e)
+      subst a
+      refine ⟨rfl, ?_⟩
+      unfold cpiCalleeIsSigner
+      simp only [noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas, List.getElem?_cons_succ,
+        List.getElem?_cons_zero, expectedCpiInfo, memEq32_self, Bool.and_self, Bool.true_and]
+      change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem
+        (expectedCpiInfo s p auth)).1 || _) = true
+      have hANW := authH.2
+      rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
+        rfl rfl authH.1 (by omega) above]
+      exact authOk
+    cases hEqS : memEq32 pre.mem src.keyPtr auth.keyPtr
+    · cases hEqM : memEq32 pre.mem mint.keyPtr auth.keyPtr
+      · cases hEqD : memEq32 pre.mem dst.keyPtr auth.keyPtr
+        · exact ⟨ai, by simp [si, mi, di, ai, expectedCpiInfo, hEqS, hEqM, hEqD, memEq32_self], rfl, s3⟩
+        · have ⟨hk, hs⟩ := mkSigner dst (infos + 112) (by simp) hEqD
+          exact ⟨di, by simp [si, mi, di, expectedCpiInfo, hEqS, hEqM, hEqD], hk, hs⟩
+      · have ⟨hk, hs⟩ := mkSigner mint (infos + 56) (by simp) hEqM
+        exact ⟨mi, by simp [si, mi, expectedCpiInfo, hEqS, hEqM], hk, hs⟩
+    · have ⟨hk, hs⟩ := mkSigner src infos (by simp) hEqS
+      exact ⟨si, by simp [si, expectedCpiInfo, hEqS], hk, hs⟩
+  rcases hAuthRes with ⟨ai', hAuthFind, hAiKey, hAiSigner⟩
+  have hResolved : resolveDefaultCpiInfos pre.mem inv = some [si, mi, di, ai'] := by
+    have srcMint : memEq32 pre.mem src.keyPtr mint.keyPtr = false := by
+      apply Bool.eq_false_iff.mpr
+      intro h
+      have eq := input.canonical src (by simp) mint (by simp)
+        ((keyEq _ _ (hdr _ (by simp)) (hdr _ (by simp))).mp h)
+      have size := input.sourceSize
+      rw [eq, input.mintSize] at size
+      contradiction
+    have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+      simp [invCount, invMetas, metaPtr]
+    have hSrcFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
+      simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
+    have hMintFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr) = some mi := by
+      simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+        srcMint, memEq32_self]
+    have hDstFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di := by
+      simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+        show di.keyPtr = dst.keyPtr from rfl, memEq32_self, srcDst, mintDst]
+    simp only [resolveDefaultCpiInfos, hGuard, Bool.false_eq_true, ↓reduceIte,
+      actualMetas, actualInfos, resolveCpiMetaInfos, hSrcFind, hMintFind, hDstFind, hAuthFind]
+  have callee := defaultCpiHandler_splTransferChecked_succeeds pre.mem inv si mi di ai' []
     (by
       rw [isSplTokenV1Inv_iff_readPubkey, invKey, sameKey _ input.tokenSpan]
       exact input.tokenKey)
     (by
       rw [invLen]
       decide)
-    (invData ▸ opcode) actualInfos w0 w2 s3 sourceOwn
+    (invData ▸ opcode) hResolved w0 w2 hAiSigner sourceOwn
     (own mint (hdr _ (by simp)) input.mintOwner) destOwn siSize diSize miSize
     ((above _ (mintField 45 1 (by decide)).1).trans input.mintInitialized)
     (by
@@ -1233,10 +1283,12 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
         exact input.sourceMint.trans input.destMint.symm)
     ((read32 _ (sourceField 109 4 (by decide))).trans input.sourceNonNative)
     ((read32 _ (destField 109 4 (by decide))).trans input.destNonNative)
-    (by change memEq32 pre.mem (src.dataPtr + 32) auth.keyPtr = true
+    (by rw [hAiKey]
+        change memEq32 pre.mem (src.dataPtr + 32) auth.keyPtr = true
         rw [memEq32_iff_readPubkey, pk _ (sourceField 32 32 (by decide)), sameKey _ authH]
         exact input.sourceAuthority)
     (by
+      rw [hAiKey]
       change (memReadU32 pre.mem (src.dataPtr + 72) == 1 &&
         memEq32 pre.mem (src.dataPtr + 76) auth.keyPtr) = false
       rw [read32 _ (sourceField 72 4 (by decide))]
@@ -1740,14 +1792,58 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     rw [memReadU64_eq_readU64, readU64_of_eqHi above h.1 h.noWrap]
   have sourceBal : memReadU64 pre.mem (src.dataPtr + 64) = splBalance s src := read64 _ sb
   have destBal : memReadU64 pre.mem (dst.dataPtr + 64) = splBalance s dst := read64 _ db
-  have callee := defaultCpiHandler_splTransferChecked_succeeds pre.mem inv si mi di ai []
+  have hAuthRes : ∃ ai',
+      ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr) = some ai' ∧
+      ai'.keyPtr = auth.keyPtr ∧ cpiCalleeIsSigner pre.mem inv 3 ai' = true := by
+    have mkSigner (a : AccountView) (p : Ptr) (same : a = auth) :
+        a.keyPtr = auth.keyPtr ∧ cpiCalleeIsSigner pre.mem inv 3 (expectedCpiInfo s p a) = true := by
+      subst a
+      refine ⟨rfl, ?_⟩
+      unfold cpiCalleeIsSigner
+      simp only [noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas, List.getElem?_cons_succ,
+        List.getElem?_cons_zero, expectedCpiInfo, memEq32_self, Bool.and_self, Bool.true_and]
+      change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem
+        (expectedCpiInfo s p auth)).1 ||
+        cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
+      simp [authOkCount]
+    cases hEqS : memEq32 pre.mem src.keyPtr auth.keyPtr
+    · cases hEqM : memEq32 pre.mem mint.keyPtr auth.keyPtr
+      · cases hEqD : memEq32 pre.mem dst.keyPtr auth.keyPtr
+        · exact ⟨ai, by simp [si, mi, di, ai, expectedCpiInfo, hEqS, hEqM, hEqD, memEq32_self], rfl, s3⟩
+        · have ⟨hk, hs⟩ := mkSigner dst (infos + 112)
+            (input.authCanonical.2.1 ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqD).symm).symm
+          exact ⟨di, by simp [si, mi, di, expectedCpiInfo, hEqS, hEqM, hEqD], hk, hs⟩
+      · have ⟨hk, hs⟩ := mkSigner mint (infos + 56)
+          (input.authCanonical.2.2 ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqM).symm).symm
+        exact ⟨mi, by simp [si, mi, expectedCpiInfo, hEqS, hEqM], hk, hs⟩
+    · have ⟨hk, hs⟩ := mkSigner src infos
+        (input.authCanonical.1 ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqS).symm).symm
+      exact ⟨si, by simp [si, expectedCpiInfo, hEqS], hk, hs⟩
+  rcases hAuthRes with ⟨ai', hAuthFind, hAiKey, hAiSigner⟩
+  have hResolved : resolveDefaultCpiInfos pre.mem inv = some [si, mi, di, ai'] := by
+    have srcMint : memEq32 pre.mem src.keyPtr mint.keyPtr = false :=
+      Bool.eq_false_iff.mpr fun h =>
+        input.srcMintDistinct ((keyEq _ _ (hdr _ (by simp)) (hdr _ (by simp))).mp h)
+    have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+      simp [invCount, invMetas, metaPtr]
+    have hSrcFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
+      simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
+    have hMintFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr) = some mi := by
+      simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+        srcMint, memEq32_self]
+    have hDstFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di := by
+      simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+        show di.keyPtr = dst.keyPtr from rfl, memEq32_self, srcDst, mintDst]
+    simp only [resolveDefaultCpiInfos, hGuard, Bool.false_eq_true, ↓reduceIte,
+      actualMetas, actualInfos, resolveCpiMetaInfos, hSrcFind, hMintFind, hDstFind, hAuthFind]
+  have callee := defaultCpiHandler_splTransferChecked_succeeds pre.mem inv si mi di ai' []
     (by
       rw [isSplTokenV1Inv_iff_readPubkey, invKey, sameKey _ input.tokenSpan]
       exact input.tokenKey)
     (by
       rw [invLen]
       decide)
-    (invData ▸ opcode) actualInfos w0 w2 s3 sourceOwn
+    (invData ▸ opcode) hResolved w0 w2 hAiSigner sourceOwn
     (own mint (hdr _ (by simp)) input.mintOwner) destOwn siSize diSize miSize
     ((above _ (mintField 45 1 (by decide)).1).trans input.mintInitialized)
     (by
@@ -1765,10 +1861,12 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
         exact input.sourceMint.trans input.destMint.symm)
     ((read32 _ (sourceField 109 4 (by decide))).trans input.sourceNonNative)
     ((read32 _ (destField 109 4 (by decide))).trans input.destNonNative)
-    (by change memEq32 pre.mem (src.dataPtr + 32) auth.keyPtr = true
+    (by rw [hAiKey]
+        change memEq32 pre.mem (src.dataPtr + 32) auth.keyPtr = true
         rw [memEq32_iff_readPubkey, pk _ (sourceField 32 32 (by decide)), sameKey _ authH]
         exact input.sourceAuthority)
     (by
+      rw [hAiKey]
       change (memReadU32 pre.mem (src.dataPtr + 72) == 1 &&
         memEq32 pre.mem (src.dataPtr + 76) auth.keyPtr) = false
       rw [read32 _ (sourceField 72 4 (by decide))]

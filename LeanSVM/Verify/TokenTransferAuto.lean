@@ -325,7 +325,8 @@ noncomputable def UnifiedTokenCpiPrep.of_splTransfer_cpi {c metas signers ix pro
     (hAuthKey : readPubkey (serializeTx c metas signers ix progId) authInfo.keyPtr = auth.key)
     (hProg : isSplTokenV1Inv (serializeTx c metas signers ix progId).mem inv)
     (hLen : inv.dataLen ≥ 10) (hOp : (serializeTx c metas signers ix progId).mem inv.dataPtr = 12)
-    (hInfos : inv.infos = srcInfo :: mintInfo :: dstInfo :: authInfo :: rest)
+    (hResolved : resolveDefaultCpiInfos (serializeTx c metas signers ix progId).mem inv =
+      some (srcInfo :: mintInfo :: dstInfo :: authInfo :: rest))
     (hCpiOk : defaultCpiHandler (serializeTx c metas signers ix progId).mem inv = (0, sPost.mem)) :
     UnifiedTokenCpiPrep c metas signers ix progId sPost IsExtraDirty := by
   let sPre := serializeTx c metas signers ix progId
@@ -343,7 +344,7 @@ noncomputable def UnifiedTokenCpiPrep.of_splTransfer_cpi {c metas signers ix pro
   have hGeom := splHandlerGeom_of_slots (progId := progId) hBounds src dst hDistinct hSrcSz hDstSz
     hSrcPtrs.2.1 hSrcPtrs.2.2 hDstPtrs.2.1 hDstPtrs.2.2
   obtain ⟨hAuthRaw, hLe, hNoOv, hSB, hDB, hSt, hFrRaw⟩ :=
-    splV1_transferChecked_handler_effect hProg hLen hOp hInfos hNotSelf hGeom hCpiOk
+    splV1_transferChecked_handler_effect hProg hLen hOp hResolved hNotSelf hGeom hCpiOk
   rw [hSrcPtrs.2.1, slot_read_splAmount (progId := progId) hBounds src hSrcSz] at hLe hSB
   rw [hDstPtrs.2.1, slot_read_splAmount (progId := progId) hBounds dst hDstSz] at hNoOv hDB
   rw [hSrcPtrs.2.1] at hAuthRaw hSt
@@ -576,7 +577,8 @@ noncomputable def UnifiedMintBurnPrep.of_splMintTo_cpi {c metas signers ix progI
     (hAuthKey : readPubkey (serializeTx c metas signers ix progId) authInfo.keyPtr = auth.key)
     (hProg : isSplTokenV1Inv (serializeTx c metas signers ix progId).mem inv)
     (hLen : inv.dataLen ≥ 9) (hOp : (serializeTx c metas signers ix progId).mem inv.dataPtr = 7)
-    (hInfos : inv.infos = mintInfo :: tokInfo :: authInfo :: rest)
+    (hResolved : resolveDefaultCpiInfos (serializeTx c metas signers ix progId).mem inv =
+      some (mintInfo :: tokInfo :: authInfo :: rest))
     (hCpiOk : defaultCpiHandler (serializeTx c metas signers ix progId).mem inv = (0, sPost.mem)) :
     UnifiedMintBurnPrep .mintTo c metas signers ix progId sPost IsExtraDirty := by
   let sPre := serializeTx c metas signers ix progId
@@ -587,7 +589,7 @@ noncomputable def UnifiedMintBurnPrep.of_splMintTo_cpi {c metas signers ix progI
   obtain ⟨hTNW, _⟩ := slot_bounds (progId := progId) hBounds tok
   obtain ⟨hM36, hT64, _, _, _, hDisj⟩ := mintTok_slot_geom hBounds mint tok hDistinct hMintSz hTokSz
   have h8 : (8 : UInt64).toNat = 8 := rfl
-  obtain ⟨hOpt, hKeyEq, hSOv, hBOv, hSup, hBal, hFrRaw⟩ := splV1_mintTo_handler_effect hProg hLen hOp hInfos
+  obtain ⟨hOpt, hKeyEq, hSOv, hBOv, hSup, hBal, hFrRaw⟩ := splV1_mintTo_handler_effect hProg hLen hOp hResolved
     (hMintData ▸ by omega) (hTokData ▸ by omega) (hMintData ▸ hTokData ▸ hDisj) hCpiOk
   have hOptPre : memReadU32 sPre.mem (AccountView.dataPtr mint.ptr) = splMintAuthOpt mint.acct := by
     have hP : memReadU32 sPre.mem (AccountView.dataPtr mint.ptr + 0) = splMintAuthOpt mint.acct :=
@@ -622,7 +624,8 @@ noncomputable def UnifiedMintBurnPrep.of_splBurn_cpi {c metas signers ix progId 
     (hAuthKey : readPubkey (serializeTx c metas signers ix progId) authInfo.keyPtr = auth.key)
     (hProg : isSplTokenV1Inv (serializeTx c metas signers ix progId).mem inv)
     (hLen : inv.dataLen ≥ 9) (hOp : (serializeTx c metas signers ix progId).mem inv.dataPtr = 8)
-    (hInfos : inv.infos = tokInfo :: mintInfo :: authInfo :: rest)
+    (hResolved : resolveDefaultCpiInfos (serializeTx c metas signers ix progId).mem inv =
+      some (tokInfo :: mintInfo :: authInfo :: rest))
     (hCpiOk : defaultCpiHandler (serializeTx c metas signers ix progId).mem inv = (0, sPost.mem)) :
     UnifiedMintBurnPrep .burn c metas signers ix progId sPost IsExtraDirty := by
   let sPre := serializeTx c metas signers ix progId
@@ -633,7 +636,7 @@ noncomputable def UnifiedMintBurnPrep.of_splBurn_cpi {c metas signers ix progId 
   obtain ⟨hTNW, _⟩ := slot_bounds (progId := progId) hBounds tok
   obtain ⟨hM36, hT64, hT72, hT121, hDisj, _⟩ := mintTok_slot_geom hBounds mint tok hDistinct hMintSz hTokSz
   have h8 : (8 : UInt64).toNat = 8 := rfl
-  obtain ⟨hAuthRaw, hSLe, hBLe, hSup, hBal, hFrRaw⟩ := splV1_burn_handler_effect hProg hLen hOp hInfos
+  obtain ⟨hAuthRaw, hSLe, hBLe, hSup, hBal, hFrRaw⟩ := splV1_burn_handler_effect hProg hLen hOp hResolved
     (hMintData ▸ by omega) (hTokData ▸ by omega) (hMintData ▸ hTokData ▸ hDisj) hCpiOk
   rw [hMintData, slot_read_mintSupply (progId := progId) hBounds mint hMintSz] at hSLe hSup
   rw [hTokData, slot_read_splAmount (progId := progId) hBounds tok hTokSz] at hBLe hBal

@@ -556,6 +556,27 @@ theorem committed_lamports_conserved_nat (origMem proposedMem : UInt64 → UInt8
   simp only [Bool.and_eq_true, beq_iff_eq] at accepted
   exact accepted.1.symm
 
+/-- Resolve each `SolAccountMeta` in `metas` against `infos` by 32-byte pubkey equality
+    (`memEq32 mem info.keyPtr m.pubkeyPtr`), matching Agave's `translate_accounts` pipeline.
+    Returns `none` if any meta's pubkey is missing from `infos`. -/
+def resolveCpiMetaInfos (mem : UInt64 → UInt8) (infos : List CpiAccountInfo) :
+    List CpiAccountMeta → Option (List CpiAccountInfo)
+  | [] => some []
+  | m :: ms =>
+    match infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+    | none => none
+    | some info =>
+      match resolveCpiMetaInfos mem infos ms with
+      | none => none
+      | some rest => some (info :: rest)
+
+/-- Resolve `inv`'s decoded `SolAccountMeta`s against `inv.infos` by pubkey.
+    Returns `none` if `metasLen > 0 && metasPtr == 0` or if any meta's pubkey is not in `inv.infos`. -/
+def resolveDefaultCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    Option (List CpiAccountInfo) :=
+  if inv.metasLen != 0 && inv.metasPtr == 0 then none
+  else resolveCpiMetaInfos mem inv.infos (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+
 /-- Built-in Agave-faithful CPI handler for canonical Solana programs:
     - **System Program** (`1111...1111`):
       - `Transfer` (op 2): enforces `from` signer, both writable, `from.dataLen == 0`
@@ -602,6 +623,9 @@ theorem committed_lamports_conserved_nat (origMem proposedMem : UInt64 → UInt8
     Note: Universal proofs over `∀ s : SvmState` quantify over arbitrary `s.cpiHandler`, so
     proving unsound "CPI leaves writable accounts unchanged" theorems is impossible! -/
 def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 × (UInt64 → UInt8) :=
+  match resolveDefaultCpiInfos mem inv with
+  | none => (1, mem)
+  | some resolved =>
   let w0 := memReadU64 mem inv.progKeyPtr
   let w1 := memReadU64 mem (inv.progKeyPtr + 8)
   let w2 := memReadU64 mem (inv.progKeyPtr + 16)
@@ -673,7 +697,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       if op == 2 then
         -- SystemProgram::Transfer(lamports: u64): [from(W,S), to(W)]
         if inv.dataLen < 12 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | src :: dst :: _ =>
             if !cpiCalleeIsSigner mem inv 0 src ||
                !cpiCalleeIsWritable mem inv 0 src ||
@@ -693,7 +717,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else if op == 8 then
         -- SystemProgram::Allocate(space: u64): [acc(W,S)]
         if inv.dataLen < 12 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | acc :: _ =>
             let space := memReadU64 mem (inv.dataPtr + 4)
             let newTxAlloc := inv.txDataAllocated + space
@@ -712,7 +736,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else if op == 1 then
         -- SystemProgram::Assign(owner: Pubkey): [acc(W,S)] (no-op if already assigned to owner)
         if inv.dataLen < 36 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | acc :: _ =>
             if memEq32 mem acc.ownerPtr (inv.dataPtr + 4) then
               -- Agave fast path: assigning to the current owner is a no-op even on read-only accounts
@@ -731,14 +755,14 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       if op == 3 then
         -- SPL Token v1 Transfer(amount: u64): [src(W), dst(W), auth(S)]
         if inv.dataLen < 9 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | src :: dst :: auth :: _ =>
             execSplTransfer src dst auth 0 1 2 (memReadU64 mem (inv.dataPtr + 1))
           | _ => (1, mem)
       else if op == 12 then
         -- SPL Token v1 TransferChecked(amount: u64, decimals: u8): [src(W), mint, dst(W), auth(S)]
         if inv.dataLen < 10 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | src :: mint :: dst :: auth :: _ =>
             let amt := memReadU64 mem (inv.dataPtr + 1)
             let dec := mem (inv.dataPtr + 9)
@@ -755,7 +779,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else if op == 7 then
         -- SPL Token v1 MintTo(amount: u64): [mint(W), dst(W), auth(S)]
         if inv.dataLen < 9 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | mint :: dst :: auth :: _ =>
             let amt := memReadU64 mem (inv.dataPtr + 1)
             if !cpiCalleeIsWritable mem inv 0 mint ||
@@ -782,7 +806,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
         -- SPL Token v1 Burn(amount: u64): [src(W), mint(W), auth(S)]
         -- Rejects native wSOL accounts (`is_native != 0`, matching `TokenError::NativeNotSupported`)!
         if inv.dataLen < 9 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | src :: mint :: auth :: _ =>
             let amt := memReadU64 mem (inv.dataPtr + 1)
             if !cpiCalleeIsWritable mem inv 0 src ||
@@ -820,7 +844,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else if op == 6 then
         -- SPL Token v1 SetAuthority(authType: u8, newAuth: COption<Pubkey>): [target(W), curAuth(S)]
         if inv.dataLen < 3 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | tgt :: auth :: _ =>
             let authType := mem (inv.dataPtr + 1)
             let newOpt := mem (inv.dataPtr + 2)
@@ -871,7 +895,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
         -- `delegated_amount`, `close_authority`) before setting `state := 1` so dirty buffers
         -- can NEVER leak stale authority/delegate/native flags!
         if inv.dataLen < 33 then (1, mem)
-        else match inv.infos with
+        else match resolved with
           | acc :: mint :: _ =>
             if !cpiCalleeIsWritable mem inv 0 acc ||
                !memEq32 mem acc.ownerPtr inv.progKeyPtr ||

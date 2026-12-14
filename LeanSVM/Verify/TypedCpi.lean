@@ -354,19 +354,23 @@ theorem tokenTransferCheckedSigned_memStackOr
     (hOk : CPI.tokenTransferCheckedSigned tokProg src mint dst pda amt dec tagU32 keySeedPtr bump s = .ok () s') :
     s'.stackSp = s.stackSp - 448 ∧ s'.cpiHandler = s.cpiHandler ∧
     s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot ∧
-    accOwner s src = splTokenProgId ∧ accOwner s dst = splTokenProgId ∧
-    s.readU64 (src + ABI.accDataLenOffset) = 165 ∧ s.readU64 (dst + ABI.accDataLenOffset) = 165 ∧
+    accOwner s src = splTokenProgId ∧
+    (accKey s src ≠ accKey s dst → accOwner s dst = splTokenProgId ∧ s.readU64 (dst + ABI.accDataLenOffset) = 165) ∧
+    s.readU64 (src + ABI.accDataLenOffset) = 165 ∧
     MemStackOr s s' (fun x => inSpan src 253 x ∨ inSpan dst 253 x) := by
   rcases SplTokenSpecs.tokenTransferCheckedSigned_general_frame hPol hHand hSpLo hSpHi
       hTokLo hTokNW hTokId hSrcOk hDstOk hOk with
-    ⟨hSp, hH, hC, hSl, hSO, hDO, hSL, hDL, hFr⟩
-  refine ⟨hSp, hH, hC, hSl, hSO, hDO, hSL, hDL, fun x hx => ?_⟩
+    ⟨hSp, hH, hC, hSl, hSO, hDstFacts, hSelfFr, hSL, hFr⟩
+  refine ⟨hSp, hH, hC, hSl, hSO, hDstFacts, hSL, fun x hx => ?_⟩
   have hNotSt : STACK_MEM_HI.toNat ≤ x.toNat := Nat.le_of_not_lt fun hlt => hx (Or.inl hlt)
-  apply hFr x hNotSt
-  · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inl h)))
-  · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inr (Or.inl h))))
-  · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inr (Or.inr (Or.inl h)))))
-  · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inr (Or.inr (Or.inr h)))))
+  by_cases hEq : accKey s src = accKey s dst
+  · exact hSelfFr hEq x hNotSt
+  · have hDL := (hDstFacts hEq).2
+    apply hFr x hNotSt
+    · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inl h)))
+    · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inr (Or.inl h))))
+    · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inr (Or.inr (Or.inl h)))))
+    · intro h; exact hx (Or.inr (splTransferSignedFootprint_sub_slots hSL hDL hSrcOk hDstOk (Or.inr (Or.inr (Or.inr h)))))
 
 /-- **Pointer-Disjoint `CPI.tokenTransferCheckedSigned` Struct Preservation (`splTransferCheckedSigned_preserves_struct`)**:
     Preserves any `SpanValid base sz` struct disjoint from `src` and `dst` across PDA-signed SPL transfer. -/
@@ -387,7 +391,7 @@ theorem splTransferCheckedSigned_preserves_struct
     s'.stackSp = s.stackSp - 448 ∧ s'.cpiHandler = s.cpiHandler ∧
     s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
   rcases tokenTransferCheckedSigned_memStackOr hPol hHand hSpLo hSpHi hTokLo hTokNW hTokId hSrcOk hDstOk hOk with
-    ⟨hSp, hH, hC, hSl, _, _, _, _, hMem⟩
+    ⟨hSp, hH, hC, hSl, _, _, _, hMem⟩
   refine ⟨hMem.accMemUnchanged hv ?_, hSp, hH, hC, hSl⟩
   rintro x hx (hs | hd)
   · exact not_inSpan_of_spansDisjoint (spansDisjoint_symm hDisjSrc) hx hs
@@ -452,7 +456,17 @@ theorem splTransferCheckedSigned_bundle_frame
   rcases tokenTransferCheckedSigned_memStackOr hPol hHand hSpLo hSpHi
       hTok.2.2.2.1 (by have := hTok.2.2.2.2; omega) (hTok.1.trans hTokId)
       ⟨hSrc.2.2.2.1, hSrc.2.2.2.2⟩ ⟨hDst.2.2.2.1, hDst.2.2.2.2⟩ hOk with
-    ⟨hSp, hH, hC, hSl, hSO, hDO, hSL, hDL, hMem⟩
+    ⟨hSp, hH, hC, hSl, hSO, hDstFacts, hSL, hMem⟩
+  have ⟨hDO, hDL⟩ : accOwner s (b.slotPtr iDst.val) = splTokenProgId ∧
+      s.readU64 (b.slotPtr iDst.val + ABI.accDataLenOffset) = 165 := by
+    by_cases hEq : accKey s (b.slotPtr iSrc.val) = accKey s (b.slotPtr iDst.val)
+    · have hIdxEq : iSrc = iDst := Classical.byContradiction fun hNe => by
+        have hKNe := b.key_ne hNe hNdSrc hNdDst
+        rw [hSrc.1, hDst.1] at hEq
+        exact hKNe hEq
+      subst hIdxEq
+      exact ⟨hSO, hSL⟩
+    · exact hDstFacts hEq
   have h165 : (165 : UInt64).toNat = 165 := rfl
   have h88 : (88 : UInt64).toNat = 88 := rfl
   have hSrcI := b.slot_info hNdSrc
@@ -660,6 +674,7 @@ theorem systemTransfer_ok
     (hFromLo : ACC_MEM_LO.toNat ≤ fromAcc.toNat) (hFromNW : fromAcc.toNat + 88 ≤ 2 ^ 64)
     (hToLo : ACC_MEM_LO.toNat ≤ toAcc.toNat) (hToNW : toAcc.toNat + 88 ≤ 2 ^ 64)
     (hDisj : spansDisjoint (fromAcc + ABI.accLamportsOffset) 8 (toAcc + ABI.accLamportsOffset) 8)
+    (hDistinct : accKey s fromAcc ≠ accKey s toAcc)
     (hOk : CPI.systemTransfer sysProg fromAcc toAcc lamports s = .ok () s') :
     s'.stackSp = s.stackSp - 200 ∧ s'.cpiHandler = s.cpiHandler ∧
     s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot ∧
@@ -862,8 +877,51 @@ theorem systemTransfer_ok
       rw [u64_add_toNat_noWrap (by omega), hLamOff]
     have hFLamNW : (fromAcc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64 := by omega
     have hTLamNW : (toAcc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64 := by omega
+    have hInvMPtr : inv.metasPtr = b + 40 := hSIx.2.2.2.2.2.1
+    have hInvMLen : inv.metasLen = 2 := hSIx.2.2.2.2.2.2.1
+    have hMPtrNe0 : inv.metasPtr ≠ 0 := by
+      rw [hInvMPtr]
+      intro h0
+      have := congrArg UInt64.toNat h0
+      have h0n : (0 : UInt64).toNat = 0 := rfl
+      omega
+    have hMeta0 : memReadU64 sPrep.mem inv.metasPtr = AccountView.keyPtr fromAcc := by
+      rw [hInvMPtr, memReadU64_eq_readU64]
+      refine (readU64_eq_of_memEqRange (s1 := sPrep) (s2 := sM0) (by omega) fun x hx => ?_).trans hSM0.2.2.2.2.1
+      unfold inSpan at hx
+      rw [hSIx.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+          hSI1.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+          hSI0.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+          hSM1.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
+    have hMeta1 : memReadU64 sPrep.mem (inv.metasPtr + 16) = AccountView.keyPtr toAcc := by
+      rw [hInvMPtr, memReadU64_eq_readU64]
+      refine (readU64_eq_of_memEqRange (s1 := sPrep) (s2 := sM1) (by omega) fun x hx => ?_).trans hSM1.2.2.2.2.1
+      unfold inSpan at hx
+      rw [hSIx.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+          hSI1.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+          hSI0.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
+    obtain ⟨to', hToOr, hToKey, hInvRes⟩ :=
+      resolveDefaultCpiInfos_metas2_any sPrep.mem inv _ _ [] hInfo0 hInvMLen hMPtrNe0
+        (by rw [hMeta0]; exact memEq32_self sPrep.mem (AccountView.keyPtr fromAcc))
+        (by rw [hMeta1]; exact memEq32_self sPrep.mem (AccountView.keyPtr toAcc))
+    have hToEq : to' = SplTokenSpecs.tcInfo s (b + 72 + 56) toAcc := by
+      rcases hToOr with hEq | hEq
+      · exfalso
+        rw [hEq] at hToKey
+        change memEq32 sPrep.mem (AccountView.keyPtr fromAcc) (AccountView.keyPtr toAcc) = true at hToKey
+        apply hDistinct
+        have hKP1 := keyPtr_toNat_of_lt (a := fromAcc) (by omega)
+        have hKP2 := keyPtr_toNat_of_lt (a := toAcc) (by omega)
+        have hP := (memEq32_iff_readPubkey sPrep _ _).mp hToKey
+        rw [readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s) (by omega)
+              (fun x hx => hAbv x (by unfold inSpan at hx; omega)),
+            readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s) (by omega)
+              (fun x hx => hAbv x (by unfold inSpan at hx; omega))] at hP
+        exact hP
+      · exact hEq
+    subst hToEq
     rcases defaultCpiHandler_systemTransfer_frame_ok sPrep.mem proposedMem inv _ _ []
-        hProgSys (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp2) hInfo0
+        hProgSys (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp2) hInvRes
         hDisj hFLamNW hTLamNW hDefOk with
       ⟨hCS0, hCW0, hCW1, _, hOwn0, hBalLe, hNoOv, hFromPost, hToPost, hFr⟩
     rw [hInvDP, hAmt] at hBalLe hNoOv hFromPost hToPost
@@ -979,11 +1037,12 @@ theorem systemTransfer_preserves_struct
     (hFromLo : ACC_MEM_LO.toNat ≤ fromAcc.toNat) (hFromNW : fromAcc.toNat + 88 ≤ 2 ^ 64)
     (hToLo : ACC_MEM_LO.toNat ≤ toAcc.toNat) (hToNW : toAcc.toNat + 88 ≤ 2 ^ 64)
     (hDisj : spansDisjoint (fromAcc + ABI.accLamportsOffset) 8 (toAcc + ABI.accLamportsOffset) 8)
+    (hDistinct : accKey s fromAcc ≠ accKey s toAcc)
     (hOk : CPI.systemTransfer sysProg fromAcc toAcc lamports s = .ok () s') :
     AccMemUnchanged s s' base sz ∧
     s'.stackSp = s.stackSp - 200 ∧ s'.cpiHandler = s.cpiHandler ∧
     s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
-  rcases systemTransfer_ok hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId hFromLo hFromNW hToLo hToNW hDisj hOk with
+  rcases systemTransfer_ok hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId hFromLo hFromNW hToLo hToNW hDisj hDistinct hOk with
     ⟨hSp, hH, hC, hSl, _, _, _, _, _, _, _, hMem⟩
   refine ⟨hMem.accMemUnchanged hv ?_, hSp, hH, hC, hSl⟩
   rintro x hx (hf | ht)
@@ -1007,12 +1066,13 @@ theorem systemTransfer_preserves_array
     (hFromLo : ACC_MEM_LO.toNat ≤ fromAcc.toNat) (hFromNW : fromAcc.toNat + 88 ≤ 2 ^ 64)
     (hToLo : ACC_MEM_LO.toNat ≤ toAcc.toNat) (hToNW : toAcc.toNat + 88 ≤ 2 ^ 64)
     (hDisj : spansDisjoint (fromAcc + ABI.accLamportsOffset) 8 (toAcc + ABI.accLamportsOffset) 8)
+    (hDistinct : accKey s fromAcc ≠ accKey s toAcc)
     (hOk : CPI.systemTransfer sysProg fromAcc toAcc lamports s = .ok () s') :
     AccMemUnchanged s s' base (count * stride) ∧
     arrayView s' base count.toNat stride decodeElem = arrayView s base count.toNat stride decodeElem ∧
     arraySnapshot s' base count.toNat stride decodeElem = arraySnapshot s base count.toNat stride decodeElem := by
   have ⟨hUnch, _⟩ := systemTransfer_preserves_struct hPol hf.array_spanValid hDisjFrom hDisjTo
-    hHand hSpLo hSpHi hSysLo hSysNW hSysId hFromLo hFromNW hToLo hToNW hDisj hOk
+    hHand hSpLo hSpHi hSysLo hSysNW hSysId hFromLo hFromNW hToLo hToNW hDisj hDistinct hOk
   exact ⟨hUnch,
     (arrayView_eq_of_memEqRange hf hLocal hUnch).symm,
     (arraySnapshot_eq_of_memEqRange hf hLocal hUnch).symm⟩

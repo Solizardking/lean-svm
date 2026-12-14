@@ -333,7 +333,7 @@ theorem splHandlerGeom_of_slots {c metas signers ix} {progId : Pubkey}
 theorem splV1_transferChecked_handler_effect {mem mem' : UInt64 → UInt8} {inv : CpiInvocation}
     {src mint dst auth : CpiAccountInfo} {rest : List CpiAccountInfo}
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 10) (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hNotSelf : memEq32 mem src.keyPtr dst.keyPtr = false)
     (hGeom : SplTransferAuto.SplHandlerGeom src dst)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
@@ -350,7 +350,7 @@ theorem splV1_transferChecked_handler_effect {mem mem' : UInt64 → UInt8} {inv 
       ¬ inSpan src.lamportsPtr 8 x → ¬ inSpan dst.lamportsPtr 8 x → mem' x = mem x) := by
   have hEff : SplTransferAuto.SplDistinctEffect mem mem' src dst auth (memReadU64 mem (inv.dataPtr + 1)) := by
     rcases SplTransferAuto.spl_transfer_checked_handler_spec mem mem' inv src mint dst auth rest
-      hProg hLen hOp hInfos (fun _ => hGeom) hOk with ⟨hS, _⟩ | ⟨_, _, hE⟩
+      hProg hLen hOp hResolved (fun _ => hGeom) hOk with ⟨hS, _⟩ | ⟨_, _, hE⟩
     · rw [hNotSelf] at hS
       cases hS
     · exact hE
@@ -367,7 +367,7 @@ theorem splV1_transferChecked_handler_effect {mem mem' : UInt64 → UInt8} {inv 
       omega
     have hL10 : ¬ inv.dataLen < 10 := UInt64.not_lt.mpr hLen
     unfold defaultCpiHandler at hOk
-    simp only [hNotSys, hIsTok, hL1, hL10, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+    simp only [hNotSys, hIsTok, hL1, hL10, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
       show ((12 : UInt8) == 3) = false by decide, show ((12 : UInt8) == 12) = true by decide] at hOk
     by_cases hM : (!memEq32 mem mint.ownerPtr inv.progKeyPtr || !(mint.dataLen == 82) ||
         mem (mint.dataPtr + 45) != 1 || mem (mint.dataPtr + 44) != mem (inv.dataPtr + 9) ||
@@ -491,7 +491,7 @@ theorem tok22_transferChecked_handler_effect {mem mem' : UInt64 → UInt8} {inv 
 theorem splV1_mintTo_handler_effect {mem mem' : UInt64 → UInt8} {inv : CpiInvocation}
     {mint tok auth : CpiAccountInfo} {rest : List CpiAccountInfo}
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 9) (hOp : mem inv.dataPtr = 7)
-    (hInfos : inv.infos = mint :: tok :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (mint :: tok :: auth :: rest))
     (hMNW : (mint.dataPtr + 36).toNat + 8 ≤ 2 ^ 64)
     (hTNW : (tok.dataPtr + 64).toNat + 8 ≤ 2 ^ 64)
     (hDisj : spansDisjoint (tok.dataPtr + 64) 8 (mint.dataPtr + 36) 8)
@@ -507,7 +507,7 @@ theorem splV1_mintTo_handler_effect {mem mem' : UInt64 → UInt8} {inv : CpiInvo
   have hL1 := inv_not_lt1_of_ge9 hLen
   have hL9 : ¬ inv.dataLen < 9 := UInt64.not_lt.mpr hLen
   unfold defaultCpiHandler at hOk
-  simp only [hNotSys, hIsTok, hL1, hL9, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hL1, hL9, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((7 : UInt8) == 3) = false by decide, show ((7 : UInt8) == 12) = false by decide,
     show ((7 : UInt8) == 7) = true by decide] at hOk
   split at hOk
@@ -546,7 +546,7 @@ theorem splV1_mintTo_handler_effect {mem mem' : UInt64 → UInt8} {inv : CpiInvo
 theorem splV1_burn_handler_effect {mem mem' : UInt64 → UInt8} {inv : CpiInvocation}
     {tok mint auth : CpiAccountInfo} {rest : List CpiAccountInfo}
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 9) (hOp : mem inv.dataPtr = 8)
-    (hInfos : inv.infos = tok :: mint :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (tok :: mint :: auth :: rest))
     (hMNW : (mint.dataPtr + 36).toNat + 8 ≤ 2 ^ 64)
     (hTNW : (tok.dataPtr + 64).toNat + 65 ≤ 2 ^ 64)
     (hDisj : spansDisjoint (mint.dataPtr + 36) 8 (tok.dataPtr + 64) 8)
@@ -565,7 +565,7 @@ theorem splV1_burn_handler_effect {mem mem' : UInt64 → UInt8} {inv : CpiInvoca
   have hL1 := inv_not_lt1_of_ge9 hLen
   have hL9 : ¬ inv.dataLen < 9 := UInt64.not_lt.mpr hLen
   unfold defaultCpiHandler at hOk
-  simp only [hNotSys, hIsTok, hL1, hL9, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hL1, hL9, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((8 : UInt8) == 3) = false by decide, show ((8 : UInt8) == 12) = false by decide,
     show ((8 : UInt8) == 7) = false by decide, show ((8 : UInt8) == 8) = true by decide] at hOk
   split at hOk

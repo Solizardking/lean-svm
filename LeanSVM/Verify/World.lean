@@ -1278,7 +1278,7 @@ theorem vaultLedger_of_splTransferChecked_credit
     (hProg : isSplTokenV1Inv s.mem inv)
     (hLen : inv.dataLen ≥ 10)
     (hOp : s.mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos s.mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler s.mem inv = (0, s'.mem))
     (hDstVault : dst.dataPtr = AccountView.dataPtr vaultTok)
     (hNotSelf : memEq32 s.mem src.keyPtr dst.keyPtr = false)
@@ -1289,7 +1289,7 @@ theorem vaultLedger_of_splTransferChecked_credit
     (hRest : VaultLedgerTrace vaultTok s' s2 ts) :
     VaultLedgerTrace vaultTok s s2 (.credit (memReadU64 s.mem (inv.dataPtr + 1)) :: ts) := by
   have hSpec := defaultCpiHandler_splTransferChecked_ok s.mem s'.mem inv src mint dst auth rest
-    hProg hLen hOp hInfos hOk
+    hProg hLen hOp hResolved hOk
   have ⟨hNoOv, _, hDstUpd, _⟩ := hSpec.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
     hNotSelf hNonNat hDisj hSrcNW hDstNW
   refine VaultLedgerTrace.creditStep (s1 := s') ?_ ?_ hRest
@@ -1305,7 +1305,7 @@ theorem vaultLedger_of_splTransferChecked_debit
     (hProg : isSplTokenV1Inv s.mem inv)
     (hLen : inv.dataLen ≥ 10)
     (hOp : s.mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos s.mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler s.mem inv = (0, s'.mem))
     (hSrcVault : src.dataPtr = AccountView.dataPtr vaultTok)
     (hNotSelf : memEq32 s.mem src.keyPtr dst.keyPtr = false)
@@ -1316,7 +1316,7 @@ theorem vaultLedger_of_splTransferChecked_debit
     (hRest : VaultLedgerTrace vaultTok s' s2 ts) :
     VaultLedgerTrace vaultTok s s2 (.debit (memReadU64 s.mem (inv.dataPtr + 1)) :: ts) := by
   have hSpec := defaultCpiHandler_splTransferChecked_ok s.mem s'.mem inv src mint dst auth rest
-    hProg hLen hOp hInfos hOk
+    hProg hLen hOp hResolved hOk
   have hBal := hSpec.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
   have ⟨_, hSrcUpd, _, _⟩ := hSpec.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
     hNotSelf hNonNat hDisj hSrcNW hDstNW

@@ -478,8 +478,14 @@ theorem defaultCpiHandler_satisfies_cpiPolicy (progId : Pubkey) :
       memReadU64 mem (inv.progKeyPtr + 8) == 0xac79ebce46e1cbd9 &&
       memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
       memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = false := hTokF
-  simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hOk
-  cases hOk
+  cases hR : resolveDefaultCpiInfos mem inv with
+  | none =>
+    rw [hR] at hOk
+    cases hOk
+  | some resolved =>
+    rw [hR] at hOk
+    simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hOk
 
 /-- Lift SPL Token v1 `TransferChecked` directly to ANY `CpiPolicy progId h`! -/
 theorem cpiPolicy_splTransferChecked_ok {progId : Pubkey} {h : VerifyCpiHandler}
@@ -672,7 +678,14 @@ theorem defaultCpiHandler_satisfies_cpiPolicyAgaveStrict (progId : Pubkey) :
         memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
         memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = false :=
       splProgMatch_eq_false_of_not_spl hNotSpl
-    simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hRes; cases hRes
+    cases hR : resolveDefaultCpiInfos mem inv with
+    | none =>
+      rw [hR] at hRes
+      cases hRes
+    | some resolved =>
+      rw [hR] at hRes
+      simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hRes
+      cases hRes
 
 /-- Lift SPL Token v1 or System Program calls directly from `CpiPolicyAgave progId h` to `defaultCpiHandler`. -/
 theorem cpiPolicyAgave_agree_default {progId : Pubkey} {h : VerifyCpiHandler}

@@ -565,7 +565,8 @@ theorem step_tokenTransferChecked {token src mint dst authority : AccountView}
       splBalance u src = splBalance s src - amt ∧ splBalance u dst = splBalance s dst + amt ∧
       SplTokenSpecs.accCallerWritable s src = true ∧
       SplTokenSpecs.accCallerWritable s dst = true ∧
-      SplTokenSpecs.accCallerSigner s authority = true ∧
+      (∃ a ∈ [src, mint, dst, authority], accKey s a = accKey s authority ∧
+        SplTokenSpecs.accCallerSigner s a = true) ∧
       SymFrame (transferWrites src dst) s u ∧ MathSpecs.StackStep s u 376 ∧ f () u = .ok r t := by
   obtain ⟨⟨⟩, u, hu, next⟩ := (bind_ok_iff _ _ _ _ _).mp run
   obtain ⟨sp, _, _, slot, debit, credit, source, dest, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
@@ -591,7 +592,8 @@ theorem step_tokenTransferCheckedSigned {token src mint dst authority : AccountV
       splBalance u src = splBalance s src - amt ∧ splBalance u dst = splBalance s dst + amt ∧
       SplTokenSpecs.accCallerWritable s src = true ∧
       SplTokenSpecs.accCallerWritable s dst = true ∧
-      (SplTokenSpecs.accCallerSigner s authority = false →
+      ((∀ a ∈ [src, mint, dst, authority], accKey s a = accKey s authority →
+          SplTokenSpecs.accCallerSigner s a = false) →
         pdaDerive (pda3SeedsBytes tag (readPubkey s seed) bump) s.callerProgramId =
           pubkeyToBytes (accKey s authority)) ∧
       SymFrame (transferWrites src dst) s u ∧ MathSpecs.StackStep s u 448 ∧ f () u = .ok r t := by
@@ -669,9 +671,10 @@ private theorem splHandler {s t : SvmState} {token src mint dst authority : Acco
       CPI.tokenTransferChecked token src mint dst authority 5 6
       log64 0 0 0 0 0) s = .ok () t) :
     SymFrame (transferWrites src dst) s t ∧
-      SplTokenSpecs.accCallerSigner s authority = true := by
+      (∃ a ∈ [src, mint, dst, authority], accKey s a = accKey s authority ∧
+        SplTokenSpecs.accCallerSigner s a = true) := by
   svm_symexec run
-  exact ⟨by svm_frame_close, by assumption⟩
+  exact ⟨by svm_frame_close, ⟨_, by assumption, by assumption, by assumption⟩⟩
 
 private theorem signedHandler {s t : SvmState} {token src mint dst authority : AccountView}
     {tag : UInt32} {seed : Ptr} {bump : UInt8}
@@ -680,7 +683,8 @@ private theorem signedHandler {s t : SvmState} {token src mint dst authority : A
     (seedLo : ACC_MEM_LO.toNat ≤ seed.toNat) (seedEnd : seed.toNat + 32 < 2 ^ 64)
     (run : CPI.tokenTransferCheckedSigned token src mint dst authority 5 6 tag seed bump s = .ok () t) :
     splBalance t dst = splBalance s dst + 5 ∧
-      (SplTokenSpecs.accCallerSigner s authority = false →
+      ((∀ a ∈ [src, mint, dst, authority], accKey s a = accKey s authority →
+          SplTokenSpecs.accCallerSigner s a = false) →
         pdaDerive (pda3SeedsBytes tag (readPubkey s seed) bump) s.callerProgramId =
           pubkeyToBytes (accKey s authority)) := by
   svm_symexec run

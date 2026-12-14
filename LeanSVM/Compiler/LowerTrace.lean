@@ -297,11 +297,13 @@ structure ReplayState where
   usedScalarJoinLocs : List IRLoc := []
   scalarJoinRetriesLeft : Nat := 64
   jumpValueRetriesLeft : Nat := 16
+  zeroJoinRetriesLeft : Nat := 16
   nextJpScope : Nat := 0
   jpScopes : List (MonoVar × Nat) := []
   jpEntrySids : List (Nat × Nat) := []
   lookedUpJps : List Nat := []
   matchedJps : List Nat := []
+  realMatchedJps : List Nat := []
   failedBoolSlots : List (Nat × Nat) := []
   inDeadJp : Bool := false
   failedTailCalls : List (Lean.Name × IRLoc) := []
@@ -333,7 +335,14 @@ private instance : MonadLift (Except String) ReplayM where
 /-- Isolate join-tracking state across calls that reset `jpMap := []` so inner join IDs
     cannot collide with or pollute caller join observations. -/
 private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
-  let fresh := { st with jpScopes := [], lookedUpJps := [], matchedJps := [], failedBoolSlots := [] }
+  let fresh := {
+    st with
+    jpScopes := []
+    lookedUpJps := []
+    matchedJps := []
+    realMatchedJps := []
+    failedBoolSlots := []
+  }
   match EStateM.run action fresh with
   | .ok result next =>
     .ok result {
@@ -341,6 +350,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
       jpScopes := st.jpScopes
       lookedUpJps := st.lookedUpJps
       matchedJps := st.matchedJps
+      realMatchedJps := st.realMatchedJps
       failedBoolSlots := st.failedBoolSlots
     }
   | .error msg failed =>
@@ -349,6 +359,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
       jpScopes := st.jpScopes
       lookedUpJps := st.lookedUpJps
       matchedJps := st.matchedJps
+      realMatchedJps := st.realMatchedJps
       failedBoolSlots := st.failedBoolSlots
     }
 
@@ -366,8 +377,10 @@ private def attemptReplay (action : ReplayM α) : ReplayM (Option α) := fun st 
   | .ok result next => .ok (some result) next
   | .error _ failed => .ok none {
       st with
+      joinAttempts := failed.joinAttempts
       scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
       jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+      zeroJoinRetriesLeft := failed.zeroJoinRetriesLeft
       lookedUpJps := mergeVars failed.lookedUpJps st.lookedUpJps
       failedBoolSlots := mergeSlots failed.failedBoolSlots st.failedBoolSlots
       jpBlockHints := mergeHints failed.jpBlockHints st.jpBlockHints
@@ -412,6 +425,7 @@ where
         joinAttempts := st.joinAttempts + 1
         lookedUpJps := st.lookedUpJps.filter (· != jpSid)
         matchedJps := st.matchedJps.filter (· != jpSid)
+        realMatchedJps := st.realMatchedJps.filter (· != jpSid)
         failedBoolSlots := st.failedBoolSlots.filter (·.1 != jpSid)
       }
       match EStateM.run (attempt b) counted with
@@ -420,6 +434,7 @@ where
           next with
           lookedUpJps := next.lookedUpJps.filter (· != jpSid)
           matchedJps := next.matchedJps.filter (· != jpSid)
+          realMatchedJps := next.realMatchedJps.filter (· != jpSid)
           failedBoolSlots := next.failedBoolSlots.filter (·.1 != jpSid)
         }
       | .error cause failed =>
@@ -428,29 +443,34 @@ where
           | none => candidate
           | some prev => if candidate.2 > prev.2 then candidate else prev
         let wasLookedUp := jpSid ∈ failed.lookedUpJps
-        let wasMatched := jpSid ∈ failed.matchedJps
+        let wasRealMatched := jpSid ∈ failed.realMatchedJps
+        let wasZeroMatched := jpSid ∈ failed.matchedJps && !wasRealMatched
         let outerLooked := mergeVars (failed.lookedUpJps.filter (· != jpSid)) st.lookedUpJps
         let outerSlots := mergeSlots (failed.failedBoolSlots.filter (·.1 != jpSid)) st.failedBoolSlots
         let allHints := mergeHints failed.jpBlockHints st.jpBlockHints
-        if !wasLookedUp || wasMatched then
+        if !wasLookedUp || wasRealMatched || (wasZeroMatched && failed.zeroJoinRetriesLeft == 0) then
           .error best.1 {
             st with
-            joinAttempts := counted.joinAttempts
+            joinAttempts := failed.joinAttempts
             progress := max st.progress best.2
             scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
             jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+            zeroJoinRetriesLeft := failed.zeroJoinRetriesLeft
             nextJpScope := max st.nextJpScope failed.nextJpScope
             lookedUpJps := outerLooked
             matchedJps := mergeVars (failed.matchedJps.filter (· != jpSid)) st.matchedJps
+            realMatchedJps := mergeVars (failed.realMatchedJps.filter (· != jpSid)) st.realMatchedJps
             failedBoolSlots := outerSlots
             jpBlockHints := allHints
           }
         else
+          let nextZeroRetries := if wasZeroMatched then failed.zeroJoinRetriesLeft - 1 else failed.zeroJoinRetriesLeft
           go fuel (prioritizeHint jpKey allHints bs) {
             st with
-            joinAttempts := counted.joinAttempts
+            joinAttempts := failed.joinAttempts
             scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
             jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+            zeroJoinRetriesLeft := nextZeroRetries
             nextJpScope := max st.nextJpScope failed.nextJpScope
             lookedUpJps := outerLooked
             failedBoolSlots := outerSlots
@@ -910,9 +930,11 @@ private def replayUserApp (source : MonoProgram) (p : Program)
       let seen := (fn, loc) :: failed.failedTailCalls
       let fallbackSt := {
         saved with
+        joinAttempts := failed.joinAttempts
         failedTailCalls := seen
         scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
         jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+        zeroJoinRetriesLeft := failed.zeroJoinRetriesLeft
         lookedUpJps := mergeVars failed.lookedUpJps saved.lookedUpJps
         failedBoolSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
       }
@@ -923,9 +945,11 @@ private def replayUserApp (source : MonoProgram) (p : Program)
       | .error _ next =>
         set {
           failed with
+          joinAttempts := next.joinAttempts
           failedTailCalls := next.failedTailCalls
           scalarJoinRetriesLeft := next.scalarJoinRetriesLeft
           jumpValueRetriesLeft := next.jumpValueRetriesLeft
+          zeroJoinRetriesLeft := next.zeroJoinRetriesLeft
           lookedUpJps := mergeVars next.lookedUpJps failed.lookedUpJps
           failedBoolSlots := mergeSlots next.failedBoolSlots failed.failedBoolSlots
         }
@@ -1120,6 +1144,8 @@ private def replayUserApp (source : MonoProgram) (p : Program)
       let budget := min failed.scalarJoinRetriesLeft (max 32 (4 * newLocs.length))
       let mut retriesLeft := failed.scalarJoinRetriesLeft
       let mut jvRetriesLeft := failed.jumpValueRetriesLeft
+      let mut zjRetriesLeft := failed.zeroJoinRetriesLeft
+      let mut totalAttempts := failed.joinAttempts
       let mut seenLookedUp := mergeVars failed.lookedUpJps saved.lookedUpJps
       let mut seenSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
       let mut queue := initQueue
@@ -1139,9 +1165,11 @@ private def replayUserApp (source : MonoProgram) (p : Program)
             retriesLeft := retriesLeft - 1
             let retryState := {
               saved with
+              joinAttempts := totalAttempts
               noScalarJoinLocs := drop ++ saved.noScalarJoinLocs
               scalarJoinRetriesLeft := retriesLeft
               jumpValueRetriesLeft := jvRetriesLeft
+              zeroJoinRetriesLeft := zjRetriesLeft
             }
             match EStateM.run runInline retryState with
             | .ok id next =>
@@ -1154,6 +1182,8 @@ private def replayUserApp (source : MonoProgram) (p : Program)
             | .error msg2 failed2 =>
               retriesLeft := failed2.scalarJoinRetriesLeft
               jvRetriesLeft := failed2.jumpValueRetriesLeft
+              zjRetriesLeft := failed2.zeroJoinRetriesLeft
+              totalAttempts := failed2.joinAttempts
               seenLookedUp := mergeVars failed2.lookedUpJps seenLookedUp
               seenSlots := mergeSlots failed2.failedBoolSlots seenSlots
               let improved := failed2.progress > bestSt.progress
@@ -1168,10 +1198,13 @@ private def replayUserApp (source : MonoProgram) (p : Program)
                 queue := if improved then more ++ queue else queue ++ more
       set {
         bestSt with
+        joinAttempts := totalAttempts
         scalarJoinRetriesLeft := retriesLeft
         jumpValueRetriesLeft := jvRetriesLeft
+        zeroJoinRetriesLeft := zjRetriesLeft
         lookedUpJps := seenLookedUp
         matchedJps := saved.matchedJps
+        realMatchedJps := saved.realMatchedJps
         failedBoolSlots := seenSlots
       }
       throw bestMsg
@@ -1394,7 +1427,7 @@ def replay (source : MonoProgram) (p : Program) :
       let plausibleFold := match blk.term with
         | .jmp _ args => args.isEmpty && loc.stmtIdx == blk.stmts.size
         | _ => false
-      let mut staticFailure : Option (String × Nat × List MonoVar) := none
+      let mut staticFailure : Option (String × Nat × List MonoVar × List MonoVar) := none
       if kont.site.isSome then
         if let some (.ctorTag tag fields) := vars.lookup? discr then
           if !plausibleFold then return ← replayStatic tag fields
@@ -1406,12 +1439,14 @@ def replay (source : MonoProgram) (p : Program) :
           | .error msg failed =>
             set {
               saved with
+              joinAttempts := failed.joinAttempts
               scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
               jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+              zeroJoinRetriesLeft := failed.zeroJoinRetriesLeft
               lookedUpJps := mergeVars failed.lookedUpJps saved.lookedUpJps
               failedBoolSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
             }
-            staticFailure := some (msg, failed.progress, failed.matchedJps)
+            staticFailure := some (msg, failed.progress, failed.matchedJps, failed.realMatchedJps)
       if let some rep := vars.lookup? discr then
         let blk ← blockAt p loc
         if let .jmp tgt args := blk.term then
@@ -1429,11 +1464,12 @@ def replay (source : MonoProgram) (p : Program) :
                 unless LowerFold.checkZeroFold ctx n do throw "replay zero fold rejected"
                 return id
               if let some result := accepted then return result
-      if let some (msg, progress, matched) := staticFailure then
+      if let some (msg, progress, matched, realMatched) := staticFailure then
         modify fun st => {
           st with
           progress := max st.progress progress
           matchedJps := mergeVars matched st.matchedJps
+          realMatchedJps := mergeVars realMatched st.realMatchedJps
         }
         throw msg
       match vars.lookup? discr with
@@ -1594,8 +1630,10 @@ def replay (source : MonoProgram) (p : Program) :
                     if q.1 == sid then some q.2 else none
                   curSt := {
                     saved with
+                    joinAttempts := failed.joinAttempts
                     scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
                     jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+                    zeroJoinRetriesLeft := failed.zeroJoinRetriesLeft
                     nextJpScope := max curSt.nextJpScope failed.nextJpScope
                     lookedUpJps := mergeVars failed.lookedUpJps curSt.lookedUpJps
                     failedBoolSlots := mergeSlots
@@ -1609,8 +1647,10 @@ def replay (source : MonoProgram) (p : Program) :
               | some (msg, failed) =>
                 set {
                   failed with
+                  joinAttempts := curSt.joinAttempts
                   scalarJoinRetriesLeft := curSt.scalarJoinRetriesLeft
                   jumpValueRetriesLeft := curSt.jumpValueRetriesLeft
+                  zeroJoinRetriesLeft := curSt.zeroJoinRetriesLeft
                   nextJpScope := max curSt.nextJpScope failed.nextJpScope
                   lookedUpJps := mergeVars curSt.lookedUpJps failed.lookedUpJps
                   failedBoolSlots := mergeSlots curSt.failedBoolSlots failed.failedBoolSlots
@@ -1667,9 +1707,12 @@ def replay (source : MonoProgram) (p : Program) :
       modify fun st => {
         st with
         progress := st.progress + 1
-        matchedJps := match isRealJmp, sid?, st.inDeadJp with
-          | true, some sid, false => mergeVars [sid] st.matchedJps
-          | _, _, _ => st.matchedJps
+        matchedJps := match sid?, st.inDeadJp with
+          | some sid, false => mergeVars [sid] st.matchedJps
+          | _, _ => st.matchedJps
+        realMatchedJps := match isRealJmp, sid?, st.inDeadJp with
+          | true, some sid, false => mergeVars [sid] st.realMatchedJps
+          | _, _, _ => st.realMatchedJps
       }
       return reserved
     | .ret v =>

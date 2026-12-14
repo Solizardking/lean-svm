@@ -1132,8 +1132,8 @@ theorem log64_preserves_allocation_cursor (cursor : AllocationCursor) (mc : Mono
 
 namespace Step97
 
-/-- Unreferenced arity-compatible decoys precede the shared join, forcing the old search
-    to fail on each decoy. Both source branches jump to the same real destination. -/
+/-- Unreferenced arity-compatible decoys precede the shared join, forcing an unpruned
+    search to try a decoy before `jpBlockHints` redirects directly to the real destination. -/
 def sharedJoinTarget (decoys : Nat) : Program :=
   let base := LowerTrace.capturedJoinTarget
   let extras := (List.range decoys).map fun i =>
@@ -1169,7 +1169,7 @@ elab "shared_join_unpruned_evidence" : term => do
 
 def sharedJoinUnprunedEvidence : LowerEvidence := shared_join_unpruned_evidence
 
-/-- Execute all 24 failed decoys and check that rollback preserves the exact certificate. -/
+/-- Execute the unpruned search with decoy rollback and check the exact certificate matches. -/
 theorem sharedJoin_rollback :
     LowerTrace.emitRaw LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
       LowerTrace.capturedJoinSource [] false = .ok sharedJoinUnprunedEvidence ∧

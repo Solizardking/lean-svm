@@ -379,9 +379,71 @@ theorem erasedUnitHelper_validated :
       erasedUnitHelperEv.lowerCert = true := by
   decide +kernel
 
+/-- Depth-10 nested empty-arg joins whose jumps match at `bb0` via `checkJmpZero` and
+    terminate in `.unreach`. Without `zeroJoinRetriesLeft` and `matchedJps`, each level
+    retries `bb1` for `2^10 = 1024` exponential search and falsely marks inner joins dead. -/
+def nestedZeroJoinChainCode : Nat → MonoCode
+  | 0 => .unreach
+  | k + 1 => .jp (100 + k) [] (nestedZeroJoinChainCode k) (.jmp (100 + k) [])
+
+def nestedZeroJoinChainSource : MonoProgram :=
+  ⟨`nestedZeroJoinChain, [⟨`nestedZeroJoinChain, [0], nestedZeroJoinChainCode 10⟩]⟩
+
+def nestedZeroJoinChainTarget : Program :=
+  { entry := { name := "nestedZeroJoinChain", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .ret 0 },
+      { id := 1, term := .ret 0 }] }
+    rodata := ByteArray.empty }
+
+/-- Live zero-step outer join whose body contains a real inner join (`bb2`). Because the
+    zero-step outer join records `matchedJps`, `isDead` stays `false` when replaying its body,
+    so the inner join's real match still suppresses spurious retries. -/
+def nestedZeroJoinInnerCode : MonoCode :=
+  .jp 10 [] (.jp 11 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) (.ret 4))
+    (.jmp 11 [.var 0])) (.jmp 10 [])
+
+def nestedZeroJoinInnerSource : MonoProgram :=
+  ⟨`nestedZeroJoinInner, [⟨`nestedZeroJoinInner, [0], nestedZeroJoinInnerCode⟩]⟩
+
+def nestedZeroJoinInnerTarget : Program :=
+  { entry := { name := "nestedZeroJoinInner", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[2], stmts := #[.binOp .add64 4 2 0], term := .ret 4 },
+      { id := 2, params := #[3], stmts := #[.binOp .sub64 5 3 0], term := .ret 5 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "nested_zero_join_inner_ev" : term => do
+  match LowerTrace.emitRaw nestedZeroJoinInnerSource.entry nestedZeroJoinInnerTarget
+      nestedZeroJoinInnerSource [] with
+  | .error msg => throwError "nestedZeroJoinInner: {msg}"
+  | .ok ev => return toExpr ev
+
+def nestedZeroJoinInnerEv : LowerEvidence := nested_zero_join_inner_ev
+
 theorem jumpValueChain_depth10_fast :
     (LowerTrace.emitRaw jumpValueChainSource.entry jumpValueChainTarget
       jumpValueChainSource []).isOk = false := by
+  decide +kernel
+
+theorem nestedZeroJoinChain_depth10_bounded :
+    (LowerTrace.emitRaw nestedZeroJoinChainSource.entry nestedZeroJoinChainTarget
+      nestedZeroJoinChainSource []).isOk = false ∧
+    (match EStateM.run (LowerTrace.replay nestedZeroJoinChainSource nestedZeroJoinChainTarget 512
+        (nestedZeroJoinChainCode 10) ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none)
+        { regFacts := LowerTrace.replayRegFacts nestedZeroJoinChainTarget } with
+    | .error _ st => 10 < st.joinAttempts && st.joinAttempts < 64
+    | .ok _ _ => false) = true := by
+  decide +kernel
+
+theorem nestedZeroJoinInner_emitRaw :
+    LowerTrace.emitRaw nestedZeroJoinInnerSource.entry nestedZeroJoinInnerTarget
+      nestedZeroJoinInnerSource [] = .ok nestedZeroJoinInnerEv := by
+  kernel_refl_pruning
+
+theorem nestedZeroJoinInner_validated :
+    validateLowerProgramABI nestedZeroJoinInnerSource [] nestedZeroJoinInnerTarget
+      nestedZeroJoinInnerEv.lowerCert = true := by
   decide +kernel
 
 end LeanSVM.Compiler.LowerTraceJoinPruningRegression
@@ -401,6 +463,9 @@ end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.jumpValueChain_depth10_fast
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinChain_depth10_bounded
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinInner_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinInner_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.inlineCalleeSameJp_emitRaw

@@ -471,6 +471,7 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
 - **Separate read-only audit worktree from the push queue:** Run async post-push High-effort read-only audits in a dedicated clean detached worktree synced to the pushed commit so audits run immediately in parallel on a separate quota pool without blocking on or colliding with the main repo's serial `lake build` push queue.
 - **Match concurrency to API quota, not CPU cores:** On a 64-core box, Lean builds rarely saturate CPU; the real ceiling is API rate limits (`429`). Hold active Medium workers around **6–8 concurrent** (plus separate-pool High auditors) and resume any transient `429` immediately rather than spawning duplicates.
 - **Deterministic doc-anchor updates on batched LOC merges:** When landing multiple LOC-compression commits sequentially, update shifted `file.lean#L<old>` anchors in `README.md`/`AUDIT_CORE.md` via exact unique string-replacement + `scripts/check_docs.py` instead of `git apply` patches (which break on adjacent hunk context drift).
+- **Check worker `last_act` & transcript size periodically:** A 5-line transcript telemetry check (`full_KB`, `turns`, `last_act`) catches silent zombie `#eval` spins (`last_act > 15m` with no active `lake build`) and runaway context hogs (`>5 MB` / `>1,500` turns) early so stalled workers are killed and replaced with bounded 1–3 file replacements.
 
 
 

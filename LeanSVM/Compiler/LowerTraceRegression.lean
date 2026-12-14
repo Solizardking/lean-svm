@@ -1214,8 +1214,8 @@ theorem sharedJoin_fewer_attempts :
     LowerTrace.joinSearchAttempts LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
       LowerTrace.capturedJoinSource true = .ok 1 ∧
     LowerTrace.joinSearchAttempts LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
-      LowerTrace.capturedJoinSource false = .ok 25 ∧
-    1 < 25 := by
+      LowerTrace.capturedJoinSource false = .ok 2 ∧
+    1 < 2 := by
   refine ⟨?_, ?_, by decide⟩
   all_goals kernel_refl_before
 

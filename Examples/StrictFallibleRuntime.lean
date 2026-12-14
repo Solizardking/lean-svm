@@ -1498,7 +1498,7 @@ def scratchCheck (ctx : LowerCtx) (x : Input) : Bool :=
 
 theorem scratchCheck_sound {ctx x} (h : scratchCheck ctx x = true) (ms : MonoState) :
     ABIScratch ctx { x with privateRegion := lowerPrivate x } ms := by
-  intro code env k mc he n hn hcode hd call mode hc hm _ off hoff i hi
+  intro code env k mc he n hn hcode depth hd _ call mode hc hm _ off hoff i hi
   have hn' := List.all_eq_true.mp h n hn
   rw [hc, hm] at hn'
   cases heq : n.callDepth? with
@@ -1676,9 +1676,16 @@ theorem evil_runtime_outcome : FixtureOutcome evilStrict Err.invalidInstructionD
     "8acba9c883a51cb8476a7fa94fe77c357f49ab5743b5a80a5d49dca1c48eb2d9" := by
   have hs : SourceCorrespondence evilEntry evilStrictEvidence.monoProg evilStrictEvidence.rodata := by
     exact evil_correspondence
+  have hl : (if evilStrictEvidence.cursorScratch then
+      LowerABIEndToEnd.validateLowerProgramABICursorScratch evilStrictEvidence.monoProg
+        evilStrictEvidence.rodata evilStrict.rawProg evilStrictEvidence.lowerCert
+      else LowerABIEndToEnd.validateLowerProgramABI evilStrictEvidence.monoProg
+        evilStrictEvidence.rodata evilStrict.rawProg evilStrictEvidence.lowerCert) = true := by
+    have hc : evilStrictEvidence.cursorScratch = false := rfl
+    simpa only [hc, Bool.false_eq_true, ↓reduceIte] using evil_strict_lower
   obtain ⟨a, z, he, hb, hz, hc, hh, hm, hf, hu⟩ := strict_runtime_outcome_of_checked
-    evil_strict_lower evil_optimizer evil_strict_machine evil_strict_image evil_emission
-    hs (Or.inr ⟨lowerPrivate, evil_refinement⟩) evil_runtime runtime_input_rep evil_run_concrete
+    hl evil_optimizer evil_strict_machine evil_strict_image evil_emission
+    hs (Or.inr ⟨rfl, lowerPrivate, evil_refinement⟩) evil_runtime runtime_input_rep evil_run_concrete
   exact ⟨a, z, he, (hb.1.trans (congrArg sha256Hex he)).trans evil_strict_sha256,
     hb, hz, hc, hh, hm, hf, hu⟩
 
@@ -1687,9 +1694,16 @@ theorem packed_runtime_outcome : FixtureOutcome packedStrict 0 packedPost
     "9f4ae597729aeeca20218ed0f2fde1be253f98330ca9d288fff6da4c498232ab" := by
   have hs : SourceCorrespondence packedEntry packedStrictEvidence.monoProg packedStrictEvidence.rodata := by
     exact packed_correspondence
+  have hl : (if packedStrictEvidence.cursorScratch then
+      LowerABIEndToEnd.validateLowerProgramABICursorScratch packedStrictEvidence.monoProg
+        packedStrictEvidence.rodata packedStrict.rawProg packedStrictEvidence.lowerCert
+      else LowerABIEndToEnd.validateLowerProgramABI packedStrictEvidence.monoProg
+        packedStrictEvidence.rodata packedStrict.rawProg packedStrictEvidence.lowerCert) = true := by
+    have hc : packedStrictEvidence.cursorScratch = false := rfl
+    simpa only [hc, Bool.false_eq_true, ↓reduceIte] using packed_strict_lower
   obtain ⟨a, z, he, hb, hz, hc, hh, hm, hf, hu⟩ := strict_runtime_outcome_of_checked
-    packed_strict_lower packed_optimizer packed_strict_machine packed_strict_image packed_emission
-    hs (Or.inr ⟨lowerPrivate, packed_refinement⟩) packed_runtime runtime_input_rep packed_run
+    hl packed_optimizer packed_strict_machine packed_strict_image packed_emission
+    hs (Or.inr ⟨rfl, lowerPrivate, packed_refinement⟩) packed_runtime runtime_input_rep packed_run
   exact ⟨a, z, he, (hb.1.trans (congrArg sha256Hex he)).trans packed_strict_sha256,
     hb, hz, hc, hh, hm, hf, hu⟩
 
@@ -1699,10 +1713,18 @@ theorem fallible_runtime_outcome : FixtureOutcome packedFallibleStrict 0 packedP
   have hs : SourceCorrespondence packedFallibleEntry packedFallibleStrictEvidence.monoProg
     packedFallibleStrictEvidence.rodata := by
     exact packedFallible_correspondence
+  have hl : (if packedFallibleStrictEvidence.cursorScratch then
+      LowerABIEndToEnd.validateLowerProgramABICursorScratch packedFallibleStrictEvidence.monoProg
+        packedFallibleStrictEvidence.rodata packedFallibleStrict.rawProg packedFallibleStrictEvidence.lowerCert
+      else LowerABIEndToEnd.validateLowerProgramABI packedFallibleStrictEvidence.monoProg
+        packedFallibleStrictEvidence.rodata packedFallibleStrict.rawProg packedFallibleStrictEvidence.lowerCert) =
+      true := by
+    have hc : packedFallibleStrictEvidence.cursorScratch = false := rfl
+    simpa only [hc, Bool.false_eq_true, ↓reduceIte] using packedFallible_strict_lower
   obtain ⟨a, z, he, hb, hz, hc, hh, hm, hf, hu⟩ := strict_runtime_outcome_of_checked
-    packedFallible_strict_lower fallible_optimizer packedFallible_strict_machine packedFallible_strict_image
+    hl fallible_optimizer packedFallible_strict_machine packedFallible_strict_image
       fallible_emission
-    hs (Or.inr ⟨lowerPrivate, fallible_refinement⟩) fallible_runtime runtime_input_rep fallible_run
+    hs (Or.inr ⟨rfl, lowerPrivate, fallible_refinement⟩) fallible_runtime runtime_input_rep fallible_run
   exact ⟨a, z, he, (hb.1.trans (congrArg sha256Hex he)).trans packedFallible_strict_sha256,
     hb, hz, hc, hh, hm, hf, hu⟩
 

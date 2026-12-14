@@ -1634,7 +1634,8 @@ def replay (source : MonoProgram) (p : Program) :
       link reserved [entry]
       let ctx ← context source p
       let n ← requireSome "missing replay jump node" ctx.cert.nodes[reserved]?
-      unless LowerControl.checkJmp ctx n j args || LowerControl.checkJmpZero ctx n j args do
+      let isRealJmp := LowerControl.checkJmp ctx n j args
+      unless isRealJmp || LowerControl.checkJmpZero ctx n j args do
         if let some en := ctx.cert.nodes[entry]? then
           let blk? := (loc.func? p).bind (fun f => findBlock? f.blocks.toList loc.blockId)
           if let some blk := blk? then
@@ -1666,9 +1667,9 @@ def replay (source : MonoProgram) (p : Program) :
       modify fun st => {
         st with
         progress := st.progress + 1
-        matchedJps := match sid?, st.inDeadJp with
-          | some sid, false => mergeVars [sid] st.matchedJps
-          | _, _ => st.matchedJps
+        matchedJps := match isRealJmp, sid?, st.inDeadJp with
+          | true, some sid, false => mergeVars [sid] st.matchedJps
+          | _, _, _ => st.matchedJps
       }
       return reserved
     | .ret v =>

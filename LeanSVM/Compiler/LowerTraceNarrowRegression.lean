@@ -261,6 +261,27 @@ theorem e2e_join_widened_validate_program_abi :
   | .error e =>
     throw (IO.userError s!"emitRaw join-widened failed: {e}")
 
+private def competingConstMono : MonoProgram :=
+  ⟨`e, [⟨`e, [0],
+    .letBind 1 (.atom (.lit (.uint64 0)))
+      (.letBind 2 (.app `UInt64.decEq [.var 0, .var 1])
+        (.cases 2 [(0, [], .ret 1), (1, [],
+          .letBind 3 (.atom (.lit (.uint64 1)))
+            (.letBind 4 (.app `UInt8.toUInt64 [.var 3])
+              (.letBind 5 (.app `UInt64.decEq [.var 4, .var 0]) (.ret 5))))] none))⟩]⟩
+
+private def competingConstProg : Program :=
+  { entry := { name := "e", params := #[0], blocks := #[
+      ⟨0, #[], #[.constImm 1 0, .cmp .eq 2 0 1], .brCmpImm .eq 2 0 1 #[] 2 #[]⟩,
+      ⟨1, #[], #[], .ret 1⟩,
+      ⟨2, #[], #[.constImm 3 1, .cmp .eq 4 3 0], .ret 4⟩] }, rodata := ByteArray.empty }
+
+theorem competing_const_legacy_reg_priority :
+    (match LowerTrace.emitRaw `e competingConstProg competingConstMono [] with
+      | .ok ev => validateLowerProgramABI competingConstMono [] competingConstProg ev.lowerCert
+      | .error _ => false) = true := by
+  decide +kernel
+
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceNarrowRegression."
 
 end LeanSVM.Compiler.LowerTraceNarrowRegression

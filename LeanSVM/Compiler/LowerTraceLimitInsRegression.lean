@@ -248,7 +248,13 @@ theorem suspended_nonDirect_ret_body_marks_label :
     let ctxClean := suspRetCtx false
     let ctxSusp := suspRetCtx true
     suspendedLabel ctxSusp (some "mixUnit") = true ∧
-      suspendedLabel ctxClean (some "mixUnit") = false := by
+      suspendedLabel ctxClean (some "mixUnit") = false ∧
+      (match ctxSusp.cert.nodes[0]? with
+        | some n0 => checkFallibleCallLift ctxSusp n0
+        | none => false) = true ∧
+      (match ctxClean.cert.nodes[0]? with
+        | some n0 => checkFallibleCallLift ctxClean n0
+        | none => false) = false := by
   decide +kernel
 
 /-! ## 5. Scratch-aware cursor ABI validation (`validateLowerProgramABICursorScratch`) -/

@@ -127,7 +127,7 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
     Except String (LowerRule × VarRep × IRLoc) := do
   let blk ← blockAt p loc
   let ss := blk.stmts.toList.drop loc.stmtIdx
-  let fs := LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc ++ LowerRegFacts.atLoc p regFacts loc
+  let fs := LowerRegFacts.atLoc p regFacts loc ++ LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc
   match rhs with
   | .atom a =>
     let rep ← atomRep vars a
@@ -1733,8 +1733,7 @@ def replay (source : MonoProgram) (p : Program) :
       link reserved [entry]
       let ctx ← context source p
       let n ← requireSome "missing replay jump node" ctx.cert.nodes[reserved]?
-      let narrowFs := LowerNarrowMask.regFactsAtLocNarrow p (← get).narrowFacts loc ++
-        LowerRegFacts.atLoc p (← get).regFacts loc
+      let narrowFs := LowerNarrowMask.regFactsAtLocNarrow p (← get).narrowFacts loc
       let isRealJmp := LowerControl.checkJmp ctx n j args ||
         LowerControl.checkJmpFacts narrowFs ctx n j args
       unless isRealJmp || LowerControl.checkJmpZero ctx n j args ||

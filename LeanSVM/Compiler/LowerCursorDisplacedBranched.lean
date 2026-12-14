@@ -145,7 +145,7 @@ def checkBranchedClockWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerN
         | none => true
         | some zv => zv != shape.cmpVar && zv != shape.loadRes &&
             zv != shape.slotVar && zv != shape.s3Var) &&
-      varMapAvoids shape.cmpVar s.varMap &&
+      (shape.cmpVar != shape.loadRes) &&
       varMapAvoids shape.loadRes s.varMap &&
       s.varMap.all (fun p =>
         if p.1 = shape.slotVar then decide (p.2 = .reg ir.rSlot)
@@ -155,6 +155,7 @@ def checkBranchedClockWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerN
             (match ir.rZeroImm? with
              | some rZ => decide (p.2 = .reg rZ) && (rZ != ir.rCmp) && (rZ != ir.rSlot)
              | none => false)
+        else if p.1 = shape.cmpVar then decide (p.2 = .constScalar 1)
         else decide (p ∈ n.varMap) &&
           avoids ir.rPtr p.2 && avoids ir.rRc p.2 && optAvoids ir.rZeroImm? p.2 &&
           avoids ir.rCmp p.2 && avoids ir.rSlot p.2)
@@ -767,7 +768,7 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
             List.all_eq_true] at hrest
           obtain ⟨hL, hsVars⟩ := hrest
           obtain ⟨hL, havLoad⟩ := hL
-          obtain ⟨hL, havCmp⟩ := hL
+          obtain ⟨hL, hcmpNeLoad⟩ := hL
           obtain ⟨hL, havZero⟩ := hL
           obtain ⟨hL, havS2⟩ := hL
           obtain ⟨hL, havRcVal⟩ := hL
@@ -1181,11 +1182,12 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
             change evalMemPrim ctx.rodata `LeanSVM.rawStackAlloc [.scalar 40, .erased] mc = _
             rfl
           have hvarsPreserved : ∀ p ∈ s.varMap, p.1 ≠ shape.slotVar → p.1 ≠ shape.s3Var →
-              shape.zeroVar? ≠ some p.1 →
+              shape.zeroVar? ≠ some p.1 → p.1 ≠ shape.cmpVar →
               ∃ v, env.vars p.1 = some v ∧ VarRep.Matches st5 p.2 v := by
-            intro p hp hneSlot hneS3 hneZero
+            intro p hp hneSlot hneS3 hneZero hneCmp
             have hcheck := hsVars p hp
-            simp only [hneSlot, hneS3, hneZero, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+            simp only [hneSlot, hneS3, hneZero, hneCmp, ↓reduceIte, Bool.and_eq_true,
+              decide_eq_true_eq] at hcheck
             obtain ⟨⟨⟨⟨⟨hmem, hav1⟩, hav2⟩, hav3⟩, hav4⟩, hav5⟩ := hcheck
             obtain ⟨v, hve, hvm⟩ := hv p hmem
             refine ⟨v, hve, ?_⟩
@@ -1364,28 +1366,37 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
                         rw [hpr]
                         simp [VarRep.Matches, icEnd, st5, st4, st3, hzi, IRState.setVReg,
                           hzns, hznc]
-                · have hne1 : p.1 ≠ shape.allocRes := (varMapAvoids_iff _ _).mp havAlloc p hp
-                  have hne2 : p.1 ≠ shape.ptrVar := (varMapAvoids_iff _ _).mp havPtr p hp
-                  have hne3 : p.1 ≠ shape.s1Var := (varMapAvoids_iff _ _).mp havS1 p hp
-                  have hne4 : p.1 ≠ shape.rcVar := (varMapAvoids_iff _ _).mp havRc p hp
-                  have hne5 : p.1 ≠ shape.rcPair := (varMapAvoids_iff _ _).mp havRcPair p hp
-                  have hne6 : p.1 ≠ shape.rcValVar := (varMapAvoids_iff _ _).mp havRcVal p hp
-                  have hne7 : p.1 ≠ shape.s2Var := (varMapAvoids_iff _ _).mp havS2 p hp
-                  have hne8 : p.1 ≠ shape.cmpVar := (varMapAvoids_iff _ _).mp havCmp p hp
-                  have hne9 : p.1 ≠ shape.loadRes := (varMapAvoids_iff _ _).mp havLoad p hp
-                  obtain ⟨v, hve, hvm⟩ := hvarsPreserved p hp hps hps3 hpz
-                  refine ⟨v, ?_, hvm⟩
-                  cases hzv : shape.zeroVar? with
-                  | none =>
-                    simp [e9, e8, e7, e6, hzv, e5, e4, e3, e2, e1, MonoEnv.bind,
-                      hps3, hps, hne9, hne8, hne7, hne6, hne5, hne4, hne3, hne2, hne1, hve]
-                  | some zv =>
-                    have hnez : p.1 ≠ zv := by
-                      intro heq
-                      apply hpz
-                      rw [hzv, heq]
-                    simp [e9, e8, e7, e6, hzv, e5, e4, e3, e2, e1, MonoEnv.bind,
-                      hps3, hps, hne9, hne8, hnez, hne7, hne6, hne5, hne4, hne3, hne2, hne1, hve]
+                · by_cases hpc : p.1 = shape.cmpVar
+                  · have hcheck := hsVars p hp
+                    simp only [hps, hps3, hpz, ↓reduceIte] at hcheck
+                    simp only [hpc, ↓reduceIte, decide_eq_true_eq] at hcheck
+                    have hcmpNeS3 : shape.cmpVar ≠ shape.s3Var := hpc ▸ hps3
+                    have hcmpNeSlot : shape.cmpVar ≠ shape.slotVar := hpc ▸ hps
+                    refine ⟨.scalar 1, ?_, ?_⟩
+                    · simp [e9, e8, e7, MonoEnv.bind, hpc, hcmpNeS3, hcmpNeSlot, hcmpNeLoad]
+                    · rw [hcheck]
+                      rfl
+                  · have hne1 : p.1 ≠ shape.allocRes := (varMapAvoids_iff _ _).mp havAlloc p hp
+                    have hne2 : p.1 ≠ shape.ptrVar := (varMapAvoids_iff _ _).mp havPtr p hp
+                    have hne3 : p.1 ≠ shape.s1Var := (varMapAvoids_iff _ _).mp havS1 p hp
+                    have hne4 : p.1 ≠ shape.rcVar := (varMapAvoids_iff _ _).mp havRc p hp
+                    have hne5 : p.1 ≠ shape.rcPair := (varMapAvoids_iff _ _).mp havRcPair p hp
+                    have hne6 : p.1 ≠ shape.rcValVar := (varMapAvoids_iff _ _).mp havRcVal p hp
+                    have hne7 : p.1 ≠ shape.s2Var := (varMapAvoids_iff _ _).mp havS2 p hp
+                    have hne9 : p.1 ≠ shape.loadRes := (varMapAvoids_iff _ _).mp havLoad p hp
+                    obtain ⟨v, hve, hvm⟩ := hvarsPreserved p hp hps hps3 hpz hpc
+                    refine ⟨v, ?_, hvm⟩
+                    cases hzv : shape.zeroVar? with
+                    | none =>
+                      simp [e9, e8, e7, e6, hzv, e5, e4, e3, e2, e1, MonoEnv.bind,
+                        hps3, hps, hne9, hpc, hne7, hne6, hne5, hne4, hne3, hne2, hne1, hve]
+                    | some zv =>
+                      have hnez : p.1 ≠ zv := by
+                        intro heq
+                        apply hpz
+                        rw [hzv, heq]
+                      simp [e9, e8, e7, e6, hzv, e5, e4, e3, e2, e1, MonoEnv.bind,
+                        hps3, hps, hne9, hpc, hnez, hne7, hne6, hne5, hne4, hne3, hne2, hne1, hve]
 
 end LeanSVM.Compiler.LowerCursorDisplacedBranched
 

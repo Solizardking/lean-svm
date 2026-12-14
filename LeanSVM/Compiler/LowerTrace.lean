@@ -1168,11 +1168,22 @@ private def replayUserApp (source : MonoProgram) (p : Program)
           kont depth (some resumeId))
     return id
   let saved ← get
+  let tailErr? ←
+    if tailKont?.isSome then
+      match EStateM.run tryTailWrapperBody saved with
+      | .ok id next =>
+        set next
+        return id
+      | .error msg failed => pure (some (msg, failed))
+    else pure none
   match EStateM.run runInline saved with
   | .ok id next =>
     set next
     return id
   | .error msg failed =>
+    let (msg, failed) := match tailErr? with
+      | some (tm, tf) => if tf.progress > failed.progress then (tm, tf) else (msg, failed)
+      | none => (msg, failed)
     let addedCount := failed.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
     if addedCount > 0 && failed.scalarJoinRetriesLeft > 0 then
       let newLocs := (failed.usedScalarJoinLocs.take addedCount).eraseDups
@@ -1405,9 +1416,15 @@ def replay (source : MonoProgram) (p : Program) :
                   [(zv, zeroRep)]
                 else []
               | none => []
+            let cmpEntry :=
+              if shape.cmpVar != shape.slotVar && shape.cmpVar != shape.s3Var &&
+                  shape.cmpVar != shape.loadRes &&
+                  (match shape.zeroVar? with | none => true | some zv => zv != shape.cmpVar) then
+                [(shape.cmpVar, VarRep.constScalar 1)]
+              else []
             let postVars :=
               (shape.slotVar, VarRep.reg ir.rSlot) :: (shape.s3Var, VarRep.erased) ::
-                (zeroEntry ++ survived)
+                (zeroEntry ++ cmpEntry ++ survived)
             let id ← node code loc vars .mem kont jpMap depth reuse
             let succ ← replay source p fuel shape.body ⟨loc.helperLabel?, ir.okBid, 1⟩ postVars
               jpMap kont depth none

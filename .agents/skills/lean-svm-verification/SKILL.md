@@ -328,6 +328,12 @@ See [§31. AccountFrameAuto](references/account-frame-auto.md) for checked examp
 `executeChainTxn`, then lift a data-only frame to typed record, byte, SPL and account database
 observations with `svm_commit_wire`. See [§33. TxCommitAuto](references/tx-commit-auto.md) for checked examples.
 
+**C18. Concrete witness serialization & step extractors (`LeanSVM.Verify.WitnessAuto`; standalone import).**
+Provides `BufPiece`/`baOfPieces`, O(1) `fastSerializeMem`/`fastSerializeTxWithCpi` with kernel equality to `serializeTx`/`serializeTxWithCpi`, `mkChain` (with `keysConsistent` proved once), `find?_key_{hit,miss}`, and `stepOk`/`stepErrCode`/`stepOkU64`/`stepOkPred` + `of_*` extractors.
+
+**C19. Linked-CPI swap combinators & serialized-skeleton framing (`LeanSVM.Verify.LinkedCpiAuto`; standalone import).**
+Provides `serializeTxWithLinkedCpi`/`swapCpi` and `SwapCpiFree` combinators for CPI-free `SolanaM` primitives, plus `WallFrame` helpers (`data_slot_disjoint_hdr`, `data_slot_outside_pt`, `nextCursor_of_hdr_agree`, `readPubkey_progId_of_outside_slots`, `wallFrame_preserves_serialized_skeleton`) preserving headers, cursors, `numAccs`, `ixLen`, and `progId`.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

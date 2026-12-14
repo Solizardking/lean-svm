@@ -10,8 +10,8 @@ open LeanSVM LeanSVM.Compiler LowerSource LowerCertificate LowerABIEndToEnd
     The fixture header holds account count, account data pointer and instruction-data pointer. -/
 @[noinline] def handleEvil (input : Ptr) : SolanaM Unit := do
   let n ← rawLoadU64 input
-  let d ← rawLoadU64 (input + 8)
-  let ix ← rawLoadU64 (input + 16)
+  let d := input + 64
+  let ix := input + 128
   SolanaM.require (n != 0) Err.invalidInstructionData
   let attackMode ← rawLoadU64 (d + 48)
   let reqSeq ← rawLoadU64 (ix + 24)
@@ -453,7 +453,7 @@ theorem packedFallible_strict_sidecar :
 /-- Pinned SHA-256 of every byte of the strict ELF, independently reduced in the kernel. -/
 theorem evil_strict_sha256 :
     CertifiedAdmissibility.sha256Hex evilStrict.elfBytes =
-      "8acba9c883a51cb8476a7fa94fe77c357f49ab5743b5a80a5d49dca1c48eb2d9" := by
+      "3704ee7f872a1da2f638bccfa73e096312072db8376a2d282613b0a7d86a6467" := by
   decide +kernel
 
 /-- Pinned SHA-256 of every byte of the strict ELF, independently reduced in the kernel. -/

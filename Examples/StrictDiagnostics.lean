@@ -307,7 +307,7 @@ theorem first_failure :
 
 /-- Core errors are preserved verbatim, before any extraction or replay is attempted. -/
 theorem compile_failure (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions) (msg : String)
-    (h : compileEntrypointCertifiedCore env entry false = .error msg) :
+    (h : compileEntrypointCertifiedCore env entry true = .error msg) :
     diagnoseStrict env entry opts = .error (.compileFailed msg) := by
   simp [diagnoseStrict, h, Except.mapError, bind, Except.bind]
 

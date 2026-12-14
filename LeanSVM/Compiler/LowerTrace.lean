@@ -304,6 +304,7 @@ structure ReplayState where
   lookedUpJps : List Nat := []
   matchedJps : List Nat := []
   realMatchedJps : List Nat := []
+  anyMatchedJps : List Nat := []
   failedBoolSlots : List (Nat × Nat) := []
   inDeadJp : Bool := false
   failedTailCalls : List (Lean.Name × IRLoc) := []
@@ -341,6 +342,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
     lookedUpJps := []
     matchedJps := []
     realMatchedJps := []
+    anyMatchedJps := []
     failedBoolSlots := []
   }
   match EStateM.run action fresh with
@@ -351,6 +353,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
       lookedUpJps := st.lookedUpJps
       matchedJps := st.matchedJps
       realMatchedJps := st.realMatchedJps
+      anyMatchedJps := st.anyMatchedJps
       failedBoolSlots := st.failedBoolSlots
     }
   | .error msg failed =>
@@ -360,6 +363,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
       lookedUpJps := st.lookedUpJps
       matchedJps := st.matchedJps
       realMatchedJps := st.realMatchedJps
+      anyMatchedJps := st.anyMatchedJps
       failedBoolSlots := st.failedBoolSlots
     }
 
@@ -401,20 +405,25 @@ theorem indexedMemo_rollback (action : ReplayM α) (st : ReplayState) (msg : Str
 
 /-- Failed candidates restore reservations, memo and helpers. Only the deepest diagnostic
     and its high-water mark survive. Ties keep the first candidate in search order.
-    Exact search pruning for `.jp jp`:
+    Search pruning for `.jp jp`:
     - If `jp` was never looked up before failure (`!(jp ∈ failed.lookedUpJps)`), the candidate
       block was never observed, so no other candidate can avoid the failure.
-    - If `jp` already matched a live `.jmp jp` edge (`jp ∈ failed.matchedJps`), the fixed IR
-      terminator uniquely pins this block ID, so no other block can pass that `checkJmp`.
-    In either case backtracking stops immediately, keeping nested `.jp` search linear. -/
+    - If `jp` matched a live `.jmp jp` edge that cannot also match via `checkJmpZero` at the
+      same location (`jp ∈ failed.realMatchedJps`), the IR terminator uniquely pins this
+      block ID, so backtracking stops immediately.
+    - If `jp` matched via `checkJmpZero`, an ambiguous zero-step-eligible real jump, or inside
+      a dead join (`jp ∈ failed.anyMatchedJps && !wasRealMatched`), retrying another candidate
+      is bounded by `zeroJoinRetriesLeft` (restored on success so independent joins do not
+      exhaust the budget, and charged only when another candidate remains). -/
 private def chooseBlock (jpSid : Nat) (jpKey : Option String × MonoVar)
     (attempt : Block → ReplayM Nat) (blocks : List Block) :
     ReplayM Nat :=
   fun st =>
     let init := prioritizeHint jpKey st.jpBlockHints blocks
-    go init.length init st none
+    go st.zeroJoinRetriesLeft init.length init st none
 where
-  go : Nat → List Block → ReplayState → Option (String × Nat) → EStateM.Result String ReplayState Nat
+  go (initZeroRetries : Nat) :
+      Nat → List Block → ReplayState → Option (String × Nat) → EStateM.Result String ReplayState Nat
     | _, [], st, best => .error (best.map (·.1) |>.getD "no checked replay join block")
         { st with progress := max st.progress (best.map (·.2) |>.getD 0) }
     | 0, _, st, best => .error (best.map (·.1) |>.getD "no checked replay join block")
@@ -426,15 +435,18 @@ where
         lookedUpJps := st.lookedUpJps.filter (· != jpSid)
         matchedJps := st.matchedJps.filter (· != jpSid)
         realMatchedJps := st.realMatchedJps.filter (· != jpSid)
+        anyMatchedJps := st.anyMatchedJps.filter (· != jpSid)
         failedBoolSlots := st.failedBoolSlots.filter (·.1 != jpSid)
       }
       match EStateM.run (attempt b) counted with
       | .ok result next =>
         .ok result {
           next with
+          zeroJoinRetriesLeft := initZeroRetries
           lookedUpJps := next.lookedUpJps.filter (· != jpSid)
           matchedJps := next.matchedJps.filter (· != jpSid)
           realMatchedJps := next.realMatchedJps.filter (· != jpSid)
+          anyMatchedJps := next.anyMatchedJps.filter (· != jpSid)
           failedBoolSlots := next.failedBoolSlots.filter (·.1 != jpSid)
         }
       | .error cause failed =>
@@ -444,11 +456,12 @@ where
           | some prev => if candidate.2 > prev.2 then candidate else prev
         let wasLookedUp := jpSid ∈ failed.lookedUpJps
         let wasRealMatched := jpSid ∈ failed.realMatchedJps
-        let wasZeroMatched := jpSid ∈ failed.matchedJps && !wasRealMatched
+        let wasZeroMatched := jpSid ∈ failed.anyMatchedJps && !wasRealMatched
         let outerLooked := mergeVars (failed.lookedUpJps.filter (· != jpSid)) st.lookedUpJps
         let outerSlots := mergeSlots (failed.failedBoolSlots.filter (·.1 != jpSid)) st.failedBoolSlots
         let allHints := mergeHints failed.jpBlockHints st.jpBlockHints
-        if !wasLookedUp || wasRealMatched || (wasZeroMatched && failed.zeroJoinRetriesLeft == 0) then
+        if !wasLookedUp || wasRealMatched || bs.isEmpty ||
+            (wasZeroMatched && failed.zeroJoinRetriesLeft == 0) then
           .error best.1 {
             st with
             joinAttempts := failed.joinAttempts
@@ -460,12 +473,13 @@ where
             lookedUpJps := outerLooked
             matchedJps := mergeVars (failed.matchedJps.filter (· != jpSid)) st.matchedJps
             realMatchedJps := mergeVars (failed.realMatchedJps.filter (· != jpSid)) st.realMatchedJps
+            anyMatchedJps := mergeVars (failed.anyMatchedJps.filter (· != jpSid)) st.anyMatchedJps
             failedBoolSlots := outerSlots
             jpBlockHints := allHints
           }
         else
           let nextZeroRetries := if wasZeroMatched then failed.zeroJoinRetriesLeft - 1 else failed.zeroJoinRetriesLeft
-          go fuel (prioritizeHint jpKey allHints bs) {
+          go initZeroRetries fuel (prioritizeHint jpKey allHints bs) {
             st with
             joinAttempts := failed.joinAttempts
             scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
@@ -1205,6 +1219,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
         lookedUpJps := seenLookedUp
         matchedJps := saved.matchedJps
         realMatchedJps := saved.realMatchedJps
+        anyMatchedJps := saved.anyMatchedJps
         failedBoolSlots := seenSlots
       }
       throw bestMsg
@@ -1427,7 +1442,7 @@ def replay (source : MonoProgram) (p : Program) :
       let plausibleFold := match blk.term with
         | .jmp _ args => args.isEmpty && loc.stmtIdx == blk.stmts.size
         | _ => false
-      let mut staticFailure : Option (String × Nat × List MonoVar × List MonoVar) := none
+      let mut staticFailure : Option (String × Nat × List MonoVar × List MonoVar × List MonoVar) := none
       if kont.site.isSome then
         if let some (.ctorTag tag fields) := vars.lookup? discr then
           if !plausibleFold then return ← replayStatic tag fields
@@ -1446,7 +1461,8 @@ def replay (source : MonoProgram) (p : Program) :
               lookedUpJps := mergeVars failed.lookedUpJps saved.lookedUpJps
               failedBoolSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
             }
-            staticFailure := some (msg, failed.progress, failed.matchedJps, failed.realMatchedJps)
+            staticFailure := some
+              (msg, failed.progress, failed.matchedJps, failed.realMatchedJps, failed.anyMatchedJps)
       if let some rep := vars.lookup? discr then
         let blk ← blockAt p loc
         if let .jmp tgt args := blk.term then
@@ -1464,12 +1480,13 @@ def replay (source : MonoProgram) (p : Program) :
                 unless LowerFold.checkZeroFold ctx n do throw "replay zero fold rejected"
                 return id
               if let some result := accepted then return result
-      if let some (msg, progress, matched, realMatched) := staticFailure then
+      if let some (msg, progress, matched, realMatched, anyMatched) := staticFailure then
         modify fun st => {
           st with
           progress := max st.progress progress
           matchedJps := mergeVars matched st.matchedJps
           realMatchedJps := mergeVars realMatched st.realMatchedJps
+          anyMatchedJps := mergeVars anyMatched st.anyMatchedJps
         }
         throw msg
       match vars.lookup? discr with
@@ -1704,15 +1721,27 @@ def replay (source : MonoProgram) (p : Program) :
               if !mismatched.isEmpty then
                 modify fun st => { st with failedBoolSlots := mergeSlots mismatched st.failedBoolSlots }
         throw "replay jump rejected"
+      let altZeroPossible :=
+        loc.stmtIdx == 0 &&
+        match (loc.func? p).bind (fun f => findBlock? f.blocks.toList loc.blockId) with
+        | some currBlk =>
+          match currBlk.term with
+          | .jmp tgt _ => currBlk.id != tgt && currBlk.params.size <= args.length
+          | _ => true
+        | none => true
+      let isPinnedRealJmp := isRealJmp && !altZeroPossible
       modify fun st => {
         st with
         progress := st.progress + 1
         matchedJps := match sid?, st.inDeadJp with
           | some sid, false => mergeVars [sid] st.matchedJps
           | _, _ => st.matchedJps
-        realMatchedJps := match isRealJmp, sid?, st.inDeadJp with
+        realMatchedJps := match isPinnedRealJmp, sid?, st.inDeadJp with
           | true, some sid, false => mergeVars [sid] st.realMatchedJps
           | _, _, _ => st.realMatchedJps
+        anyMatchedJps := match sid? with
+          | some sid => mergeVars [sid] st.anyMatchedJps
+          | none => st.anyMatchedJps
       }
       return reserved
     | .ret v =>

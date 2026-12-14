@@ -379,9 +379,9 @@ theorem erasedUnitHelper_validated :
       erasedUnitHelperEv.lowerCert = true := by
   decide +kernel
 
-/-- Depth-10 nested empty-arg joins whose jumps match at `bb0` via `checkJmpZero` and
-    terminate in `.unreach`. Without `zeroJoinRetriesLeft` and `matchedJps`, each level
-    retries `bb1` for `2^10 = 1024` exponential search and falsely marks inner joins dead. -/
+/-- Depth-10 nested empty-arg joins over two mutually jumping empty-arg blocks (`bb0 ↔ bb1`),
+    terminating in `.unreach`. Without `zeroJoinRetriesLeft` and `anyMatchedJps`, both live
+    and dead chains explore `2^10 = 1024`+ exponential paths. -/
 def nestedZeroJoinChainCode : Nat → MonoCode
   | 0 => .unreach
   | k + 1 => .jp (100 + k) [] (nestedZeroJoinChainCode k) (.jmp (100 + k) [])
@@ -391,13 +391,83 @@ def nestedZeroJoinChainSource : MonoProgram :=
 
 def nestedZeroJoinChainTarget : Program :=
   { entry := { name := "nestedZeroJoinChain", params := #[0], isEntry := true, blocks := #[
-      { id := 0, term := .ret 0 },
-      { id := 1, term := .ret 0 }] }
+      { id := 0, term := .jmp 1 #[] },
+      { id := 1, term := .jmp 0 #[] }] }
     rodata := ByteArray.empty }
 
-/-- Live zero-step outer join whose body contains a real inner join (`bb2`). Because the
+/-- Unused outer join wrapping `nestedZeroJoinChainCode 10` over `bb1 ↔ bb2` (`inDeadJp = true`).
+    Separating `anyMatchedJps` from live-edge `matchedJps` keeps dead-join search bounded. -/
+def deadNestedZeroJoinChainSource : MonoProgram :=
+  ⟨`deadNestedZeroJoinChain,
+    [⟨`deadNestedZeroJoinChain, [0], .jp 99 [] (nestedZeroJoinChainCode 10) (.ret 0)⟩]⟩
+
+def deadNestedZeroJoinChainTarget : Program :=
+  { entry := { name := "deadNestedZeroJoinChain", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .ret 0 },
+      { id := 1, term := .jmp 2 #[] },
+      { id := 2, term := .jmp 1 #[] }] }
+    rodata := ByteArray.empty }
+
+/-- Shared empty-arg inner join (`jp 11`) reached via `bb2` (which also jumps to `bb1`) on
+    arm 0 and `bb3 → bb2` on arm 1. Because `bb2` can match via `checkJmpZero`, matching
+    `bb2 → bb1` via `checkJmp` must NOT pin `bb1` and prune `bb2`. -/
+def mixedZeroRealSharedJoinCode : MonoCode :=
+  .jp 10 []
+    (.jp 11 [] (.jp 12 [] (.ret 0) (.jmp 12 []))
+      (.letBind 1 (.atom (.lit (.uint64 0)))
+        (.letBind 2 (.app ``UInt64.decEq [.var 0, .var 1])
+          (.cases 2 [(0, [], .jmp 11 []), (1, [], .jmp 11 [])] none))))
+    (.jmp 10 [])
+
+def mixedZeroRealSharedJoinSource : MonoProgram :=
+  ⟨`mixedZeroRealSharedJoin, [⟨`mixedZeroRealSharedJoin, [0], mixedZeroRealSharedJoinCode⟩]⟩
+
+def mixedZeroRealSharedJoinTarget : Program :=
+  { entry := { name := "mixedZeroRealSharedJoin", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 1 0, .cmp .eq 2 0 1],
+        term := .brCmpImm .eq 2 0 2 #[] 3 #[] },
+      { id := 1, term := .ret 0 },
+      { id := 2, term := .jmp 1 #[] },
+      { id := 3, term := .jmp 2 #[] }] }
+    rodata := ByteArray.empty }
+
+/-- 19 independent `cases` arms each requiring one zero-step retry before its real destination.
+    Restoring `zeroJoinRetriesLeft` on `chooseBlock` success accepts arbitrarily many arms. -/
+def independentZeroArm (k : Nat) : MonoCode :=
+  .jp (200 + k) []
+    (.letBind (300 + k) (.app ``UInt64.add [.var 0, .var 0]) (.ret (300 + k)))
+    (.jmp (200 + k) [])
+
+def manyIndependentZeroRetriesCode : Nat → MonoCode
+  | 0 => independentZeroArm 0
+  | k + 1 =>
+    .letBind (500 + k) (.atom (.lit (.uint64 (UInt64.ofNat (k + 1)))))
+      (.letBind (400 + k) (.app ``UInt64.decEq [.var 0, .var (500 + k)])
+        (.cases (400 + k)
+          [(0, [], manyIndependentZeroRetriesCode k), (1, [], independentZeroArm (k + 1))] none))
+
+def manyIndependentZeroRetriesSource : MonoProgram :=
+  ⟨`manyIndependentZeroRetries,
+    [⟨`manyIndependentZeroRetries, [0], manyIndependentZeroRetriesCode 18⟩]⟩
+
+def manyIndependentZeroRetriesTarget : Program :=
+  let mkArm (i : Nat) : List Block :=
+    let base := 10 * i + 1
+    [ { id := 3 * i, stmts := #[.constImm base (UInt64.ofNat (18 - i)), .cmp .eq (base + 1) 0 base],
+        term := .brCmpImm .eq (base + 1) 0 (3 * i + 3) #[] (3 * i + 1) #[] },
+      { id := 3 * i + 1, term := .jmp (3 * i + 2) #[] },
+      { id := 3 * i + 2, stmts := #[.binOp .add64 (base + 2) 0 0], term := .ret (base + 2) } ]
+  let blks := (List.range 18).flatMap mkArm ++
+    [ { id := 54, term := .jmp 55 #[] },
+      { id := 55, stmts := #[.binOp .add64 999 0 0], term := .ret 999 } ]
+  { entry := { name := "manyIndependentZeroRetries", params := #[0], isEntry := true,
+               blocks := blks.toArray }
+    rodata := ByteArray.empty }
+
+/-- Live zero-step outer join whose body contains a real inner join (`bb1`). Because the
     zero-step outer join records `matchedJps`, `isDead` stays `false` when replaying its body,
-    so the inner join's real match still suppresses spurious retries. -/
+    so a failing continuation after the inner pinned real jump stops after 1 inner attempt
+    instead of retrying decoy `bb2`. -/
 def nestedZeroJoinInnerCode : MonoCode :=
   .jp 10 [] (.jp 11 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) (.ret 4))
     (.jmp 11 [.var 0])) (.jmp 10 [])
@@ -412,6 +482,36 @@ def nestedZeroJoinInnerTarget : Program :=
       { id := 2, params := #[3], stmts := #[.binOp .sub64 5 3 0], term := .ret 5 }] }
     rodata := ByteArray.empty }
 
+def nestedZeroJoinInnerFailCode : MonoCode :=
+  .jp 10 []
+    (.jp 11 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) .unreach)
+      (.letBind 3 (.app ``UInt64.add [.var 0, .var 0]) (.jmp 11 [.var 3])))
+    (.jmp 10 [])
+
+def nestedZeroJoinInnerFailSource : MonoProgram :=
+  ⟨`nestedZeroJoinInnerFail, [⟨`nestedZeroJoinInnerFail, [0], nestedZeroJoinInnerFailCode⟩]⟩
+
+def nestedZeroJoinInnerFailTarget : Program :=
+  { entry := { name := "nestedZeroJoinInnerFail", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.binOp .add64 3 0 0], term := .jmp 1 #[3] },
+      { id := 1, params := #[2], stmts := #[.binOp .add64 4 2 0], term := .ret 4 },
+      { id := 2, params := #[5], stmts := #[.binOp .sub64 6 5 0], term := .ret 6 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "mixed_zero_real_shared_join_ev" : term => do
+  match LowerTrace.emitRaw mixedZeroRealSharedJoinSource.entry mixedZeroRealSharedJoinTarget
+      mixedZeroRealSharedJoinSource [] with
+  | .error msg => throwError "mixedZeroRealSharedJoin: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Elab Term in
+elab "many_independent_zero_retries_ev" : term => do
+  match LowerTrace.emitRaw manyIndependentZeroRetriesSource.entry manyIndependentZeroRetriesTarget
+      manyIndependentZeroRetriesSource [] with
+  | .error msg => throwError "manyIndependentZeroRetries: {msg}"
+  | .ok ev => return toExpr ev
+
 open Lean Elab Term in
 elab "nested_zero_join_inner_ev" : term => do
   match LowerTrace.emitRaw nestedZeroJoinInnerSource.entry nestedZeroJoinInnerTarget
@@ -419,6 +519,8 @@ elab "nested_zero_join_inner_ev" : term => do
   | .error msg => throwError "nestedZeroJoinInner: {msg}"
   | .ok ev => return toExpr ev
 
+def mixedZeroRealSharedJoinEv : LowerEvidence := mixed_zero_real_shared_join_ev
+def manyIndependentZeroRetriesEv : LowerEvidence := many_independent_zero_retries_ev
 def nestedZeroJoinInnerEv : LowerEvidence := nested_zero_join_inner_ev
 
 theorem jumpValueChain_depth10_fast :
@@ -436,6 +538,38 @@ theorem nestedZeroJoinChain_depth10_bounded :
     | .ok _ _ => false) = true := by
   decide +kernel
 
+theorem deadNestedZeroJoinChain_depth10_bounded :
+    (LowerTrace.emitRaw deadNestedZeroJoinChainSource.entry deadNestedZeroJoinChainTarget
+      deadNestedZeroJoinChainSource []).isOk = false ∧
+    (match EStateM.run (LowerTrace.replay deadNestedZeroJoinChainSource
+        deadNestedZeroJoinChainTarget 512
+        (.jp 99 [] (nestedZeroJoinChainCode 10) (.ret 0))
+        ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none)
+        { regFacts := LowerTrace.replayRegFacts deadNestedZeroJoinChainTarget } with
+    | .error _ st => 10 < st.joinAttempts && st.joinAttempts < 100
+    | .ok _ _ => false) = true := by
+  decide +kernel
+
+theorem mixedZeroRealSharedJoin_emitRaw :
+    LowerTrace.emitRaw mixedZeroRealSharedJoinSource.entry mixedZeroRealSharedJoinTarget
+      mixedZeroRealSharedJoinSource [] = .ok mixedZeroRealSharedJoinEv := by
+  kernel_refl_pruning
+
+theorem mixedZeroRealSharedJoin_validated :
+    validateLowerProgramABI mixedZeroRealSharedJoinSource [] mixedZeroRealSharedJoinTarget
+      mixedZeroRealSharedJoinEv.lowerCert = true := by
+  decide +kernel
+
+theorem manyIndependentZeroRetries_emitRaw :
+    LowerTrace.emitRaw manyIndependentZeroRetriesSource.entry manyIndependentZeroRetriesTarget
+      manyIndependentZeroRetriesSource [] = .ok manyIndependentZeroRetriesEv := by
+  kernel_refl_pruning
+
+theorem manyIndependentZeroRetries_validated :
+    validateLowerProgramABI manyIndependentZeroRetriesSource [] manyIndependentZeroRetriesTarget
+      manyIndependentZeroRetriesEv.lowerCert = true := by
+  decide +kernel
+
 theorem nestedZeroJoinInner_emitRaw :
     LowerTrace.emitRaw nestedZeroJoinInnerSource.entry nestedZeroJoinInnerTarget
       nestedZeroJoinInnerSource [] = .ok nestedZeroJoinInnerEv := by
@@ -444,6 +578,15 @@ theorem nestedZeroJoinInner_emitRaw :
 theorem nestedZeroJoinInner_validated :
     validateLowerProgramABI nestedZeroJoinInnerSource [] nestedZeroJoinInnerTarget
       nestedZeroJoinInnerEv.lowerCert = true := by
+  decide +kernel
+
+theorem nestedZeroJoinInnerFail_pruned :
+    (match EStateM.run (LowerTrace.replay nestedZeroJoinInnerFailSource
+        nestedZeroJoinInnerFailTarget 512 nestedZeroJoinInnerFailCode
+        ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none)
+        { regFacts := LowerTrace.replayRegFacts nestedZeroJoinInnerFailTarget } with
+    | .error _ st => st.joinAttempts == 2
+    | .ok _ _ => false) = true := by
   decide +kernel
 
 end LeanSVM.Compiler.LowerTraceJoinPruningRegression
@@ -464,8 +607,14 @@ end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.jumpValueChain_depth10_fast
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinChain_depth10_bounded
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedZeroJoinChain_depth10_bounded
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.mixedZeroRealSharedJoin_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.mixedZeroRealSharedJoin_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.manyIndependentZeroRetries_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.manyIndependentZeroRetries_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinInner_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinInner_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.nestedZeroJoinInnerFail_pruned
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.inlineCalleeSameJp_emitRaw

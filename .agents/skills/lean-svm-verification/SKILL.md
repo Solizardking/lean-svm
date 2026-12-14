@@ -38,8 +38,13 @@ Apply these rules at **every** verification step:
 
 9. **Hardened hygiene gate (`LeanSVM.Verify.Hygiene`):**
    - Run `Hygiene.auditNamespace "MyProtocol."` in CI: it fails on any **unconstrained / unused existential** (`∃ x, …` where `x` is never bound by an equation/relation) and on any axiom outside `[propext, Classical.choice, Quot.sound]`.
-   - **NEVER use `decide +kernel` (or `native_decide`) on `SolanaM` / `dispatch` execution.** Concrete-execution `decide` is not a proof about the handler; prove universal symbolic statements (`mvcgen`, `svm_peel_all`, `handler_lift_*`) over arbitrary states/inputs. (`decide` stays fine for tiny closed facts: `FieldSpan` disjointness, constants.)
+   - **NEVER use `decide +kernel` (or `native_decide`) on universal `SolanaM` / `dispatch` proofs.** Concrete-execution `decide` is not a proof about arbitrary states/inputs; prove universal symbolic statements (`mvcgen`, `svm_peel_all`, `handler_lift_*`). (`decide` / `decide +kernel` is permitted for tiny closed facts — `FieldSpan` disjointness, constants — and concrete non-vacuity *witness* certificates via `WitnessExecTactic`.)
    - Zero warnings with `lake build --wfail` or `lake env lean -DwarningAsError=true <file>` for a single file.
+
+10. **Default to `LeanSVM.Verify.*` abstractions for ALL issue & protocol proofs:**
+    - Whenever writing a new proof — including **bug-fix / proof-gap issue proofs**, exploit refutations, multi-tx witnesses, and security extensions — **check and reuse the `LeanSVM.Verify.*` kits & tactics first** instead of hand-rolling byte-readback, framing, dispatch-peeling, CPI/token-transfer, share-pool, certified-ELF, or multi-tx witness boilerplate.
+    - Prefer high-leverage SDK layers: `WitnessExecTactic` (`svm_witness_step`/`svm_witness_chain`), `DispatchFrameTactic` (`svm_disjoint_ptrs`/`svm_dispatch_frame`), `CertifiedProgramAuto`, `MultiAccountFrameAuto`, `TokenTransferAuto`, `SlotFrameAuto`, `CpiCommitAuto`, `OwnerNiAuto`, `SharePoolAuto`, `QueueDrainAuto`, `ConstructiveChainAuto`, `HandlerWireAuto`, `TxWitness`, `ChainTrace`, and `VaultLedgerTrace`.
+    - If a boilerplate pattern repeats across ≥2 consumer proofs and no `LeanSVM.Verify.*` helper covers it yet, **lift the generic abstraction upstream into `lean-svm`** (0 consumer-specific identifiers) before duplicating it downstream.
 
 ### Proof-Driven Development (PDD) for ALL Smart Contract Bug Fixes
 
@@ -353,10 +358,16 @@ Provides `DataOwnerEq`, `LamportCreditOnly` (preserving data, owner, executable,
 Provides `QueueMaturity`, `QueueState` (`Covers`, `OtherQueueStep`/`OtherQueueTrace` non-interference, `cancel_requeue_conserves`, `partial_withdraw_pending_split`, `prorated_cap_*`, `queued_vs_liquid_solvency`), `DrainTrace` (`.preserves_inv`, `.measure_exact`, `.measure_zero_of_full`, `.exists_of_step`), `seqProRataPayouts`/`seqCappedPayouts`, and multi-leg `UInt64` waterfall/rebalance algebra (`satAddRoom_no_wrap`, `three_tier_shortfall_toNat`, `senior_credit_u64_conservation`, `lock_rebalance_dichotomy`).
 
 **C26. Certified-ELF refinement & admissible-stack chain lift (`LeanSVM.Verify.CertifiedProgramAuto`; `import LeanSVM.Verify`).**
-Provides `StrictElfArtifact` (keyed by `(expectedSize, expectedSha256Hex)`), `CursorScratchRuntimeObligations`/`CursorScratchRuntimeObligations`, `AccMemEq` (`.readU8`/`.readU16`/`.readU32`/`.readU64`/`.readPubkey`/`.readByteArray`/`.readChainAcctFromSlot`/`.commitTx_eq`), `machineSvmState`, `CertifiedMachineOutcome`/`CertifiedExactMachineOutcome`, `certified_elf_refines_{runEntry,dispatch_ok,dispatch_err}`, `certified_outcome_loader_exec`, `serializeTxWithCpiSp`/`serializeTxSp`/`executeChainTxnWithCpiSp`/`StackSpAccAgreement`, `lift_chain_txn{_canon}_to_certified_elf`, and the joint non-vacuity lemma `inputRep_and_runtimeAdmissibility_nonvacuous` at `initSp = STACK_MEM_LO + 4096`.
+Provides `StrictElfArtifact` (keyed by `(expectedSize, expectedSha256Hex)`), `CursorScratchRuntimeObligations`, `AccMemEq` (`.readU8`/`.readU16`/`.readU32`/`.readU64`/`.readPubkey`/`.readByteArray`/`.readChainAcctFromSlot`/`.commitTx_eq`), `machineSvmState`, `CertifiedMachineOutcome`/`CertifiedExactMachineOutcome`, `certified_elf_refines_{runEntry,dispatch_ok,dispatch_err}`, `certified_outcome_loader_exec`, `serializeTxWithCpiSp`/`serializeTxSp`/`executeChainTxnWithCpiSp`/`StackSpAccAgreement`, `lift_chain_txn{_canon}_to_certified_elf`, and the joint non-vacuity lemma `inputRep_and_runtimeAdmissibility_nonvacuous` at `initSp = STACK_MEM_LO + 4096`.
 
 **C27. N-account range framing & multi-slot `commitTx` readback (`LeanSVM.Verify.MultiAccountFrameAuto`; `import LeanSVM.Verify`).**
 Provides `InAnyRange`/`SpanDisjointRanges`/`WritesOnlyRanges` (reflexivity, transitivity, monotonicity, `MemStackOr`/`ExecFrame` bridges, primitive `writeU*`/`store*` constructors, disjoint `readU8`/`U16`/`U32`/`U64`/`Pubkey`/`ByteArray`/`TypedStructCodec` readback), plus arbitrary-`List TxAccMeta` multi-slot commit combinators (`dirtyDataRanges`, `dirtyKeysOfMetas`, `ModifiedSlotReadback`, `MultiSlotCommitFrame`, `commitTx_multiSlot_frame`, `commitTx_multiSlot_frame_ranges`, `modifiedSlot_unchanged_{u64,pubkey}`).
+
+**C28. Multi-tx witness execution tactic (`LeanSVM.Verify.WitnessExecTactic`; `import LeanSVM.Verify`).**
+Provides `WitnessStepCert`, `commitTx_step_exec`, `WitnessChain` (`.nil`/`.cons`/`.toChainTrace`), `readChainAcctFromSlot_splAmount`, and tactics `svm_witness_step` + `svm_witness_chain [c1, c2, ...]` (3-tx Init→Deposit→Withdraw lifecycle in ~2.2k heartbeats).
+
+**C29. Multi-opcode dispatch & pointer-disjointness framing tactic (`LeanSVM.Verify.DispatchFrameTactic`; `import LeanSVM.Verify`).**
+Provides `DisjointIntervals`, `memEqOutside_read{U8,U32,U64,Pubkey,ByteArray}`, `memEqOutside_of_writesWithin`, `commitTx_slot_readback_of_writesWithin`, `dispatch_opcode_peel`, and tactics `svm_disjoint_ptrs` + `svm_dispatch_frame` (multi-opcode 4-field framing in ~5.5k heartbeats).
 
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
@@ -469,7 +480,7 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
   - **Medium reasoning** (`inherit` at Medium): sweet spot for open-ended protocol proof gaps, compiler soundness proofs, and reusable `LeanSVM.Verify.*` library kits (~1.5–2× faster per turn than High without losing multi-step Lean planning).
   - **Fast/Flash tier**: strong for well-scoped, fixed-signature intra-file or cross-tower LOC compression (`-300` to `-600` LOC/file in 15–30 min); avoid ultra-light tiers (`flash_lite`) for autonomous Lean editing.
   - **Async post-push read-only High-effort audit:** Push once the incremental kernel build (`--wfail`, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`) passes, then run an async read-only High-effort audit on the **clean, idle** main repo (never collide a `lake build` with a concurrent read-only audit in the same directory).
-- **Upstream-first LOC compression:** Before hand-golfing consumer proofs, lift repeated patterns into `LeanSVM.Verify.*` (`WitnessAuto`, `LinkedCpiAuto`, `SharePoolAuto`, `ExactTrace`, `CpiCommitAuto`, `SlotFrameAuto`, `OwnerNiAuto`, `QueueDrainAuto`), then collapse consumer proof towers onto those kits.
+- **Upstream-first LOC compression & issue-proof reuse:** Default to `LeanSVM.Verify.*` kits and Tier-2 tactics (`WitnessExecTactic`, `DispatchFrameTactic`, `CertifiedProgramAuto`, `MultiAccountFrameAuto`, `TokenTransferAuto`, `WitnessAuto`, `LinkedCpiAuto`, `SharePoolAuto`, `ExactTrace`, `CpiCommitAuto`, `SlotFrameAuto`, `OwnerNiAuto`, `QueueDrainAuto`) for both **new issue/protocol proofs** and refactoring. Before hand-golfing consumer proofs, lift repeated patterns into `LeanSVM.Verify.*`, then collapse consumer proof towers onto those kits.
 
 ### 5.5 Avoiding Bottlenecks & Token Hogs (Empirical Guardrails)
 - **Hard worker-scope cap (1–3 files / ~3k–6k LOC max per subagent):** Never hand a single agent a 15–25 file (15k–27k LOC) proof tower or a 40-file feature in one conversation. Long sessions hit 900–3,500 steps where every tool call resends 100k–225k cached context tokens (**quadratic token burn**) and trigger API `429 RESOURCE_EXHAUSTED` bursts. Splitting the exact same work into 1–3 file workers cuts total token spend **4–6×** and finishes faster.

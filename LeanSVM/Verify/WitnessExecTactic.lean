@@ -409,7 +409,7 @@ private theorem bench_3tx_vault_lifecycle :
         ((cert2.untouched (by svm_witness_step)).trans
           (cert1.untouched (by svm_witness_step)))
 
-/-- Benchmark 2: `commitTx_step_exec` + `readU32` / `readU64` / `untouched` on a single step. -/
+/-- Benchmark 2: `commitTx_step_exec` + untouched account readback on a single step. -/
 private theorem bench_step_exec_readback :
     ValidSerializedInput (serializeTx c0 metasVault [] ixInit kProg) ACC_MEM_LO
       (txAccSpecs c0 metasVault []) (UInt64.ofNat ixInit.size) ∧

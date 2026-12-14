@@ -185,8 +185,15 @@ macro "svm_disjoint_ptrs" : tactic =>
       | right
         omega))
 
+/-- Extract `memEqOutside` directly from a `WritesWithin` footprint and a successful run. -/
+theorem memEqOutside_of_writesWithin {α : Type} {R : UInt64 → Prop} {m : SolanaM α}
+    {s t : SvmState} {r : α} (hw : WritesWithin R m) (hr : m s = .ok r t) :
+    memEqOutside t.mem s.mem R :=
+  hw s r t hr
+
 /-- Peel a dispatch hypothesis `h` using `ValidSerializedInput` hypothesis `hv`, exposing the
-    opcode byte and routed body run equation. -/
+    opcode byte and routed body run equation. Fails if `h` or `hv` cannot be resolved or no
+    dispatch peeling step applies. -/
 macro "svm_dispatch_frame " h:ident " using " hv:ident : tactic =>
   `(tactic| (
     first
@@ -194,7 +201,9 @@ macro "svm_dispatch_frame " h:ident " using " hv:ident : tactic =>
        dsimp only at $h:ident)
     | (replace $h:ident := dispatch_opcode_peel_raw $hv $h
        dsimp only at $h:ident)
-    | (svm_peel_ext_all $h
+    | (have _ := $hv
+       svm_peel_step_ext $h
+       svm_peel_ext_all $h
        try rw [($hv).parseIxOnly_valid] at *
        try simp only [SvmStep.ok.injEq, and_true] at *
        try subst_vars
@@ -203,25 +212,45 @@ macro "svm_dispatch_frame " h:ident " using " hv:ident : tactic =>
 
 /-- Close untouched-field (`readU8`/`readU32`/`readU64`/`readPubkey`/`readByteArray`) and
     untouched-account (`commitTx_slot_readback_of_writesWithin`) frame goals in 1 line from
-    `memEqOutside` or `WritesWithin` hypotheses in context. -/
+    `memEqOutside` or `WritesWithin` + successful execution hypotheses in context. -/
 macro "svm_dispatch_frame" : tactic =>
   `(tactic| first
     | assumption
     | solve
       | apply memEqOutside_readU8
-        all_goals (first | assumption | (apply WritesWithin.frame (by assumption) (by assumption)) | svm_disjoint_ptrs)
+        all_goals (first
+          | assumption
+          | (exact memEqOutside_of_writesWithin (by assumption) (by assumption))
+          | svm_disjoint_ptrs
+          | omega)
     | solve
       | apply memEqOutside_readU32
-        all_goals (first | assumption | svm_disjoint_ptrs | omega)
+        all_goals (first
+          | assumption
+          | (exact memEqOutside_of_writesWithin (by assumption) (by assumption))
+          | svm_disjoint_ptrs
+          | omega)
     | solve
       | apply memEqOutside_readU64
-        all_goals (first | assumption | svm_disjoint_ptrs | omega)
+        all_goals (first
+          | assumption
+          | (exact memEqOutside_of_writesWithin (by assumption) (by assumption))
+          | svm_disjoint_ptrs
+          | omega)
     | solve
       | apply memEqOutside_readPubkey
-        all_goals (first | assumption | svm_disjoint_ptrs | omega)
+        all_goals (first
+          | assumption
+          | (exact memEqOutside_of_writesWithin (by assumption) (by assumption))
+          | svm_disjoint_ptrs
+          | omega)
     | solve
       | apply memEqOutside_readByteArray
-        all_goals (first | assumption | svm_disjoint_ptrs | omega)
+        all_goals (first
+          | assumption
+          | (exact memEqOutside_of_writesWithin (by assumption) (by assumption))
+          | svm_disjoint_ptrs
+          | omega)
     | solve
       | apply commitTx_slot_readback_of_writesWithin
         all_goals (first | assumption | svm_disjoint_ptrs | omega))
@@ -338,6 +367,34 @@ private theorem bench_commit_writesWithin_clean
     intro j hj hKey hND x hx
     have hD := hSep j hj hKey hND
     svm_disjoint_ptrs
+
+/-- Benchmark 4: Direct `WritesWithin` + execution framing across all 5 read types. -/
+private theorem bench_writesWithin_all_reads {R : UInt64 → Prop} {m : SolanaM Unit}
+    {s t : SvmState} {p : Ptr}
+    (hw : WritesWithin R m) (hr : m s = .ok () t)
+    (hnw : p.toNat + 32 ≤ 2 ^ 64) (ha : ∀ x, inSpanNat p 32 x → ¬ R x) :
+    t.readU8 p = s.readU8 p ∧
+    t.readU32 p = s.readU32 p ∧
+    t.readU64 p = s.readU64 p ∧
+    readPubkey t p = readPubkey s p ∧
+    readByteArray t p 16 = readByteArray s p 16 := by
+  have ha1 : ¬ R p := ha p ⟨Nat.le_refl _, by omega⟩
+  have ha4 : ∀ x, inSpanNat p 4 x → ¬ R x := fun x hx => ha x ⟨hx.1, Nat.lt_trans hx.2 (by omega)⟩
+  have ha8 : ∀ x, inSpanNat p 8 x → ¬ R x := fun x hx => ha x ⟨hx.1, Nat.lt_trans hx.2 (by omega)⟩
+  have ha16 : ∀ x, inSpanNat p 16 x → ¬ R x := fun x hx => ha x ⟨hx.1, Nat.lt_trans hx.2 (by omega)⟩
+  check_frame_budget "svm_dispatch_frame direct WritesWithin 5-read suite"
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · svm_dispatch_frame
+    · svm_dispatch_frame
+    · svm_dispatch_frame
+    · svm_dispatch_frame
+    · svm_dispatch_frame
+
+/-- Negative regression: `svm_dispatch_frame h using hv` must fail on unpeelable or unknown
+    hypotheses rather than silently succeeding. -/
+example {s t : SvmState} {m : SolanaM Unit} (h : m s = .ok () t) : m s = .ok () t := by
+  fail_if_success svm_dispatch_frame missingRun using missingValid
+  exact h
 
 end SelfTest
 

@@ -3,18 +3,17 @@
   Generic compiled multi-transaction trace plumbing for any `lean-svm` Solana program
   `(progId, prog, hCpi)`:
     1. `CompiledTxStep progId prog hCpi metas signers ix op c c'`: records exact account metas,
-       verified signer list, instruction bytes, explicit opcode byte, `AgaveTxBounds`,
+       the supplied signer list, instruction bytes, explicit opcode byte, `AgaveTxBounds`,
        `prog ACC_MEM_LO (serializeTxWithCpi c metas signers ix progId hCpi) = .ok () t`,
-       and `c' = commitTx c metas signers t`, with projections to `ProgramAgaveStep`
-       (`toProgramAgaveStep_targetTx`, `toProgramAgaveStep_inboundCpi`,
+       and `c' = commitTx c metas signers t` (signer eligibility is established by the Agave
+       lifting theorems `toProgramAgaveStep_targetTx`, `toProgramAgaveStep_inboundCpi`,
        `toProgramAgaveStep_matcherTx`, `toProgramAgaveStep_permissionless`).
     2. `CompiledTickStep c c'`: slot-advancing clock tick (`c.slot.toNat ≤ c'.slot.toNat`,
        `c'.accts = c.accts`) with `.refl`, `.trans`, `.toProgramAgaveStep`, `.toProgramAgaveTrace`.
     3. `CompiledTxSeq progId prog hCpi steps c0 cN`: ordered multi-transaction trace with
        `.single`, `.append`, `.snoc`, `.length`, and `.toProgramAgaveTrace` lifts.
-    4. `SnapLogContinuous` / `SnapLogBounded`: generic snapshot-log continuity helpers and
-       `snapLogContinuous_of_compiledTxSeq` extracting a continuous snapshot log from any
-       `CompiledTxSeq`.
+    4. `SnapLogContinuous` / `SnapLogBounded` / `SnapLogMatchesSeq`: generic snapshot-log
+       continuity and step-by-step correspondence helpers (`snapLogContinuous_of_compiledTxSeq`).
 
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
   Clean default-budget kernel proofs with zero warnings.
@@ -383,23 +382,57 @@ theorem snapLogBounded_append {α : Type} {s0 s1 s2 : α} {xs ys : List (α × �
       rw [hLink]
       exact snapLogBounded_cons hTail
 
-/-- Extract a continuous, endpoint-pinned snapshot log of length `steps.length` from any
-    `CompiledTxSeq` and arbitrary chain projection `snap : Chain → α`. -/
+/-- Inductive step-by-step correspondence pinning every `(pre, post)` snapshot pair in `log` to
+    the exact intermediate chain transition of the corresponding `CompiledTxStep`, so no
+    intermediate log entry can fabricate unreachable states. -/
+inductive SnapLogMatchesSeq {α : Type} (progId : Pubkey) (prog : SvmProgram)
+    (hCpi : VerifyCpiHandler) (snap : Chain → α) :
+    List CompiledTxEntry → Chain → Chain → List (α × α) → Prop where
+  | nil (c : Chain) :
+      SnapLogMatchesSeq progId prog hCpi snap [] c c []
+  | cons {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {op : UInt8}
+      {rest : List CompiledTxEntry} {c c1 c2 : Chain} {log : List (α × α)} :
+      CompiledTxStep progId prog hCpi metas signers ix op c c1 →
+      SnapLogMatchesSeq progId prog hCpi snap rest c1 c2 log →
+      SnapLogMatchesSeq progId prog hCpi snap
+        ((metas, signers, ix, op) :: rest) c c2 ((snap c, snap c1) :: log)
+
+theorem SnapLogMatchesSeq.toCompiledTxSeq {α : Type} {progId : Pubkey} {prog : SvmProgram}
+    {hCpi : VerifyCpiHandler} {snap : Chain → α}
+    {steps : List CompiledTxEntry} {c0 cN : Chain} {log : List (α × α)}
+    (h : SnapLogMatchesSeq progId prog hCpi snap steps c0 cN log) :
+    CompiledTxSeq progId prog hCpi steps c0 cN := by
+  induction h with
+  | nil c => exact .nil c
+  | cons hStep _ ih => exact .cons hStep ih
+
+theorem SnapLogMatchesSeq.toSnapLogBounded {α : Type} {progId : Pubkey} {prog : SvmProgram}
+    {hCpi : VerifyCpiHandler} {snap : Chain → α}
+    {steps : List CompiledTxEntry} {c0 cN : Chain} {log : List (α × α)}
+    (h : SnapLogMatchesSeq progId prog hCpi snap steps c0 cN log) :
+    SnapLogBounded (snap c0) (snap cN) log := by
+  induction h with
+  | nil c => exact snapLogBounded_nil (snap c)
+  | @cons _ _ _ _ _ c _ _ _ _ _ ih => exact snapLogBounded_cons (a := snap c) ih
+
+/-- Extract a step-matched, continuous, endpoint-pinned snapshot log of length `steps.length`
+    from any `CompiledTxSeq` and arbitrary chain projection `snap : Chain → α`. -/
 theorem snapLogContinuous_of_compiledTxSeq {α : Type} {progId : Pubkey} {prog : SvmProgram}
     {hCpi : VerifyCpiHandler} {steps : List CompiledTxEntry} {c0 cN : Chain}
     (snap : Chain → α)
     (hSeq : CompiledTxSeq progId prog hCpi steps c0 cN) :
     ∃ log : List (α × α),
       log.length = steps.length ∧
+      SnapLogMatchesSeq progId prog hCpi snap steps c0 cN log ∧
       SnapLogBounded (snap c0) (snap cN) log ∧
       SnapLogContinuous log := by
   induction hSeq with
   | nil c =>
-    exact ⟨[], rfl, snapLogBounded_nil (snap c), trivial⟩
-  | @cons _ _ _ _ _ c c1 _ _ _ ih =>
-    obtain ⟨log, hLen, hBnd, _⟩ := ih
+    exact ⟨[], rfl, .nil c, snapLogBounded_nil (snap c), trivial⟩
+  | @cons _ _ _ _ _ c c1 _ hStep _ ih =>
+    obtain ⟨log, hLen, hMatch, hBnd, _⟩ := ih
     have hCons := snapLogBounded_cons (a := snap c) hBnd
-    exact ⟨(snap c, snap c1) :: log, congrArg Nat.succ hLen, hCons,
+    exact ⟨(snap c, snap c1) :: log, congrArg Nat.succ hLen, .cons hStep hMatch, hCons,
       snapLogBounded_to_continuous hCons⟩
 
 end LeanSVM.Verify.ExactTrace

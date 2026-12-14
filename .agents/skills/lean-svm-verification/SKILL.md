@@ -329,7 +329,7 @@ See [§31. AccountFrameAuto](references/account-frame-auto.md) for checked examp
 observations with `svm_commit_wire`. See [§33. TxCommitAuto](references/tx-commit-auto.md) for checked examples.
 
 **C18. Concrete witness serialization & step extractors (`LeanSVM.Verify.WitnessAuto`; standalone import).**
-Provides `BufPiece`/`baOfPieces`, O(1) `fastSerializeMem`/`fastSerializeTxWithCpi` with kernel equality to `serializeTx`/`serializeTxWithCpi`, `mkChain` (with `keysConsistent` proved once), `find?_key_{hit,miss}`, and `stepOk`/`stepErrCode`/`stepOkU64`/`stepOkPred` + `of_*` extractors.
+Provides `BufPiece`/`baOfPieces`, linear-scan `O(accounts + pieces)` `fastSerializeMem`/`fastSerializeTxWithCpi` (avoiding deep `writeBytes` closure chains) with kernel equality to `serializeTx`/`serializeTxWithCpi`, `mkChain` (with `keysConsistent` proved once), `find?_key_{hit,miss}`, and `stepOk`/`stepErrCode`/`stepOkU64`/`stepOkPred` + `of_*` extractors.
 
 **C19. Linked-CPI swap combinators & serialized-skeleton framing (`LeanSVM.Verify.LinkedCpiAuto`; standalone import).**
 Provides `serializeTxWithLinkedCpi`/`swapCpi` and `SwapCpiFree` combinators for CPI-free `SolanaM` primitives, plus `WallFrame` helpers (`data_slot_disjoint_hdr`, `data_slot_outside_pt`, `nextCursor_of_hdr_agree`, `readPubkey_progId_of_outside_slots`, `wallFrame_preserves_serialized_skeleton`) preserving headers, cursors, `numAccs`, `ixLen`, and `progId`.
@@ -441,5 +441,16 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
   - Use bounded thinking (`--think-tokens 3000 --max-tokens 12000` or `--act-first` with 1 think burst on stagnation), early-stop after ~8 stagnant checks, and `--min-proof-chars 0` (never penalize short micro-proofs).
   - Give workers read-only `#check`/`#print`/`#eval` (`eval_lean`) so they inspect exact signatures instead of guessing.
 - **Dual read-only commit review:** review every final diff for soundness, non-circularity, edge cases, and isolated negative regressions before pushing.
+
+### 5.4 Empirical High-Throughput Pipeline Rules (Zero-Stall Parallelism)
+- **Persistent hot worktrees (1 per worker):** Reuse long-lived detached worktrees (`git worktree add --detach` + `cp -a --reflink=auto .lake`, ~2s) and refresh them with `git fetch <main> main && git reset --hard FETCH_HEAD && git clean -fd <src>/` — **never** delete `.lake/build` between tasks.
+- **Incremental leaf builds ONLY (no per-push full rebuilds):** Verify each commit with `lake build --wfail <ChangedLeaves>` + direct importers (plus `<1s` static style/doc gates). Skip whole-repo rebuilds and global hygiene sweeps per push; batch global registration once at milestone time.
+- **Surgical `edit_file` only (never full-file rewrites):** On any file >100 lines, patch only the target lines/lemma. Full-file `write_file` rewrites dominate model output latency on iterative proof repair.
+- **Never run `#eval` on full `serializeTx` / `serializeTxWithCpi`:** Interpreting full Agave serialization in `#eval` can spin 15–20+ min at 100% CPU. Always use `LeanSVM.Verify.WitnessAuto.fastSerializeMem` + `by decide +kernel` (or algebraic proofs) and wrap every CLI probe / build in `timeout 30` / `timeout 90`.
+- **Tiered model routing for max throughput:**
+  - **Medium reasoning** (`inherit` at Medium): sweet spot for open-ended protocol proof gaps, compiler soundness proofs, and reusable `LeanSVM.Verify.*` library kits (~1.5–2× faster per turn than High without losing multi-step Lean planning).
+  - **Fast/Flash tier**: strong for well-scoped, fixed-signature intra-file or cross-tower LOC compression (`-300` to `-600` LOC/file in 15–30 min); avoid ultra-light tiers (`flash_lite`) for autonomous Lean editing.
+  - **Async post-push read-only High-effort audit:** Push once the incremental kernel build (`--wfail`, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`) passes, then run an async read-only High-effort audit on the **clean, idle** main repo (never collide a `lake build` with a concurrent read-only audit in the same directory).
+- **Upstream-first LOC compression:** Before hand-golfing consumer proofs, lift repeated patterns (concrete witness serialization → `WitnessAuto`, linked-CPI & header framing → `LinkedCpiAuto`, share-pool / loss-budget algebra → `SharePoolAuto`, compiled multi-tx traces → `ExactTrace`) into `LeanSVM.Verify.*`, then collapse consumer proof towers onto those kits.
 
 

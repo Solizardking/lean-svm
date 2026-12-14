@@ -495,11 +495,29 @@ theorem withdraw_ceilBurn_nonDilutive {nav sh burn out : Nat}
   rw [hEq1, hEq2, Nat.mul_comm nav burn]
   omega
 
-/-- Deposit-then-redeem roundtrip never extracts more assets than deposited. -/
+/-- Fixed-price deposit-then-redeem roundtrip never extracts more assets than deposited. -/
 theorem floor_mint_redeem_roundtrip_le {amt sh nav : Nat} (hSh : 0 < sh) (_hNav : 0 < nav) :
     (amt * sh / nav) * nav / sh ≤ amt := by
   rw [Nat.div_le_iff_le_mul_add_pred hSh, Nat.mul_comm sh amt]
   have h1 : (amt * sh / nav) * nav ≤ amt * sh := Nat.div_mul_le_self (amt * sh) nav
+  omega
+
+/-- Post-deposit roundtrip: floor-minting `m = ⌊amt * sh / nav⌋` shares on a deposit of `amt`
+    and immediately floor-redeeming `m` against the post-deposit pool `(nav + amt, sh + m)`
+    never extracts more assets than deposited. -/
+theorem floor_mint_postDeposit_redeem_le {amt sh nav : Nat} (hSh : 0 < sh) (_hNav : 0 < nav) :
+    let m := amt * sh / nav
+    m * (nav + amt) / (sh + m) ≤ amt := by
+  intro m
+  have hPos : 0 < sh + m := Nat.add_pos_left hSh m
+  rw [Nat.div_le_iff_le_mul_add_pred hPos]
+  have hm : m * nav ≤ amt * sh := Nat.div_mul_le_self (amt * sh) nav
+  have hMul : m * (nav + amt) ≤ (sh + m) * amt := by
+    calc m * (nav + amt)
+        = m * nav + m * amt := Nat.mul_add m nav amt
+      _ ≤ amt * sh + m * amt := Nat.add_le_add_right hm _
+      _ = (sh + m) * amt := by
+          rw [Nat.add_mul, Nat.mul_comm sh amt]
   omega
 
 /-- Ceil-burn always covers the target withdrawal `out` upon floor-redemption. -/

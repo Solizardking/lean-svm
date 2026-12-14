@@ -4,10 +4,10 @@
     1. Piece-based fast buffer builder (`BufPiece`, `baOfPieces`, `baOfPieces_size`,
        `byteArrayRead_baOfPieces`) supporting `.word`, `.u32`, `.u16`, `.u8`, `.pub`,
        `.zeros`, and `.bytes` without kernel `Array.replicate` / `ByteArray.append` blowup.
-    2. O(1)-lookup fast serializer (`fastSerializeMem`, `fastSerializeTx`,
-       `fastSerializeTxWithCpi`) and exact kernel equality theorems
-       (`serializeMem_eq_fast`, `fastSerializeMem_eq_serializeTx`,
-       `fastSerializeMem_eq_serializeTxWithCpi`).
+    2. Linear-scan `O(accounts + pieces)` fast serializer (`fastSerializeMem`,
+       `fastSerializeTx`, `fastSerializeTxWithCpi`) avoiding deep `writeBytes` closure chains,
+       with exact kernel equality theorems (`serializeMem_eq_fast`,
+       `fastSerializeMem_eq_serializeTx`, `fastSerializeMem_eq_serializeTxWithCpi`).
     3. Concrete `Chain` constructor (`mkChain`, `mkAcct`) with `keysConsistent` proved once,
        plus `find?_key_hit` and `find?_key_miss` lookup eliminators.
     4. Decidable step witnesses (`stepOk`, `stepErrCode`, `stepOkU64`, `stepOkPred`) and
@@ -293,7 +293,7 @@ theorem byteArrayRead_baOfPieces (ps : List BufPiece) (i : Nat) :
       exact byteArrayRead_piece p i h
     · simp only [h, ↓reduceIte]
 
-/-! ### 2. O(1)-Lookup Fast Serializer (`fastSerializeMem`, `fastSerializeTxWithCpi`) -/
+/-! ### 2. Linear-Scan `O(accounts + pieces)` Fast Serializer (`fastSerializeMem`) -/
 
 /-- Fast piece-backed account slot byte reader matching `slotByte`. -/
 def fastSlotByte (spec : SerializedAccSpec) (ps : List BufPiece) (sz off : Nat) : UInt8 :=
@@ -526,7 +526,8 @@ theorem of_stepOk_val {α : Type} {step : SvmStep α} (h : stepOk step = true) :
   | err _ _ => cases h
   | ok r sPost => exact ⟨r, sPost, rfl⟩
 
-/-- Decidable check that an `SvmStep` reverted with exact error code `code`. -/
+/-- Decidable check that an `SvmStep` returned `.err code _` (checks error code only,
+    without inspecting rollback state). -/
 def stepErrCode {α : Type} (step : SvmStep α) (code : UInt64) : Bool :=
   match step with
   | .err e _ => e == code
@@ -540,7 +541,7 @@ theorem of_stepErrCode {α : Type} {step : SvmStep α} {code : UInt64}
   | ok _ _ => cases h
   | err e sErr => exact ⟨sErr, congrArg (SvmStep.err · sErr) (beq_iff_eq.mp h)⟩
 
-/-- Decidable check that an `SvmStep Unit` succeeded and wrote `v` at `p`. -/
+/-- Decidable check that an `SvmStep Unit` succeeded with post-state `post.readU64 p = v`. -/
 def stepOkU64 (step : SvmStep Unit) (p v : UInt64) : Bool :=
   match step with
   | .ok () post => post.readU64 p == v

@@ -1117,6 +1117,36 @@ def replay (source : MonoProgram) (p : Program) :
           let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
           unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
           return id
+      if let .app `LeanSVM.rawStackAlloc _ := rhs then
+        if let some shape := LowerCursorDisplaced.matchDisplacedClockCode code then
+          let blk ← blockAt p loc
+          match blk.stmts.toList.drop loc.stmtIdx with
+          | .stackAddr rPtr off :: .syscall dRc "sol_get_clock_sysvar" args ::
+              .load .b8 rSlot rPtr2 0 :: _ =>
+            if args == #[rPtr] && rPtr2 == rPtr &&
+                off.toInt + (LowerStackAlloc.align8 40 : Int) ≤ -16 then
+              let optAvoids (r? : Option VReg) (rep : VarRep) : Bool :=
+                match r? with
+                | none => true
+                | some r => LowerValue.avoids r rep
+              let isTemp (v : MonoVar) : Bool :=
+                v == shape.allocRes || v == shape.ptrVar || v == shape.rcVar ||
+                  v == shape.loadRes || v == shape.slotVar ||
+                  (match shape.rcPair? with | none => false | some p => v == p)
+              let survived := vars.filter fun q =>
+                !isTemp q.1 && LowerValue.avoids rPtr q.2 &&
+                  LowerValue.avoids rSlot q.2 && optAvoids dRc q.2
+              let postVars := (shape.slotVar, VarRep.reg rSlot) :: survived
+              let id ← node code loc vars .mem kont jpMap depth reuse
+              let succ ← replay source p fuel shape.body (advance loc 3) postVars
+                jpMap kont depth none
+              link id [succ]
+              let ctx ← context source p
+              let n ← requireSome "missing replay displaced clock node" ctx.cert.nodes[id]?
+              unless LowerCursorDisplaced.checkDisplacedClock ctx n do
+                throw "replay displaced clock allocation rejected"
+              return id
+          | _ => pure ()
       let (rule, rep, next) ← binding p (← get).regFacts vars loc dst rhs body jpMap kont depth
       let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
         let id ← node code loc vars rule kont jpMap depth reuse

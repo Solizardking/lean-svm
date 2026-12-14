@@ -1,6 +1,9 @@
 import LeanSVM.Compiler.LowerABIInline
 import LeanSVM.Compiler.LowerTailWrapper
 import LeanSVM.Compiler.LowerScalarJoin
+import LeanSVM.Compiler.LowerCursorCore
+import LeanSVM.Compiler.LowerCursorABILift
+import LeanSVM.Compiler.LowerCursorDisplaced
 
 namespace LeanSVM.Compiler.LowerABIEndToEnd
 
@@ -52,75 +55,11 @@ open LeanSVM LeanSVM.Compiler LowerSource LowerSemantics LowerObservation LowerC
 open CompileProofs LowerIRBridge LowerProofs ProgramRefinement
 open LowerStackAlloc LowerStackAlloc.Cursor
 
-def RelWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
-    (ms : MonoState) (ic : IRCursor) (cs : List IRCursor) : Prop :=
-  ∃ code env k mc, ms = .running code env k mc ∧
-    (AllocationCursor.mk mc.sp mc.host.stackSp ic.env.stackSp).Rel mc ic ∧
-    StateRelWith K ctx n ks { x with privateRegion := fun _ => False }
-      (.running code env k (rebaseMach ic.env.stackSp mc)) ic cs
-
-abbrev Rel := RelWith PlainK
-abbrev RelFacts := RelWith (withFacts PlainK)
-
-def AllocationReady (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
-  ∀ code env k mc, ms = .running code env k mc →
-    ∀ n ∈ ctx.cert.nodes.toList, n.srcCode = code →
-      ∀ site, nodeSite? ctx n = some site →
-        ∀ d, n.callDepth? = some d → mc.sp = x.initStackSp + UInt64.ofNat (4096 * d)
-
-def SimulationWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) : Prop :=
-  ∀ ks x ms ic cs, RelWith K ctx n ks x ms ic cs → AllocationReady ctx x ms →
-    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
-      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
-        CursorObsEq { x with privateRegion := fun _ => False } y z) ∧
-    (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
-      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
-        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
-        RelWith K ctx n' ks' x (.running code env k mc) ic' cs')
-
-abbrev Simulation := SimulationWith PlainK
-abbrev SimulationFacts := SimulationWith (withFacts PlainK)
-
-theorem rel_of_rebased {K : KontSpec} {ctx n ks x code env k mc ic cs}
-    (hr : StateRelWith K ctx n ks { x with privateRegion := fun _ => False }
-      (.running code env k (rebaseMach ic.env.stackSp mc)) ic cs) :
-    RelWith K ctx n ks x (.running code env k mc) ic cs := by
-  refine ⟨code, env, k, mc, rfl, ?_, hr⟩
-  obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh, _⟩ := hr
-  cases he
-  exact ⟨rfl, rfl, rfl, hh.symm⟩
-
 theorem ordinary {ctx n}
     (hsim : NodeSimulationWith (withFacts PlainK) LowerEndToEnd.EmptyPrivate ctx n)
     (hsafe : SafeCode n.srcCode) :
-    SimulationFacts ctx n := by
-  intro ks x ms ic cs hr _
-  obtain ⟨code, env, k, mc, hms, hc, hr⟩ := hr
-  have hcode : code = n.srcCode := by
-    obtain ⟨c, e, kont, mach, he, hc, _⟩ := hr
-    cases he
-    exact hc
-  subst ms
-  obtain ⟨hh, hn⟩ := hsim ks { x with privateRegion := fun _ => False } _ ic cs hr (fun _ h => h)
-  constructor
-  · intro y hstep
-    obtain ⟨ic', z, hseg, hret, ho⟩ := hh (rebaseOutput ic.env.stackSp y)
-      (step_rebase _ (hcode ▸ hsafe) hstep)
-    refine ⟨ic', z, hseg, hret, ho.1, ?_, fun addr _ => ho.2.2 addr (fun h => h)⟩
-    have hh := congrArg observeHost ho.2.1
-    exact hh
-  · intro code' env' k' mc' hstep
-    obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ :=
-      hn code' env' k' (rebaseMach ic.env.stackSp mc') (step_rebase _ (hcode ▸ hsafe) hstep)
-    have hsp : ic'.env.stackSp = ic.env.stackSp := by
-      obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh, _⟩ := hr'
-      cases he
-      have hs := congrArg SvmMeta.stackSp hh
-      exact hs
-    refine ⟨j, hj, n', ks', ic', cs', hnode, hseg, ?_⟩
-    apply rel_of_rebased
-    rw [hsp]
-    exact hr'
+    SimulationFacts ctx n :=
+  LowerCursorABILift.cursor_ordinary_with_kont hsim hsafe
 
 end Cursor
 namespace Cursor
@@ -558,9 +497,6 @@ def validateProgram (m : MonoProgram) (ro : MonoRodata) (p : Program) (cert : Lo
     checkRodataCert p p.rodataTables && LowerEndToEnd.checkRootBinding m ro p cert &&
     cert.nodes.toList.all (checkNode ⟨m, ro, p, cert⟩)
 
-def ReachableFrontierAt (ctx : LowerCtx) (x : Input) : Prop :=
-  ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s → AllocationReady ctx x s
-
 theorem validateProgram_sound_at {m ro p cert x}
     (h : validateProgram m ro p cert = true)
     (hr : ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
@@ -733,11 +669,258 @@ theorem checkNoScratch_sound {ctx : LowerCtx} (h : checkNoScratch ctx = true) (x
   rw [he] at hoff
   contradiction
 
+/-- Check an exact-frontier `rawStackAlloc` node under `certifiedK` (`withFacts abiK`). -/
+def checkAllocABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  Cursor.checkAlloc ctx n && pendingNotAt ctx n.kont.site n.irLoc
+
+private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkAllocABI ctx n = true) :
+    ∀ ks x ms ic cs, LowerCursorDisplaced.ScratchRel priv ctx n ks x ms ic cs →
+      Cursor.AllocationReady ctx x ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          CursorObsEqOutside priv x y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          LowerCursorDisplaced.ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') := by
+  obtain ⟨ha, hpend⟩ := Bool.and_eq_true_iff.mp h
+  obtain ⟨hcheck, hdepth⟩ := Bool.and_eq_true_iff.mp ha
+  obtain ⟨dst, fn, args, body, j, site, f, s, hcode, hsucc, hsite, hfunc, hnode,
+    hl, hfn, hdecl, hoff, hbody, hpres⟩ := LowerStackAlloc.checkStackAllocNode_sound hcheck
+  obtain ⟨dst', sizeAtom, stateAtom, bytes, body', hcode', hsize, herased, hbytes⟩ :=
+    Cursor.site_code hsite
+  cases hcode.symm.trans hcode'
+  obtain ⟨hloc, hflow, hjps, hjprot, hout, hresult, hvars⟩ := hpres
+  have hinst : LowerStackAlloc.checkStackAllocProg ctx.target f site (.stackAddr site.dst site.off) = true := by
+    simp [LowerStackAlloc.checkStackAllocProg, hl]
+  intro ks x ms ic cs hr hready
+  obtain ⟨code, env, k, mc, hms, hcursor, hr⟩ := hr
+  obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+    hm, hh, hsp, hro, hv, hj⟩ := hr
+  cases he
+  have hhere : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st :=
+    cursor_atLoc (hk.2 ic List.mem_cons_self) hf hb hblk hstmts
+  have hargs : evalAtoms env [sizeAtom, stateAtom] =
+      some [.scalar (UInt64.ofNat site.bytes), .erased] := by
+    rw [hbytes, UInt64.ofNat_toNat]
+    exact LowerStackAlloc.allocArgs_evalAtoms hsize herased hhere hv
+  have hff : f = ic.func := Option.some.inj (hfunc.symm.trans hf)
+  subst f
+  obtain ⟨rest, htail, hrest⟩ := Cursor.site_tail hcode hsite hf hb hblk hstmts
+  obtain ⟨d, hd'⟩ := Option.isSome_iff_exists.mp hdepth
+  have hfront : LowerStackAlloc.Frontier site mc ic.st := by
+    unfold LowerStackAlloc.Frontier
+    rw [UInt64.add_assoc, Cursor.negative_offset hoff, UInt64.add_zero]
+    rw [hready code env k mc hms n hn hc.symm site hsite d hd', hsp, hd d hd']
+  let cursor := AllocationCursor.mk mc.sp mc.host.stackSp ic.env.stackSp
+  have hop := LowerStackAlloc.stackAlloc_simulationABI_prog hinst ctx.rodata cursor mc ic ⟨hcursor, hfront⟩
+  dsimp only at hop
+  let ptr := ic.st.stackPtr + signExt16 site.off
+  let ic' : IRCursor := { ic with stmts := rest, st := ic.st.setVReg site.dst ptr }
+  have hstep : IRStep ctx.target ic ic' := .plain htail rfl hop.1
+  have hseg : IRSegs ctx.target ic ic' := .single hstep
+  have hgf : GuardedFuture ctx n.kont.site ic ic' :=
+    GuardedFuture.single_checked hpend ⟨hf, hb, blk, hblk, hstmts⟩ hstep
+  have hstable : stable (modeOf ctx n.irLoc.helperLabel?) ic.st ic'.st := by
+    intro sg hsg
+    rw [hsg] at hout
+    simp [ic', IRState.setVReg, hout]
+  have hframes : abiK ctx s { x with privateRegion := priv x } ic' k ks cs := by
+    have hlbl : s.irLoc.helperLabel? = n.irLoc.helperLabel? := by simp [hloc]
+    change ABIFramesScoped ctx { x with privateRegion := priv x }
+      (modeOf ctx s.irLoc.helperLabel?) ic' s.irLoc.helperLabel? s.kont k ks cs
+    rw [hlbl, hflow.1]
+    exact ABIFramesScoped.transport hk.1 hgf hstable
+  subst ms
+  rw [hc, hcode]
+  refine ⟨?_, ?_⟩
+  · intro y hs
+    cases hs
+  · intro code' env' k' mc' hs
+    cases hs with
+    | letVal heval =>
+      rename_i val
+      have heval' : RhsOut.val (okVal (.scalar ptr))
+          { mc with sp := ptr, host := { mc.host with stackSp := ptr } } =
+            RhsOut.val val mc' := by
+        simp only [evalRhs, hargs, hdecl] at heval
+        change evalMemPrim ctx.rodata `LeanSVM.rawStackAlloc
+          [.scalar (UInt64.ofNat site.bytes), .erased] mc = _ at heval
+        exact hop.2.1.symm.trans heval
+      cases heval'
+      refine ⟨j, by simp [hsucc], s, ks, ic', cs, hnode, StackSegs.of_segs hseg cs, ?_⟩
+      apply LowerCursorDisplaced.scratchRel_of_rebased
+      refine ⟨body, _, k, _, rfl, hbody.symm, ⟨hframes, StackSegs_preserves_facts
+          (compute_checked ctx.target) (StackSegs.of_segs hseg cs) hk.2⟩, hflow.depth hd,
+        ?_, ?_, ⟨blk, hblk, ?_⟩, hm, ?_, hsp, hro, ?_, ?_⟩
+      · simpa [hloc, IRLoc.func?, ic'] using hf
+      · simpa [hloc, ic'] using hb
+      · simpa [hloc, ic'] using hrest
+      · exact hh
+      · intro p hp
+        by_cases heq : p.1 = dst
+        · have hrep := hvars p hp
+          simp only [heq, ite_true] at hrep
+          refine ⟨okVal (.scalar ptr), by simp [MonoEnv.bind, heq], ?_⟩
+          simp [hrep, okVal, VarRep.Matches, VarRep.MatchesList, ic', IRState.setVReg]
+        · have hsave := hvars p hp
+          simp only [heq, ite_false] at hsave
+          obtain ⟨v, he, hm⟩ := hv p hsave.1
+          exact ⟨v, by simpa [MonoEnv.bind, heq] using he,
+            matches_write _ _ _ _ _ hsave.2 hm⟩
+      · exact jp_write hjprot (jp_subset hjps hj) ptr
+    | letCall heval =>
+      simp only [evalRhs, hargs, hdecl] at heval
+      change evalMemPrim ctx.rodata `LeanSVM.rawStackAlloc
+        [.scalar (UInt64.ofNat site.bytes), .erased] mc = _ at heval
+      rw [LowerStackAlloc.source_allocation] at heval
+      contradiction
+
+private theorem allocationABI_step {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkAllocABI ctx n = true) :
+    LowerCursorDisplaced.ScratchNodeSim priv ctx n := by
+  intro ks x ms ic cs hr _ hready _
+  obtain ⟨hh, hnext⟩ := allocationABI_core (priv := priv) hn h ks x ms ic cs hr hready
+  exact ⟨hh, Or.inl hnext⟩
+
+theorem allocationABI_sound {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkAllocABI ctx n = true) : Cursor.SimulationWith certifiedK ctx n := by
+  intro ks x ms ic cs hr hready
+  exact allocationABI_core (priv := EmptyPrivate) hn h ks x ms ic cs hr hready
+
+/-- Cursor-aware ABI node gate under `certifiedK` (`withFacts abiK`) with exact memory. -/
+def checkCursorNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkAllocABI ctx n ||
+    (decide (LowerStackAlloc.Cursor.SafeCode n.srcCode) &&
+      ((validateLowerNodeABI ctx n && checkABICoreFacts ctx n) ||
+        LowerCursorDisplaced.checkSafeSyscallABI ctx n)) ||
+    Cursor.checkFoldedReturn ctx n
+
+private theorem foldedReturnABI_sound {ctx n} (h : Cursor.checkFoldedReturn ctx n = true) :
+    Cursor.TerminalWith certifiedK ctx n := by
+  unfold Cursor.checkFoldedReturn at h
+  split at h
+  next addr p offset loaded arg out result returned f hcode hf =>
+    split at h
+    next => contradiction
+    next b hblk =>
+      split at h
+      next rd base off r hstmts hterm =>
+        simp only [decide_eq_true_eq] at h
+        obtain ⟨rfl, rfl, rfl, rfl, hoff, hp, hadd, hload, hkont, hdepth⟩ := h
+        intro ks x ms ic cs hr y hy
+        obtain ⟨code, env, k, mc, hms, hcursor, hr⟩ := hr
+        obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf', hb, ⟨blk, hblk', hss⟩,
+          hm, hh, hsp, hro, hv, hj⟩ := hr
+        cases he
+        have hks : ks = [] := List.length_eq_zero_iff.mp (hd 0 hdepth)
+        subst ks
+        have hk1 := hk.1
+        change ABIFramesScoped ctx _ _ ic n.irLoc.helperLabel? n.kont k [] cs at hk1
+        rw [hkont] at hk1
+        generalize hm' : modeOf ctx n.irLoc.helperLabel? = m' at hk1
+        cases hk1 with
+        | base hfr _ _ =>
+          cases hfr with
+          | nil =>
+            have hfunc : f = ic.func := Option.some.inj (hf.symm.trans hf')
+            subst f
+            rw [← hb] at hblk
+            have hb' : b = blk := Option.some.inj (hblk.symm.trans hblk')
+            subst b
+            obtain ⟨v, heval, hmatch⟩ := value_sound hv hp
+            cases v
+            all_goals try contradiction
+            next ptr =>
+              have hptr : ic.st.vregs base = ptr := hmatch
+              have hmem : mc.mem = ic.st.mem := funext (fun a => hm a (fun h => h))
+              let value := loadBytes mc.mem (ptr + offset) .b8
+              have hsource : MonoStepStar ctx.source ctx.rodata ms
+                  (.halted ⟨value, mc.mem, mc.host⟩) := by
+                rw [hms, hc, hcode]
+                refine .step (.letVal (x := .scalar (ptr + offset)) (mc' := mc) ?_) ?_
+                · have ha : evalAtoms env [p, .lit (.uint64 offset)] =
+                      some [.scalar ptr, .scalar offset] := by
+                    simp only [evalAtoms]
+                    rw [heval]
+                    rfl
+                  simp only [evalRhs, ha, hadd]
+                  change RhsOut.val (.scalar ((ptr + offset) &&& 18446744073709551615)) mc = _
+                  rw [LowerScalar.and_ones]
+                refine .step (.letVal (x := okVal (.scalar value)) (mc' := mc) ?_) ?_
+                · simp only [evalRhs, evalAtoms, evalAtom, MonoEnv.bind, hload, ↓reduceIte]
+                  rfl
+                refine .step (.letVal (x := .scalar value) (mc' := mc) ?_) ?_
+                · simp [evalRhs, MonoEnv.bind, okVal]
+                exact .step (.retTop (by simp [MonoEnv.bind, entryCode])) (.refl _)
+              have hy' := monoStepStar_deterministic_halted hy hsource
+              subst y
+              let ic' : IRCursor := { ic with stmts := [], st := ic.st.setVReg r value }
+              have hseg : IRSegs ctx.target ic ic' := by
+                apply IRSegs.single
+                apply IRStep.plain (hss.trans hstmts) rfl
+                simp only [evalIRStmt, hptr, ← hoff, ← hmem]
+                rfl
+              refine ⟨ic', ⟨value, ic.st.mem, ic.env⟩, hseg, ?_, rfl, ?_, ?_⟩
+              · refine ⟨rfl, blk, hblk', ?_, rfl, rfl⟩
+                simp [hterm, evalIRTerm, ic', IRState.setVReg]
+              · have h := congrArg observeHost hh
+                exact h.symm
+              · intro a _
+                exact congrFun hmem a
+      next => contradiction
+  next => contradiction
+
+theorem checkCursorNodeABI_sound {ctx n}
+    (hkind : checkFunctionKinds ctx.target = true)
+    (hscratch : checkNoScratch ctx = true)
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkCursorNodeABI ctx n = true) :
+    Cursor.SimulationWith certifiedK ctx n ∨ Cursor.TerminalWith certifiedK ctx n := by
+  obtain h1 | hfold := Bool.or_eq_true_iff.mp h
+  · obtain halloc | habi := Bool.or_eq_true_iff.mp h1
+    · exact Or.inl (allocationABI_sound hn halloc)
+    · obtain ⟨hsafe, hcore⟩ := Bool.and_eq_true_iff.mp habi
+      have hsim : NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
+        obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
+        · exact checkABICoreFacts_sound ctx n hkind hn (Bool.and_eq_true_iff.mp habiCore).2
+        · exact LowerCursorDisplaced.checkSafeSyscallABI_sound ctx n hsys
+      have hsimEmpty : NodeSimulationWith certifiedK LowerEndToEnd.EmptyPrivate ctx n := by
+        intro ks x ms ic cs hr he
+        exact hsim ks x ms ic cs hr
+          ⟨checkNoScratch_sound hscratch x ms,
+            LowerMemory.loadsOutsidePrivate_no_private x he ms⟩
+      exact Or.inl (LowerCursorABILift.cursor_ordinary_with_kont hsimEmpty (of_decide_eq_true hsafe))
+  · exact Or.inr (foldedReturnABI_sound hfold)
+
+/-- Whole-program cursor-aware ABI validator with exact memory (`EmptyPrivate`) and
+    full `certifiedK` (`withFacts abiK`) helper/inline/join lifts. -/
+def validateCursorProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
+    (cert : LowerCert) : Bool :=
+  checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
+    checkRodataCert p p.rodataTables && checkFunctionKinds p &&
+    checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
+    checkNoScratch ⟨m, ro, p, cert⟩ &&
+    cert.nodes.toList.all (checkCursorNodeABI ⟨m, ro, p, cert⟩)
+
+theorem validateCursorProgramABI_sound_at {m ro p cert x}
+    (h : validateCursorProgramABI m ro p cert = true)
+    (hr : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
+    LowerRefinesCursorAt EmptyPrivate m ro p x := by
+  simp only [validateCursorProgramABI, Bool.and_eq_true, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, _⟩, hscratch⟩, hnodes⟩ := h
+  exact Cursor.composeWith (K := certifiedK) (withFacts_empty LowerABIEndToEnd.abi_empty)
+    ⟨m, ro, p, cert⟩
+    (lift_entry (compute_checked p) (checkRootBindingABI_sound m ro p cert hroot))
+    (fun n hn => checkCursorNodeABI_sound hkind hscratch hn (hnodes n hn)) x hr
+
 /-- Preserve the legacy validator and additionally accept the proven ABI core. -/
 def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) (policy : ObservationPolicy := .exactHost) : Bool :=
   checkRegFacts p (computeRegFacts p) && match policy with
-  | .allocationCursor => Cursor.validateProgram m ro p cert ||
+  | .allocationCursor =>
+      Cursor.validateProgram m ro p cert ||
+      validateCursorProgramABI m ro p cert ||
       (checkNoScratch ⟨m, ro, p, cert⟩ &&
         (LowerEndToEnd.validateLowerProgram m ro p cert ||
       (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
@@ -796,8 +979,10 @@ theorem validateLowerProgramABI_stackAlloc_sound_at (m : MonoProgram) (ro : Mono
     (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
     LowerRefinesCursorAt EmptyPrivate m ro p x := by
   obtain ⟨hf, hc⟩ := Bool.and_eq_true_iff.mp h
-  obtain hcursor | hexact := Bool.or_eq_true_iff.mp hc
-  · exact Cursor.validateProgram_sound_at hcursor hfrontier
+  obtain hcur | hexact := Bool.or_eq_true_iff.mp hc
+  · obtain hlegacy | habi := Bool.or_eq_true_iff.mp hcur
+    · exact Cursor.validateProgram_sound_at hlegacy hfrontier
+    · exact validateCursorProgramABI_sound_at habi hfrontier
   · obtain ⟨hscratch, hexact⟩ := Bool.and_eq_true_iff.mp hexact
     have hvalid : validateLowerProgramABI m ro p cert = true := Bool.and_eq_true_iff.mpr ⟨hf, hexact⟩
     intro y hy
@@ -817,5 +1002,67 @@ theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : P
   intro x
   exact validateLowerProgramABI_sound_at m ro p cert priv x h (hscratch x) (haccess x)
 
+/-- Node gate for scratch-aware cursor validation with ABI scratch and displaced clock regions. -/
+def checkCursorScratchNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  LowerCursorDisplaced.checkDisplacedClock ctx n ||
+    checkAllocABI ctx n ||
+    (decide (LowerStackAlloc.Cursor.SafeCode n.srcCode) &&
+      ((validateLowerNodeABI ctx n && checkABICoreFacts ctx n) ||
+        LowerCursorDisplaced.checkSafeSyscallABI ctx n))
+
+theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
+    (hkind : checkFunctionKinds ctx.target = true)
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkCursorScratchNode ctx n = true) :
+    LowerCursorDisplaced.ScratchNodeSim priv ctx n := by
+  obtain h1 | habi := Bool.or_eq_true_iff.mp h
+  · obtain hdisp | halloc := Bool.or_eq_true_iff.mp h1
+    · exact LowerCursorDisplaced.displacedClock_sim hn hdisp
+    · exact allocationABI_step hn halloc
+  · obtain ⟨hsafe, hcore⟩ := Bool.and_eq_true_iff.mp habi
+    have hsim : NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
+      obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
+      · exact checkABICoreFacts_sound ctx n hkind hn (Bool.and_eq_true_iff.mp habiCore).2
+      · exact LowerCursorDisplaced.checkSafeSyscallABI_sound ctx n hsys
+    exact LowerCursorDisplaced.scratch_ordinary hsim (of_decide_eq_true hsafe)
+
+/-- Whole-program scratch-aware cursor validator supporting ABI scratch (fallible/packed helpers)
+    together with displaced 40-byte clock-buffer stack allocations strictly below `-16..-8`. -/
+def validateLowerProgramABICursorScratch (m : MonoProgram) (ro : MonoRodata) (p : Program)
+    (cert : LowerCert) : Bool :=
+  checkRegFacts p (computeRegFacts p) &&
+    (validateLowerProgramABI m ro p cert .allocationCursor ||
+      (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
+        checkRodataCert p p.rodataTables && checkFunctionKinds p &&
+        checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
+        cert.nodes.toList.all (checkCursorScratchNode ⟨m, ro, p, cert⟩)))
+
+/-- Reachable displaced-clock buffer readiness for one runtime input under privacy policy `priv`. -/
+def ReachableDisplacedClockAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : Input) : Prop :=
+  ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+    LowerCursorDisplaced.DisplacedClockReady priv ctx x s
+
+/-- Whole-program soundness for scratch-aware cursor validation with ABI scratch and displaced
+    clock buffers, yielding `LowerRefinesCursorAt priv` ready for `LowerScratchObs` composition. -/
+theorem validateLowerProgramABICursorScratch_sound_at (m : MonoProgram) (ro : MonoRodata)
+    (p : Program) (cert : LowerCert) (priv : Input → Ptr → Prop) (x : Input)
+    (h : validateLowerProgramABICursorScratch m ro p cert = true)
+    (hscratch : ReachableScratchAt priv ⟨m, ro, p, cert⟩ x)
+    (haccess : ∀ s, MonoStepStar m ro (MonoState.init m x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s)
+    (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x)
+    (hclock : ReachableDisplacedClockAt priv ⟨m, ro, p, cert⟩ x) :
+    LowerRefinesCursorAt priv m ro p x := by
+  obtain ⟨_, hmain⟩ := Bool.and_eq_true_iff.mp h
+  obtain hcur | hdisp := Bool.or_eq_true_iff.mp hmain
+  · exact LowerCursorScratchCompose.lowerRefinesCursorAt_mono
+      (validateLowerProgramABI_stackAlloc_sound_at m ro p cert x hcur hfrontier)
+      (fun _ hF => False.elim hF)
+  · simp only [Bool.and_eq_true, List.all_eq_true] at hdisp
+    obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, _⟩, hnodes⟩ := hdisp
+    apply LowerCursorDisplaced.scratch_compose priv ⟨m, ro, p, cert⟩
+      (lift_entry (compute_checked p) (checkRootBindingABI_sound m ro p cert hroot))
+      ?_ x (fun s hs => ⟨hscratch s hs, haccess s hs⟩) hfrontier hclock
+    intro n hn
+    exact checkCursorScratchNode_sound hkind hn (hnodes n hn)
 
 end LeanSVM.Compiler.LowerABIEndToEnd

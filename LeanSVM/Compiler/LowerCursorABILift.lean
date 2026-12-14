@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerABIEndToEnd
+import LeanSVM.Compiler.LowerCursorCore
 import LeanSVM.Compiler.LowerCursorScratch
 import LeanSVM.Verify.Hygiene
 

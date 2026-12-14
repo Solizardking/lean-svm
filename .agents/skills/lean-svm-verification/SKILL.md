@@ -334,6 +334,12 @@ Provides `BufPiece`/`baOfPieces`, O(1) `fastSerializeMem`/`fastSerializeTxWithCp
 **C19. Linked-CPI swap combinators & serialized-skeleton framing (`LeanSVM.Verify.LinkedCpiAuto`; standalone import).**
 Provides `serializeTxWithLinkedCpi`/`swapCpi` and `SwapCpiFree` combinators for CPI-free `SolanaM` primitives, plus `WallFrame` helpers (`data_slot_disjoint_hdr`, `data_slot_outside_pt`, `nextCursor_of_hdr_agree`, `readPubkey_progId_of_outside_slots`, `wallFrame_preserves_serialized_skeleton`) preserving headers, cursors, `numAccs`, `ixLen`, and `progId`.
 
+**C20. Loss-budgeted share-pool NAV-ratio & payout bounds (`LeanSVM.Verify.SharePoolAuto`; standalone import).**
+Provides `LossBudget` (`.zero`/`.add`/`.addStep`/`.scale`/`.le`), `LossBoundedRatio` (reflexivity, transitivity, non-dilutive invariance, same-share loss accumulation), exact queued-withdrawal lower bounds (`proratedClaimPayout_loss_bound`, `request_cap_loss_bound`), and `MathAuto`-compatible floor-mint/ceil-burn non-dilution lemmas.
+
+**C21. Exact compiled multi-tx trace & snapshot continuity (`LeanSVM.Verify.ExactTrace`; standalone import).**
+Provides `CompiledTxStep`, `CompiledTickStep`, and `CompiledTxSeq` (`.single`/`.append`/`.snoc`/`.length`/`.toProgramAgaveTrace*`) parameterized by any `(progId, prog, hCpi)`, plus `SnapLogContinuous`/`SnapLogBounded` and `snapLogContinuous_of_compiledTxSeq`.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

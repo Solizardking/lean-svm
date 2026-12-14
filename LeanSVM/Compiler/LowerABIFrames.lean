@@ -151,6 +151,368 @@ def suspendedLabel (ctx : LowerCtx) (label : Option String) : Bool :=
   | none => false
   | some l => (suspendedLabels ctx).contains l
 
+/-- Precomputed per-program tables eliminating repeated full-certificate scans per node. -/
+structure ABITables where
+  modes : ModeTable
+  scalarOk : List (Option String)
+  scalarOkBool : List (Option String)
+  scalarOkErased : List (Option String)
+  scalarOkUnit : List (Option String)
+  scalarOkUnitAny : List (Option String)
+  suspended : List String
+  badBodyNodes : List LowerNode
+
+private def isScalarOkRep : VarRep → Bool
+  | .ctorTag 0 [.reg _, .erased] | .ctorTag 0 [.boolReg _, .erased]
+  | .ctorTag 0 [.erased, .erased] | .ctorTag 0 [.ctorTag 0 [], .erased]
+  | .ctorTag 0 [.unitAny, .erased] => true
+  | _ => false
+
+private def isScalarOkBoolRep : VarRep → Bool
+  | .ctorTag 0 [.boolReg _, .erased] => true
+  | _ => false
+
+private def isScalarOkErasedRep : VarRep → Bool
+  | .ctorTag 0 [.erased, .erased] => true
+  | _ => false
+
+private def isScalarOkUnitRep : VarRep → Bool
+  | .ctorTag 0 [.ctorTag 0 [], .erased] => true
+  | _ => false
+
+private def isScalarOkUnitAnyRep : VarRep → Bool
+  | .ctorTag 0 [.unitAny, .erased] => true
+  | _ => false
+
+private def scalarOkMatchPred? (pred : VarRep → Bool) (ctx : LowerCtx) (n : LowerNode) :
+    Option (Option String) :=
+  match n.srcCode, n.succs with
+  | .letBind dst (.app _ _) _, [jc, jr] =>
+    match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+    | some c, some r =>
+      match r.varMap.lookup? dst with
+      | some rep => if pred rep then some c.irLoc.helperLabel? else none
+      | none => none
+    | _, _ => none
+  | _, _ => none
+
+private def addOptLabel (f : LowerNode → Option (Option String))
+    (acc : List (Option String)) (n : LowerNode) : List (Option String) :=
+  match f n with
+  | some a => if acc.contains a then acc else a :: acc
+  | none => acc
+
+/-- Build all per-program ABI lookup tables once per program. -/
+def buildABITables (ctx : LowerCtx) : ABITables :=
+  let ns := ctx.cert.nodes.toList
+  let modes := buildModeTable ctx
+  let scalarOk := ns.foldl (addOptLabel (scalarOkMatchPred? isScalarOkRep ctx)) []
+  let scalarOkBool := ns.foldl (addOptLabel (scalarOkMatchPred? isScalarOkBoolRep ctx)) []
+  let scalarOkErased := ns.foldl (addOptLabel (scalarOkMatchPred? isScalarOkErasedRep ctx)) []
+  let scalarOkUnit := ns.foldl (addOptLabel (scalarOkMatchPred? isScalarOkUnitRep ctx)) []
+  let scalarOkUnitAny := ns.foldl (addOptLabel (scalarOkMatchPred? isScalarOkUnitAnyRep ctx)) []
+  let suspended := suspendedLabels ctx
+  let badBodyNodes := ns.filter fun t =>
+    decide (t.kont ≠ .direct none) || scalarOk.contains t.irLoc.helperLabel?
+  { modes, scalarOk, scalarOkBool, scalarOkErased, scalarOkUnit, scalarOkUnitAny,
+    suspended, badBodyNodes }
+
+def ABITables.classification? (tbl : ABITables) (label : String) : Option Mode :=
+  classificationWith tbl.modes label
+
+def ABITables.modeOf (tbl : ABITables) (label : Option String) : Mode :=
+  modeOfWith tbl.modes label
+
+def ABITables.scalarizedOkLabel (tbl : ABITables) (label : Option String) : Bool :=
+  tbl.scalarOk.contains label
+
+def ABITables.scalarizedOkBoolLabel (tbl : ABITables) (label : Option String) : Bool :=
+  tbl.scalarOkBool.contains label
+
+def ABITables.scalarizedOkErasedLabel (tbl : ABITables) (label : Option String) : Bool :=
+  tbl.scalarOkErased.contains label
+
+def ABITables.scalarizedOkUnitLabel (tbl : ABITables) (label : Option String) : Bool :=
+  tbl.scalarOkUnit.contains label
+
+def ABITables.scalarizedOkUnitAnyLabel (tbl : ABITables) (label : Option String) : Bool :=
+  tbl.scalarOkUnitAny.contains label
+
+def ABITables.suspendedLabel (tbl : ABITables) (label : Option String) : Bool :=
+  match label with
+  | none => false
+  | some l => tbl.suspended.contains l
+
+private theorem foldl_addOptLabel_contains (f : LowerNode → Option (Option String))
+    (ns : List LowerNode) (x : Option String) :
+    ∀ (acc : List (Option String)),
+      (ns.foldl (addOptLabel f) acc).contains x =
+        (acc.contains x ||
+          ns.any (fun n => match f n with | some a => decide (a = x) | none => false)) := by
+  induction ns with
+  | nil =>
+    intro acc
+    simp
+  | cons n rest ih =>
+    intro acc
+    simp only [List.foldl_cons, List.any_cons]
+    rw [ih]
+    unfold addOptLabel
+    cases hf : f n with
+    | none => simp
+    | some a =>
+      dsimp only
+      by_cases hax : a = x
+      · subst hax
+        cases hc : acc.contains a with
+        | true =>
+          have hmem : a ∈ acc := List.contains_iff_mem.mp hc
+          simp [hmem]
+        | false => simp
+      · cases hc : acc.contains a with
+        | true => simp [hax]
+        | false => simp [hax, Ne.symm hax]
+
+theorem ABITables.classification?_build (ctx : LowerCtx) (label : String) :
+    (buildABITables ctx).classification? label = LowerHelperABI.classification? ctx label :=
+  classificationWith_buildModeTable ctx label
+
+theorem ABITables.modeOf_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).modeOf label = LowerHelperABI.modeOf ctx label :=
+  modeOfWith_buildModeTable ctx label
+
+private theorem any_congr_eq {α : Type} {l : List α} {p q : α → Bool}
+    (h : ∀ x, p x = q x) : l.any p = l.any q := by
+  induction l with
+  | nil => rfl
+  | cons a rest ih => simp [h a, ih]
+
+private theorem scalarOkMatchPred_any_eq (pred : VarRep → Bool)
+    (ctx : LowerCtx) (label : Option String) :
+    (ctx.cert.nodes.toList.foldl (addOptLabel (scalarOkMatchPred? pred ctx)) []).contains label =
+      ctx.cert.nodes.toList.any (fun n =>
+        match n.srcCode, n.succs with
+        | .letBind dst (.app _ _) _, [jc, jr] =>
+          match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+          | some c, some r => decide (c.irLoc.helperLabel? = label) &&
+            match r.varMap.lookup? dst with
+            | some rep => pred rep
+            | none => false
+          | _, _ => false
+        | _, _ => false) := by
+  rw [foldl_addOptLabel_contains]
+  simp only [List.contains_nil, Bool.false_or]
+  apply any_congr_eq
+  intro n
+  unfold scalarOkMatchPred?
+  cases hsrc : n.srcCode with
+  | letBind dst rhs body =>
+    cases hrhs : rhs with
+    | app fn args =>
+      cases hsucc : n.succs with
+      | nil => rfl
+      | cons jc rest =>
+        cases hrest : rest with
+        | nil => rfl
+        | cons jr rest2 =>
+          cases hrest2 : rest2 with
+          | nil =>
+            cases hjc : ctx.cert.nodes[jc]? with
+            | none => simp [hjc]
+            | some c =>
+              cases hjr : ctx.cert.nodes[jr]? with
+              | none => simp [hjc, hjr]
+              | some r =>
+                cases hlu : r.varMap.lookup? dst with
+                | none => simp [hjc, hjr, hlu]
+                | some rep =>
+                  cases hpr : pred rep with
+                  | true => simp [hjc, hjr, hlu, hpr]
+                  | false => simp [hjc, hjr, hlu, hpr]
+          | cons _ _ => rfl
+    | _ => rfl
+  | _ => rfl
+
+private theorem lookup_isScalarOkRep (o : Option VarRep) :
+    (match o with | some rep => isScalarOkRep rep | none => false) =
+      match o with
+      | some (.ctorTag 0 [.reg _, .erased]) | some (.ctorTag 0 [.boolReg _, .erased])
+      | some (.ctorTag 0 [.erased, .erased]) | some (.ctorTag 0 [.ctorTag 0 [], .erased])
+      | some (.ctorTag 0 [.unitAny, .erased]) => true
+      | _ => false := by
+  cases o with
+  | none => rfl
+  | some rep =>
+    dsimp only
+    unfold isScalarOkRep
+    split
+    all_goals try rfl
+    split
+    all_goals simp_all
+
+private theorem lookup_isScalarOkBoolRep (o : Option VarRep) :
+    (match o with | some rep => isScalarOkBoolRep rep | none => false) =
+      match o with
+      | some (.ctorTag 0 [.boolReg _, .erased]) => true
+      | _ => false := by
+  cases o with
+  | none => rfl
+  | some rep =>
+    dsimp only
+    unfold isScalarOkBoolRep
+    split
+    all_goals try rfl
+    split
+    all_goals simp_all
+
+private theorem lookup_isScalarOkErasedRep (o : Option VarRep) :
+    (match o with | some rep => isScalarOkErasedRep rep | none => false) =
+      match o with
+      | some (.ctorTag 0 [.erased, .erased]) => true
+      | _ => false := by
+  cases o with
+  | none => rfl
+  | some rep =>
+    dsimp only
+    unfold isScalarOkErasedRep
+    split
+    all_goals try rfl
+    split
+    all_goals simp_all
+
+private theorem lookup_isScalarOkUnitRep (o : Option VarRep) :
+    (match o with | some rep => isScalarOkUnitRep rep | none => false) =
+      match o with
+      | some (.ctorTag 0 [.ctorTag 0 [], .erased]) => true
+      | _ => false := by
+  cases o with
+  | none => rfl
+  | some rep =>
+    dsimp only
+    unfold isScalarOkUnitRep
+    split
+    all_goals try rfl
+    split
+    all_goals simp_all
+
+private theorem lookup_isScalarOkUnitAnyRep (o : Option VarRep) :
+    (match o with | some rep => isScalarOkUnitAnyRep rep | none => false) =
+      match o with
+      | some (.ctorTag 0 [.unitAny, .erased]) => true
+      | _ => false := by
+  cases o with
+  | none => rfl
+  | some rep =>
+    dsimp only
+    unfold isScalarOkUnitAnyRep
+    split
+    all_goals try rfl
+    split
+    all_goals simp_all
+
+theorem ABITables.scalarizedOkLabel_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).scalarizedOkLabel label =
+      LowerABIEndToEnd.scalarizedOkLabel ctx label := by
+  unfold ABITables.scalarizedOkLabel buildABITables LowerABIEndToEnd.scalarizedOkLabel
+  dsimp only
+  rw [scalarOkMatchPred_any_eq]
+  apply any_congr_eq
+  intro n
+  simp only [lookup_isScalarOkRep]
+
+theorem ABITables.scalarizedOkBoolLabel_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).scalarizedOkBoolLabel label =
+      LowerABIEndToEnd.scalarizedOkBoolLabel ctx label := by
+  unfold ABITables.scalarizedOkBoolLabel buildABITables LowerABIEndToEnd.scalarizedOkBoolLabel
+  dsimp only
+  rw [scalarOkMatchPred_any_eq]
+  apply any_congr_eq
+  intro n
+  simp only [lookup_isScalarOkBoolRep]
+
+theorem ABITables.scalarizedOkErasedLabel_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).scalarizedOkErasedLabel label =
+      LowerABIEndToEnd.scalarizedOkErasedLabel ctx label := by
+  unfold ABITables.scalarizedOkErasedLabel buildABITables LowerABIEndToEnd.scalarizedOkErasedLabel
+  dsimp only
+  rw [scalarOkMatchPred_any_eq]
+  apply any_congr_eq
+  intro n
+  simp only [lookup_isScalarOkErasedRep]
+
+theorem ABITables.scalarizedOkUnitLabel_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).scalarizedOkUnitLabel label =
+      LowerABIEndToEnd.scalarizedOkUnitLabel ctx label := by
+  unfold ABITables.scalarizedOkUnitLabel buildABITables LowerABIEndToEnd.scalarizedOkUnitLabel
+  dsimp only
+  rw [scalarOkMatchPred_any_eq]
+  apply any_congr_eq
+  intro n
+  simp only [lookup_isScalarOkUnitRep]
+
+theorem ABITables.scalarizedOkUnitAnyLabel_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).scalarizedOkUnitAnyLabel label =
+      LowerABIEndToEnd.scalarizedOkUnitAnyLabel ctx label := by
+  unfold ABITables.scalarizedOkUnitAnyLabel buildABITables
+    LowerABIEndToEnd.scalarizedOkUnitAnyLabel
+  dsimp only
+  rw [scalarOkMatchPred_any_eq]
+  apply any_congr_eq
+  intro n
+  simp only [lookup_isScalarOkUnitAnyRep]
+
+theorem ABITables.suspendedLabel_build (ctx : LowerCtx) (label : Option String) :
+    (buildABITables ctx).suspendedLabel label = LowerABIEndToEnd.suspendedLabel ctx label :=
+  rfl
+
+theorem ABITables.badBodyNodes_build (ctx : LowerCtx) (body : MonoCode) :
+    (buildABITables ctx).badBodyNodes.all (fun t => decide (t.srcCode ≠ body)) =
+      ctx.cert.nodes.toList.all (fun t =>
+        if t.srcCode = body then
+          decide (t.kont = .direct none ∧
+            LowerABIEndToEnd.scalarizedOkLabel ctx t.irLoc.helperLabel? = false)
+        else true) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [List.all_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h t ht
+    by_cases hsb : t.srcCode = body
+    · simp only [hsb, ↓reduceIte, decide_eq_true_eq]
+      have hnotbad : (decide (t.kont ≠ .direct none) ||
+          (buildABITables ctx).scalarOk.contains t.irLoc.helperLabel?) = false := by
+        cases hb : (decide (t.kont ≠ .direct none) ||
+            (buildABITables ctx).scalarOk.contains t.irLoc.helperLabel?) with
+        | false => rfl
+        | true =>
+          have hmem : t ∈ (buildABITables ctx).badBodyNodes := by
+            unfold buildABITables
+            exact List.mem_filter.mpr ⟨ht, hb⟩
+          exact absurd hsb (h t hmem)
+      rw [Bool.or_eq_false_iff] at hnotbad
+      have hk : t.kont = .direct none :=
+        Classical.not_not.mp (of_decide_eq_false hnotbad.1)
+      have hs : LowerABIEndToEnd.scalarizedOkLabel ctx t.irLoc.helperLabel? = false := by
+        have hs' : (buildABITables ctx).scalarizedOkLabel t.irLoc.helperLabel? = false := hnotbad.2
+        rw [ABITables.scalarizedOkLabel_build] at hs'
+        exact hs'
+      exact ⟨hk, hs⟩
+    · simp [hsb]
+  · intro h t hmem
+    have hfilt : t ∈ ctx.cert.nodes.toList ∧
+        (decide (t.kont ≠ .direct none) ||
+          (buildABITables ctx).scalarOk.contains t.irLoc.helperLabel?) = true :=
+      List.mem_filter.mp hmem
+    intro hsb
+    have ht := h t hfilt.1
+    simp only [hsb, ↓reduceIte, decide_eq_true_eq] at ht
+    obtain ⟨hk, hs⟩ := ht
+    have hsc : (buildABITables ctx).scalarOk.contains t.irLoc.helperLabel? = false := by
+      change (buildABITables ctx).scalarizedOkLabel t.irLoc.helperLabel? = false
+      rw [ABITables.scalarizedOkLabel_build]
+      exact hs
+    rw [hk, hsc] at hfilt
+    simp at hfilt
+
 def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCode) (e : MonoEnv)
     (fr : CallFrameRel) (c : IRCursor) (depth : Nat) (boolMode : Bool)
     (erasedMode : Bool := false) (unitMode : Bool := false) (unitAnyMode : Bool := false) : Prop :=

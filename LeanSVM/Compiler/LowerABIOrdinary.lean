@@ -25,6 +25,18 @@ def check (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | some _, none => true
   | none, _ => false)
 
+def checkWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  pendingNotAt ctx n.kont.site n.irLoc &&
+    (checkMemory ctx n && match access? ctx n, tbl.modeOf n.irLoc.helperLabel? with
+  | some a, some sg => !a.load || decide (sg.out ≠ a.reg)
+  | some _, none => true
+  | none, _ => false)
+
+theorem checkWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkWith (buildABITables ctx) ctx n = check ctx n := by
+  unfold checkWith check
+  simp only [ABITables.modeOf_build]
+
 theorem frames {ctx n x ic k ks cs a rest} {s : LowerNode}
     (h : check ctx n = true) (ha : access? ctx n = some a)
     (hloc : s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 })
@@ -302,6 +314,16 @@ def checkJumpSafe (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match modeOf ctx n.irLoc.helperLabel?, n.irLoc.func? ctx.target with
   | some sg, some f => f.blocks.toList.all (fun b => decide (sg.out ∉ b.params.toList))
   | _, _ => true
+
+def checkJumpSafeWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match tbl.modeOf n.irLoc.helperLabel?, n.irLoc.func? ctx.target with
+  | some sg, some f => f.blocks.toList.all (fun b => decide (sg.out ∉ b.params.toList))
+  | _, _ => true
+
+theorem checkJumpSafeWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkJumpSafeWith (buildABITables ctx) ctx n = checkJumpSafe ctx n := by
+  unfold checkJumpSafeWith checkJumpSafe
+  simp only [ABITables.modeOf_build]
 
 def JumpSafe (ctx : LowerCtx) (n : LowerNode) : Prop :=
   checkJumpSafe ctx n = true
@@ -2017,6 +2039,35 @@ def checkArithmeticDiamond (ctx : LowerCtx) (n : LowerNode) : Bool :=
     | _, _ => false
   | _, _ => false
 
+def checkArithmeticDiamondWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .arithDiamond && match n.srcCode, n.succs with
+  | .letBind dst (.app fn [a0, a1]) body, [j] =>
+    (findDecl ctx.source fn).isNone &&
+    match ctx.cert.nodes[j]?, arithTable.find? (fun t => t.1 == fn) with
+    | some s, some t =>
+      match extract ctx n s t.2 with
+      | none => false
+      | some p =>
+        checkDiamondGuards ctx n p && ((match tbl.modeOf n.irLoc.helperLabel? with
+        | none => true
+        | some sg => decide (sg.out ∉ p.written)) &&
+        decide (ValueRel n.varMap a0 (.reg p.rNum)) && decide (ValueRel n.varMap a1 (.reg p.rDen)) &&
+        decide (∃ q ∈ s.varMap, q.1 = dst) && decide (s.srcCode = body) &&
+        decide (Flow n s) &&
+        decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) &&
+        p.written.all (fun r => decide (jpProtected ctx r s.jpMap)) &&
+        s.varMap.all (fun q =>
+          if q.1 = dst then decide (q.2 = .reg p.rOut)
+          else decide (q ∈ n.varMap) && p.written.all (fun r => avoidsB r q.2)))
+    | _, _ => false
+  | _, _ => false
+
+theorem checkArithmeticDiamondWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkArithmeticDiamondWith (buildABITables ctx) ctx n =
+      checkArithmeticDiamond ctx n := by
+  unfold checkArithmeticDiamondWith checkArithmeticDiamond
+  simp only [ABITables.modeOf_build]
+
 theorem scalar_of_reg {st : IRState} {r : VReg} {v : MonoVal} (h : (VarRep.reg r).Matches st v) :
     v = .scalar (st.vregs r) := by
   cases v
@@ -2937,6 +2988,47 @@ def check (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkSyscall ctx n && match n.srcCode with
   | .letBind _ (.externCall sym _) _ => sym == "sol_memset_" || sym == "sol_log_64_"
   | _ => false
+
+def checkSyscallWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  pendingNotAt ctx n.kont.site n.irLoc &&
+    (n.rule == .syscall && match n.srcCode, n.succs, syscall? ctx n with
+  | .letBind dst (.externCall sym args) body, [j], some (d, irSym, rs) =>
+    match ctx.cert.nodes[j]? with
+    | none => false
+    | some s =>
+      (match tbl.modeOf n.irLoc.helperLabel?, d with
+      | some sg, some r => decide (sg.out ≠ r)
+      | _, _ => true) &&
+      decide (s.srcCode = body) &&
+      decide (s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }) &&
+      decide (Flow n s) &&
+      decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) && (irSym == sym) && decide (args.length ≤ 5) &&
+      arguments n.varMap args rs &&
+      (match d with
+      | none => true
+      | some r => decide (jpProtected ctx r s.jpMap)) &&
+      s.varMap.all (fun p => if p.1 = dst then
+        match d with
+        | none => false
+        | some r => decide (p.2 = .reg r)
+        else decide (p ∈ n.varMap) && match d with
+          | none => true
+          | some r => avoids r p.2)
+  | _, _, _ => false)
+
+theorem checkSyscallWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkSyscallWith (buildABITables ctx) ctx n = checkSyscall ctx n := by
+  unfold checkSyscallWith checkSyscall
+  simp only [ABITables.modeOf_build]
+
+def checkWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkSyscallWith tbl ctx n && match n.srcCode with
+  | .letBind _ (.externCall sym _) _ => sym == "sol_memset_" || sym == "sol_log_64_"
+  | _ => false
+
+theorem checkWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkWith (buildABITables ctx) ctx n = check ctx n := by
+  simp only [checkWith, check, checkSyscallWith_build]
 
 theorem sound (ctx : LowerCtx) (n : LowerNode) (h : check ctx n = true) :
     NodeSimulation ctx n := by

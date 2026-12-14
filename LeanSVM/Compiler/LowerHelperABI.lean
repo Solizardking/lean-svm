@@ -454,6 +454,199 @@ def classification? (ctx : LowerCtx) (label : String) : Option Mode := do
 def modeOf (ctx : LowerCtx) (label : Option String) : Mode :=
   label.bind (fun l => (classification? ctx l).getD none)
 
+/-- Precomputed per-helper calling-convention classification table (kernel-reducible). -/
+abbrev ModeTable := List (String × Option Mode)
+
+private def updateModeEntry (label : String) (sm : Option Mode) : ModeTable → ModeTable
+  | [] => [(label, sm)]
+  | (k, cur) :: rest =>
+    if k == label then
+      let next := match cur with
+        | some m => if sm == some m then some m else none
+        | none => none
+      (k, next) :: rest
+    else (k, cur) :: updateModeEntry label sm rest
+
+/-- Single-node update for building `ModeTable` in one linear pass over certificate nodes. -/
+def modeTableStep (ctx : LowerCtx) (acc : ModeTable) (n : LowerNode) : ModeTable :=
+  if n.rule == .helperCall || n.rule == .argPack then
+    match callSyntax? ctx n with
+    | some c => updateModeEntry c.label (siteMode? ctx n) acc
+    | none => acc
+  else acc
+
+/-- Build the per-helper mode classification table in one linear pass. -/
+def buildModeTable (ctx : LowerCtx) : ModeTable :=
+  ctx.cert.nodes.toList.foldl (modeTableStep ctx) []
+
+/-- Look up a helper's calling-convention classification in a precomputed `ModeTable`. -/
+def classificationWith (mt : ModeTable) (label : String) : Option Mode :=
+  (mt.lookup label).getD (some none)
+
+/-- Look up an optional helper label's calling-convention mode in a precomputed `ModeTable`. -/
+def modeOfWith (mt : ModeTable) (label : Option String) : Mode :=
+  label.bind (fun l => (classificationWith mt l).getD none)
+
+private def siteMatch (ctx : LowerCtx) (label : String) (n : LowerNode) : Bool :=
+  (n.rule == .helperCall || n.rule == .argPack) &&
+    match callSyntax? ctx n with
+    | some c => c.label == label
+    | none => false
+
+private def classifySites (ctx : LowerCtx) : List LowerNode → Option (Option Mode)
+  | [] => none
+  | first :: rest =>
+    some (do
+      let m ← siteMode? ctx first
+      if rest.all (fun n => siteMode? ctx n == some m) then pure m else none)
+
+private def combineSite (cur : Option (Option Mode)) (sm : Option Mode) : Option (Option Mode) :=
+  match cur with
+  | none => some sm
+  | some (some m) => if sm == some m then some (some m) else some none
+  | some none => some none
+
+private theorem classifySites_append_singleton (ctx : LowerCtx)
+    (sites : List LowerNode) (n : LowerNode) :
+    classifySites ctx (sites ++ [n]) =
+      combineSite (classifySites ctx sites) (siteMode? ctx n) := by
+  cases sites with
+  | nil =>
+    cases hsm : siteMode? ctx n with
+    | none => simp [classifySites, combineSite, hsm]
+    | some m => simp [classifySites, combineSite, hsm]
+  | cons first rest =>
+    simp only [List.cons_append, classifySites, Bind.bind, Option.bind]
+    cases hf : siteMode? ctx first with
+    | none => simp [combineSite]
+    | some m =>
+      cases hall : rest.all (fun x => siteMode? ctx x == some m) with
+      | false =>
+        simp [combineSite, List.all_append, hall]
+      | true =>
+        cases hsm : (siteMode? ctx n == some m) with
+        | true => simp [combineSite, List.all_append, hall, hsm]
+        | false => simp [combineSite, List.all_append, hall, hsm]
+
+private theorem updateModeEntry_lookup_self (label : String) (sm : Option Mode) (acc : ModeTable) :
+    (updateModeEntry label sm acc).lookup label = combineSite (acc.lookup label) sm := by
+  induction acc with
+  | nil =>
+    simp [updateModeEntry, List.lookup, combineSite]
+  | cons hd rest ih =>
+    rcases hd with ⟨k, cur⟩
+    unfold updateModeEntry
+    by_cases hkl : k = label
+    · subst hkl
+      simp only [beq_self_eq_true, ↓reduceIte, List.lookup]
+      cases cur with
+      | none => simp [combineSite]
+      | some m =>
+        cases hsm : (sm == some m) with
+        | true => simp [combineSite, hsm]
+        | false => simp [combineSite, hsm]
+    · have hkl' : (k == label) = false := beq_false_of_ne hkl
+      have hlk' : (label == k) = false := beq_false_of_ne (Ne.symm hkl)
+      simp only [hkl', Bool.false_eq_true, ↓reduceIte, List.lookup, hlk']
+      exact ih
+
+private theorem updateModeEntry_lookup_ne (l label : String) (sm : Option Mode)
+    (h : l ≠ label) (acc : ModeTable) :
+    (updateModeEntry l sm acc).lookup label = acc.lookup label := by
+  induction acc with
+  | nil =>
+    have hne : (label == l) = false := beq_false_of_ne (Ne.symm h)
+    simp [updateModeEntry, List.lookup, hne]
+  | cons hd rest ih =>
+    rcases hd with ⟨k, cur⟩
+    unfold updateModeEntry
+    by_cases hkl : k = l
+    · subst hkl
+      have hne : (label == k) = false := beq_false_of_ne (Ne.symm h)
+      simp [List.lookup, hne]
+    · have hkl' : (k == l) = false := beq_false_of_ne hkl
+      simp only [hkl', Bool.false_eq_true, ↓reduceIte, List.lookup]
+      by_cases hlb : label = k
+      · subst hlb
+        simp
+      · have hlb' : (label == k) = false := beq_false_of_ne hlb
+        simp only [hlb']
+        exact ih
+
+private theorem modeTableStep_lookup (ctx : LowerCtx) (acc : ModeTable)
+    (n : LowerNode) (label : String) :
+    (modeTableStep ctx acc n).lookup label =
+      if siteMatch ctx label n then combineSite (acc.lookup label) (siteMode? ctx n)
+      else acc.lookup label := by
+  unfold modeTableStep siteMatch
+  cases hrule : (n.rule == .helperCall || n.rule == .argPack) with
+  | false => simp
+  | true =>
+    simp only [↓reduceIte, Bool.true_and]
+    cases hcall : callSyntax? ctx n with
+    | none => simp
+    | some c =>
+      simp only []
+      by_cases hl : c.label = label
+      · subst hl
+        simp [updateModeEntry_lookup_self]
+      · have heq : (c.label == label) = false := beq_false_of_ne hl
+        simp [heq, updateModeEntry_lookup_ne c.label label _ hl]
+
+private theorem foldl_modeTableStep_lookup (ctx : LowerCtx) (label : String)
+    (ns : List LowerNode) :
+    ∀ (acc : ModeTable) (prev : List LowerNode),
+      acc.lookup label = classifySites ctx (prev.filter (siteMatch ctx label)) →
+      (ns.foldl (modeTableStep ctx) acc).lookup label =
+        classifySites ctx ((prev ++ ns).filter (siteMatch ctx label)) := by
+  induction ns with
+  | nil =>
+    intro acc prev hacc
+    simpa using hacc
+  | cons n rest ih =>
+    intro acc prev hacc
+    simp only [List.foldl_cons]
+    have hstep : (modeTableStep ctx acc n).lookup label =
+        classifySites ctx ((prev ++ [n]).filter (siteMatch ctx label)) := by
+      rw [modeTableStep_lookup, hacc, List.filter_append]
+      cases hm : siteMatch ctx label n with
+      | false =>
+        simp [hm]
+      | true =>
+        simp [hm, classifySites_append_singleton]
+    have hres := ih (modeTableStep ctx acc n) (prev ++ [n]) hstep
+    simpa [List.append_assoc] using hres
+
+theorem classificationWith_buildModeTable (ctx : LowerCtx) (label : String) :
+    classificationWith (buildModeTable ctx) label = classification? ctx label := by
+  unfold classificationWith buildModeTable classification?
+  have hfold := foldl_modeTableStep_lookup ctx label ctx.cert.nodes.toList [] [] (by
+    simp [classifySites])
+  rw [hfold, List.nil_append]
+  change (classifySites ctx (ctx.cert.nodes.toList.filter (siteMatch ctx label))).getD (some none) = _
+  cases hf : ctx.cert.nodes.toList.filter (siteMatch ctx label) with
+  | nil =>
+    have hf' : ctx.cert.nodes.toList.filter (fun n =>
+        (n.rule == .helperCall || n.rule == .argPack) &&
+          match callSyntax? ctx n with
+          | some c => c.label == label
+          | none => false) = [] := hf
+    simp [classifySites, hf']
+  | cons first rest =>
+    have hf' : ctx.cert.nodes.toList.filter (fun n =>
+        (n.rule == .helperCall || n.rule == .argPack) &&
+          match callSyntax? ctx n with
+          | some c => c.label == label
+          | none => false) = first :: rest := hf
+    simp [classifySites, hf']
+
+theorem modeOfWith_buildModeTable (ctx : LowerCtx) (label : Option String) :
+    modeOfWith (buildModeTable ctx) label = modeOf ctx label := by
+  unfold modeOfWith modeOf
+  cases label with
+  | none => rfl
+  | some l => simp [classificationWith_buildModeTable]
+
 /-- Relative output-word displacement, with no implicit signed conversion. -/
 def resultOffset (sg : Sig) (error : Bool) : Int :=
   Int.ofNat (8 * sg.extra) + if error then 8 else 0
@@ -1300,6 +1493,154 @@ def checkArgPack (ctx : LowerCtx) (n : LowerNode) : Bool :=
 /-- Validate a standalone output-slot call through the same parser as argument packs. -/
 def checkFallibleCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .helperCall && (checkedCall? ctx n).isSome
+
+/-- Resume-arm safety predicate parameterized by a precomputed `ModeTable`. -/
+def resumeArmSafeWith (mt : ModeTable) (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar)
+    (body : MonoCode) (tag : VReg) (payload : Option VReg) (rep : VarRep) : Prop :=
+  s.srcCode = body ∧ s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧
+  (s.callDepth? = none ∨ s.callDepth? = n.callDepth?) ∧
+  (dst, rep) ∈ s.varMap ∧
+  (∀ p ∈ s.varMap, if p.1 = dst then p.2 = rep else p ∈ n.varMap) ∧
+  s.jpMap = n.jpMap ∧
+  (∀ r ∈ tag :: payload.toList,
+    (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap) ∧
+  (∀ sg, modeOfWith mt n.irLoc.helperLabel? = some sg → sg.out ∉ tag :: payload.toList)
+
+instance (mt : ModeTable) (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (body : MonoCode)
+    (tag : VReg) (payload : Option VReg) (rep : VarRep) :
+    Decidable (resumeArmSafeWith mt ctx n s dst body tag payload rep) := by
+  unfold resumeArmSafeWith
+  infer_instance
+
+theorem resumeArmSafeWith_buildModeTable (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar)
+    (body : MonoCode) (tag : VReg) (payload : Option VReg) (rep : VarRep) :
+    resumeArmSafeWith (buildModeTable ctx) ctx n s dst body tag payload rep ↔
+      resumeArmSafe ctx n s dst body tag payload rep := by
+  simp only [resumeArmSafeWith, resumeArmSafe, modeOfWith_buildModeTable]
+
+/-- Validate fallible resumes using a precomputed `ModeTable`. -/
+def checkFallibleResumesWith (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) (call : CallSyntax)
+    (sg : Sig) : Bool := Id.run do
+  let .letBind dst (.app _ _) body := n.srcCode | return false
+  let [_, ji, je] := n.succs | return false
+  let some ok := ctx.cert.nodes[ji]? | return false
+  let some err := ctx.cert.nodes[je]? | return false
+  let some f := n.irLoc.func? ctx.target | return false
+  let some blk := findBlock? f.blocks.toList n.irLoc.blockId | return false
+  let some okBlk := findBlock? f.blocks.toList ok.irLoc.blockId | return false
+  let some errBlk := findBlock? f.blocks.toList err.irLoc.blockId | return false
+  let some pack := call.pack | return false
+  let some tag := call.dst | return false
+  let some (.ctorTag 1 [.reg errReg, .erased]) := err.varMap.lookup? dst | return false
+  let okOff := Int16.ofInt (pack.base.toInt + resultOffset sg false)
+  let errOff := Int16.ofInt (pack.base.toInt + resultOffset sg true)
+  let common := decide (blk.term = .brCmpImm .eq tag 0 ok.irLoc.blockId #[] err.irLoc.blockId #[] ∧
+    blk.stmts.size = n.irLoc.stmtIdx + pack.stores.length + 2 ∧
+    okBlk.params = #[] ∧ errBlk.params = #[] ∧
+    errBlk.stmts.toList.head? = some (.loadStack .b8 errReg errOff) ∧
+    err.irLoc.stmtIdx = 1 ∧
+    resumeArmSafeWith mt ctx n err dst body tag (some errReg) (.ctorTag 1 [.reg errReg, .erased]))
+  if sg.unitOK then
+    return common && decide (ok.irLoc.stmtIdx = 0 ∧
+      resumeArmSafeWith mt ctx n ok dst body tag none (.ctorTag 0 [sg.unitPayload, .erased]))
+  else
+    let okReg? : Option VReg := match ok.varMap.lookup? dst with
+      | some (.ctorTag 0 [.reg r, .erased]) => if !sg.boolOK then some r else none
+      | some (.ctorTag 0 [.boolReg r, .erased]) => if sg.boolOK then some r else none
+      | _ => none
+    let some okReg := okReg? | return false
+    return common && decide (okBlk.stmts.toList.head? = some (.loadStack .b8 okReg okOff) ∧
+      ok.irLoc.stmtIdx = 1 ∧
+      resumeArmSafeWith mt ctx n ok dst body tag (some okReg)
+        (.ctorTag 0 [sg.okPayloadRep okReg, .erased]))
+
+theorem checkFallibleResumesWith_buildModeTable (ctx : LowerCtx) (n : LowerNode) (call : CallSyntax)
+    (sg : Sig) :
+    checkFallibleResumesWith (buildModeTable ctx) ctx n call sg =
+      checkFallibleResumes ctx n call sg := by
+  unfold checkFallibleResumesWith checkFallibleResumes
+  simp only [resumeArmSafeWith_buildModeTable]
+
+/-- Validate call resumes using a precomputed `ModeTable`. -/
+def callResumesWith (mt : ModeTable) (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar)
+    (call : CallSyntax) (pack : Pack) (mode : Mode) (f : Func) : Bool :=
+  match mode with
+  | none => decide (resumeSafe ctx
+      { n with irLoc := { n.irLoc with stmtIdx := n.irLoc.stmtIdx + pack.stores.length + 1 } }
+      s dst call.dst) &&
+      (match modeOfWith mt n.irLoc.helperLabel?, call.dst with
+        | some sg, some r => decide (sg.out ≠ r)
+        | _, _ => true)
+  | some sg => checkFallibleResumesWith mt ctx n call sg &&
+    decide (sg.extra = pack.stores.length ∧ f.params.toList.getLast? = some sg.out) &&
+    exactOffset (resultOffset sg false) && exactOffset (resultOffset sg true)
+
+theorem callResumesWith_buildModeTable (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar)
+    (call : CallSyntax) (pack : Pack) (mode : Mode) (f : Func) :
+    callResumesWith (buildModeTable ctx) ctx n s dst call pack mode f =
+      callResumes ctx n s dst call pack mode f := by
+  unfold callResumesWith callResumes
+  simp only [modeOfWith_buildModeTable, checkFallibleResumesWith_buildModeTable]
+
+/-- Checked call parser using a precomputed `ModeTable`. -/
+def checkedCallWith? (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) : Option PackedArgs := do
+  let .letBind dst (.app fn args) _ := n.srcCode | none
+  let call ← callSyntax? ctx n
+  let some pack := call.pack | none
+  let mode ← siteMode? ctx n
+  let jc :: jr :: _ := n.succs | none
+  let decl ← findDecl ctx.source fn
+  let f ← findHelper? ctx.target.helpers.toList call.label
+  let cb ← findBlock? f.blocks.toList 0
+  let zeros ← zeroPrefix? f cb.stmts.toList
+  let c ← ctx.cert.nodes[jc]?
+  let s ← ctx.cert.nodes[jr]?
+  let parsed ← callArgs? ctx n call pack mode f
+  let rs ← argumentReps n.varMap args parsed.sourceRegs
+  let sm ← bindReps [] decl.params rs
+  let im ← bindReps [] parsed.calleeRegs (parsed.sourceRegs.map VarRep.reg)
+  if parsed.call ≠ call ∨ parsed.mode ≠ mode ∨
+      classificationWith mt call.label ≠ some mode ∨
+      modeOfWith mt c.irLoc.helperLabel? ≠ mode ∨
+      f.isEntry ≠ false ∨ decl.params.length ≠ args.length ∨ call.args.size ≠ f.params.size ∨
+      c.srcCode ≠ decl.body ∨ c.irLoc ≠ ⟨some call.label, 0, zeros.length + pack.stores.length⟩ ∨
+      ¬ (c.callDepth? = none ∨ c.callDepth? = n.callDepth?.map (· + 1)) ∨ c.jpMap ≠ [] ∨
+      ¬ f.params.toList.Nodup ∨ ¬ parsed.calleeRegs.Nodup ∨
+      pack.ptr ∈ parsed.sourceRegs ∨
+      ¬ (∀ p ∈ n.varMap, avoids pack.ptr p.2 = true) ∨ ¬ jpProtected ctx pack.ptr n.jpMap ∨
+      ¬ (∀ sg, modeOfWith mt n.irLoc.helperLabel? = some sg → sg.out ≠ pack.ptr) ∨
+      ¬ (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∨
+      !(ctx.cert.helpers.toList.any (fun hb =>
+        decide (hb.declName = fn ∧ hb.helperLabel = call.label ∧ hb.entryNode = jc))) ∨
+      !(bufferSafe ctx n call mode) ∨
+      ¬ (bufferOffsets call mode).Pairwise separated then none else do
+    if !(c.varMap.all (fun p => match sm.lookup? p.1 with
+      | some sr => repMatchesMap im p.2 sr
+      | none => false)) then none else do
+      let resumes := callResumesWith mt ctx n s dst call pack mode f
+      if resumes then pure parsed else none
+
+theorem checkedCallWith?_buildModeTable (ctx : LowerCtx) (n : LowerNode) :
+    checkedCallWith? (buildModeTable ctx) ctx n = checkedCall? ctx n := by
+  unfold checkedCallWith? checkedCall?
+  simp only [classificationWith_buildModeTable, modeOfWith_buildModeTable,
+    callResumesWith_buildModeTable]
+
+/-- Validate packed calls using a precomputed `ModeTable`. -/
+def checkArgPackWith (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .argPack && (checkedCallWith? mt ctx n).isSome
+
+theorem checkArgPackWith_buildModeTable (ctx : LowerCtx) (n : LowerNode) :
+    checkArgPackWith (buildModeTable ctx) ctx n = checkArgPack ctx n := by
+  simp only [checkArgPackWith, checkArgPack, checkedCallWith?_buildModeTable]
+
+/-- Validate standalone fallible calls using a precomputed `ModeTable`. -/
+def checkFallibleCallWith (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .helperCall && (checkedCallWith? mt ctx n).isSome
+
+theorem checkFallibleCallWith_buildModeTable (ctx : LowerCtx) (n : LowerNode) :
+    checkFallibleCallWith (buildModeTable ctx) ctx n = checkFallibleCall ctx n := by
+  simp only [checkFallibleCallWith, checkFallibleCall, checkedCallWith?_buildModeTable]
 
 private theorem bindReps_length {m ps rs bs} (h : bindReps m ps rs = some bs) :
     ps.length = rs.length := by
@@ -2886,6 +3227,97 @@ theorem checkFallibleReturn_sound (ctx : LowerCtx) (n : LowerNode)
   rcases Bool.or_eq_true_iff.mp h with hp | hu
   · exact checkPayloadReturn_sound ctx n hp
   · exact checkUnitReturn_sound ctx n hu
+
+/-- Tagged return parser using a precomputed `ModeTable`. -/
+def taggedReturnWithFactsMode? (mt : ModeTable) (facts : List LowerRegFacts.RegFact)
+    (ctx : LowerCtx) (n : LowerNode) : Option TaggedReturn := do
+  let .ret v := n.srcCode | none
+  let some sg := modeOfWith mt n.irLoc.helperLabel? | none
+  let some (.ctorTag t [payRep, .erased]) := n.varMap.lookup? v | none
+  let f ← n.irLoc.func? ctx.target
+  let b ← findBlock? f.blocks.toList n.irLoc.blockId
+  let ([.store .b8 out off source, .constImm tagReg tag], .ret tagReg') ←
+    resolveReturnSlice f b n.irLoc.stmtIdx | none
+  if out = sg.out ∧ checkTaggedPayload facts t sg payRep source = true ∧
+      tag = UInt64.ofNat t ∧ tagReg' = tagReg ∧
+      (t = 0 ∨ t = 1) ∧ (t = 0 → sg.unitOK = false) ∧
+      off.toInt = resultOffset sg (t = 1) then
+    pure ⟨v, sg, t, source, tagReg, off⟩
+  else none
+
+theorem taggedReturnWithFactsMode?_buildModeTable (facts : List LowerRegFacts.RegFact)
+    (ctx : LowerCtx) (n : LowerNode) :
+    taggedReturnWithFactsMode? (buildModeTable ctx) facts ctx n =
+      taggedReturnWithFacts? facts ctx n := by
+  unfold taggedReturnWithFactsMode? taggedReturnWithFacts?
+  simp only [modeOfWith_buildModeTable]
+
+/-- Payload return validator using a precomputed `ModeTable`. -/
+def checkPayloadReturnWithFactsMode (mt : ModeTable) (facts : List LowerRegFacts.RegFact)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .fallibleRet && n.irLoc.helperLabel?.isSome &&
+  (match n.irLoc.func? ctx.target with | some f => f.isEntry == false | none => false) &&
+  (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
+  canonicalReturnCoverage ctx.cert.nodes.size n.succs &&
+  (taggedReturnWithFactsMode? mt facts ctx n).isSome
+
+theorem checkPayloadReturnWithFactsMode_buildModeTable (facts : List LowerRegFacts.RegFact)
+    (ctx : LowerCtx) (n : LowerNode) :
+    checkPayloadReturnWithFactsMode (buildModeTable ctx) facts ctx n =
+      checkPayloadReturnWithFacts facts ctx n := by
+  simp only [checkPayloadReturnWithFactsMode, checkPayloadReturnWithFacts,
+    taggedReturnWithFactsMode?_buildModeTable]
+
+/-- Unit return parser using a precomputed `ModeTable`. -/
+def unitReturnWith? (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) :
+    Option (Sig × VReg × VReg × Int16) := do
+  let .ret v := n.srcCode | none
+  let some sg := modeOfWith mt n.irLoc.helperLabel? | none
+  let some (.ctorTag 0 [payRep, .erased]) := n.varMap.lookup? v | none
+  if sg.unitOK = false ∨ sg.unitPayloadAccepts payRep = false then none else do
+    let f ← n.irLoc.func? ctx.target
+    let b ← findBlock? f.blocks.toList n.irLoc.blockId
+    let [.constImm payload 0, .store .b8 out off source, .constImm tagReg 0] :=
+      b.stmts.toList.drop n.irLoc.stmtIdx | none
+    if out = sg.out ∧ source = payload ∧ payload ≠ out ∧ b.term = .ret tagReg ∧
+        off.toInt = resultOffset sg false then pure (sg, payload, tagReg, off) else none
+
+theorem unitReturnWith?_buildModeTable (ctx : LowerCtx) (n : LowerNode) :
+    unitReturnWith? (buildModeTable ctx) ctx n = unitReturn? ctx n := by
+  unfold unitReturnWith? unitReturn?
+  simp only [modeOfWith_buildModeTable]
+
+/-- Unit return validator using a precomputed `ModeTable`. -/
+def checkUnitReturnWith (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .fallibleRet && n.irLoc.helperLabel?.isSome &&
+  (match n.irLoc.func? ctx.target with | some f => f.isEntry == false | none => false) &&
+  (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
+  canonicalReturnCoverage ctx.cert.nodes.size n.succs && (unitReturnWith? mt ctx n).isSome
+
+theorem checkUnitReturnWith_buildModeTable (ctx : LowerCtx) (n : LowerNode) :
+    checkUnitReturnWith (buildModeTable ctx) ctx n = checkUnitReturn ctx n := by
+  simp only [checkUnitReturnWith, checkUnitReturn, unitReturnWith?_buildModeTable]
+
+/-- Fallible return validator with register facts using a precomputed `ModeTable`. -/
+def checkFallibleReturnWithFactsMode (mt : ModeTable) (facts : List LowerRegFacts.RegFact)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkPayloadReturnWithFactsMode mt facts ctx n || checkUnitReturnWith mt ctx n
+
+theorem checkFallibleReturnWithFactsMode_buildModeTable (facts : List LowerRegFacts.RegFact)
+    (ctx : LowerCtx) (n : LowerNode) :
+    checkFallibleReturnWithFactsMode (buildModeTable ctx) facts ctx n =
+      checkFallibleReturnWithFacts facts ctx n := by
+  simp only [checkFallibleReturnWithFactsMode, checkFallibleReturnWithFacts,
+    checkPayloadReturnWithFactsMode_buildModeTable, checkUnitReturnWith_buildModeTable]
+
+/-- Fallible return validator using a precomputed `ModeTable`. -/
+def checkFallibleReturnWith (mt : ModeTable) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkFallibleReturnWithFactsMode mt [] ctx n
+
+theorem checkFallibleReturnWith_buildModeTable (ctx : LowerCtx) (n : LowerNode) :
+    checkFallibleReturnWith (buildModeTable ctx) ctx n = checkFallibleReturn ctx n := by
+  simp only [checkFallibleReturnWith, checkFallibleReturn,
+    checkFallibleReturnWithFactsMode_buildModeTable]
 
 /-! Concrete regressions for the foundational parsers and the generalized interface. -/
 

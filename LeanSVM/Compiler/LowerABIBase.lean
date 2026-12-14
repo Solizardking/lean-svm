@@ -94,6 +94,29 @@ theorem action_guard_check {ctx n s} (h : checkActionABI ctx n = true)
 def checkValueABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   LowerValue.checkValue ctx n && checkActionABI ctx n
 
+/-- Value-action check using precomputed `ABITables`. -/
+def checkActionABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.succs.all (fun j => match ctx.cert.nodes[j]? with
+      | none => false
+      | some s => decide (s.irLoc.helperLabel? = n.irLoc.helperLabel?) &&
+        (match action? ctx n s, tbl.modeOf n.irLoc.helperLabel? with
+        | some act, some sg => decide (act.write ≠ some sg.out)
+        | some _, none => true
+        | none, _ => false) &&
+        (decide (s.irLoc = n.irLoc) || pendingNotAt ctx n.kont.site n.irLoc))
+
+theorem checkActionABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkActionABIWith (buildABITables ctx) ctx n = checkActionABI ctx n := by
+  unfold checkActionABIWith checkActionABI
+  simp only [ABITables.modeOf_build]
+
+def checkValueABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  LowerValue.checkValue ctx n && checkActionABIWith tbl ctx n
+
+theorem checkValueABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkValueABIWith (buildABITables ctx) ctx n = checkValueABI ctx n := by
+  simp only [checkValueABIWith, checkValueABI, checkActionABIWith_build]
+
 private theorem value_frames {ctx n s x ic k ks cs act rest}
     (h : checkActionABI ctx n = true) (j : Nat) (hj : j ∈ n.succs)
     (hn : ctx.cert.nodes[j]? = some s) (ha : action? ctx n s = some act)
@@ -921,6 +944,84 @@ def checkFactsCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :
   LowerWidenZeroStep.checkWidenZeroStepCert rf ctx n ||
     (checkFactsWithCert rf false ctx n || checkFactsWithCert rf true ctx n)
 
+def checkWithTbl (tbl : ABITables) (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .scalar && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) body, [j] =>
+    match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target, plan production n.varMap fn args with
+    | some s, some f, some (sh, a, b) =>
+      match findBlock? f.blocks.toList n.irLoc.blockId with
+      | some blk => sliceOk ctx n s dst fn body sh a b blk &&
+          decide (∀ sg, tbl.modeOf n.irLoc.helperLabel? = some sg →
+            sg.out ∉ sh.writes (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 0)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 1)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 2)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 3)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) (sh.len - 1))) &&
+          checkSliceGuard ctx n.kont.site n.irLoc sh.len
+      | none => false
+    | _, _, _ => false
+  | _, _ => false
+
+theorem checkWithTbl_build (production : Bool) (ctx : LowerCtx) (n : LowerNode) :
+    checkWithTbl (buildABITables ctx) production ctx n = checkWith production ctx n := by
+  unfold checkWithTbl checkWith
+  simp only [ABITables.modeOf_build]
+
+def checkTbl (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkWithTbl tbl false ctx n || checkWithTbl tbl true ctx n
+
+theorem checkTbl_build (ctx : LowerCtx) (n : LowerNode) :
+    checkTbl (buildABITables ctx) ctx n = check ctx n := by
+  simp only [checkTbl, check, checkWithTbl_build]
+
+def checkFactsWithFactListTbl (tbl : ABITables) (fs : List RegFact) (production : Bool)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .scalar && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) body, [j] =>
+    match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
+    | some s, some f =>
+      match findBlock? f.blocks.toList n.irLoc.blockId with
+      | some blk =>
+        (planWithFacts production fs
+          n.varMap fn args).any fun (sh, a, b) =>
+          sliceOk ctx n s dst fn body sh a b blk &&
+          decide (∀ sg, tbl.modeOf n.irLoc.helperLabel? = some sg →
+            sg.out ∉ sh.writes (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 0)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 1)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 2)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 3)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) (sh.len - 1))) &&
+          checkSliceGuard ctx n.kont.site n.irLoc sh.len
+      | none => false
+    | _, _ => false
+  | _, _ => false
+
+theorem checkFactsWithFactListTbl_build (fs : List RegFact) (production : Bool)
+    (ctx : LowerCtx) (n : LowerNode) :
+    checkFactsWithFactListTbl (buildABITables ctx) fs production ctx n =
+      checkFactsWithFactList fs production ctx n := by
+  unfold checkFactsWithFactListTbl checkFactsWithFactList
+  simp only [ABITables.modeOf_build]
+
+def checkFactsWithCertTbl (tbl : ABITables) (rf : RegFactsCert) (production : Bool)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkFactsWithFactListTbl tbl (atLoc ctx.target rf n.irLoc) production ctx n
+
+theorem checkFactsWithCertTbl_build (rf : RegFactsCert) (production : Bool)
+    (ctx : LowerCtx) (n : LowerNode) :
+    checkFactsWithCertTbl (buildABITables ctx) rf production ctx n =
+      checkFactsWithCert rf production ctx n := by
+  simp only [checkFactsWithCertTbl, checkFactsWithCert, checkFactsWithFactListTbl_build]
+
+def checkFactsCertTbl (tbl : ABITables) (rf : RegFactsCert) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
+  LowerWidenZeroStep.checkWidenZeroStepCert rf ctx n ||
+    (checkFactsWithCertTbl tbl rf false ctx n || checkFactsWithCertTbl tbl rf true ctx n)
+
+theorem checkFactsCertTbl_build (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) :
+    checkFactsCertTbl (buildABITables ctx) rf ctx n = checkFactsCert rf ctx n := by
+  simp only [checkFactsCertTbl, checkFactsCert, checkFactsWithCertTbl_build]
+
 def checkFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkFactsCert (computeRegFacts ctx.target) ctx n
 
@@ -990,6 +1091,25 @@ def checkScalarHelperCallABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
         | _ => false)
       | _, _ => false
     | _, _ => false
+
+def checkScalarHelperCallABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarHelperPrefix ctx n &&
+    match n.succs, n.irLoc.func? ctx.target with
+    | jc :: _, some f =>
+      match ctx.cert.nodes[jc]?, findBlock? f.blocks.toList n.irLoc.blockId with
+      | some c, some blk =>
+        decide (tbl.modeOf c.irLoc.helperLabel? = none) &&
+        (match blk.stmts.toList.drop n.irLoc.stmtIdx with
+        | .call rd _ _ :: _ => returnProtected (tbl.modeOf n.irLoc.helperLabel?) rd
+        | _ => false)
+      | _, _ => false
+    | _, _ => false
+
+theorem checkScalarHelperCallABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkScalarHelperCallABIWith (buildABITables ctx) ctx n =
+      checkScalarHelperCallABI ctx n := by
+  unfold checkScalarHelperCallABIWith checkScalarHelperCallABI
+  simp only [ABITables.modeOf_build]
 
 theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
     (hn : n ∈ ctx.cert.nodes.toList)
@@ -1181,6 +1301,27 @@ def checkSuspendedCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
         | _ => false
       | _, _, _ => false
     | _, _ => false)
+
+def checkSuspendedCallWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  pendingNotAt ctx n.kont.site n.irLoc && (checkScalarHelperCallABIWith tbl ctx n &&
+    match n.succs, n.irLoc.func? ctx.target with
+    | [jc, jr], some f =>
+      match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]?, findBlock? f.blocks.toList n.irLoc.blockId with
+      | some c, some s, some blk =>
+        match blk.stmts.toList.drop n.irLoc.stmtIdx with
+        | .call _ lbl _ :: _ => decide (
+            tbl.suspendedLabel c.irLoc.helperLabel? = true ∧
+            c.kont = .direct none ∧ s.kont = n.kont ∧ zeroReservations ctx lbl = [] ∧
+            tbl.scalarizedOkLabel c.irLoc.helperLabel? = false)
+        | _ => false
+      | _, _, _ => false
+    | _, _ => false)
+
+theorem checkSuspendedCallWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkSuspendedCallWith (buildABITables ctx) ctx n = checkSuspendedCall ctx n := by
+  unfold checkSuspendedCallWith checkSuspendedCall
+  simp only [checkScalarHelperCallABIWith_build, ABITables.suspendedLabel_build,
+    ABITables.scalarizedOkLabel_build]
 
 theorem checkSuspendedCall_sound (ctx : LowerCtx) (n : LowerNode)
     (hABI : checkSuspendedCall ctx n = true) : NodeSimulationABI ctx n := by
@@ -1478,6 +1619,39 @@ def checkSuspendedArgPackScalar (ctx : LowerCtx) (n : LowerNode) : Bool :=
       | _, _, _ => false
     | _, _, _ => false
 
+def checkSuspendedArgPackScalarWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .argPack && (checkedCallWith? tbl.modes ctx n).isSome &&
+    match callSyntax? ctx n, siteMode? ctx n, n.succs with
+    | some call, some none, [jc, jr] =>
+      match call.pack, ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+      | some pack, some c, some s =>
+        LowerStructJoinReturn.allPendingNotAt ctx n.kont.site n.irLoc (pack.stores.length + 2) &&
+        decide (tbl.suspendedLabel c.irLoc.helperLabel? = true ∧
+          c.kont = .direct none ∧ s.kont = n.kont ∧
+          s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧
+          tbl.scalarizedOkLabel c.irLoc.helperLabel? = false)
+      | _, _, _ => false
+    | _, _, _ => false
+
+theorem checkSuspendedArgPackScalarWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkSuspendedArgPackScalarWith (buildABITables ctx) ctx n =
+      checkSuspendedArgPackScalar ctx n := by
+  unfold checkSuspendedArgPackScalarWith checkSuspendedArgPackScalar
+  simp only [buildABITables, checkedCallWith?_buildModeTable]
+  change (n.rule == .argPack && (checkedCall? ctx n).isSome &&
+      match callSyntax? ctx n, siteMode? ctx n, n.succs with
+      | some call, some none, [jc, jr] =>
+        match call.pack, ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+        | some pack, some c, some s =>
+          LowerStructJoinReturn.allPendingNotAt ctx n.kont.site n.irLoc (pack.stores.length + 2) &&
+          decide ((buildABITables ctx).suspendedLabel c.irLoc.helperLabel? = true ∧
+            c.kont = .direct none ∧ s.kont = n.kont ∧
+            s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧
+            (buildABITables ctx).scalarizedOkLabel c.irLoc.helperLabel? = false)
+        | _, _, _ => false
+      | _, _, _ => false) = _
+  simp only [ABITables.suspendedLabel_build, ABITables.scalarizedOkLabel_build]
+
 theorem checkSuspendedArgPackScalar_sound (ctx : LowerCtx) (n : LowerNode)
     (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkSuspendedArgPackScalar ctx n = true) : NodeSimulationABI ctx n := by
@@ -1540,6 +1714,28 @@ def checkFallibleCallLift (ctx : LowerCtx) (n : LowerNode) : Bool :=
           scalarizedOkLabel ctx c.irLoc.helperLabel? = false)
       | _, _, _, _ => false
     | _, _, _ => false
+
+def checkFallibleCallLiftWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  (n.rule == .helperCall || n.rule == .argPack) && (checkedCallWith? tbl.modes ctx n).isSome &&
+    match callSyntax? ctx n, siteMode? ctx n, n.succs with
+    | some call, some (some _), [jc, jr, je] =>
+      match call.pack, ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]?, ctx.cert.nodes[je]? with
+      | some pack, some c, some ok, some err =>
+        LowerStructJoinReturn.allPendingNotAt ctx n.kont.site n.irLoc (pack.stores.length + 3) &&
+        pendingNotAt ctx n.kont.site ⟨n.irLoc.helperLabel?, ok.irLoc.blockId, 0⟩ &&
+        pendingNotAt ctx n.kont.site ⟨n.irLoc.helperLabel?, err.irLoc.blockId, 0⟩ &&
+        decide (tbl.suspendedLabel c.irLoc.helperLabel? = true ∧
+          c.kont = .direct none ∧ ok.kont = n.kont ∧ err.kont = n.kont ∧
+          tbl.scalarizedOkLabel c.irLoc.helperLabel? = false)
+      | _, _, _, _ => false
+    | _, _, _ => false
+
+theorem checkFallibleCallLiftWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkFallibleCallLiftWith (buildABITables ctx) ctx n = checkFallibleCallLift ctx n := by
+  unfold checkFallibleCallLiftWith checkFallibleCallLift
+  have hmodes : (buildABITables ctx).modes = buildModeTable ctx := rfl
+  simp only [hmodes, checkedCallWith?_buildModeTable, ABITables.suspendedLabel_build,
+    ABITables.scalarizedOkLabel_build]
 
 theorem checkFallibleCallLift_sound (ctx : LowerCtx) (n : LowerNode)
     (hn : n ∈ ctx.cert.nodes.toList)
@@ -1678,6 +1874,85 @@ def checkScalarizedOkResume (ctx : LowerCtx) (n : LowerNode) : Bool :=
         | _ => false
       | _, _, _ => false
     | _, _ => false)
+
+def checkScalarizedOkPrefixWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .helperCall && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) _, [jc, jr] => Id.run do
+    let some decl := findDecl ctx.source fn | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let .call rd lbl regs :: _ := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let some hf := findHelper? ctx.target.helpers.toList lbl | return false
+    let some cb := findBlock? hf.blocks.toList 0 | return false
+    let some zeros := zeroPrefix? hf cb.stmts.toList | return false
+    let some c := ctx.cert.nodes[jc]? | return false
+    let some s := ctx.cert.nodes[jr]? | return false
+    let some rs := argumentReps n.varMap args regs.toList | return false
+    let some sm := bindReps [] decl.params rs | return false
+    let some im := bindReps [] hf.params.toList (regs.toList.map VarRep.reg) | return false
+    return ctx.cert.helpers.toList.any (fun hb =>
+      decide (hb.declName = fn ∧ hb.helperLabel = lbl ∧ hb.entryNode = jc)) &&
+      decide (hf.isEntry = false ∧ decl.params.length = args.length ∧ regs.size = hf.params.size ∧
+      c.srcCode = decl.body ∧ c.irLoc = ⟨some lbl, 0, zeros.length⟩ ∧
+      (c.callDepth? = none ∨ c.callDepth? = n.callDepth?.map (· + 1)) ∧
+      c.jpMap = [] ∧ c.kont.site = none ∧ Flow n s ∧
+      scalarizedOkResumeSafe ctx n s dst rd
+        (tbl.scalarizedOkBoolLabel c.irLoc.helperLabel?)
+        (tbl.scalarizedOkErasedLabel c.irLoc.helperLabel?)
+        (tbl.scalarizedOkUnitLabel c.irLoc.helperLabel?)
+        (tbl.scalarizedOkUnitAnyLabel c.irLoc.helperLabel?) ∧
+      (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∧
+      (∀ p ∈ n.varMap, p.1 ≠ dst → p ∈ s.varMap) ∧ n.jpMap = s.jpMap) &&
+      c.varMap.all (fun p => match sm.lookup? p.1 with
+        | some sr => repMatchesMap im p.2 sr
+        | none => false)
+  | _, _ => false
+
+theorem checkScalarizedOkPrefixWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkScalarizedOkPrefixWith (buildABITables ctx) ctx n =
+      checkScalarizedOkPrefix ctx n := by
+  unfold checkScalarizedOkPrefixWith checkScalarizedOkPrefix
+  simp only [ABITables.scalarizedOkBoolLabel_build, ABITables.scalarizedOkErasedLabel_build,
+    ABITables.scalarizedOkUnitLabel_build, ABITables.scalarizedOkUnitAnyLabel_build]
+
+def checkScalarizedOkCallABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarizedOkPrefixWith tbl ctx n &&
+    match n.succs, n.irLoc.func? ctx.target with
+    | jc :: _, some f =>
+      match ctx.cert.nodes[jc]?, findBlock? f.blocks.toList n.irLoc.blockId with
+      | some c, some blk =>
+        decide (tbl.modeOf c.irLoc.helperLabel? = none) &&
+        (match blk.stmts.toList.drop n.irLoc.stmtIdx with
+        | .call rd _ _ :: _ => returnProtected (tbl.modeOf n.irLoc.helperLabel?) rd
+        | _ => false)
+      | _, _ => false
+    | _, _ => false
+
+theorem checkScalarizedOkCallABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkScalarizedOkCallABIWith (buildABITables ctx) ctx n =
+      checkScalarizedOkCallABI ctx n := by
+  unfold checkScalarizedOkCallABIWith checkScalarizedOkCallABI
+  simp only [checkScalarizedOkPrefixWith_build, ABITables.modeOf_build]
+
+def checkScalarizedOkResumeWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  pendingNotAt ctx n.kont.site n.irLoc && (checkScalarizedOkCallABIWith tbl ctx n &&
+    match n.succs, n.irLoc.func? ctx.target with
+    | [jc, jr], some f =>
+      match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]?, findBlock? f.blocks.toList n.irLoc.blockId with
+      | some c, some s, some blk =>
+        match blk.stmts.toList.drop n.irLoc.stmtIdx with
+        | .call _ lbl _ :: _ => decide (
+            tbl.scalarizedOkLabel c.irLoc.helperLabel? = true ∧
+            c.kont = .direct none ∧ s.kont = n.kont ∧ zeroReservations ctx lbl = [])
+        | _ => false
+      | _, _, _ => false
+    | _, _ => false)
+
+theorem checkScalarizedOkResumeWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkScalarizedOkResumeWith (buildABITables ctx) ctx n =
+      checkScalarizedOkResume ctx n := by
+  unfold checkScalarizedOkResumeWith checkScalarizedOkResume
+  simp only [checkScalarizedOkCallABIWith_build, ABITables.scalarizedOkLabel_build]
 
 theorem checkScalarizedOkResume_sound (ctx : LowerCtx) (n : LowerNode)
     (hABI : checkScalarizedOkResume ctx n = true) : NodeSimulationABI ctx n := by

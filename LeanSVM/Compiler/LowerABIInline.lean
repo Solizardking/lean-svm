@@ -45,6 +45,15 @@ def checkControlABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
     ((OrdinaryLift.Control.checkControl ctx n && OrdinaryLift.checkJumpSafe ctx n) &&
       pendingNotAt ctx n.kont.site n.irLoc)
 
+def checkControlABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkControlZero ctx n ||
+    ((OrdinaryLift.Control.checkControl ctx n && OrdinaryLift.checkJumpSafeWith tbl ctx n) &&
+      pendingNotAt ctx n.kont.site n.irLoc)
+
+theorem checkControlABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkControlABIWith (buildABITables ctx) ctx n = checkControlABI ctx n := by
+  simp only [checkControlABIWith, checkControlABI, OrdinaryLift.checkJumpSafeWith_build]
+
 theorem checkControlABI_sound (ctx : LowerCtx) (n : LowerNode)
     (h : checkControlABI ctx n = true) : NodeSimulationABI ctx n := by
   obtain hz | h := Bool.or_eq_true_iff.mp h
@@ -95,6 +104,16 @@ private theorem resolved_label {p : Program} (hk : checkFunctionKinds p = true)
 def checkHelperReturnABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   LowerHelpers.checkHelperReturn ctx n &&
     decide (modeOf ctx n.irLoc.helperLabel? = none ∧ scalarizedOkLabel ctx n.irLoc.helperLabel? = false)
+
+def checkHelperReturnABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  LowerHelpers.checkHelperReturn ctx n &&
+    decide (tbl.modeOf n.irLoc.helperLabel? = none ∧
+      tbl.scalarizedOkLabel n.irLoc.helperLabel? = false)
+
+theorem checkHelperReturnABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkHelperReturnABIWith (buildABITables ctx) ctx n = checkHelperReturnABI ctx n := by
+  unfold checkHelperReturnABIWith checkHelperReturnABI
+  simp only [ABITables.modeOf_build, ABITables.scalarizedOkLabel_build]
 
 theorem checkHelperReturnABI_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true)
@@ -204,6 +223,30 @@ def checkBaseABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | .ret _ => true
   | _ => false)
 
+def checkDirectBodyWith (tbl : ABITables) (body : MonoCode) : Bool :=
+  tbl.badBodyNodes.all (fun t => decide (t.srcCode ≠ body))
+
+theorem checkDirectBodyWith_build (ctx : LowerCtx) (body : MonoCode) :
+    checkDirectBodyWith (buildABITables ctx) body = checkDirectBody ctx body :=
+  ABITables.badBodyNodes_build ctx body
+
+def checkBaseABIWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  (!tbl.suspendedLabel n.irLoc.helperLabel? && !tbl.scalarizedOkLabel n.irLoc.helperLabel?) &&
+    (decide (n.kont = .direct none) && match n.srcCode with
+  | .letBind _ _ body =>
+    n.succs.all (fun j => match ctx.cert.nodes[j]? with
+      | none => false
+      | some t => decide (t.kont = .direct none) &&
+          !tbl.scalarizedOkLabel t.irLoc.helperLabel?) && checkDirectBodyWith tbl body
+  | .ret _ => true
+  | _ => false)
+
+theorem checkBaseABIWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkBaseABIWith (buildABITables ctx) ctx n = checkBaseABI ctx n := by
+  unfold checkBaseABIWith checkBaseABI
+  simp only [ABITables.suspendedLabel_build, ABITables.scalarizedOkLabel_build,
+    checkDirectBodyWith_build]
+
 private theorem directBody_sound {ctx body}
     (h : checkDirectBody ctx body = true) {j : Nat} {t : LowerNode}
     (ht : ctx.cert.nodes[j]? = some t) (hb : t.srcCode = body) :
@@ -306,6 +349,13 @@ private theorem scalar_frames_pop {ctx x ic label dst body env k ks cs}
 def checkScalarReturnLift (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkHelperReturnABI ctx n && decide (n.kont = .direct none)
 
+def checkScalarReturnLiftWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkHelperReturnABIWith tbl ctx n && decide (n.kont = .direct none)
+
+theorem checkScalarReturnLiftWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkScalarReturnLiftWith (buildABITables ctx) ctx n = checkScalarReturnLift ctx n := by
+  simp only [checkScalarReturnLiftWith, checkScalarReturnLift, checkHelperReturnABIWith_build]
+
 theorem checkScalarReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true)
     (hABI : checkScalarReturnLift ctx n = true) : NodeSimulationABI ctx n := by
@@ -404,6 +454,26 @@ def checkFallibleReturnLiftFacts (facts : List RegFact) (ctx : LowerCtx) (n : Lo
 /-- Fallible returns restore the saved continuation, including suspended inline and loop frames. -/
 def checkFallibleReturnLift (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkFallibleReturnLiftFacts [] ctx n
+
+def checkFallibleReturnLiftFactsWith (tbl : ABITables) (facts : List RegFact)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkFallibleReturnWithFactsMode tbl.modes facts ctx n && decide (n.kont = .direct none)
+
+theorem checkFallibleReturnLiftFactsWith_build (facts : List RegFact) (ctx : LowerCtx)
+    (n : LowerNode) :
+    checkFallibleReturnLiftFactsWith (buildABITables ctx) facts ctx n =
+      checkFallibleReturnLiftFacts facts ctx n := by
+  unfold checkFallibleReturnLiftFactsWith checkFallibleReturnLiftFacts
+  have hmodes : (buildABITables ctx).modes = buildModeTable ctx := rfl
+  simp only [hmodes, checkFallibleReturnWithFactsMode_buildModeTable]
+
+def checkFallibleReturnLiftWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkFallibleReturnLiftFactsWith tbl [] ctx n
+
+theorem checkFallibleReturnLiftWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkFallibleReturnLiftWith (buildABITables ctx) ctx n = checkFallibleReturnLift ctx n := by
+  simp only [checkFallibleReturnLiftWith, checkFallibleReturnLift,
+    checkFallibleReturnLiftFactsWith_build]
 
 private theorem checkFallibleReturnLiftFacts_step (facts : List RegFact) (ctx : LowerCtx)
     (n : LowerNode) (h : checkFallibleReturnLiftFacts facts ctx n = true) :
@@ -607,6 +677,66 @@ def checkScalarizedOkReturn (ctx : LowerCtx) (n : LowerNode) (facts : List RegFa
     scalarizedOkLabel ctx n.irLoc.helperLabel? &&
     (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
     canonicalReturnCoverage ctx.cert.nodes.size n.succs && (scalarizedOkReturn? ctx n facts).isSome
+
+def scalarizedOkReturnWith? (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) : Option (MonoVar × VReg × Option (VReg × UInt64)) := do
+  let .ret v := n.srcCode | none
+  let rep ← n.varMap.lookup? v
+  let payload ← okPayload? rep
+  let f ← n.irLoc.func? ctx.target
+  let b ← findBlock? f.blocks.toList n.irLoc.blockId
+  let .ret r := b.term | none
+  let erasedMode := tbl.scalarizedOkErasedLabel n.irLoc.helperLabel?
+  let unitMode := tbl.scalarizedOkUnitLabel n.irLoc.helperLabel?
+  let unitAnyMode := tbl.scalarizedOkUnitAnyLabel n.irLoc.helperLabel?
+  let boolMode := tbl.scalarizedOkBoolLabel n.irLoc.helperLabel?
+  if erasedMode then
+    if payload == .erased then
+      match b.stmts.toList.drop n.irLoc.stmtIdx with
+      | [] => some (v, r, none)
+      | [.constImm d c] => if d == r then some (v, r, some (d, c)) else none
+      | _ => none
+    else none
+  else if unitMode then
+    if payload == .ctorTag 0 [] then
+      match b.stmts.toList.drop n.irLoc.stmtIdx with
+      | [] => some (v, r, none)
+      | [.constImm d c] => if d == r then some (v, r, some (d, c)) else none
+      | _ => none
+    else none
+  else if unitAnyMode then
+    if payload == .erased || payload == .ctorTag 0 [] || payload == .unitAny then
+      match b.stmts.toList.drop n.irLoc.stmtIdx with
+      | [] => some (v, r, none)
+      | [.constImm d c] => if d == r then some (v, r, some (d, c)) else none
+      | _ => none
+    else none
+  else if b.stmts.size = n.irLoc.stmtIdx && checkPayloadReturn boolMode facts payload r &&
+      payloadModeCompatible boolMode payload then some (v, r, none) else none
+
+theorem scalarizedOkReturnWith?_build (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) :
+    scalarizedOkReturnWith? (buildABITables ctx) ctx n facts =
+      scalarizedOkReturn? ctx n facts := by
+  unfold scalarizedOkReturnWith? scalarizedOkReturn?
+  simp only [ABITables.scalarizedOkErasedLabel_build, ABITables.scalarizedOkUnitLabel_build,
+    ABITables.scalarizedOkUnitAnyLabel_build, ABITables.scalarizedOkBoolLabel_build]
+
+def checkScalarizedOkReturnWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) : Bool :=
+  decide (n.kont = .direct none ∧ tbl.modeOf n.irLoc.helperLabel? = none) &&
+    tbl.scalarizedOkLabel n.irLoc.helperLabel? &&
+    (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
+    canonicalReturnCoverage ctx.cert.nodes.size n.succs &&
+    (scalarizedOkReturnWith? tbl ctx n facts).isSome
+
+theorem checkScalarizedOkReturnWith_build (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) :
+    checkScalarizedOkReturnWith (buildABITables ctx) ctx n facts =
+      checkScalarizedOkReturn ctx n facts := by
+  unfold checkScalarizedOkReturnWith checkScalarizedOkReturn
+  simp only [ABITables.modeOf_build, ABITables.scalarizedOkLabel_build,
+    scalarizedOkReturnWith?_build]
 
 private theorem scalarizedOkReturn_run {ctx n v r act facts}
     (hs : scalarizedOkReturn? ctx n facts = some (v, r, act))
@@ -1814,6 +1944,43 @@ def checkJoinedStepReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkJoinedStepReturnSyntax ctx n && pendingNotAt ctx n.kont.site n.irLoc &&
     pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
 
+def checkJoinedStepReturnSyntaxWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.kont, n.srcCode with
+  | .direct (some (j, dst)), .ret v => Id.run do
+    let some t := ctx.cert.nodes[j]? | return false
+    let some (.ctorTag tag [.reg payload, .erased]) := n.varMap.lookup? v | return false
+    let some rep := t.varMap.lookup? dst | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let .jmp target args := b.term | return false
+    let some tb := findBlock? f.blocks.toList target | return false
+    let [tagReg, payloadReg] := tb.params.toList | return false
+    return decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
+      imm = (if tag = 0 then 0 else 1) ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
+      args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
+      t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
+      (rep = .joinedStep tagReg payloadReg ∨ rep = .ctorTag tag [.reg payloadReg, .erased]) ∧
+      (∀ p ∈ t.varMap, p.1 = dst → p.2 = rep) ∧
+      ∀ sg ∈ (tbl.modeOf n.irLoc.helperLabel?).toList,
+        sg.out ≠ tr ∧ sg.out ≠ tagReg ∧ sg.out ≠ payloadReg)
+  | _, _ => false
+
+theorem checkJoinedStepReturnSyntaxWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkJoinedStepReturnSyntaxWith (buildABITables ctx) ctx n =
+      checkJoinedStepReturnSyntax ctx n := by
+  unfold checkJoinedStepReturnSyntaxWith checkJoinedStepReturnSyntax
+  simp only [ABITables.modeOf_build]
+
+def checkJoinedStepReturnWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkJoinedStepReturnSyntaxWith tbl ctx n && pendingNotAt ctx n.kont.site n.irLoc &&
+    pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
+
+theorem checkJoinedStepReturnWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkJoinedStepReturnWith (buildABITables ctx) ctx n = checkJoinedStepReturn ctx n := by
+  simp only [checkJoinedStepReturnWith, checkJoinedStepReturn,
+    checkJoinedStepReturnSyntaxWith_build]
+
 theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
   intro ctx n h
   unfold checkJoinedStepReturn at h
@@ -2074,6 +2241,55 @@ def checkJoinedStepReturnFactsSyntax (fs : List RegFact) (ctx : LowerCtx) (n : L
 def checkJoinedStepReturnFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkJoinedStepReturnFactsSyntax fs ctx n && pendingNotAt ctx n.kont.site n.irLoc &&
     pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
+
+def checkJoinedStepReturnFactsSyntaxWith (tbl : ABITables) (fs : List RegFact)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.kont, n.srcCode with
+  | .direct (some (j, dst)), .ret v => Id.run do
+    let some t := ctx.cert.nodes[j]? | return false
+    let some (.ctorTag tag [payRep, .erased]) := n.varMap.lookup? v | return false
+    let some rep := t.varMap.lookup? dst | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let .jmp target args := b.term | return false
+    let [tagArg, payload] := args.toList | return false
+    let some tb := findBlock? f.blocks.toList target | return false
+    let [tagReg, payloadReg] := tb.params.toList | return false
+    let isBoolStruct := rep == .joinedStruct tagReg (.boolReg payloadReg) payloadReg
+    let payOk :=
+      if isBoolStruct && tag == 0 then payloadMatchesBoolReg fs payRep payload
+      else payloadMatchesReg fs payRep payload
+    return payOk && decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
+      imm = (if tag = 0 then 0 else 1) ∧ tagArg = tr ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
+      args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
+      t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
+      (rep = .joinedStep tagReg payloadReg ∨
+        rep = .ctorTag tag [.reg payloadReg, .erased] ∨
+        rep = .joinedStruct tagReg (.boolReg payloadReg) payloadReg) ∧
+      (∀ p ∈ t.varMap, p.1 = dst → p.2 = rep) ∧
+      ∀ sg ∈ (tbl.modeOf n.irLoc.helperLabel?).toList,
+        sg.out ≠ tr ∧ sg.out ≠ tagReg ∧ sg.out ≠ payloadReg)
+  | _, _ => false
+
+theorem checkJoinedStepReturnFactsSyntaxWith_build (fs : List RegFact) (ctx : LowerCtx)
+    (n : LowerNode) :
+    checkJoinedStepReturnFactsSyntaxWith (buildABITables ctx) fs ctx n =
+      checkJoinedStepReturnFactsSyntax fs ctx n := by
+  unfold checkJoinedStepReturnFactsSyntaxWith checkJoinedStepReturnFactsSyntax
+  simp only [ABITables.modeOf_build]
+
+def checkJoinedStepReturnFactsWith (tbl : ABITables) (fs : List RegFact)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkJoinedStepReturnFactsSyntaxWith tbl fs ctx n && pendingNotAt ctx n.kont.site n.irLoc &&
+    pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
+
+theorem checkJoinedStepReturnFactsWith_build (fs : List RegFact) (ctx : LowerCtx)
+    (n : LowerNode) :
+    checkJoinedStepReturnFactsWith (buildABITables ctx) fs ctx n =
+      checkJoinedStepReturnFacts fs ctx n := by
+  simp only [checkJoinedStepReturnFactsWith, checkJoinedStepReturnFacts,
+    checkJoinedStepReturnFactsSyntaxWith_build]
 
 theorem checkJoinedStepReturnFacts_step {fs ctx n ks x ms ic cs}
     (h : checkJoinedStepReturnFacts fs ctx n = true)
@@ -2345,6 +2561,50 @@ def checkBoolJoinedStepReturn (ctx : LowerCtx) (n : LowerNode)
   checkBoolJoinedStepReturnSyntax ctx n facts && pendingNotAt ctx n.kont.site n.irLoc &&
     pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
 
+def checkBoolJoinedStepReturnSyntaxWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) : Bool :=
+  match n.kont, n.srcCode with
+  | .direct (some (j, dst)), .ret v => Id.run do
+    let some t := ctx.cert.nodes[j]? | return false
+    let some (.ctorTag tag [payRep, .erased]) := n.varMap.lookup? v | return false
+    let some rep := t.varMap.lookup? dst | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let .jmp target args := b.term | return false
+    let [tagArg, payload] := args.toList | return false
+    let some tb := findBlock? f.blocks.toList target | return false
+    let [tagReg, payloadReg] := tb.params.toList | return false
+    return checkPayloadReturn true facts payRep payload &&
+      decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
+        imm = (if tag = 0 then 0 else 1) ∧ tagArg = tr ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
+        args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
+        t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
+        rep = .ctorTag tag [.boolReg payloadReg, .erased] ∧
+        (∀ p ∈ t.varMap, p.1 = dst → p.2 = rep) ∧
+        ∀ sg ∈ (tbl.modeOf n.irLoc.helperLabel?).toList,
+          sg.out ≠ tr ∧ sg.out ≠ tagReg ∧ sg.out ≠ payloadReg)
+  | _, _ => false
+
+theorem checkBoolJoinedStepReturnSyntaxWith_build (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) :
+    checkBoolJoinedStepReturnSyntaxWith (buildABITables ctx) ctx n facts =
+      checkBoolJoinedStepReturnSyntax ctx n facts := by
+  unfold checkBoolJoinedStepReturnSyntaxWith checkBoolJoinedStepReturnSyntax
+  simp only [ABITables.modeOf_build]
+
+def checkBoolJoinedStepReturnWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) : Bool :=
+  checkBoolJoinedStepReturnSyntaxWith tbl ctx n facts && pendingNotAt ctx n.kont.site n.irLoc &&
+    pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 }
+
+theorem checkBoolJoinedStepReturnWith_build (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) :
+    checkBoolJoinedStepReturnWith (buildABITables ctx) ctx n facts =
+      checkBoolJoinedStepReturn ctx n facts := by
+  simp only [checkBoolJoinedStepReturnWith, checkBoolJoinedStepReturn,
+    checkBoolJoinedStepReturnSyntaxWith_build]
+
 private theorem boolJoinedReturn_simulation (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact)
     (h : checkBoolJoinedStepReturn ctx n facts = true)
     (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor)
@@ -2539,6 +2799,36 @@ def checkInlineRet (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.kont with
   | .direct _ => checkJoinedStepReturn ctx n || checkDirect ctx n
   | .loop i ds => checkUnwind ctx n ds && checkBase ctx {n with kont := .direct i}
+
+def checkBaseWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarizedOkReturnWith tbl ctx n ||
+    (checkJoinedStepReturnWith tbl ctx n || LowerPairJoinReturn.checkPairJoinReturn ctx n ||
+      LowerStructJoinReturn.checkStructJoinReturn ctx n || checkDirect ctx n) ||
+    checkScalarReturnLiftWith tbl ctx {n with rule := .helperRet} ||
+    checkFallibleReturnLiftWith tbl ctx {n with rule := .fallibleRet} ||
+    (checkBaseABIWith tbl ctx n &&
+      (LowerReturn.checkReturn ctx {n with rule := .ret} ||
+        checkHelperReturnABIWith tbl ctx {n with rule := .helperRet} ||
+        checkFallibleReturnWith tbl.modes ctx {n with rule := .fallibleRet}))
+
+theorem checkBaseWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkBaseWith (buildABITables ctx) ctx n = checkBase ctx n := by
+  unfold checkBaseWith checkBase
+  have hmodes : (buildABITables ctx).modes = buildModeTable ctx := rfl
+  simp only [hmodes, checkScalarizedOkReturnWith_build, checkJoinedStepReturnWith_build,
+    checkScalarReturnLiftWith_build, checkFallibleReturnLiftWith_build,
+    checkBaseABIWith_build, checkHelperReturnABIWith_build,
+    checkFallibleReturnWith_buildModeTable]
+
+def checkInlineRetWith (tbl : ABITables) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .inline && match n.kont with
+  | .direct _ => checkJoinedStepReturnWith tbl ctx n || checkDirect ctx n
+  | .loop i ds => checkUnwind ctx n ds && checkBaseWith tbl ctx {n with kont := .direct i}
+
+theorem checkInlineRetWith_build (ctx : LowerCtx) (n : LowerNode) :
+    checkInlineRetWith (buildABITables ctx) ctx n = checkInlineRet ctx n := by
+  unfold checkInlineRetWith checkInlineRet
+  simp only [checkJoinedStepReturnWith_build, checkBaseWith_build]
 
 theorem checkInlineRet_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true) (h : checkInlineRet ctx n = true) :

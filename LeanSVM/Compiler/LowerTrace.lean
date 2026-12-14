@@ -1732,7 +1732,15 @@ def replay (source : MonoProgram) (p : Program) :
         let succ ← replay source p fuel body next vars jpMap kont depth none
         link id [succ]
         return id
-      continueBinding rule rep next
+      match rhs, rule, rep with
+      | .ctor tag [], .layout, .boolReg _ =>
+        let snap ← get
+        try
+          continueBinding rule rep next
+        catch _ =>
+          set snap
+          continueBinding .layout (.ctorTag tag []) loc
+      | _, _, _ => continueBinding rule rep next
     | .cases discr alts dflt =>
       let id ← node code loc vars .control kont jpMap depth reuse
       let replayStatic tag fields : ReplayM Nat := do

@@ -393,6 +393,9 @@ Provides `CpiDecodedInv` (`decodeCpiInvocation`/`CpiInvokeSpec` → `progId`, `m
 **C37. First-order AccountDb Frame & reflective layout disjointness (`LeanSVM.Verify.SeparationFrameTactic`; `import LeanSVM.Verify`).**
 Provides `AcctPred`, `owns`/`ownsSome`/`ownsNone`/`ownsOpt`, `ModifiesOnly`, `FrameOn`, the 1-line `acct_frame_rule` over `commitTx`/`executeChainTxn`/`MultiSlotCommitFrame`, verified reflective sorted-interval layout disjointness (`checkSortedDisjoint_sound`: 12-field all 132 pairs in **40 hb** via `rfl`), and pure `TacticM` tactics `svm_acct_frame` (643–1.8k hb) and `svm_layout_disjoint` (791–892 hb).
 
+**C38. Preorder & monotone BFS trace transport (`LeanSVM.Verify.MonoTransportTactic`; `import LeanSVM.Verify`).**
+Provides `TracePreorder`, `ReflTransGen`, `FrozenAcross`, `MonoNatAcross`, `PersistentAcross` across `Eq`/`Nat.le`/`UInt64.le`/`ModifiesOnly`/`ChainTrace`/`ProgramAgaveTrace`/`Star`, and pure `TacticM` tactic `svm_mono_bfs` (**66–72 hb** for 6-hop conjunctive frozen + mono + persistent transport).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

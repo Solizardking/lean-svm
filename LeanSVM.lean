@@ -41,3 +41,4 @@ import LeanSVM.Compiler.CertificateSHA256Replay
 import LeanSVM.Compiler.OptimizeReplay
 import LeanSVM.Compiler.LowerFactsReplay
 import LeanSVM.Compiler.LowerProgramReplay
+import LeanSVM.Compiler.ExecutionContractRegression

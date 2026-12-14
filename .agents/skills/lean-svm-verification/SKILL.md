@@ -387,6 +387,9 @@ Provides `HdrEq`, `AllHeadersPreserved` (header vs any data-region disjointness,
 **C35. ByteArray readback & framing tactic (`LeanSVM.Verify.ByteArrayReadbackTactic`; `import LeanSVM.Verify`).**
 Provides `byteArrayRead{,U8,U16,U32,U64,Pubkey}` ↔ `SvmState` readback, pointwise agreement, `readByteArray` memory framing, `SlotReadback` bridges, and pure `TacticM` tactics `svm_bytes_read` (185–324 hb) and `svm_bytes_frame` (86–691 hb).
 
+**C36. CPI invocation decode & writeback tactic (`LeanSVM.Verify.CpiDecodeTactic`; `import LeanSVM.Verify`).**
+Provides `CpiDecodedInv` (`decodeCpiInvocation`/`CpiInvokeSpec` → `progId`, `metas`, `ixData`, `signers`, non-duplicate `resolveCpiInfos`), `CpiWritebackBundle` (`CpiSlotsGeom` + `marshalCpiCalleeStateWith` + `commitCpiCalleeWritable` → `ValidSerializedInput`, RO/writable data readback, outside-slot framing, `cpiLamportsSumDedup` conservation), and pure `TacticM` tactics `svm_cpi_decode` (397–1.6k hb) and `svm_cpi_writeback` (801–3.1k hb).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

@@ -324,7 +324,8 @@ private def roundLemmas : Array Name := #[
   ``SharePoolMath.cappedExitPayout_le_live, ``SharePoolMath.cappedExitPayout_le_cap,
   ``SharePoolAuto.claimPayout_mono_of_ratio, ``SharePoolAuto.proratedClaimPayout_mono_of_ratio,
   ``SharePoolAuto.proratedClaimPayout_mono_exitCap, ``QueueDrainAuto.prorated_cap_sum_le,
-  ``QueueDrainAuto.queued_vs_liquid_solvency
+  ``QueueDrainAuto.queued_vs_liquid_solvency, ``mintShares64_non_dilutive,
+  ``donation_non_dilutive_u64, ``donation_lock_first_deposit_u64
 ]
 
 private def hasDivLike (e : Expr) : Bool :=
@@ -350,7 +351,18 @@ private def rewriteDivEqsInTarget : TacticM Unit := withMainContext do
       catch _ =>
         restoreState saved
 
+private def isArithType (ty : Expr) : Bool :=
+  ty.isConstOf ``Nat || ty.isConstOf ``UInt64 || ty.isConstOf ``Int
+
+private def isShareMathTarget (e : Expr) : Bool :=
+  match e.getAppFn.constName? with
+  | some ``LE.le | some ``LT.lt | some ``GE.ge | some ``GT.gt | some ``And => true
+  | some ``Eq => e.getAppArgs.size == 3 && isArithType e.getAppArgs[0]!
+  | _ => false
+
 private def runRoundAtom : TacticM Bool := withMainContext do
+  let tgt ← instantiateMVars (← getMainTarget)
+  unless isShareMathTarget tgt do return false
   evalTactic (← `(tactic| simp -failIfUnchanged only [ge_iff_le, gt_iff_lt]))
   if (← getGoals).isEmpty then return true
   rewriteDivEqsInTarget
@@ -379,7 +391,7 @@ private partial def runShareRoundAll : TacticM Bool := do
 
 /-- Close directed-rounding `mulDiv` / `Nat.div` floor/ceil cross-multiplication,
     non-dilution, round-trip, and delayed-exit payout inequalities in one line. -/
-elab "svm_share_round" : tactic => do
+elab "svm_share_round" : tactic => focus do
   unless ← runShareRoundAll do
     throwError "svm_share_round: goal does not match a directed-rounding or share-pool rule"
 
@@ -443,11 +455,6 @@ private def extractShareFacts : TacticM Unit := withMainContext do
     for f in projAnd pf (← inferType pf) do (seen, hs) ← addFactIfNew seen hs f
   unless hs.isEmpty do replaceMainGoal [(← (← getMainGoal).assertHypotheses hs).2]
 
-private def isShareMathTarget (e : Expr) : Bool :=
-  match e.getAppFn.constName? with
-  | some ``LE.le | some ``LT.lt | some ``GE.ge | some ``GT.gt | some ``Eq | some ``And => true
-  | _ => false
-
 private partial def closeNormShareGoals : TacticM Bool := do
   let gs ← getGoals
   if gs.isEmpty then return true
@@ -468,18 +475,20 @@ private partial def closeNormShareGoals : TacticM Bool := do
 
 /-- Normalize `UInt64` share-pool, checked-arithmetic, and delayed-exit goals via
     `UInt64ArithAuto` + `SharePoolMath` + `SharePoolAuto` + `QueueDrainAuto` and close them. -/
-elab "svm_share_math" : tactic => do
+elab "svm_share_math" : tactic => focus do
   let saved ← saveState
   try
-    if ← runShareRoundAll then return
     unless isShareMathTarget (← instantiateMVars (← getMainTarget)) do
       restoreState saved
       throwError "svm_share_math: goal is not a share-pool or arithmetic inequality/equality"
+    if ← runShareRoundAll then return
     extractShareFacts
     evalTactic (← `(tactic| simp -failIfUnchanged only
       [MathAuto.le_iff_toNat, MathAuto.lt_iff_toNat, minU64_toNat] at *))
+    if (← getGoals).isEmpty then return
     evalTactic (← `(tactic| simp -failIfUnchanged (discharger := first | assumption | omega) only
       [toNat_sub_minU64_eq, MathAuto.toNat_sub_eq] at *))
+    if (← getGoals).isEmpty then return
     evalTactic (← `(tactic| svm_u64_norm))
     if (← getGoals).isEmpty then return
     if ← closeNormShareGoals then return

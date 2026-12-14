@@ -84,3 +84,4 @@ import LeanSVM.Verify.ChainInvTactic
 import LeanSVM.Verify.SharePoolTactic
 import LeanSVM.Verify.OracleBoundsTactic
 import LeanSVM.Verify.AccountHeaderTactic
+import LeanSVM.Verify.ByteArrayReadbackTactic

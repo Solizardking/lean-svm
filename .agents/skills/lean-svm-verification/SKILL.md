@@ -382,7 +382,10 @@ Provides `UInt64`↔`Nat` ERC-4626 mint/redeem/burn, non-dilution, round-trip, d
 Provides BPS floor/ceil/complement, `im ≥ mm + move`, `clampMove` `K`-slot compounding, staleness/confidence monotonicity, worst-of-two reference-price bounds, and `UInt64` bridges (`clampMove64_nat`, `bpsFloor64_nat`, `bpsCeil64_nat`) plus pure `TacticM` tactics `svm_bps_bound` (45 hb) and `svm_oracle_bound` (1.1k–3.1k hb).
 
 **C34. Account-header framing & binding tactic (`LeanSVM.Verify.AccountHeaderTactic`; `import LeanSVM.Verify`).**
-Provides `HdrEq`, `AllHeadersPreserved` (header vs any data-region disjointness, including own-slot data), `TxSlotBundle`/`ValidSerializedInput` header extractors, and pure `TacticM` tactics `svm_hdr_frame` (88–646 hb) and `svm_acct_bind` (40–18k hb).
+Provides `HdrEq`, `AllHeadersPreserved` (header vs any data-region disjointness, including own-slot data), `TxSlotBundle`/`ValidSerializedInput` header extractors, and pure `TacticM` tactics `svm_hdr_frame` (88–646 hb) and `svm_acct_bind` (40–7.3k hb).
+
+**C35. ByteArray readback & framing tactic (`LeanSVM.Verify.ByteArrayReadbackTactic`; `import LeanSVM.Verify`).**
+Provides `byteArrayRead{,U8,U16,U32,U64,Pubkey}` ↔ `SvmState` readback, pointwise agreement, `readByteArray` memory framing, `SlotReadback` bridges, and pure `TacticM` tactics `svm_bytes_read` (185–324 hb) and `svm_bytes_frame` (86–691 hb).
 
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 

@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerABIEndToEnd
+import LeanSVM.Compiler.LowerTrace
 import LeanSVM.Verify.Hygiene
 
 /-!
@@ -73,12 +73,24 @@ theorem mixed_unit_fallible_accepts :
     validateLowerProgramABI mixUnitSrc [] mixUnitIR (mixUnitCert .erased .unitAny) = true := by
   decide +kernel
 
-theorem mixed_unit_fallible_scalar_rejects :
-    validateLowerProgramABI mixUnitSrc [] mixUnitIR (mixUnitCert (.reg 0) .unitAny) = false := by
+theorem mixed_unit_return_isolated :
+    let rf := LowerRegFacts.computeRegFacts mixUnitIR
+    let ctxOk : LowerCtx := ⟨mixUnitSrc, [], mixUnitIR, mixUnitCert .erased .unitAny⟩
+    let ctxBad : LowerCtx := ⟨mixUnitSrc, [], mixUnitIR, mixUnitCert (.reg 0) .unitAny⟩
+    let nOk := ctxOk.cert.nodes[3]'(by decide)
+    let nBad := ctxBad.cert.nodes[3]'(by decide)
+    checkFallibleReturnWithFacts (LowerRegFacts.atLoc mixUnitIR rf nOk.irLoc) ctxOk nOk = true ∧
+      checkFallibleReturnWithFacts (LowerRegFacts.atLoc mixUnitIR rf nBad.irLoc) ctxBad nBad = false := by
   decide +kernel
 
 theorem mixed_unit_fallible_strict_erased_rejects :
     validateLowerProgramABI mixUnitSrc [] mixUnitIR (mixUnitCert .erased .erased) = false := by
+  decide +kernel
+
+theorem mixed_unit_emitRaw_validates :
+    (match LowerTrace.emitRaw `entry mixUnitIR mixUnitSrc [] with
+      | .ok ev => validateLowerProgramABI mixUnitSrc [] mixUnitIR ev.lowerCert
+      | .error _ => false) = true := by
   decide +kernel
 
 /-! ## 2. Fact-aware `Bool` fallible helper (`Sig.boolOK` + `RegFact.isBit`) -/
@@ -147,8 +159,35 @@ theorem bool_fallible_isBit_accepts :
     validateLowerProgramABI boolFallSrc [] (boolFallIR 3) (boolFallCert 3) = true := by
   decide +kernel
 
-theorem bool_fallible_unproven_reg_rejects :
-    validateLowerProgramABI boolFallSrc [] (boolFallIR 0) (boolFallCert 0) = false := by
+theorem bool_fallible_return_isolated :
+    let ctxOk : LowerCtx := ⟨boolFallSrc, [], boolFallIR 3, boolFallCert 3⟩
+    let ctxBad : LowerCtx := ⟨boolFallSrc, [], boolFallIR 0, boolFallCert 0⟩
+    let nOk := ctxOk.cert.nodes[4]'(by decide)
+    let nBad := ctxBad.cert.nodes[4]'(by decide)
+    checkFallibleReturnWithFacts
+        (LowerRegFacts.atLoc (boolFallIR 3) (LowerRegFacts.computeRegFacts (boolFallIR 3)) nOk.irLoc)
+        ctxOk nOk = true ∧
+      checkFallibleReturnWithFacts
+        (LowerRegFacts.atLoc (boolFallIR 0) (LowerRegFacts.computeRegFacts (boolFallIR 0)) nBad.irLoc)
+        ctxBad nBad = false := by
+  decide +kernel
+
+private def boolCtorSrc : MonoProgram :=
+  ⟨`entry, [⟨`entry, [0], boolFallEntry⟩, ⟨`boolFall, [10],
+    .letBind 12 (.ctor 0 []) (.letBind 13 (.ctor 0 [.var 12, .erased]) (.ret 13))⟩]⟩
+
+private def boolCtorIR : Program :=
+  { boolFallIR 3 with helpers := #[{ boolFallHelper 3 with
+      blocks := #[⟨0, #[], #[.constImm 3 0, .store .b8 1 0 3, .constImm 4 0], .ret 4⟩] }] }
+
+theorem bool_fallible_emitRaw_infers_boolReg :
+    (match LowerTrace.emitRaw `entry boolCtorIR boolCtorSrc [] with
+      | .ok ev =>
+        validateLowerProgramABI boolCtorSrc [] boolCtorIR ev.lowerCert &&
+          ev.lowerCert.nodes.toList.any fun n =>
+            n.irLoc.helperLabel?.isNone &&
+              n.varMap.lookup? 1 == some (.ctorTag 0 [.boolReg 4, .erased])
+      | .error _ => false) = true := by
   decide +kernel
 
 /-! ## 3. `unitJoinedArm?` + `checkUnitJoinedReturn` with `VarRep.unitAny` -/
@@ -183,19 +222,34 @@ theorem unit_joined_scalar_rejects :
 private def suspRetEntry : MonoCode :=
   .letBind 1 (.app `mixUnit [.var 0]) (.ret 1)
 
-private def suspRetCtx (withConflict : Bool) : LowerCtx :=
+private def suspRetIR : Program :=
+  { mixUnitIR with entry := { mixUnitIR.entry with
+      blocks := mixUnitIR.entry.blocks.push ⟨3, #[], #[.constImm 4 0], .ret 4⟩ } }
+
+private def suspRetCtx (withSusp : Bool) : LowerCtx :=
   let baseNodes := (mixUnitCert .erased .unitAny).nodes
+  let k : KontMode := if withSusp then .direct (some (12, 7)) else .direct none
   let n0 : LowerNode :=
-    ⟨0, suspRetEntry, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0, .helperCall, [1, 6, 9],
-      .direct none⟩
-  let conflict : LowerNode :=
-    ⟨12, .ret 1, ⟨none, 1, 0⟩, [], [], some 0, .inline, [], .direct (some (1, 7))⟩
-  let nodes := if withConflict then (baseNodes.set! 0 n0).push conflict else baseNodes.set! 0 n0
-  ⟨mixUnitSrc, [], mixUnitIR, ⟨nodes, 0, #[⟨`mixUnit, "mixUnit", 1⟩]⟩⟩
+    ⟨0, suspRetEntry, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0, .helperCall, [1, 6, 9], k⟩
+  let n6 : LowerNode :=
+    ⟨6, .ret 1, ⟨none, 1, 0⟩, [(1, .ctorTag 0 [.unitAny, .erased])], [], some 0, .control, [7], k⟩
+  let n9 : LowerNode :=
+    ⟨9, .ret 1, ⟨none, 2, 1⟩, [(1, .ctorTag 1 [.reg 3, .erased])], [], some 0, .control, [10], k⟩
+  let patched := ((baseNodes.set! 0 n0).set! 6 n6).set! 9 n9
+  let resume : LowerNode :=
+    ⟨12, .ret 7, ⟨none, 3, 0⟩, [(7, .reg 4)], [], some 0, .ret, [], .direct none⟩
+  let nodes := if withSusp then patched.push resume else patched
+  let src : MonoProgram := ⟨`entry, [⟨`entry, [0], suspRetEntry⟩, ⟨`mixUnit, [10], mixUnitBody⟩]⟩
+  ⟨src, [], suspRetIR, ⟨nodes, 0, #[⟨`mixUnit, "mixUnit", 1⟩]⟩⟩
 
 theorem suspended_nonDirect_ret_body_marks_label :
-    suspendedLabel (suspRetCtx true) (some "mixUnit") = true ∧
-    suspendedLabel (suspRetCtx false) (some "mixUnit") = false := by
+    let ctxClean := suspRetCtx false
+    let ctxSusp := suspRetCtx true
+    suspendedLabel ctxSusp (some "mixUnit") = true ∧
+      suspendedLabel ctxClean (some "mixUnit") = false ∧
+      (match ctxSusp.cert.nodes[0]? with
+        | some n0 => checkFallibleCallLift ctxSusp n0
+        | none => false) = true := by
   decide +kernel
 
 /-! ## 5. Scratch-aware cursor ABI validation (`validateLowerProgramABICursorScratch`) -/

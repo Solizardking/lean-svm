@@ -153,6 +153,17 @@ theorem opposite_dump_mismatch :
   simp only [checkCertificate, counter_accepted, Bool.true_and]
   decide +kernel
 
+/-- Flipping only `cursorScratch` on an accepted result changes the sidecar and rejects cross-policy reuse. -/
+theorem cursorScratch_policy_mismatch :
+    let flipped : CertifiedCompileResult :=
+      { constantPair.1 with
+        lowerEvidence? := constantPair.1.lowerEvidence?.map fun ev =>
+          { ev with cursorScratch := !ev.cursorScratch } }
+    checkCertificate constantPair.1 (certificateBytes flipped) = false ∧
+      checkCertificate flipped (certificateBytes constantPair.1) = false := by
+  refine ⟨checkCertificate_rejects_cursorScratch_mismatch _ _ (by decide +kernel),
+    checkCertificate_rejects_cursorScratch_mismatch _ _ (by decide +kernel)⟩
+
 open Lean Elab Term in
 /-- Reify the real compiler's digest as data, then verify it independently in the kernel. -/
 elab "certificate_digest" n:ident : term => do

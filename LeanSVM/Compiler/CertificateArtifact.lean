@@ -164,11 +164,12 @@ end LeanSVM.Compiler.CertificateArtifact.Legacy
 
 namespace LeanSVM.Compiler
 
-/-- Version 2 sidecar metadata. Compatibility artifacts explicitly carry absent source evidence. -/
+/-- Version 3 sidecar metadata. Explicitly binds strict/compat mode and cursor-scratch policy. -/
 structure CertificateArtifact where
   manifest : CertificateEncoding.CertificateManifest
   mode : CertificationMode
   evidencePresent : Bool
+  cursorScratch : Bool
   translationValid : Bool
   lowerValid : Bool
   optValid : Bool
@@ -183,13 +184,14 @@ def mkManifest (r : CertifiedCompileResult) : CertificateEncoding.CertificateMan
   let source := r.lowerEvidence?.map fun ev =>
     CertificateCanonical.encodeMonoSource ev.monoProg ev.rodata
   let lower := r.lowerEvidence?.map fun ev => CertificateCanonical.encodeLowerCert ev.lowerCert
-  { Legacy.mkManifest r (source.getD ByteArray.empty) (lower.getD ByteArray.empty) with version := 2 }
+  { Legacy.mkManifest r (source.getD ByteArray.empty) (lower.getD ByteArray.empty) with version := 3 }
 
 /-- Validation flags are explicit metadata, separate from the wire-format version. -/
 def ofResult (r : CertifiedCompileResult) : CertificateArtifact where
   manifest := mkManifest r
   mode := if r.translationValid then .strict else .compat
   evidencePresent := r.lowerEvidence?.isSome
+  cursorScratch := (r.lowerEvidence?.map (·.cursorScratch)).getD false
   translationValid := r.translationValid
   lowerValid := r.lowerValid
   optValid := r.optValid
@@ -202,9 +204,10 @@ private def flag (b : Bool) : UInt8 := if b then 1 else 0
 /-- Fixed versioned policy header followed by the canonical manifest. No dumps enter either part. -/
 def certificateBytes (r : CertifiedCompileResult) : ByteArray :=
   let a := ofResult r
-  ByteArray.mk #[76, 83, 86, 77, 65, 82, 84, 2,
-    (if a.mode == .strict then 1 else 0), flag a.evidencePresent, flag a.translationValid,
-    flag a.lowerValid, flag a.optValid, flag a.refinementValid, flag a.machineValid, flag a.imageValid] ++
+  ByteArray.mk #[76, 83, 86, 77, 65, 82, 84, 3,
+    (if a.mode == .strict then 1 else 0), flag a.evidencePresent, flag a.cursorScratch,
+    flag a.translationValid, flag a.lowerValid, flag a.optValid, flag a.refinementValid,
+    flag a.machineValid, flag a.imageValid] ++
     CertificateEncoding.encodeManifest a.manifest
 
 /-- A strict artifact can only be issued for accepted lowering, machine and image evidence. -/
@@ -243,6 +246,42 @@ theorem checkCertificate_sound (r : CertifiedCompileResult) (bytes : ByteArray)
   have hd : bytes.data = (certificateBytes r).data :=
     beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
   exact congrArg ByteArray.mk hd
+
+private theorem flag_ne_of_ne {b₁ b₂ : Bool} (h : b₁ ≠ b₂) : flag b₁ ≠ flag b₂ := by
+  cases b₁ with
+  | false =>
+    cases b₂ with
+    | false => exact False.elim (h rfl)
+    | true => decide
+  | true =>
+    cases b₂ with
+    | false => decide
+    | true => exact False.elim (h rfl)
+
+/-- Differing observation policies (`cursorScratch`) produce distinct serialized sidecar bytes. -/
+theorem certificateBytes_cursorScratch_ne (r₁ r₂ : CertifiedCompileResult)
+    (h : (ofResult r₁).cursorScratch ≠ (ofResult r₂).cursorScratch) :
+    certificateBytes r₁ ≠ certificateBytes r₂ := by
+  intro heq
+  have h10 : (certificateBytes r₁).data[10]? = (certificateBytes r₂).data[10]? :=
+    congrArg (fun b => b.data[10]?) heq
+  have hL : (certificateBytes r₁).data[10]? = some (flag (ofResult r₁).cursorScratch) := by
+    unfold certificateBytes
+    simp [Array.getElem?_append]
+  have hR : (certificateBytes r₂).data[10]? = some (flag (ofResult r₂).cursorScratch) := by
+    unfold certificateBytes
+    simp [Array.getElem?_append]
+  rw [hL, hR] at h10
+  exact flag_ne_of_ne h (Option.some.inj h10)
+
+/-- A sidecar issued under one observation policy is rejected by a result under the other policy. -/
+theorem checkCertificate_rejects_cursorScratch_mismatch (r₁ r₂ : CertifiedCompileResult)
+    (h : (ofResult r₁).cursorScratch ≠ (ofResult r₂).cursorScratch) :
+    checkCertificate r₁ (certificateBytes r₂) = false := by
+  cases hc : checkCertificate r₁ (certificateBytes r₂) with
+  | false => rfl
+  | true =>
+    exact False.elim (certificateBytes_cursorScratch_ne r₁ r₂ h (checkCertificate_sound _ _ hc).symm)
 
 /-- Strict issuance always carries an independently accepted lowering certificate. -/
 theorem strict_evidence_required (r : CertifiedCompileResult)

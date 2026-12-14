@@ -43,3 +43,4 @@ import LeanSVM.Compiler.LowerFactsReplay
 import LeanSVM.Compiler.LowerProgramReplay
 import LeanSVM.Compiler.ExecutionContractRegression
 import LeanSVM.Compiler.RuntimeFrameSafety
+import LeanSVM.Compiler.MachineReplay

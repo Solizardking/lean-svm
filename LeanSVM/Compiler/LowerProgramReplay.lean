@@ -17,7 +17,7 @@ without monolithic whole-program reduction, then lifted to `LowerRefinesOutsideA
 namespace LeanSVM.Compiler.LowerProgramReplay
 
 open LeanSVM SBPF Compiler LowerSource LowerSemantics LowerObservation
-open LowerCertificate LowerHelperABI LowerABIEndToEnd LowerScratchObs
+open LowerCertificate LowerIRBridge LowerProofs LowerHelperABI LowerABIEndToEnd LowerScratchObs
 open LowerRegFacts LowerNarrowMask LowerFactsReplay
 
 /-! ### Per-Function Lowering Replay (`LowerFunctionReplay`) -/
@@ -133,6 +133,351 @@ theorem LowerProgramReplay.direct_validate (r : LowerProgramReplay .direct) :
     simpa only [List.map_cons, r.hEntryLabel] using r.hCoverage
   exact all_nodes_of_replays (r.entryReplay :: r.helperReplays) hCov
 
+/-- ABI continuation parameterized by externally supplied `RegFactsCert` and `NarrowFactsCert`
+    without requiring definitional equality with `computeRegFacts` or `computeNarrowFacts`. -/
+abbrev certifiedCertK (rf : RegFactsCert) (nf : NarrowFactsCert) : KontSpec :=
+  withNarrowFactsCert nf (withRegFactsCert rf LowerABIEndToEnd.abiK)
+
+private theorem certifiedCertK_empty {rf nf ctx n x ic ks cs}
+    (h : certifiedCertK rf nf ctx n x ic [] ks cs) : ks = [] ∧ cs = [] :=
+  LowerABIEndToEnd.abi_empty h.1.1
+
+private theorem lift_step_cert {ctx : LowerCtx} {rf : CheckedRegFacts ctx.target}
+    {nf : CheckedNarrowFacts ctx.target} {n : LowerNode}
+    {x : Input} {ms : MonoState} {ic : IRCursor} {cs : List IRCursor}
+    (hrf : StackFactsOk ctx.target rf.cert (ic :: cs))
+    (hnf : StackNarrowFactsOk ctx.target nf.cert (ic :: cs))
+    (hstep :
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          ObsEq x y z) ∧
+      (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          StateRelWith LowerABIEndToEnd.abiK ctx n' ks' x
+            (.running code' env' k' mc') ic' cs')) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith (certifiedCertK rf.cert nf.cert) ctx n' ks' x
+          (.running code' env' k' mc') ic' cs') := by
+  refine ⟨hstep.1, fun code' env' k' mc' hs => ?_⟩
+  obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ := hstep.2 code' env' k' mc' hs
+  exact ⟨j, hj, n', ks', ic', cs', hnode, hseg,
+    withNarrowFactsCert_rel.mpr
+      ⟨withRegFactsCert_rel.mpr ⟨hr', StackSegs_preserves_facts rf.hCheck hseg hrf⟩,
+       StackSegs_preserves_narrowFacts nf.hCheck hseg hnf⟩⟩
+
+private theorem checkNarrowNodeCert_sound (ctx : LowerCtx) (n : LowerNode)
+    (rf : CheckedRegFacts ctx.target) (nf : CheckedNarrowFacts ctx.target)
+    (h : checkNarrowNodeCertWith (helperOutSummaries ctx.target nf.cert) nf.cert ctx n = true) :
+    NodeSimulationWith (certifiedCertK rf.cert nf.cert) (ABIInvariant ctx) ctx n := by
+  intro ks x ms ic cs hr _
+  obtain ⟨hrC, hnf⟩ := withNarrowFactsCert_rel.mp hr
+  obtain ⟨hrA, hrf⟩ := withRegFactsCert_rel.mp hrC
+  have hrA0 := hrA
+  obtain ⟨_, _, _, _, _, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hrA0
+  have hhere : FactsHold (regFactsAtLocNarrowWith (helperOutSummaries ctx.target nf.cert)
+      ctx.target nf.cert n.irLoc) ic.st :=
+    cursor_regFactsAtLocNarrow (hnf.1 ic List.mem_cons_self) hf hb hblk hstmts
+  apply lift_step_cert (rf := rf) (nf := nf) hrf hnf
+  unfold checkNarrowNodeCertWith at h
+  split at h
+  · contradiction
+  dsimp only at h
+  cases hrule : n.rule
+  all_goals simp only [hrule] at h
+  all_goals try contradiction
+  · exact LowerValue.reuseWithFacts_step
+      (fun hloc hflow hk => by simpa only [LowerABIEndToEnd.abiK, abiScopedK, hloc, hflow.1] using hk)
+      h hrA hhere
+  · obtain hw | hs := Bool.or_eq_true_iff.mp h
+    · obtain hw | hf0 := Bool.or_eq_true_iff.mp hw
+      · exact LowerWidenZeroStep.checkWidenZeroStepWithFacts_step
+          (fun hloc hkont hk => by simpa only [LowerABIEndToEnd.abiK, abiScopedK, hloc, hkont] using hk)
+          hw hrA hhere
+      · exact ScalarLift.facts_step_abi hf0 hrA hhere
+    · exact ScalarLift.facts_step_abi hs hrA hhere
+  · cases hcode : n.srcCode
+    all_goals simp only [hcode] at h
+    all_goals try contradiction
+    next j args =>
+      obtain hz | hjc := Bool.or_eq_true_iff.mp h
+      · obtain hz0 | hj := Bool.or_eq_true_iff.mp hz
+        · exact LowerControl.checkJmpZeroFacts_step
+            (fun hloc hflow hk => by simpa only [LowerABIEndToEnd.abiK, abiScopedK, hloc, hflow.1] using hk)
+            hcode hz0 hrA hhere
+        · obtain ⟨⟨hjmp, hsafe⟩, hpend⟩ := by
+            simpa only [Bool.and_eq_true] using hj
+          refine LowerControl.checkJmpFacts_step
+            (fun {s x ic k ks cs tb tgt irArgs} hhl hflow hat hfind hstep hk => ?_)
+            hcode hjmp hrA hhere
+          unfold LowerABIEndToEnd.abiK abiScopedK at hk ⊢
+          rw [hhl, hflow.1]
+          apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
+          intro sg hsg
+          have hnotmem : sg.out ∉ tb.params.toList := by
+            have hfu := hat.1
+            unfold OrdinaryLift.checkJumpSafe at hsafe
+            rw [hsg, hfu] at hsafe
+            exact of_decide_eq_true (List.all_eq_true.mp hsafe _ (List.mem_of_find?_eq_some hfind))
+          have hav : ∀ pr ∈ tb.params.toList, LowerValue.avoids pr (.reg sg.out) = true := by
+            intro pr hpr
+            have hne : pr ≠ sg.out := fun he => hnotmem (he ▸ hpr)
+            simpa [LowerValue.avoids] using hne
+          exact (LowerControl.matches_bbp _ _ _ hav (v := .scalar (ic.st.vregs sg.out)) rfl).symm
+      · obtain ⟨⟨hjmp, hsafe⟩, hcsafe⟩ := by
+          simpa only [Bool.and_eq_true] using hjc
+        refine LowerControl.checkJmpConstFacts_step
+          (fun {blk idx ic0 d w rest k0} hba hge hlt hget hat hstep hk => ?_)
+          (fun hk => hk)
+          (fun {blk s x ic0 k0 ks cs tb tgt irArgs} hba hlt hhl hflow hat hfind hstep hk => ?_)
+          hcode hjmp hrA hhere
+        · unfold checkJmpConstABISafe at hcsafe
+          rw [hba] at hcsafe
+          obtain ⟨hout, hpendAll⟩ := Bool.and_eq_true_iff.mp hcsafe
+          have hoffMem : idx - n.irLoc.stmtIdx ∈
+              List.range (blk.stmts.size - n.irLoc.stmtIdx + 1) := by
+            rw [List.mem_range]
+            omega
+          have hpend : pendingNotAt ctx n.kont.site { n.irLoc with stmtIdx := idx } = true := by
+            have hp := List.all_eq_true.mp hpendAll _ hoffMem
+            have heq : n.irLoc.stmtIdx + (idx - n.irLoc.stmtIdx) = idx := by omega
+            simpa only [heq] using hp
+          unfold LowerABIEndToEnd.abiK abiScopedK at hk ⊢
+          apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
+          intro sg hsg
+          rw [hsg] at hout
+          have hmem : Stmt.constImm d w ∈ blk.stmts.toList.drop n.irLoc.stmtIdx := by
+            have hidx : (blk.stmts.toList.drop n.irLoc.stmtIdx)[idx - n.irLoc.stmtIdx]? =
+                some (.constImm d w) := by
+              rw [List.getElem?_drop]
+              have heq : n.irLoc.stmtIdx + (idx - n.irLoc.stmtIdx) = idx := by omega
+              simpa only [heq] using hget
+            exact List.mem_of_getElem? hidx
+          have hne : d ≠ sg.out := by
+            have hd := List.all_eq_true.mp hout _ hmem
+            simpa using hd
+          simp [IRState.setVReg, hne.symm]
+        · unfold checkJmpConstABISafe at hcsafe
+          rw [hba] at hcsafe
+          obtain ⟨_, hpendAll⟩ := Bool.and_eq_true_iff.mp hcsafe
+          have hoffMem : blk.stmts.size - n.irLoc.stmtIdx ∈
+              List.range (blk.stmts.size - n.irLoc.stmtIdx + 1) := by
+            rw [List.mem_range]
+            omega
+          have hpend : pendingNotAt ctx n.kont.site
+              { n.irLoc with stmtIdx := blk.stmts.size } = true := by
+            have hp := List.all_eq_true.mp hpendAll _ hoffMem
+            have heq : n.irLoc.stmtIdx + (blk.stmts.size - n.irLoc.stmtIdx) =
+                blk.stmts.size := by omega
+            simpa only [heq] using hp
+          unfold LowerABIEndToEnd.abiK abiScopedK at hk ⊢
+          rw [hhl, hflow.1]
+          apply ABIFramesScoped.transport hk (.single_checked hpend hat hstep)
+          intro sg hsg
+          have hnotmem : sg.out ∉ tb.params.toList := by
+            have hfu : n.irLoc.func? ctx.target = some ic0.func := by
+              simpa [IRLoc.func?] using hat.1
+            unfold OrdinaryLift.checkJumpSafe at hsafe
+            rw [hsg, hfu] at hsafe
+            exact of_decide_eq_true (List.all_eq_true.mp hsafe _ (List.mem_of_find?_eq_some hfind))
+          have hav : ∀ pr ∈ tb.params.toList, LowerValue.avoids pr (.reg sg.out) = true := by
+            intro pr hpr
+            have hne : pr ≠ sg.out := fun he => hnotmem (he ▸ hpr)
+            simpa [LowerValue.avoids] using hne
+          exact (LowerControl.matches_bbp _ _ _ hav (v := .scalar (ic0.st.vregs sg.out)) rfl).symm
+  · exact InlineLift.checkJoinedStepReturnFacts_step h hrA hhere
+
+private theorem checkReturnABIFactsCert_sound (ctx : LowerCtx) (n : LowerNode)
+    (rf : CheckedRegFacts ctx.target) (nf : CheckedNarrowFacts ctx.target)
+    (_hg : checkBaseABI ctx n = true)
+    (h : LowerReturn.checkReturnFacts (atLoc ctx.target rf.cert n.irLoc) ctx n = true) :
+    NodeSimulationWith (certifiedCertK rf.cert nf.cert) (ABIInvariant ctx) ctx n := by
+  intro ks x ms ic cs hr _
+  obtain ⟨hrC, _⟩ := withNarrowFactsCert_rel.mp hr
+  obtain ⟨hrA, hfacts⟩ := withRegFactsCert_rel.mp hrC
+  have hhere : FactsHold (atLoc ctx.target rf.cert n.irLoc) ic.st := by
+    obtain ⟨_, _, _, _, _, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hrA
+    exact cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
+  obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, hblk,
+    hm, hh, hsp, hro, hv, hj⟩ := hrA
+  have hdepth : n.callDepth? = some 0 := by
+    have ht := h
+    simp only [LowerReturn.checkReturnFacts, Bool.and_eq_true, decide_eq_true_eq] at ht
+    exact ht.1.1.2
+  have hkont : n.kont = .direct none := by
+    have ht := h
+    simp only [LowerReturn.checkReturnFacts, Bool.and_eq_true, decide_eq_true_eq] at ht
+    exact ht.1.1.1.2
+  have hzero : ks = [] := List.length_eq_zero_iff.mp (hd 0 hdepth)
+  subst ks
+  change ABIFramesScoped ctx x _ ic n.irLoc.helperLabel? n.kont k [] cs at hk
+  rw [hkont] at hk
+  cases hk with
+  | base hfr _ _ =>
+    have hknil : k = [] := List.length_eq_zero_iff.mp (Frames.length hfr)
+    subst k
+    have hcs := (LowerHelperABI.abi_empty hfr).2
+    subst cs
+    have hp : StateRel ctx n [] x ms ic [] :=
+      ⟨code, env, [], mc, hms, hc, hkont ▸ KontRel.nil, hd, hf, hb, hblk,
+        hm, hh, hsp, hro, hv, hj⟩
+    have hs := LowerReturn.checkReturnFacts_sound _ ctx n h [] x ms ic [] hp hhere
+    refine ⟨hs.1, ?_⟩
+    intro code' env' k' mc' hstep
+    exact False.elim (hs.2 code' env' k' mc' hstep)
+
+private theorem checkABICoreFactsCert_sound (ctx : LowerCtx) (n : LowerNode)
+    (rf : CheckedRegFacts ctx.target) (nf : CheckedNarrowFacts ctx.target)
+    (hkind : checkFunctionKinds ctx.target = true) (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkABICoreFactsCertWith (helperOutSummaries ctx.target nf.cert)
+      rf.cert nf.cert ctx n = true) :
+    NodeSimulationWith (certifiedCertK rf.cert nf.cert) (ABIInvariant ctx) ctx n := by
+  unfold checkABICoreFactsCertWith at h
+  obtain hstd | hnarr := Bool.or_eq_true_iff.mp h
+  · obtain hold | hret := Bool.or_eq_true_iff.mp hstd
+    · obtain ho | hf := Bool.or_eq_true_iff.mp hold
+      · obtain ho | hr := Bool.or_eq_true_iff.mp ho
+        · exact nf.lift_simulation (rf.lift_simulation (checkABICore_sound ctx n hkind hn ho))
+        · intro ks x ms ic cs hrRel _
+          obtain ⟨hrC, hnf⟩ := withNarrowFactsCert_rel.mp hrRel
+          obtain ⟨hrA, hrf⟩ := withRegFactsCert_rel.mp hrC
+          have hhere : FactsHold (atLoc ctx.target rf.cert n.irLoc) ic.st := by
+            obtain ⟨_, _, _, _, _, _, _, _, hf0, hb0, ⟨blk, hblk, hstmts⟩, _⟩ := hrA
+            exact cursor_atLoc (hrf ic List.mem_cons_self) hf0 hb0 hblk hstmts
+          exact lift_step_cert (rf := rf) (nf := nf) hrf hnf
+            (LowerValue.reuseWithFacts_step
+              (fun hloc hflow hk => by simpa only [LowerABIEndToEnd.abiK, abiScopedK, hloc, hflow.1] using hk)
+              hr hrA hhere)
+      · intro ks x ms ic cs hrRel _
+        obtain ⟨hrC, hnf⟩ := withNarrowFactsCert_rel.mp hrRel
+        obtain ⟨hrA, hrf⟩ := withRegFactsCert_rel.mp hrC
+        have hhere : FactsHold (atLoc ctx.target rf.cert n.irLoc) ic.st := by
+          obtain ⟨_, _, _, _, _, _, _, _, hf0, hb0, ⟨blk, hblk, hstmts⟩, _⟩ := hrA
+          exact cursor_atLoc (hrf ic List.mem_cons_self) hf0 hb0 hblk hstmts
+        apply lift_step_cert (rf := rf) (nf := nf) hrf hnf
+        unfold ScalarLift.checkFactsCert at hf
+        obtain hz | hsc := Bool.or_eq_true_iff.mp hf
+        · exact LowerWidenZeroStep.checkWidenZeroStepWithFacts_step
+            (fun hloc hkont hk => by simpa only [LowerABIEndToEnd.abiK, abiScopedK, hloc, hkont] using hk)
+            hz hrA hhere
+        · obtain hsc0 | hsc1 := Bool.or_eq_true_iff.mp hsc
+          · exact ScalarLift.facts_step_abi hsc0 hrA hhere
+          · exact ScalarLift.facts_step_abi hsc1 hrA hhere
+    · obtain hret0 | hrf := Bool.or_eq_true_iff.mp hret
+      · obtain hret1 | hb := Bool.or_eq_true_iff.mp hret0
+        · obtain hs | hfl := Bool.or_eq_true_iff.mp hret1
+          · intro ks x ms ic cs hrRel hp
+            obtain ⟨hrC, hnf⟩ := withNarrowFactsCert_rel.mp hrRel
+            obtain ⟨hrA, hrf⟩ := withRegFactsCert_rel.mp hrC
+            have hhere : FactsHold (atLoc ctx.target rf.cert n.irLoc) ic.st := by
+              obtain ⟨_, _, _, _, _, _, _, _, hf0, hb0, ⟨blk, hblk, hstmts⟩, _⟩ := hrA
+              exact cursor_atLoc (hrf ic List.mem_cons_self) hf0 hb0 hblk hstmts
+            exact lift_step_cert (rf := rf) (nf := nf) hrf hnf
+              (scalarizedOkReturn_simulation ctx n _ hs ks x ms ic cs hrA hp hhere)
+          · intro ks x ms ic cs hrRel hp
+            obtain ⟨hrC, hnf⟩ := withNarrowFactsCert_rel.mp hrRel
+            obtain ⟨hrA, hrf⟩ := withRegFactsCert_rel.mp hrC
+            have hhere : FactsHold (atLoc ctx.target rf.cert n.irLoc) ic.st := by
+              obtain ⟨_, _, _, _, _, _, _, _, hf0, hb0, ⟨blk, hblk, hstmts⟩, _⟩ := hrA
+              exact cursor_atLoc (hrf ic List.mem_cons_self) hf0 hb0 hblk hstmts
+            exact lift_step_cert (rf := rf) (nf := nf) hrf hnf
+              (checkFallibleReturnLiftFacts_step _ ctx n hfl ks x ms ic cs hrA hp hhere)
+        · intro ks x ms ic cs hrRel hp
+          obtain ⟨hrC, hnf⟩ := withNarrowFactsCert_rel.mp hrRel
+          obtain ⟨hrA, hrf⟩ := withRegFactsCert_rel.mp hrC
+          have hhere : FactsHold (atLoc ctx.target rf.cert n.irLoc) ic.st := by
+            obtain ⟨_, _, _, _, _, _, _, _, hf0, hb0, ⟨blk, hblk, hstmts⟩, _⟩ := hrA
+            exact cursor_atLoc (hrf ic List.mem_cons_self) hf0 hb0 hblk hstmts
+          exact lift_step_cert (rf := rf) (nf := nf) hrf hnf
+            (InlineLift.boolJoinedReturn_simulation ctx n _ hb ks x ms ic cs hrA hp hhere)
+      · obtain ⟨hg, hr⟩ := Bool.and_eq_true_iff.mp hrf
+        exact checkReturnABIFactsCert_sound ctx n rf nf hg hr
+  · exact checkNarrowNodeCert_sound ctx n rf nf hnarr
+
+/-- **Generalized Direct-ABI Soundness with External Fact Tables (Pointwise)**:
+    Accepts any externally supplied `CheckedRegFacts` and `CheckedNarrowFacts` validated via
+    `LowerFactsReplay`, without requiring definitional equality with `computeRegFacts` or
+    `computeNarrowFacts`. -/
+theorem validateLowerProgramABI_sound_at_with_facts (m : MonoProgram) (ro : MonoRodata)
+    (p : Program) (cert : LowerCert)
+    (rf : CheckedRegFacts p) (nf : CheckedNarrowFacts p)
+    (priv : Input → Ptr → Prop) (x : Input)
+    (h : validateLowerProgramABICert rf.cert nf.cert m ro p cert .exactHost = true)
+    (hscratch : ReachableScratchAt priv ⟨m, ro, p, cert⟩ x)
+    (haccess : ∀ s, MonoStepStar m ro (MonoState.init m x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
+    LowerRefinesOutsideAt priv m ro p x := by
+  intro y hsource
+  unfold validateLowerProgramABICert at h
+  obtain ⟨⟨_, _⟩, h⟩ := by simpa only [Bool.and_eq_true] using h
+  obtain hlegacy | habi := Bool.or_eq_true_iff.mp h
+  · exact lowerRefines_weaken
+      (LowerEndToEnd.validateLowerProgram_sound m ro p cert hlegacy) priv x y hsource
+  · simp only [Bool.and_eq_true, List.all_eq_true] at habi
+    obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, hlinks⟩, hnodes⟩ := habi
+    let ctx : LowerCtx := ⟨m, ro, p, cert⟩
+    have hentry : EntryRelWith (certifiedCertK rf.cert nf.cert) ctx :=
+      nf.lift_entry (ctx := ctx)
+        (rf.lift_entry (ctx := ctx) (checkRootBindingABI_sound m ro p cert hroot))
+    have hsim : ∀ n ∈ cert.nodes.toList,
+        NodeSimulationWith (certifiedCertK rf.cert nf.cert) (ABIInvariant ctx) ctx n := by
+      intro n hn
+      have hc := (hnodes n hn).2
+      rw [checkABICoreFactsCertWithTbl_build (helperOutSummaries p nf.cert)
+        rf.cert nf.cert ctx n .exactHost] at hc
+      exact checkABICoreFactsCert_sound ctx n rf nf hkind hn hc
+    let xa : Input := { x with privateRegion := priv x }
+    have _hgraph := checkNodeLinksABI_graph ctx hlinks
+    obtain ⟨z, hz, ho⟩ := simulation_compose_with
+      (certifiedCertK_empty (rf := rf.cert) (nf := nf.cert))
+      (ABIInvariant ctx) ctx hentry hsim xa y hsource
+      (fun state hs => ⟨hscratch state hs, haccess state hs⟩)
+    exact ⟨z, hz, ho⟩
+
+/-- **Generalized Direct-ABI Soundness with External Fact Tables (Universal)**:
+    Accepts externally supplied `CheckedRegFacts` and `CheckedNarrowFacts` validated via
+    `LowerFactsReplay`, without requiring definitional equality with `computeRegFacts` or
+    `computeNarrowFacts`. -/
+theorem validateLowerProgramABI_sound_with_facts (m : MonoProgram) (ro : MonoRodata)
+    (p : Program) (cert : LowerCert)
+    (rf : CheckedRegFacts p) (nf : CheckedNarrowFacts p)
+    (priv : Input → Ptr → Prop)
+    (h : validateLowerProgramABICert rf.cert nf.cert m ro p cert .exactHost = true)
+    (hscratch : ReachableScratch priv ⟨m, ro, p, cert⟩)
+    (haccess : ∀ x s, MonoStepStar m ro (MonoState.init m x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
+    LowerRefinesOutside priv m ro p :=
+  fun x => validateLowerProgramABI_sound_at_with_facts m ro p cert rf nf priv x h
+    (hscratch x) (haccess x)
+
+/-- **Direct-ABI Soundness via External Facts (`LowerProgramReplay.direct_sound_checked`)**:
+    Lifts any direct-ABI `LowerProgramReplay` directly to `LowerRefinesOutsideAt` using its
+    externally validated `regFacts` / `narrowFacts` without requiring equality with
+    `computeRegFacts` or `computeNarrowFacts`. -/
+theorem LowerProgramReplay.direct_sound_checked (r : LowerProgramReplay .direct)
+    (priv : Input → Ptr → Prop) (x : Input)
+    (hscratch : ReachableScratchAt priv r.ctx x)
+    (haccess : ∀ s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
+    LowerRefinesOutsideAt priv r.monoProg r.rodata r.target x :=
+  validateLowerProgramABI_sound_at_with_facts r.monoProg r.rodata r.target r.cert
+    r.regFacts r.narrowFacts priv x r.direct_validate hscratch haccess
+
+/-- Universal direct-ABI soundness via externally validated `regFacts` / `narrowFacts`. -/
+theorem LowerProgramReplay.direct_sound_all_checked (r : LowerProgramReplay .direct)
+    (priv : Input → Ptr → Prop)
+    (hscratch : ReachableScratch priv r.ctx)
+    (haccess : ∀ x s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
+    LowerRefinesOutside priv r.monoProg r.rodata r.target :=
+  validateLowerProgramABI_sound_with_facts r.monoProg r.rodata r.target r.cert
+    r.regFacts r.narrowFacts priv r.direct_validate hscratch haccess
+
 /-- Bridge from `LowerProgramReplay.direct_validate` to `validateLowerProgramABI = true`. -/
 theorem LowerProgramReplay.direct_validate_abi (r : LowerProgramReplay .direct)
     (hNoAlloc : certHasStackAlloc r.cert = false)
@@ -152,29 +497,27 @@ theorem LowerProgramReplay.direct_validate_abi (r : LowerProgramReplay .direct)
 /-- **Direct-ABI Soundness (`LowerProgramReplay.direct_sound`)**:
     Lifts a direct-ABI `LowerProgramReplay` directly to `LowerRefinesOutsideAt`. -/
 theorem LowerProgramReplay.direct_sound (r : LowerProgramReplay .direct)
-    (hNoAlloc : certHasStackAlloc r.cert = false)
-    (hRf : r.regFacts.cert = computeRegFacts r.target)
-    (hNf : r.narrowFacts.cert = [] ∨ r.narrowFacts.cert = computeNarrowFacts r.target)
+    (_hNoAlloc : certHasStackAlloc r.cert = false)
+    (_hRf : r.regFacts.cert = computeRegFacts r.target)
+    (_hNf : r.narrowFacts.cert = [] ∨ r.narrowFacts.cert = computeNarrowFacts r.target)
     (priv : Input → Ptr → Prop) (x : Input)
     (hscratch : ReachableScratchAt priv r.ctx x)
     (haccess : ∀ s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
       LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
     LowerRefinesOutsideAt priv r.monoProg r.rodata r.target x :=
-  validateLowerProgramABI_sound_at r.monoProg r.rodata r.target r.cert priv x
-    (r.direct_validate_abi hNoAlloc hRf hNf) hscratch haccess
+  r.direct_sound_checked priv x hscratch haccess
 
-/-- Universal direct-ABI soundness over all runtime inputs via `validateLowerProgramABI_sound`. -/
+/-- Universal direct-ABI soundness over all runtime inputs. -/
 theorem LowerProgramReplay.direct_sound_all (r : LowerProgramReplay .direct)
-    (hNoAlloc : certHasStackAlloc r.cert = false)
-    (hRf : r.regFacts.cert = computeRegFacts r.target)
-    (hNf : r.narrowFacts.cert = [] ∨ r.narrowFacts.cert = computeNarrowFacts r.target)
+    (_hNoAlloc : certHasStackAlloc r.cert = false)
+    (_hRf : r.regFacts.cert = computeRegFacts r.target)
+    (_hNf : r.narrowFacts.cert = [] ∨ r.narrowFacts.cert = computeNarrowFacts r.target)
     (priv : Input → Ptr → Prop)
     (hscratch : ReachableScratch priv r.ctx)
     (haccess : ∀ x s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
       LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
     LowerRefinesOutside priv r.monoProg r.rodata r.target :=
-  validateLowerProgramABI_sound r.monoProg r.rodata r.target r.cert priv
-    (r.direct_validate_abi hNoAlloc hRf hNf) hscratch haccess
+  r.direct_sound_all_checked priv hscratch haccess
 
 /-- **Cursor-Scratch Validation Composition (`LowerProgramReplay.cursor_validate`)**:
     Proves `validateLowerProgramABICursorScratchWith = true` from decomposed per-function
@@ -312,6 +655,47 @@ theorem directWitness_sound (priv : Input → Ptr → Prop) (x : Input)
       LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
     LowerRefinesOutsideAt priv directWitnessSrc [] directWitnessIR x :=
   directWitnessReplay.direct_sound (by decide) rfl (Or.inr rfl) priv x hscratch haccess
+
+private def directExternalRegFacts : CheckedRegFacts directWitnessIR :=
+  CheckedRegFacts.ofParts directWitnessIR []
+    (by decide) (by decide) [⟨mixUnitHelper, by decide, by decide⟩] rfl
+
+private def directExternalNarrowFacts : CheckedNarrowFacts directWitnessIR :=
+  CheckedNarrowFacts.ofParts directWitnessIR []
+    (by decide) (by decide) [⟨mixUnitHelper, by decide, by decide⟩] rfl
+
+private theorem directExternalEntry_nodes_valid :
+    (funcNodes directWitnessCert none).all
+      (replayNodePred .direct (buildABITables directCtx)
+        (helperOutSummaries directWitnessIR directExternalNarrowFacts.cert)
+        directExternalRegFacts.cert directExternalNarrowFacts.cert directCtx) = true := by decide
+
+private theorem directExternalHelper_nodes_valid :
+    (funcNodes directWitnessCert (some "mixUnit")).all
+      (replayNodePred .direct (buildABITables directCtx)
+        (helperOutSummaries directWitnessIR directExternalNarrowFacts.cert)
+        directExternalRegFacts.cert directExternalNarrowFacts.cert directCtx) = true := by decide
+
+/-- Direct-ABI replay using externally supplied empty fact tables (not `computeRegFacts` or
+    `computeNarrowFacts`). -/
+def directExternalReplay : LowerProgramReplay .direct :=
+  { monoProg := directWitnessSrc, rodata := [], target := directWitnessIR,
+    cert := directWitnessCert, regFacts := directExternalRegFacts,
+    narrowFacts := directExternalNarrowFacts,
+    hMono := by decide, hCFG := by decide, hCertProg := by decide, hRodata := by decide,
+    hKinds := by decide, hRoot := by decide, hLinks := by decide,
+    entryReplay := ⟨none, directExternalEntry_nodes_valid⟩,
+    helperReplays := [⟨some "mixUnit", directExternalHelper_nodes_valid⟩],
+    hEntryLabel := rfl, hCoverage := by decide }
+
+/-- Direct-ABI soundness with externally supplied fact tables via `direct_sound_checked`,
+    requiring zero definitional equality with `computeRegFacts` or `computeNarrowFacts`. -/
+theorem directExternal_sound (priv : Input → Ptr → Prop) (x : Input)
+    (hscratch : ReachableScratchAt priv directExternalReplay.ctx x)
+    (haccess : ∀ s, MonoStepStar directWitnessSrc [] (MonoState.init directWitnessSrc x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
+    LowerRefinesOutsideAt priv directWitnessSrc [] directWitnessIR x :=
+  directExternalReplay.direct_sound_checked priv x hscratch haccess
 
 private def cursorEntry : MonoCode :=
   .letBind 1 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 8), .erased])

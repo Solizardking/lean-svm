@@ -7,6 +7,7 @@
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
 -/
 import LeanSVM.Compiler.CertifiedAdmissibility
+import LeanSVM.Compiler.ExecutionContract
 import LeanSVM.Verify.Hygiene
 
 set_option autoImplicit false
@@ -354,6 +355,56 @@ theorem frame_of_layout {cert p ec hs x}
   obtain ⟨hNW, hLo, hHi, hBP, hDisj⟩ := reach_frame_disjoint hLay hCert hSpLo hSpHi hr
   exact ⟨reach_stackPtr hr, Nat.lt_of_le_of_lt hd hMaxD, hNW, hLo, hHi,
     fun a ha => hPriv a (hBP a ha), hDisj⟩
+
+/-! ### 3b. Exact M9 ↔ M10 Bridge (`ExecutionContract` → `frame_of_layout`) -/
+
+/-- Zero-gap bridge from M9's `ExecutionContract.RuntimeInputContract` to M10's `FrameSafe`:
+    transfers `s.stackSp` bounds across `InputRep` directly into `frame_of_layout`. -/
+theorem frameSafe_of_runtimeInputContract {cert : FrameLayoutCert} {p : Program}
+    {ec : FuncCert} {hs : List FuncCert} {x : Input} {s : SvmState}
+    (hContract : ExecutionContract.RuntimeInputContract x s)
+    (hLay : checkFrameLayout cert p = true) (hCert : checkCertFrames cert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + cert.maxFrameBytes ≤ s.stackSp.toNat)
+    (hSpHi : s.stackSp.toNat + 4096 * cert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hPriv : ∀ a, backendPrivate a → x.privateRegion a) :
+    FrameSafe p ec hs x := by
+  have hSpEq : x.initStackSp = s.stackSp := hContract.inputRep.2.1
+  rw [← hSpEq] at hSpLo hSpHi
+  exact frame_of_layout hLay hCert hSpLo hSpHi hPriv
+
+/-- End-to-end M9 + M10 bridge for any Agave-serialized transaction initialized at sBPF v3's
+    base stack pointer `sbpfInitStackSp = STACK_MEM_LO + 4096`: simultaneously discharges
+    `RuntimeInputContract` and `FrameSafe` with zero stack-pointer gap. -/
+theorem contract_and_frameSafe_of_serializeTxWithCpiSp
+    (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray)
+    (progId : Pubkey)
+    (cpi : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8))
+    (rodataBase : UInt64)
+    {cert : FrameLayoutCert} {p : Program} {ec : FuncCert} {hs : List FuncCert}
+    (hMaxAccs : metas.length ≤ 255)
+    (hDataSmall : ∀ m ∈ metas,
+      (c.acctOrEmpty m.key).data.size + ABI.accStrideRoundAdd.toNat < 2 ^ 64)
+    (hNoWrap :
+      ACC_MEM_LO.toNat + 8 + totalAccsBytes (txAccSpecs c metas signers) + 8 + ix.size + 32 <
+        2 ^ 64)
+    (hLay : checkFrameLayout cert p = true) (hCert : checkCertFrames cert ec hs = true) :
+    let s := ExecutionContract.serializeTxWithCpiSp c metas signers ix progId cpi
+      ExecutionContract.sbpfInitStackSp
+    let x := Input.ofSvmState ACC_MEM_LO s s.stackSp rodataBase backendPrivate
+    ExecutionContract.RuntimeInputContract x s ∧ FrameSafe p ec hs x := by
+  intro s x
+  have hPrivAcc : ∀ addr : UInt64, backendPrivate addr → addr.toNat < ACC_MEM_LO.toNat := by
+    intro addr hBP
+    have hGap : STACK_MEM_HI.toNat < ACC_MEM_LO.toNat := by decide
+    exact Nat.lt_trans hBP.2 hGap
+  have hContract : ExecutionContract.RuntimeInputContract x s :=
+    ExecutionContract.RuntimeInputContract.of_serializeTxWithCpiSp c metas signers ix progId cpi
+      ExecutionContract.sbpfInitStackSp rodataBase backendPrivate
+      ExecutionContract.sbpfInitStackSp_geometry hMaxAccs hDataSmall hNoWrap hPrivAcc
+  obtain ⟨hMaxD, hMaxF, _, _⟩ := checkFrameLayout_parts hLay
+  have hBounds := ExecutionContract.sbpfInitStackSp_frame_bounds hMaxF hMaxD
+  exact ⟨hContract, frameSafe_of_runtimeInputContract hContract hLay hCert hBounds.1 hBounds.2
+    (fun _ h => h)⟩
 
 /-! ### 4. Concrete Multi-Function Witness (Depth 2) & Cyclic Rejection -/
 

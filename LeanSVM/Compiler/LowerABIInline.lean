@@ -475,7 +475,7 @@ theorem checkFallibleReturnLiftWith_build (ctx : LowerCtx) (n : LowerNode) :
   simp only [checkFallibleReturnLiftWith, checkFallibleReturnLift,
     checkFallibleReturnLiftFactsWith_build]
 
-private theorem checkFallibleReturnLiftFacts_step (facts : List RegFact) (ctx : LowerCtx)
+theorem checkFallibleReturnLiftFacts_step (facts : List RegFact) (ctx : LowerCtx)
     (n : LowerNode) (h : checkFallibleReturnLiftFacts facts ctx n = true) :
     ∀ ks x ms ic cs, StateRelWith abiK ctx n ks x ms ic cs → ABIInvariant ctx x ms →
       FactsHold facts ic.st →
@@ -908,7 +908,7 @@ private theorem scalarizedOkReturn_run {ctx n v r act facts}
         next => contradiction
   next => contradiction
 
-private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact)
+theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact)
     (h : checkScalarizedOkReturn ctx n facts = true)
     (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor)
     (hrel : StateRelWith abiK ctx n ks x ms ic cs) (_hInv : ABIInvariant ctx x ms)
@@ -2605,7 +2605,7 @@ theorem checkBoolJoinedStepReturnWith_build (ctx : LowerCtx) (n : LowerNode)
   simp only [checkBoolJoinedStepReturnWith, checkBoolJoinedStepReturn,
     checkBoolJoinedStepReturnSyntaxWith_build]
 
-private theorem boolJoinedReturn_simulation (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact)
+theorem boolJoinedReturn_simulation (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact)
     (h : checkBoolJoinedStepReturn ctx n facts = true)
     (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor)
     (hrel : StateRelWith abiK ctx n ks x ms ic cs) (_hInv : ABIInvariant ctx x ms)

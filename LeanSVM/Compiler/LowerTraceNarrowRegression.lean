@@ -267,7 +267,7 @@ private def competingConstMono : MonoProgram :=
       (.letBind 2 (.app `UInt64.decEq [.var 0, .var 1])
         (.cases 2 [(0, [], .ret 1), (1, [],
           .letBind 3 (.atom (.lit (.uint64 1)))
-            (.letBind 4 (.app `UInt8.toUInt64 [.var 3])
+            (.letBind 4 (.app `UInt8.toUInt64 [.lit (.uint64 1)])
               (.letBind 5 (.app `UInt64.decEq [.var 4, .var 0]) (.ret 5))))] none))⟩]⟩
 
 private def competingConstProg : Program :=

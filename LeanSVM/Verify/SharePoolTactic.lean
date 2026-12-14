@@ -354,7 +354,12 @@ private def rewriteDivEqsInTarget : TacticM Unit := withMainContext do
 private def isArithType (ty : Expr) : Bool :=
   ty.isConstOf ``Nat || ty.isConstOf ``UInt64 || ty.isConstOf ``Int
 
+private partial def stripLets : Expr → Expr
+  | .letE _ _ v b _ => stripLets (b.instantiate1 v)
+  | e => e
+
 private def isShareMathTarget (e : Expr) : Bool :=
+  let e := stripLets e
   match e.getAppFn.constName? with
   | some ``LE.le | some ``LT.lt | some ``GE.ge | some ``GT.gt | some ``And => true
   | some ``Eq => e.getAppArgs.size == 3 && isArithType e.getAppArgs[0]!

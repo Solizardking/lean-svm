@@ -487,20 +487,19 @@ theorem DrainTrace.measure_zero_of_full {S α : Type} {Step : S → α → S →
   have hEx := tr.measure_exact measure weight hStep
   omega
 
-/-- Constructive existence of a full `DrainTrace` from a per-element progress hypothesis:
-    if every element `x ∈ xs` can be stepped from any `Inv`-satisfying state while preserving
-    `Inv`, then there exists a post-state `s1` reachable via `DrainTrace Step s0 xs s1` with
-    `Inv s1`. -/
-theorem DrainTrace.exists_of_step {S α : Type} {Step : S → α → S → Prop} {Inv : S → Prop}
-    {s0 : S} {xs : List α} (h0 : Inv s0)
-    (hProg : ∀ s x, Inv s → x ∈ xs → ∃ s', Step s x s' ∧ Inv s') :
-    ∃ s1, DrainTrace Step s0 xs s1 ∧ Inv s1 := by
+/-- Constructive existence of a full `DrainTrace` from a remaining-list-indexed progress
+    hypothesis: if `Inv xs s0` holds and from any `Inv (a :: rest) s` there exists a step
+    `Step s a s'` establishing `Inv rest s'`, then there exists a terminal state `s1`
+    reachable via `DrainTrace Step s0 xs s1` with `Inv [] s1`. -/
+theorem DrainTrace.exists_of_step {S α : Type} {Step : S → α → S → Prop}
+    {Inv : List α → S → Prop} {s0 : S} {xs : List α} (h0 : Inv xs s0)
+    (hProg : ∀ a rest s, Inv (a :: rest) s → ∃ s', Step s a s' ∧ Inv rest s') :
+    ∃ s1, DrainTrace Step s0 xs s1 ∧ Inv [] s1 := by
   induction xs generalizing s0 with
   | nil => exact ⟨s0, .nil s0, h0⟩
   | cons a rest ih =>
-    obtain ⟨s1, hSt, hInv1⟩ := hProg s0 a h0 List.mem_cons_self
-    obtain ⟨s2, hTr, hInv2⟩ :=
-      ih hInv1 (fun s x hInv hx => hProg s x hInv (List.mem_cons_of_mem a hx))
+    obtain ⟨s1, hSt, hInv1⟩ := hProg a rest s0 h0
+    obtain ⟨s2, hTr, hInv2⟩ := ih hInv1
     exact ⟨s2, .cons hSt hTr, hInv2⟩
 
 /-- Monotone measure decrease: if each step decreases `measure` by at least `1`, then

@@ -341,7 +341,7 @@ Provides `LossBudget` (`.zero`/`.add`/`.addStep`/`.scale`/`.le`), `LossBoundedRa
 Provides `CompiledTxStep`, `CompiledTickStep`, and `CompiledTxSeq` (`.single`/`.append`/`.snoc`/`.length`/`.toProgramAgaveTrace*`) parameterized by any `(progId, prog, hCpi)`, plus `SnapLogContinuous`/`SnapLogBounded` and `snapLogContinuous_of_compiledTxSeq`.
 
 **C22. Linked-CPI writeback & Agave commit-check automation (`LeanSVM.Verify.CpiCommitAuto`; standalone import).**
-Provides `CpiSlotShape`/`CpiSlotsGeom`, `commitCpiCalleeWritable` readbacks (`commitCpiCalleeWritable_{slot_readback,data_readU64,ro_slot,outside_views}`), `cpiLamportsSumDedup_eq_of_{pointwise,transfer}`, `cpiTotalDataIncrease_{eq_zero_of_pointwise,toNat_le}`, and runtime-bound post-CPI commit checks (`agave_commit_checks_ok`, `agave_commit_checks_ok_general` bound to `s.txDataAllocated` and `MAX_TX_DATA_ALLOC`).
+Provides `InfoSlotShape`/`CpiSlotsGeom`, `commitCpiCalleeWritable` readbacks (`commitCpiCalleeWritable_{slot_readback,slot_data_u64,ro_slot,outside_views}`), `cpiLamportsSumDedup_eq_of_{pointwise,transfer}`, `cpiTotalDataIncrease_{eq_zero_of_pointwise,toNat_le}`, and runtime-bound post-CPI commit checks (`agave_commit_checks_ok`, `agave_commit_checks_ok_general` bound to `s.txDataAllocated` and `MAX_TX_DATA_ALLOC`).
 
 **C23. Generic `TxSlotBundle` slot frames & `ExecFrame` combinators (`LeanSVM.Verify.SlotFrameAuto`; standalone import).**
 Provides arbitrary-arity `StateSlot` (`.readPre`/`.keep`/`.keep_many`), `StandardSplTransfer` (non-dup & key distinctness), `ExecFrame` (`.refl`/`.mono`/`.trans`/`.toMemStackOr`/`.w*`/`.rd*`/`.readStruct`), constructive `getClockSlot_succeeds`, and `inAccMem`/`Avoids` sub-span algebra.

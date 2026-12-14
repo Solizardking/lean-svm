@@ -168,6 +168,7 @@ structure StandardSplTransfer (b : TxSlotBundle c metas signers ix pid n)
   dstWritable : metaIsWritable metas (b.key dst) = true
   srcNonDup : b.nonDup src = true
   dstNonDup : b.nonDup dst = true
+  mintNonDup : b.nonDup mint = true
   srcNeDst : src ≠ dst
   srcNeMint : src ≠ mint
   dstNeMint : dst ≠ mint

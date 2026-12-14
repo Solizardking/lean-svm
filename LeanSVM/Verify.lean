@@ -75,3 +75,5 @@ import LeanSVM.Verify.SlotFrameAuto
 import LeanSVM.Verify.OwnerNiAuto
 import LeanSVM.Verify.QueueDrainAuto
 import LeanSVM.Verify.TokenTransferAuto
+import LeanSVM.Verify.CertifiedProgramAuto
+import LeanSVM.Verify.MultiAccountFrameAuto

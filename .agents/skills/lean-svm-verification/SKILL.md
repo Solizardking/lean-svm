@@ -375,6 +375,9 @@ Provides `ScratchConfined`, `CpiStagePlan`/`CpiStageFrame`/`CpiInvokeOutcome` (`
 **C31. Chain-trace invariant & non-interference tactic (`LeanSVM.Verify.ChainInvTactic`; `import LeanSVM.Verify`).**
 Provides `ChainInvBundle`, `VaultSolvencyInv`, `TraceInvCert` (auto-discharging `tick` and `externalTx` for owner-scoped NI & PDA vault solvency), `twoProg_trace_preserves`, and tactics `svm_chain_inv` (5–95 hb) + `svm_trace_step` (51 hb).
 
+**C32. Share-pool & directed-rounding tactic (`LeanSVM.Verify.SharePoolTactic`; `import LeanSVM.Verify`).**
+Provides `UInt64`↔`Nat` ERC-4626 mint/redeem/burn, non-dilution, round-trip, donation-lock, and delayed-exit `minU64` bridges plus pure `TacticM` tactics `svm_share_round` (48 hb) and `svm_share_math` (1.7k–2.9k hb).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -460,7 +463,7 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
 - **Wide, shallow import DAG (never deep chains):**
   - Separate tiny frozen **interface/spec files** (`Defs` / `Types` / `Layout`, `<150` lines) from **proof leaf files** (`OpGroupA`, `OpGroupB`, `OpGroupC`, each importing ONLY the interface + primitives it actually needs) and a **thin glue file** (`Composition`, `<200` lines).
   - Never add new proofs to a heavily-imported upstream module (`TypedToken2022Vault`, `LowerABIEndToEnd`, etc.) when a leaf sibling module can prove the extension with **0 downstream recompiles**.
-  - Minimize transitive imports per leaf: avoid pulling in umbrella modules (`Percolator.lean`, `TypedHygieneCheck.lean`) from leaf proofs.
+  - Minimize transitive imports per leaf: avoid pulling in umbrella modules (`MyProtocol.lean`, `TypedHygieneCheck.lean`) from leaf proofs.
 
 ### 5.2 Build & `.olean` Reuse Across Worktrees and Pushes
 - **Copy warm `.lake/build` into worktrees with `cp -a` (NEVER `cp -al`):** hardlinked `.olean`s corrupt concurrent `lake build`s; `cp -a` gives each isolated worktree a warm cache in seconds with zero cross-talk.

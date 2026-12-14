@@ -81,3 +81,4 @@ import LeanSVM.Verify.WitnessExecTactic
 import LeanSVM.Verify.DispatchFrameTactic
 import LeanSVM.Verify.CpiStageTactic
 import LeanSVM.Verify.ChainInvTactic
+import LeanSVM.Verify.SharePoolTactic

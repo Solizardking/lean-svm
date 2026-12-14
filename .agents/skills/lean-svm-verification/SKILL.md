@@ -381,6 +381,9 @@ Provides `UInt64`↔`Nat` ERC-4626 mint/redeem/burn, non-dilution, round-trip, d
 **C33. Oracle, BPS & `K`-slot clamp-bound tactic (`LeanSVM.Verify.OracleBoundsTactic`; `import LeanSVM.Verify`).**
 Provides BPS floor/ceil/complement, `im ≥ mm + move`, `clampMove` `K`-slot compounding, staleness/confidence monotonicity, worst-of-two reference-price bounds, and `UInt64` bridges (`clampMove64_nat`, `bpsFloor64_nat`, `bpsCeil64_nat`) plus pure `TacticM` tactics `svm_bps_bound` (45 hb) and `svm_oracle_bound` (1.1k–3.1k hb).
 
+**C34. Account-header framing & binding tactic (`LeanSVM.Verify.AccountHeaderTactic`; `import LeanSVM.Verify`).**
+Provides `HdrEq`, `AllHeadersPreserved` (header vs any data-region disjointness, including own-slot data), `TxSlotBundle`/`ValidSerializedInput` header extractors, and pure `TacticM` tactics `svm_hdr_frame` (88–646 hb) and `svm_acct_bind` (40–18k hb).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -506,6 +509,8 @@ Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-activ
 - **Exclude umbrella modules from incremental importer builds:** When verifying a leaf file plus its direct importers with `lake build --wfail`, ALWAYS exclude repo-wide umbrella files (e.g. `TypedHygieneCheck`, `MyProtocol.lean`, `Examples.lean`) — accidentally including an umbrella module triggers a 15-minute full-repo rebuild (`10+ GB` RAM) per worker.
 - **Kill and swap context hogs past ~1,000 steps:** If an iterative worker crosses ~1,000 steps (>3 MB / >150k cached tokens per turn), kill it and spawn a fresh 0-context finisher over the edits already on disk; it finishes the last 1–2 errors in <100 steps at 1/10th the token cost.
 - **Land multi-finding audit fixes incrementally:** When a post-push audit flags 3+ independent P0/P1 findings spanning >10 files, commit and push each independent verified fix as its own strict-improvement commit rather than bundling all findings into one long-running mega-worker (prevents a hard tail witness from holding up already-proved P0/P1 fixes).
+- **Never use `elab` hacks to access `private` symbols (and grep `Fact%` before deleting `private` lemmas):** Accessing another module's `private` declarations via raw `Environment` lookup breaks refactoring safety and hides transitive dependencies. Export cross-module helpers cleanly; during LOC compression, grep for `Fact%` / metaprogramming references before deleting any `private` lemma.
+- **Strip both `Expr.mdata` and `Expr.letE` in exported `TacticM` target classifiers:** Lean's `have` tactic wraps subsequent goals in `Expr.mdata`, and `let` wraps in `Expr.letE`. Always strip both before inspecting target heads or splitting `And`, and add external-import regression tests with `have` + `let` + `LEAN_ABORT_ON_PANIC=1`.
 
 
 

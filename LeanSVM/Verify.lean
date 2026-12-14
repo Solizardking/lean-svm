@@ -86,3 +86,4 @@ import LeanSVM.Verify.OracleBoundsTactic
 import LeanSVM.Verify.AccountHeaderTactic
 import LeanSVM.Verify.ByteArrayReadbackTactic
 import LeanSVM.Verify.CpiDecodeTactic
+import LeanSVM.Verify.SeparationFrameTactic

@@ -390,6 +390,9 @@ Provides `byteArrayRead{,U8,U16,U32,U64,Pubkey}` ↔ `SvmState` readback, pointw
 **C36. CPI invocation decode & writeback tactic (`LeanSVM.Verify.CpiDecodeTactic`; `import LeanSVM.Verify`).**
 Provides `CpiDecodedInv` (`decodeCpiInvocation`/`CpiInvokeSpec` → `progId`, `metas`, `ixData`, `signers`, non-duplicate `resolveCpiInfos`), `CpiWritebackBundle` (`CpiSlotsGeom` + `marshalCpiCalleeStateWith` + `commitCpiCalleeWritable` → `ValidSerializedInput`, RO/writable data readback, outside-slot framing, `cpiLamportsSumDedup` conservation), and pure `TacticM` tactics `svm_cpi_decode` (397–1.6k hb) and `svm_cpi_writeback` (801–3.1k hb).
 
+**C37. First-order AccountDb Frame & reflective layout disjointness (`LeanSVM.Verify.SeparationFrameTactic`; `import LeanSVM.Verify`).**
+Provides `AcctPred`, `owns`/`ownsSome`/`ownsNone`/`ownsOpt`, `ModifiesOnly`, `FrameOn`, the 1-line `acct_frame_rule` over `commitTx`/`executeChainTxn`/`MultiSlotCommitFrame`, verified reflective sorted-interval layout disjointness (`checkSortedDisjoint_sound`: 12-field all 132 pairs in **40 hb** via `rfl`), and pure `TacticM` tactics `svm_acct_frame` (643–1.8k hb) and `svm_layout_disjoint` (791–892 hb).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

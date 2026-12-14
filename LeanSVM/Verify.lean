@@ -77,3 +77,5 @@ import LeanSVM.Verify.QueueDrainAuto
 import LeanSVM.Verify.TokenTransferAuto
 import LeanSVM.Verify.CertifiedProgramAuto
 import LeanSVM.Verify.MultiAccountFrameAuto
+import LeanSVM.Verify.WitnessExecTactic
+import LeanSVM.Verify.DispatchFrameTactic

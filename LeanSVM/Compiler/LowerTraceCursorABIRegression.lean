@@ -366,16 +366,27 @@ private theorem displaced_boundary_no_load_nodes :
     | _ => trivial
   | _ => trivial
 
+private theorem displaced_boundary_no_extern_nodes (n : LowerNode)
+    (hn : n ∈ displacedCert.nodes.toList) :
+    match n.srcCode with
+    | .letBind _ (.externCall _ _) _ => False
+    | _ => True := by
+  have h1 : ∀ m ∈ displacedCert.nodes.toList,
+      (match m.srcCode with | .letBind _ (.externCall _ _) _ => false | _ => true) = true := by
+    decide +kernel
+  have h2 := h1 n hn
+  cases hc : n.srcCode with
+  | letBind d rhs b =>
+    cases rhs with
+    | externCall sym args => simp [hc] at h2
+    | _ => trivial
+  | _ => trivial
+
 private theorem displaced_boundaryLoads (x : Input) (ms : MonoState) :
     LowerCursorDisplaced.BoundaryLoadsOutsidePrivate displacedCtx
       { x with privateRegion := displacedPriv x } ms := by
-  have hnoSha : displacedCtx.cert.nodes.toList.all (fun n =>
-      match n.srcCode with
-      | .letBind _ (.externCall sym _) _ => sym != "sol_sha256"
-      | _ => true) = true := by
-    decide +kernel
   rintro ⟨n, hn, env0, k0, mc0, hms⟩
-  constructor
+  refine ⟨?_, ?_, ?_⟩
   · intro dst fn args body env k mc w addr hms2 hlook
     have h1 := hms.symm.trans hms2
     have heq : n.srcCode = .letBind dst (.app fn args) body := by
@@ -388,8 +399,16 @@ private theorem displaced_boundaryLoads (x : Input) (ms : MonoState) :
     have h1 := hms.symm.trans hms2
     have heq : n.srcCode = .letBind dst (.externCall "sol_sha256" args) body := by
       injection h1
-    have h2 := List.all_eq_true.mp hnoSha n hn
-    simp [heq] at h2
+    have hno := displaced_boundary_no_extern_nodes n hn
+    rw [heq] at hno
+    exact False.elim hno
+  · intro dst sym args body env k mc callArgs rv mem host mem2 hms2
+    have h1 := hms.symm.trans hms2
+    have heq : n.srcCode = .letBind dst (.externCall sym args) body := by
+      injection h1
+    have hno := displaced_boundary_no_extern_nodes n hn
+    rw [heq] at hno
+    exact False.elim hno
 
 private theorem displaced_abiScratch_always (x : Input) (hxsp : x.initStackSp = 0x200001000)
     (ms : MonoState) :
@@ -647,15 +666,13 @@ theorem displacedClock_endToEnd_nonvacuous (x : Input) (hxsp : x.initStackSp = 0
       observeHost z.finalHost = observeHost x.hostState ∧
       (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = x.initMem addr) := by
   have hfrontier : Cursor.ReachableFrontierAt displacedCtx x := by
-    intro s hr code env k mc hs n hn hc site hsite d hd
+    intro s hr code env k mc hs n hn hc site hsite d hd hchk
     have hn6 : n = displacedNode6 := displaced_only_node6_alloc n hn (Or.inl (by simp [hsite]))
     subst n
-    have hd0 : d = 0 := by
-      have h6d : displacedNode6.callDepth? = some 0 := by decide +kernel
-      exact Option.some.inj (hd.symm.trans h6d)
-    subst d
-    rw [displaced_reachable_sp x hxsp s hr code env k mc hs hc.symm, hxsp]
-    rfl
+    have hfalse : LowerStackAlloc.checkStackAllocNode displacedCtx displacedNode6 = false := by
+      decide +kernel
+    rw [hfalse] at hchk
+    cases hchk
   have hclock : ReachableDisplacedClockAt displacedPriv displacedCtx x := by
     intro s hr code env k mc hs n hn hc off d hsite hd
     have hn6 : n = displacedNode6 := displaced_only_node6_alloc n hn (Or.inr (by simp [hsite]))
@@ -1010,12 +1027,14 @@ theorem abiClock_no_displacedClockOff :
       validateLowerProgramABICursorScratch abiClockSource [] abiClockTarget abiClockCert = true ∧
       checkNoScratch ctx = true ∧
       ctx.cert.nodes.toList.all (fun n =>
-        if (LowerStackAlloc.nodeSite? ctx n).isSome then
+        match LowerStackAlloc.nodeSite? ctx n with
+        | some site =>
           (n.callDepth? == some 0) &&
+            (signExt16 site.off + UInt64.ofNat (align8 site.bytes) == 0) &&
             match n.srcCode with
             | .letBind 3 (.app fn [.lit (.uint64 40), .erased]) _ => fn == `LeanSVM.rawStackAlloc
             | _ => false
-        else true) = true := by
+        | none => true) = true := by
   decide +kernel
 
 theorem abiClock56_no_displacedClockOff :
@@ -1024,12 +1043,14 @@ theorem abiClock56_no_displacedClockOff :
       validateLowerProgramABICursorScratch abiClock56Source [] abiClock56Target abiClock56Cert = true ∧
       checkNoScratch ctx = true ∧
       ctx.cert.nodes.toList.all (fun n =>
-        if (LowerStackAlloc.nodeSite? ctx n).isSome then
+        match LowerStackAlloc.nodeSite? ctx n with
+        | some site =>
           (n.callDepth? == some 0) &&
+            (signExt16 site.off + UInt64.ofNat (align8 site.bytes) == 0) &&
             match n.srcCode with
             | .letBind 3 (.app fn [.lit (.uint64 56), .erased]) _ => fn == `LeanSVM.rawStackAlloc
             | _ => false
-        else true) = true := by
+        | none => true) = true := by
   decide +kernel
 
 private def emptyPriv : Input → Ptr → Prop := fun _ _ => False
@@ -1038,28 +1059,32 @@ private theorem emptyPrivate_boundaryLoads (ctx : LowerCtx) (x : Input) (ms : Mo
     LowerCursorDisplaced.BoundaryLoadsOutsidePrivate ctx
       { x with privateRegion := emptyPriv x } ms := by
   intro _
-  refine ⟨LowerMemory.loadsOutsidePrivate_no_private _ (fun _ h => h) ms, ?_⟩
-  intro _ _ _ _ _ mc p len _ _ _
-  have hbv : ∀ k q, LowerSyscallFraming.BytesVisible (fun _ => False) q k := by
-    intro k
-    induction k with
-    | zero =>
-      intro _
-      trivial
-    | succ k ih =>
-      intro q
-      exact ⟨fun hf => hf, ih (q + 1)⟩
-  have hall : ∀ n q, LowerSyscallFraming.SlicesVisible (fun _ => False)
-      (SvmState.ofMemMeta mc.mem mc.host) q n := by
-    intro n
-    induction n with
-    | zero =>
-      intro _
-      trivial
-    | succ n ih =>
-      intro q
-      exact ⟨fun _ _ hf => hf, fun _ _ hf => hf, hbv _ _, ih _⟩
-  exact hall len.toNat p
+  refine ⟨LowerMemory.loadsOutsidePrivate_no_private _ (fun _ h => h) ms, ?_, ?_⟩
+  · intro _ _ _ _ _ mc p len _ _ _
+    have hbv : ∀ k q, LowerSyscallFraming.BytesVisible (fun _ => False) q k := by
+      intro k
+      induction k with
+      | zero =>
+        intro _
+        trivial
+      | succ k ih =>
+        intro q
+        exact ⟨fun hf => hf, ih (q + 1)⟩
+    have hall : ∀ n q, LowerSyscallFraming.SlicesVisible (fun _ => False)
+        (SvmState.ofMemMeta mc.mem mc.host) q n := by
+      intro n
+      induction n with
+      | zero =>
+        intro _
+        trivial
+      | succ n ih =>
+        intro q
+        exact ⟨fun _ _ hf => hf, fun _ _ hf => hf, hbv _ _, ih _⟩
+    exact hall len.toNat p
+  · intro _ _ _ _ _ _ mc callArgs rv mem host mem2 _ hm hcall
+    have hmeq : mem2 = mc.mem := funext fun a => (hm a id).symm
+    subst hmeq
+    exact ⟨mem, hcall, fun _ _ => rfl⟩
 
 private theorem exactFrontier_step_chain (sz a : UInt64)
     (hgz : (a == 0) = false)
@@ -1273,12 +1298,12 @@ theorem abiClock_cursorScratch_nonvacuous (x : Input) (hxsp : x.initStackSp = 0x
   let ctx : LowerCtx := ⟨abiClockSource, [], abiClockTarget, abiClockCert⟩
   have hcheck := abiClock_no_displacedClockOff
   have hfrontier : Cursor.ReachableFrontierAt ctx x := by
-    intro s hr code env k mc hs n hn hc site hsite d hd
+    intro s hr code env k mc hs n hn hc site hsite d hd _
     have h1 := List.all_eq_true.mp hcheck.2.2.2 n hn
     dsimp only [ctx] at hsite
     rw [hsite] at h1
-    simp only [Option.isSome_some, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at h1
-    have hd0 : d = 0 := Option.some.inj (hd.symm.trans h1.1)
+    simp only [Bool.and_eq_true, beq_iff_eq] at h1
+    have hd0 : d = 0 := Option.some.inj (hd.symm.trans h1.1.1)
     subst d
     have hcode : ∃ body, code = .letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 40), .erased]) body := by
       have h2 := h1.2
@@ -1291,7 +1316,7 @@ theorem abiClock_cursorScratch_nonvacuous (x : Input) (hxsp : x.initStackSp = 0x
     have hsp := exactFrontier_reachable_sp 40 0x200000fd8
       (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
       (Or.inl rfl) x hxsp s hr code env k mc hs hcode
-    rw [hsp, hxsp]
+    rw [hsp, hxsp, UInt64.add_assoc, h1.1.2]
     rfl
   have hclock : ReachableDisplacedClockAt emptyPriv ctx x := by
     intro s _ code env k mc _ n hn _ off d hsite _
@@ -1351,12 +1376,12 @@ theorem abiClock56_cursorScratch_nonvacuous (x : Input) (hxsp : x.initStackSp = 
   let ctx : LowerCtx := ⟨abiClock56Source, [], abiClock56Target, abiClock56Cert⟩
   have hcheck := abiClock56_no_displacedClockOff
   have hfrontier : Cursor.ReachableFrontierAt ctx x := by
-    intro s hr code env k mc hs n hn hc site hsite d hd
+    intro s hr code env k mc hs n hn hc site hsite d hd _
     have h1 := List.all_eq_true.mp hcheck.2.2.2 n hn
     dsimp only [ctx] at hsite
     rw [hsite] at h1
-    simp only [Option.isSome_some, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at h1
-    have hd0 : d = 0 := Option.some.inj (hd.symm.trans h1.1)
+    simp only [Bool.and_eq_true, beq_iff_eq] at h1
+    have hd0 : d = 0 := Option.some.inj (hd.symm.trans h1.1.1)
     subst d
     have hcode : ∃ body, code = .letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 56), .erased]) body := by
       have h2 := h1.2
@@ -1369,7 +1394,7 @@ theorem abiClock56_cursorScratch_nonvacuous (x : Input) (hxsp : x.initStackSp = 
     have hsp := exactFrontier_reachable_sp 56 0x200000fc8
       (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
       (Or.inr rfl) x hxsp s hr code env k mc hs hcode
-    rw [hsp, hxsp]
+    rw [hsp, hxsp, UInt64.add_assoc, h1.1.2]
     rfl
   have hclock : ReachableDisplacedClockAt emptyPriv ctx x := by
     intro s _ code env k mc _ n hn _ off d hsite _

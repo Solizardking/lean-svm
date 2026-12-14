@@ -144,21 +144,22 @@ theorem respects_clock (region : UInt64 → Prop) :
 /-- Check a standalone `sol_get_clock_sysvar` or `sol_log_64_` syscall node under ABI frames. -/
 def checkSafeSyscallABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   OrdinaryLift.Effects.checkSyscall ctx n && match n.srcCode with
-  | .letBind _ (.externCall sym _) _ => sym == "sol_get_clock_sysvar" || sym == "sol_log_64_"
+  | .letBind _ (.externCall sym _) _ =>
+    sym == "sol_get_clock_sysvar" || sym == "sol_log_64_" ||
+      sym == "sol_try_find_program_address" || sym == "sol_invoke_signed_c"
   | _ => false
 
-theorem checkSafeSyscallABI_sound (ctx : LowerCtx) (n : LowerNode)
-    (h : checkSafeSyscallABI ctx n = true) :
-    NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx n := by
-  obtain ⟨hc, hs⟩ := Bool.and_eq_true_iff.mp h
-  apply lift_simulation (compute_checked ctx.target)
-  intro ks x ms ic cs hr _
-  apply OrdinaryLift.Effects.checkSyscall_sound_observable hc x ?_ ks ms ic cs hr
-  intro dst sym args body he
-  simp only [he, Bool.or_eq_true, beq_iff_eq] at hs
-  rcases hs with rfl | rfl
-  · exact respects_clock x.privateRegion
-  · exact LowerEffects.respects_log64 x.privateRegion
+/-- Source-side syscall privacy framing: at a certificate-node `externCall`, the host call
+    produces identical return code, host metadata, and outside-private memory for any memory
+    agreeing outside `x.privateRegion`. Automatic for `log64`, `memset`, `clock`, and empty
+    `privateRegion`, and discharged by `LowerSyscallFraming` for PDA and CPI syscalls. -/
+def SyscallRespectsPrivate (x : Input) (ms : MonoState) : Prop :=
+  ∀ dst sym args body env k mc callArgs rv mem host mem2,
+    ms = .running (.letBind dst (.externCall sym args) body) env k mc →
+    MemAgreeOutside x.privateRegion mc.mem mem2 →
+    solanaSyscallSem.call sym callArgs mc.mem mc.host = some (rv, mem, host) →
+    ∃ mem', solanaSyscallSem.call sym callArgs mem2 mc.host = some (rv, mem', host) ∧
+      MemAgreeOutside x.privateRegion mem mem'
 
 /-- Every `sol_sha256` syscall at this source state reads its slice descriptors and slice bytes
     exclusively outside `x.privateRegion`. -/
@@ -606,7 +607,9 @@ theorem displaced_ir_buffer_ready {f : Func} {site : Site} {r10 : Ptr} {priv : I
     directly by `displacedClock_sim`. -/
 def BoundaryLoadsOutsidePrivate (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
   (∃ n ∈ ctx.cert.nodes.toList, ∃ env k mc, ms = .running n.srcCode env k mc) →
-    LowerMemory.LoadsOutsidePrivate x ms ∧ Sha256ReadsOutsidePrivate x ms
+    LowerMemory.LoadsOutsidePrivate x ms ∧
+      Sha256ReadsOutsidePrivate x ms ∧
+      SyscallRespectsPrivate x ms
 
 /-- Combined ABI invariant scoped to certificate-node boundaries. -/
 def BoundaryABIInvariant (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
@@ -803,7 +806,7 @@ theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
       (.running code env k (rebaseMach ic.env.stackSp mc)) := by
     intro d0 a0 b0 env' k' mc' p len out heq hev
     cases heq
-    have h0 := (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).2 d0 a0 b0 env k mc p len out rfl hev
+    have h0 := (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).2.1 d0 a0 b0 env k mc p len out rfl hev
     exact slicesVisible_of_mem_eq
       (s := SvmState.ofMemMeta mc.mem mc.host)
       (t := SvmState.ofMemMeta (rebaseMach ic.env.stackSp mc).mem
@@ -831,6 +834,82 @@ theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
     apply scratchRel_of_rebased
     rw [hsp]
     exact hr'
+
+/-- Framed syscall simulation under `ScratchRel` for cursor-safe syscalls (`log64`, `clock`,
+    `sol_try_find_program_address`, `sol_invoke_signed_c`), using `SyscallRespectsPrivate`
+    from `BoundaryLoadsOutsidePrivate` and `LowerStackAlloc.Cursor.syscall_rebase`. -/
+theorem checkSafeSyscallABI_scratch_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (hsafe : SafeCode n.srcCode)
+    (h : checkSafeSyscallABI ctx n = true) :
+    ScratchNodeSim priv ctx n := by
+  obtain ⟨hc, _⟩ := Bool.and_eq_true_iff.mp h
+  intro ks x ms ic cs hr habi _ _
+  obtain ⟨code, env, k, mc, hms, _, hrC⟩ := hr
+  have hcode : code = n.srcCode := by
+    obtain ⟨c, e, kont, mach, he, hc0, _⟩ := hrC
+    cases he
+    exact hc0
+  subst ms
+  have hresp0 : SyscallRespectsPrivate { x with privateRegion := priv x } (.running code env k mc) :=
+    (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).2.2
+  obtain ⟨c0, e0, kont0, mach0, he0, hc0, hk0, hd0, hf0, hb0, hl0, hm0, hh0, hsp0, hro0, hv0, hj0⟩ :=
+    hrC
+  have hrelPlain : StateRelWith LowerABIEndToEnd.abiK ctx n ks { x with privateRegion := priv x }
+      (.running code env k (rebaseMach ic.env.stackSp mc)) ic cs :=
+    ⟨c0, e0, kont0, mach0, he0, hc0, hk0.1, hd0, hf0, hb0, hl0, hm0, hh0, hsp0, hro0, hv0, hj0⟩
+  have hfacts := hk0.2
+  have hframed : ∀ dst sym args body env' k' mc' callArgs rv mem host mem2,
+      MonoState.running code env k (rebaseMach ic.env.stackSp mc) =
+        .running (.letBind dst (.externCall sym args) body) env' k' mc' →
+      MemAgreeOutside (priv x) mc'.mem mem2 →
+      solanaSyscallSem.call sym callArgs mc'.mem mc'.host = some (rv, mem, host) →
+      ∃ mem', solanaSyscallSem.call sym callArgs mem2 mc'.host = some (rv, mem', host) ∧
+        MemAgreeOutside (priv x) mem mem' := by
+    intro dst sym args body env' k' mc' callArgs rv mem host mem2 hms' hm hcall
+    injection hms' with hce _ _ hmc'
+    subst hmc'
+    have hss : SafeSyscall sym := by
+      have hsc : SafeCode (.letBind dst (.externCall sym args) body) := by
+        rw [← hce, hcode]
+        exact hsafe
+      exact hsc
+    have hreb := syscall_rebase sym callArgs mc.mem mc.host ic.env.stackSp hss
+    dsimp only [rebaseMach] at hcall ⊢
+    rw [hreb] at hcall
+    cases horig : solanaSyscallSem.call sym callArgs mc.mem mc.host with
+    | none => simp [horig, rebaseCall] at hcall
+    | some orig =>
+      rcases orig with ⟨rv0, mem0, host0⟩
+      simp only [horig, rebaseCall, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hcall
+      obtain ⟨rfl, rfl, rfl⟩ := hcall
+      obtain ⟨mem', hcall2, hm'⟩ := hresp0 dst sym args body env k mc callArgs rv0 mem0 host0 mem2
+        (hce ▸ rfl) hm horig
+      refine ⟨mem', ?_, hm'⟩
+      rw [syscall_rebase sym callArgs mem2 mc.host ic.env.stackSp hss, hcall2]
+      rfl
+  obtain ⟨hh, hnext⟩ := OrdinaryLift.Effects.checkSyscall_sound_framed hc
+    { x with privateRegion := priv x } ks _ ic cs hframed hrelPlain
+  constructor
+  · intro y hstep
+    obtain ⟨ic', z, hseg, hret, ho⟩ := hh (rebaseOutput ic.env.stackSp y)
+      (step_rebase _ (hcode ▸ hsafe) hstep)
+    exact ⟨ic', z, hseg, hret, cursor_obs_outside_of_rebase priv x ic.env.stackSp y z ho⟩
+  · left
+    intro code' env' k' mc' hstep
+    obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ :=
+      hnext code' env' k' (rebaseMach ic.env.stackSp mc') (step_rebase _ (hcode ▸ hsafe) hstep)
+    have hsp : ic'.env.stackSp = ic.env.stackSp := by
+      obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh1, _⟩ := hr'
+      cases he
+      have hs := congrArg SvmMeta.stackSp hh1
+      exact hs
+    have hfacts' := StackSegs_preserves_facts (compute_checked ctx.target) hseg hfacts
+    refine ⟨j, hj, n', ks', ic', cs', hnode, hseg, ?_⟩
+    apply scratchRel_of_rebased
+    rw [hsp]
+    obtain ⟨c, e, kont, mach, he, hc0, hk, hd, hf, hb, hl, hm, hh0, hsp0, hro, hv, hj0⟩ := hr'
+    exact ⟨c, e, kont, mach, he, hc0, ⟨hk, hfacts'⟩, hd, hf, hb, hl, hm, hh0, hsp0, hro, hv, hj0⟩
 
 private theorem eval_loadState_after_binds (env : MonoEnv) (shape : DisplacedClockShape)
     (vAlloc vPtr vRc vPair : MonoVal)
@@ -1557,6 +1636,6 @@ end LeanSVM.Compiler.LowerCursorDisplaced
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerCursorDisplaced."
 
 #print axioms LeanSVM.Compiler.LowerCursorDisplaced.respects_clock
-#print axioms LeanSVM.Compiler.LowerCursorDisplaced.checkSafeSyscallABI_sound
+#print axioms LeanSVM.Compiler.LowerCursorDisplaced.checkSafeSyscallABI_scratch_sim
 #print axioms LeanSVM.Compiler.LowerCursorDisplaced.displacedClock_sim
 #print axioms LeanSVM.Compiler.LowerCursorDisplaced.scratch_compose

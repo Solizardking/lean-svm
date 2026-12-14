@@ -25,7 +25,10 @@ def AllocationReady (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
   ∀ code env k mc, ms = .running code env k mc →
     ∀ n ∈ ctx.cert.nodes.toList, n.srcCode = code →
       ∀ site, nodeSite? ctx n = some site →
-        ∀ d, n.callDepth? = some d → mc.sp = x.initStackSp + UInt64.ofNat (4096 * d)
+        ∀ d, n.callDepth? = some d →
+          checkStackAllocNode ctx n = true →
+          mc.sp = (x.initStackSp + UInt64.ofNat (4096 * d) + Proofs.signExt16 site.off) +
+            UInt64.ofNat (align8 site.bytes)
 
 def SimulationWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) : Prop :=
   ∀ ks x ms ic cs, RelWith K ctx n ks x ms ic cs → AllocationReady ctx x ms →

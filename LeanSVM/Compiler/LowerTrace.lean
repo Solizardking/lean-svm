@@ -1385,24 +1385,44 @@ private def replayUserApp (source : MonoProgram) (p : Program)
           kont depth (some resumeId))
     return id
   let saved ← get
-  let tailErr? ←
-    if tailKont?.isSome then
-      match EStateM.run tryTailWrapperBody saved with
-      | .ok id next =>
-        set next
-        return id
-      | .error msg failed => pure (some (msg, failed))
-    else pure none
   match EStateM.run (runWithScalarJoinRetry runInline) saved with
   | .ok id next =>
     set next
     return id
   | .error msg failed =>
-    let (msg, failed) := match tailErr? with
-      | some (tm, tf) => if tf.progress > failed.progress then (tm, tf) else (msg, failed)
-      | none => (msg, failed)
-    set failed
-    throw msg
+    if tailKont?.isSome && !failed.failedTailCalls.contains (fn, loc) then
+      let fallbackSt := {
+        saved with
+        joinAttempts := failed.joinAttempts
+        failedTailCalls := (fn, loc) :: failed.failedTailCalls
+        scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
+        jumpValueRetriesLeft := failed.jumpValueRetriesLeft
+        zeroJoinRetriesLeft := failed.zeroJoinRetriesLeft
+        lookedUpJps := mergeVars failed.lookedUpJps saved.lookedUpJps
+        failedBoolSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
+        jpBlockHints := mergeHints failed.jpBlockHints saved.jpBlockHints
+      }
+      match EStateM.run tryTailWrapperBody fallbackSt with
+      | .ok id next =>
+        set next
+        return id
+      | .error tm tf =>
+        let merged := {
+          (if tf.progress > failed.progress then tf else failed) with
+          joinAttempts := tf.joinAttempts
+          failedTailCalls := tf.failedTailCalls
+          scalarJoinRetriesLeft := tf.scalarJoinRetriesLeft
+          jumpValueRetriesLeft := tf.jumpValueRetriesLeft
+          zeroJoinRetriesLeft := tf.zeroJoinRetriesLeft
+          lookedUpJps := mergeVars tf.lookedUpJps failed.lookedUpJps
+          failedBoolSlots := mergeSlots tf.failedBoolSlots failed.failedBoolSlots
+          jpBlockHints := mergeHints tf.jpBlockHints failed.jpBlockHints
+        }
+        set merged
+        throw (if tf.progress > failed.progress then tm else msg)
+    else
+      set failed
+      throw msg
 
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
@@ -1601,8 +1621,7 @@ def replay (source : MonoProgram) (p : Program) :
           let ctx ← context source p
           let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
           let regFacts := (← get).regFacts
-          unless LowerStackAlloc.checkStackAllocNodeWithFacts
-              (LowerRegFacts.atLoc p regFacts n.irLoc) ctx n do
+          unless LowerStackAlloc.checkStackAllocNodeCert regFacts ctx n do
             throw "replay stack allocation rejected"
         return id
       continueBinding rule rep next
@@ -2094,16 +2113,31 @@ def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
     }
   return st.joinAttempts
 
+/-- Programs with `rawStackAlloc` nodes always require the cursor-scratch validator, so checking it
+    first avoids a redundant exact-host `validateLowerProgramABI` pass. -/
+def prefersCursorScratch (ev : LowerEvidence) : Bool :=
+  ev.lowerCert.nodes.any fun n =>
+    match n.srcCode with
+    | .letBind _ (.app `LeanSVM.rawStackAlloc _) _ => true
+    | _ => false
+
 /-- Replay only the supplied final program, then run the independent whole-program checker.
     No node state exists during production lowering or any of its abandoned retries. -/
 def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except String LowerEvidence := do
   let (m, ro) ← LowerExtract.extractForLower env entry
   let ev ← emitRaw entry p m ro
-  if LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert then
-    return { ev with cursorScratch := false }
-  else if LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata p ev.lowerCert then
-    return { ev with cursorScratch := true }
-  else throw "replayed lowering certificate rejected"
+  if prefersCursorScratch ev then
+    if LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := true }
+    else if LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := false }
+    else throw "replayed lowering certificate rejected"
+  else
+    if LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := false }
+    else if LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := true }
+    else throw "replayed lowering certificate rejected"
 
 /-- Successful emission always passes the independent checker under its recorded policy. -/
 theorem emit_valid (env : Lean.Environment) (entry : Lean.Name) (p : Program)
@@ -2122,12 +2156,20 @@ theorem emit_valid (env : Lean.Environment) (entry : Lean.Name) (p : Program)
     | ok raw =>
       simp only [hr] at h
       split at h
-      · cases h
-        simpa using ‹_›
       · split at h
         · cases h
           simpa using ‹_›
+        · split at h
+          · cases h
+            simpa using ‹_›
+          · cases h
+      · split at h
         · cases h
+          simpa using ‹_›
+        · split at h
+          · cases h
+            simpa using ‹_›
+          · cases h
 
 /-- Raw replay preserves its supplied source and rodata. -/
 theorem emitRaw_extracted (entry : Lean.Name) (p : Program) (m : MonoProgram)
@@ -2158,14 +2200,24 @@ theorem emit_extracted (env : Lean.Environment) (entry : Lean.Name) (p : Program
     | ok raw =>
       simp only [hr] at h
       split at h
-      · cases h
-        obtain ⟨hm, hro⟩ := emitRaw_extracted entry p m ro raw hr
-        simp [hm, hro]
       · split at h
         · cases h
           obtain ⟨hm, hro⟩ := emitRaw_extracted entry p m ro raw hr
           simp [hm, hro]
+        · split at h
+          · cases h
+            obtain ⟨hm, hro⟩ := emitRaw_extracted entry p m ro raw hr
+            simp [hm, hro]
+          · cases h
+      · split at h
         · cases h
+          obtain ⟨hm, hro⟩ := emitRaw_extracted entry p m ro raw hr
+          simp [hm, hro]
+        · split at h
+          · cases h
+            obtain ⟨hm, hro⟩ := emitRaw_extracted entry p m ro raw hr
+            simp [hm, hro]
+          · cases h
 
 end LowerTrace
 

@@ -319,7 +319,7 @@ theorem known_sound {r w st} (h : st.vregs r = w) : FactsHold (known r w) st := 
       subst f
       have hw : w = 0 ∨ w = 1 := by simpa using hw
       simpa [RegFact.Holds, h] using hw
-    next => simp at hf
+    next => cases hf
 
 theorem copy_sound {fs : List RegFact} {a b : IRState} {d s : VReg}
     (h : FactsHold fs a) (he : b.vregs d = a.vregs s)

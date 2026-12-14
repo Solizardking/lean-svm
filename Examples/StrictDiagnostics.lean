@@ -134,16 +134,22 @@ theorem noop_checks :
       · cbv
       · decide +kernel
 
+private theorem counter_prefers_false : LowerTrace.prefersCursorScratch counterEvidence = false := by
+  decide +kernel
+
+private theorem noop_prefers_false : LowerTrace.prefersCursorScratch noopEvidence = false := by
+  decide +kernel
+
 theorem counter_diagnostic_success :
     diagnoseStrictValidate counterResult counterEvidence = .ok counterResult := by
-  simp only [diagnoseStrictValidate, counter_checks.1, counter_checks.2.1,
-    counter_checks.2.2.1, counter_checks.2.2.2, ↓reduceIte]
+  simp only [diagnoseStrictValidate, counter_prefers_false, counter_checks.1, counter_checks.2.1,
+    counter_checks.2.2.1, counter_checks.2.2.2, Bool.false_eq_true, ↓reduceIte]
   rfl
 
 theorem noop_diagnostic_success :
     diagnoseStrictValidate noopResult noopEvidence = .ok noopResult := by
-  simp only [diagnoseStrictValidate, noop_checks.1, noop_checks.2.1,
-    noop_checks.2.2.1, noop_checks.2.2.2, ↓reduceIte]
+  simp only [diagnoseStrictValidate, noop_prefers_false, noop_checks.1, noop_checks.2.1,
+    noop_checks.2.2.1, noop_checks.2.2.2, Bool.false_eq_true, ↓reduceIte]
   rfl
 
 /-- The public API's successful results retain the full strict compiler contract for any environment. -/
@@ -186,11 +192,13 @@ theorem exact_failed_node_and_rule :
 
 theorem lower_failure :
     diagnoseStrictValidate counterResult badLower = .error (.lowerValidateFailed [(0, .argPack)]) := by
+  have hp : LowerTrace.prefersCursorScratch badLower = false := by decide +kernel
   have hl : LowerABIEndToEnd.validateLowerProgramABI badLower.monoProg badLower.rodata
       counterResult.rawProg badLower.lowerCert = false := by decide +kernel
   have hcs : LowerABIEndToEnd.validateLowerProgramABICursorScratch badLower.monoProg badLower.rodata
       counterResult.rawProg badLower.lowerCert = false := by decide +kernel
-  simp only [diagnoseStrictValidate, hl, hcs, Bool.false_eq_true, ↓reduceIte, exact_failed_node_and_rule]
+  simp only [diagnoseStrictValidate, hp, hl, hcs, Bool.false_eq_true, ↓reduceIte,
+    exact_failed_node_and_rule]
   rfl
 
 /-- A different rejected rule at the same node remains a distinct public diagnostic. -/
@@ -201,13 +209,14 @@ def badFallibleLower : LowerEvidence :=
 theorem fallible_lower_failure :
     diagnoseStrictValidate counterResult badFallibleLower =
       .error (.lowerValidateFailed [(0, .fallibleRet)]) := by
+  have hp : LowerTrace.prefersCursorScratch badFallibleLower = false := by decide +kernel
   have hl : LowerABIEndToEnd.validateLowerProgramABI badFallibleLower.monoProg badFallibleLower.rodata
       counterResult.rawProg badFallibleLower.lowerCert = false := by decide +kernel
   have hcs : LowerABIEndToEnd.validateLowerProgramABICursorScratch badFallibleLower.monoProg badFallibleLower.rodata
       counterResult.rawProg badFallibleLower.lowerCert = false := by decide +kernel
   have hn : strictFailedLowerNodes counterResult.rawProg badFallibleLower = [(0, .fallibleRet)] := by
     decide +kernel
-  simp only [diagnoseStrictValidate, hl, hcs, hn, Bool.false_eq_true, ↓reduceIte]
+  simp only [diagnoseStrictValidate, hp, hl, hcs, hn, Bool.false_eq_true, ↓reduceIte]
   rfl
 
 theorem same_node_distinct_errors :
@@ -234,12 +243,13 @@ theorem global_lower_failure :
       diagnoseStrictValidate counterResult badRoot = .error (.lowerValidateFailed []) := by
   constructor
   · decide +kernel
-  · have hl : LowerABIEndToEnd.validateLowerProgramABI badRoot.monoProg badRoot.rodata
+  · have hp : LowerTrace.prefersCursorScratch badRoot = false := by decide +kernel
+    have hl : LowerABIEndToEnd.validateLowerProgramABI badRoot.monoProg badRoot.rodata
         counterResult.rawProg badRoot.lowerCert = false := by decide +kernel
     have hcs : LowerABIEndToEnd.validateLowerProgramABICursorScratch badRoot.monoProg badRoot.rodata
         counterResult.rawProg badRoot.lowerCert = false := by decide +kernel
     have hn : strictFailedLowerNodes counterResult.rawProg badRoot = [] := by decide +kernel
-    simp only [diagnoseStrictValidate, hl, hcs, hn, Bool.false_eq_true, ↓reduceIte]
+    simp only [diagnoseStrictValidate, hp, hl, hcs, hn, Bool.false_eq_true, ↓reduceIte]
     rfl
 
 /-- Removing the optimizer trace preserves source replay but rejects optimization. -/
@@ -251,7 +261,7 @@ theorem opt_failure :
     decide +kernel
   have hl : LowerABIEndToEnd.validateLowerProgramABI counterEvidence.monoProg counterEvidence.rodata
       badOpt.rawProg counterEvidence.lowerCert = true := counter_checks.1
-  simp only [diagnoseStrictValidate, hl, ho, Bool.false_eq_true, ↓reduceIte]
+  simp only [diagnoseStrictValidate, counter_prefers_false, hl, ho, Bool.false_eq_true, ↓reduceIte]
 
 /-- Corrupt only the machine certificate, leaving the optimizer inputs untouched. -/
 def badMachine : CertifiedCompileResult :=
@@ -265,7 +275,7 @@ theorem machine_failure :
       badMachine.rawProg counterEvidence.lowerCert = true := counter_checks.1
   have ho : OptimizeProofs.validateOptProgram badMachine.rawProg badMachine.optProg
       badMachine.optCert = true := counter_checks.2.1
-  simp only [diagnoseStrictValidate, hl, ho, hm, Bool.false_eq_true, ↓reduceIte]
+  simp only [diagnoseStrictValidate, counter_prefers_false, hl, ho, hm, Bool.false_eq_true, ↓reduceIte]
 
 /-- Mutate one image byte while all preceding validators still accept. -/
 def badImage : CertifiedCompileResult :=
@@ -273,7 +283,8 @@ def badImage : CertifiedCompileResult :=
 
 theorem image_failure : diagnoseStrictValidate badImage counterEvidence = .error .imageCheckFailed := by
   have hi : CertifiedElf.checkCertifiedImage badImage = false := by decide +kernel
-  simp only [diagnoseStrictValidate, show badImage.rawProg = counterResult.rawProg from rfl,
+  simp only [diagnoseStrictValidate, counter_prefers_false,
+    show badImage.rawProg = counterResult.rawProg from rfl,
     show badImage.optProg = counterResult.optProg from rfl,
     show badImage.optCert = counterResult.optCert from rfl,
     show badImage.entryCert = counterResult.entryCert from rfl,
@@ -285,11 +296,13 @@ theorem first_failure :
     diagnoseStrictValidate badImage badLower = .error (.lowerValidateFailed [(0, .argPack)]) := by
   change diagnoseStrictValidate { counterResult with elfBytes := counterResult.elfBytes.set! 0 0 }
     badLower = _
+  have hp : LowerTrace.prefersCursorScratch badLower = false := by decide +kernel
   have hl : LowerABIEndToEnd.validateLowerProgramABI badLower.monoProg badLower.rodata
       counterResult.rawProg badLower.lowerCert = false := by decide +kernel
   have hcs : LowerABIEndToEnd.validateLowerProgramABICursorScratch badLower.monoProg badLower.rodata
       counterResult.rawProg badLower.lowerCert = false := by decide +kernel
-  simp only [diagnoseStrictValidate, hl, hcs, Bool.false_eq_true, ↓reduceIte, exact_failed_node_and_rule]
+  simp only [diagnoseStrictValidate, hp, hl, hcs, Bool.false_eq_true, ↓reduceIte,
+    exact_failed_node_and_rule]
   rfl
 
 /-- Core errors are preserved verbatim, before any extraction or replay is attempted. -/

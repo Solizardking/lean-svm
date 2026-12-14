@@ -216,6 +216,10 @@ structure LowerState where
   /-- Side certificate of every read-only table interned in `rodata` (lean-svm#47). -/
   rodataTables    : Array RodataTable := #[]
   stackAllocBytes : Nat := 0
+  /-- Current ABI pack stack bytes allocated in virtual `[-8192, -4097]` range. -/
+  abiPackBytes    : Nat := 0
+  /-- High-water mark of `abiPackBytes` across all branches of the current function. -/
+  maxAbiPackBytes : Nat := 0
   /-- Arithmetic failure in a helper must abort rather than return a catchable payload. -/
   helperArithmetic : Bool := false
   /-- Reusable 16-byte stack buffer for fallible outlined `SolanaM α` helper out-pointers. -/
@@ -427,6 +431,20 @@ private def allocStack (size : Nat) : LowerM VReg := do
 private def noteAllocExt (r : VReg) (bytes : Nat) : LowerM Unit :=
   modify fun st => { st with allocExt := st.allocExt.insert r bytes }
 
+/-- Relocate virtual ABI-pack offsets (`≤ -4097`) below all `rawStackAlloc` slots (`-rawTotal`). -/
+private def relocateAbiOff (rawTotal : Nat) (off : Int16) : Int16 :=
+  if off.toInt ≤ -4097 then Int16.ofInt (off.toInt + 4096 - (rawTotal : Int)) else off
+
+private def relocateAbiStmt (rawTotal : Nat) : Stmt → Stmt
+  | .stackAddr d off => .stackAddr d (relocateAbiOff rawTotal off)
+  | .loadStack w d off => .loadStack w d (relocateAbiOff rawTotal off)
+  | .storeStack w off v => .storeStack w (relocateAbiOff rawTotal off) v
+  | .storeStackImm w off imm => .storeStackImm w (relocateAbiOff rawTotal off) imm
+  | s => s
+
+private def relocateAbiBlocks (rawTotal : Nat) (blocks : Array Block) : Array Block :=
+  blocks.map fun b => { b with stmts := b.stmts.map (relocateAbiStmt rawTotal) }
+
 /-- Reuse two payload words per function for fallible helpers: success and exact error. -/
 private def getOrAllocCallRetSlot : LowerM (VReg × Int16) := do
   let st ← get
@@ -437,11 +455,16 @@ private def getOrAllocCallRetSlot : LowerM (VReg × Int16) := do
     noteAllocExt r 16
     return (r, sOff)
   | none =>
-    let newTotal := st.stackAllocBytes + 16
-    if newTotal > 4096 then
-      throw s!"stack allocation exceeds Solana 4KB frame limit ({newTotal} bytes)"
-    let sOff := Int16.ofInt (-(newTotal : Int))
-    set { st with stackAllocBytes := newTotal, callRetSlotOff? := some sOff }
+    let newAbi := st.abiPackBytes + 16
+    if st.stackAllocBytes + newAbi > 4096 then
+      throw s!"stack allocation exceeds Solana 4KB frame limit ({st.stackAllocBytes + newAbi} bytes)"
+    let sOff := Int16.ofInt (-4096 - (newAbi : Int))
+    set {
+      st with
+      abiPackBytes := newAbi
+      maxAbiPackBytes := max st.maxAbiPackBytes newAbi
+      callRetSlotOff? := some sOff
+    }
     let r ← freshVReg
     emit (.stackAddr r sOff)
     noteAllocExt r 16
@@ -459,21 +482,31 @@ private def getOrAllocArgsPack (needBytes : Nat) : LowerM (VReg × Int16) := do
       noteAllocExt r cap
       return (r, sOff)
     else
-      let newTotal := st.stackAllocBytes + aligned
-      if newTotal > 4096 then
-        throw s!"stack allocation exceeds Solana 4KB frame limit ({newTotal} bytes)"
-      let newOff := Int16.ofInt (-(newTotal : Int))
-      set { st with stackAllocBytes := newTotal, callArgsPack? := some (newOff, aligned) }
+      let newAbi := st.abiPackBytes + aligned
+      if st.stackAllocBytes + newAbi > 4096 then
+        throw s!"stack allocation exceeds Solana 4KB frame limit ({st.stackAllocBytes + newAbi} bytes)"
+      let newOff := Int16.ofInt (-4096 - (newAbi : Int))
+      set {
+        st with
+        abiPackBytes := newAbi
+        maxAbiPackBytes := max st.maxAbiPackBytes newAbi
+        callArgsPack? := some (newOff, aligned)
+      }
       let r ← freshVReg
       emit (.stackAddr r newOff)
       noteAllocExt r aligned
       return (r, newOff)
   | none =>
-    let newTotal := st.stackAllocBytes + aligned
-    if newTotal > 4096 then
-      throw s!"stack allocation exceeds Solana 4KB frame limit ({newTotal} bytes)"
-    let newOff := Int16.ofInt (-(newTotal : Int))
-    set { st with stackAllocBytes := newTotal, callArgsPack? := some (newOff, aligned) }
+    let newAbi := st.abiPackBytes + aligned
+    if st.stackAllocBytes + newAbi > 4096 then
+      throw s!"stack allocation exceeds Solana 4KB frame limit ({st.stackAllocBytes + newAbi} bytes)"
+    let newOff := Int16.ofInt (-4096 - (newAbi : Int))
+    set {
+      st with
+      abiPackBytes := newAbi
+      maxAbiPackBytes := max st.maxAbiPackBytes newAbi
+      callArgsPack? := some (newOff, aligned)
+    }
     let r ← freshVReg
     emit (.stackAddr r newOff)
     noteAllocExt r aligned
@@ -6837,6 +6870,8 @@ partial def lowerCode
                         let savedCurBlk := (← get).curBlock
                         let savedNextVReg := (← get).nextVReg
                         let savedStack := (← get).stackAllocBytes
+                        let savedAbi := (← get).abiPackBytes
+                        let savedMaxAbi := (← get).maxAbiPackBytes
                         let savedArithmetic := (← get).helperArithmetic
                         let savedRetSlot := (← get).callRetSlotOff?
                         let savedArgsPack := (← get).callArgsPack?
@@ -6844,7 +6879,8 @@ partial def lowerCode
                         let savedCtx ← getInlineCtx
                         modify fun st => { st with
                           blocks := #[], curBlock := 0, nextVReg := 0,
-                          stackAllocBytes := 0, callRetSlotOff? := none, allocExt := {}, helperArithmetic := true,
+                          stackAllocBytes := 0, abiPackBytes := 0, maxAbiPackBytes := 0,
+                          callRetSlotOff? := none, allocExt := {}, helperArithmetic := true,
                           callArgsPack? := none, activeRecLoops := [], inlineStack := [], loopNesting := 0
                         }
                         let hEntryBlk ← newBlock #[]
@@ -6944,13 +6980,17 @@ partial def lowerCode
                         else
                           lowerCode calleeBody hEnv {} helperRet (fuel - 1) isSvmUnit
                         let hSt ← get
+                        let hRawTotal := hSt.stackAllocBytes
+                        let hAbiTotal := max hSt.abiPackBytes hSt.maxAbiPackBytes
+                        if hRawTotal + hAbiTotal > 4096 then
+                          throw s!"stack allocation exceeds Solana 4KB frame limit ({hRawTotal + hAbiTotal} bytes)"
                         let helperFunc : Func := {
                           name := declName.toString
                           labelPrefix := lbl
                           isEntry := false
                           params := hParams
-                          blocks := hSt.blocks
-                          stackAllocBytes := hSt.stackAllocBytes
+                          blocks := relocateAbiBlocks hRawTotal hSt.blocks
+                          stackAllocBytes := hRawTotal + hAbiTotal
                           nextVReg := hSt.nextVReg
                         }
                         -- Soundness gate (#19, hardened for lean-svm#48): reject any outlined helper
@@ -7002,6 +7042,8 @@ partial def lowerCode
                             curBlock := savedCurBlk
                             nextVReg := savedNextVReg
                             stackAllocBytes := savedStack
+                            abiPackBytes := savedAbi
+                            maxAbiPackBytes := savedMaxAbi
                             helperArithmetic := savedArithmetic
                             callRetSlotOff? := savedRetSlot
                             callArgsPack? := savedArgsPack
@@ -7430,6 +7472,7 @@ where
       let (tag0, alt0) := explicit[0]!
       let (_, alt1) := explicit[1]!
       let savedStack := (← get).stackAllocBytes
+      let savedAbi := (← get).abiPackBytes
       let savedRetSlot := (← get).callRetSlotOff?
       let savedArgsPack := (← get).callArgsPack?
       let blk0 ← newBlock
@@ -7438,14 +7481,27 @@ where
       switchBlock blk0
       lowerOne alt0
       let stack0 := (← get).stackAllocBytes
-      modify fun st => { st with stackAllocBytes := savedStack, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
+      modify fun st => {
+        st with
+        stackAllocBytes := savedStack
+        abiPackBytes := savedAbi
+        callRetSlotOff? := savedRetSlot
+        callArgsPack? := savedArgsPack
+      }
       switchBlock blk1
       lowerOne alt1
       let stack1 := (← get).stackAllocBytes
-      modify fun st => { st with stackAllocBytes := max stack0 stack1, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
+      modify fun st => {
+        st with
+        stackAllocBytes := max stack0 stack1
+        abiPackBytes := savedAbi
+        callRetSlotOff? := savedRetSlot
+        callArgsPack? := savedArgsPack
+      }
     else
       -- Multi-way switch chain with scoped stack reuse across mutually exclusive arms!
       let savedStack := (← get).stackAllocBytes
+      let savedAbi := (← get).abiPackBytes
       let savedRetSlot := (← get).callRetSlotOff?
       let savedArgsPack := (← get).callArgsPack?
       let mut maxStack := savedStack
@@ -7454,7 +7510,13 @@ where
         let (tagI, altI) := explicit[curIdx]!
         let isLast := curIdx + 1 == explicit.size && default?.isNone
         if isLast then
-          modify fun st => { st with stackAllocBytes := savedStack, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
+          modify fun st => {
+            st with
+            stackAllocBytes := savedStack
+            abiPackBytes := savedAbi
+            callRetSlotOff? := savedRetSlot
+            callArgsPack? := savedArgsPack
+          }
           lowerOne altI
           maxStack := max maxStack (← get).stackAllocBytes
         else
@@ -7462,16 +7524,34 @@ where
           let nextBlk ← newBlock
           setTerm (.brCmpImm .eq tagReg (Int32.ofInt tagI) hitBlk #[] nextBlk #[])
           switchBlock hitBlk
-          modify fun st => { st with stackAllocBytes := savedStack, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
+          modify fun st => {
+            st with
+            stackAllocBytes := savedStack
+            abiPackBytes := savedAbi
+            callRetSlotOff? := savedRetSlot
+            callArgsPack? := savedArgsPack
+          }
           lowerOne altI
           maxStack := max maxStack (← get).stackAllocBytes
           switchBlock nextBlk
         curIdx := curIdx + 1
       if let some d := default? then
-        modify fun st => { st with stackAllocBytes := savedStack, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
+        modify fun st => {
+          st with
+          stackAllocBytes := savedStack
+          abiPackBytes := savedAbi
+          callRetSlotOff? := savedRetSlot
+          callArgsPack? := savedArgsPack
+        }
         lowerOne d
         maxStack := max maxStack (← get).stackAllocBytes
-      modify fun st => { st with stackAllocBytes := maxStack, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
+      modify fun st => {
+        st with
+        stackAllocBytes := maxStack
+        abiPackBytes := savedAbi
+        callRetSlotOff? := savedRetSlot
+        callArgsPack? := savedArgsPack
+      }
 
 /-- Determine a join parameter's zero-ness only when every incoming edge supplies a local
     literal and every literal agrees on zero-ness. Mixed zero/nonzero edges remain dynamic. -/
@@ -7664,11 +7744,15 @@ def lowerEntrypoint (env : Environment) (entryName : Name) : Except String Progr
     let st ← get
     if let some err := st.svmStateReuseErr then
       throw err
+    let rawTotal := st.stackAllocBytes
+    let abiTotal := max st.abiPackBytes st.maxAbiPackBytes
+    if rawTotal + abiTotal > 4096 then
+      throw s!"stack allocation exceeds Solana 4KB frame limit ({rawTotal + abiTotal} bytes)"
     let fn : Func := {
       name := entryName.toString
       params := irParams
-      blocks := st.blocks
-      stackAllocBytes := st.stackAllocBytes
+      blocks := relocateAbiBlocks rawTotal st.blocks
+      stackAllocBytes := rawTotal + abiTotal
       nextVReg := st.nextVReg
     }
     -- Frame-access gate for the entrypoint's own frame and the buffers it passes to outlined

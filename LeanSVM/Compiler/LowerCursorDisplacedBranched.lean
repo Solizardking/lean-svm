@@ -145,7 +145,6 @@ def checkBranchedClockWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerN
         | none => true
         | some zv => zv != shape.cmpVar && zv != shape.loadRes &&
             zv != shape.slotVar && zv != shape.s3Var) &&
-      (shape.cmpVar != shape.loadRes) &&
       varMapAvoids shape.loadRes s.varMap &&
       s.varMap.all (fun p =>
         if p.1 = shape.slotVar then decide (p.2 = .reg ir.rSlot)
@@ -155,7 +154,8 @@ def checkBranchedClockWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerN
             (match ir.rZeroImm? with
              | some rZ => decide (p.2 = .reg rZ) && (rZ != ir.rCmp) && (rZ != ir.rSlot)
              | none => false)
-        else if p.1 = shape.cmpVar then decide (p.2 = .constScalar 1)
+        else if p.1 = shape.cmpVar then
+          decide (p.2 = .constScalar 1) && (shape.cmpVar != shape.loadRes)
         else decide (p ∈ n.varMap) &&
           avoids ir.rPtr p.2 && avoids ir.rRc p.2 && optAvoids ir.rZeroImm? p.2 &&
           avoids ir.rCmp p.2 && avoids ir.rSlot p.2)
@@ -768,7 +768,6 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
             List.all_eq_true] at hrest
           obtain ⟨hL, hsVars⟩ := hrest
           obtain ⟨hL, havLoad⟩ := hL
-          obtain ⟨hL, hcmpNeLoad⟩ := hL
           obtain ⟨hL, havZero⟩ := hL
           obtain ⟨hL, havS2⟩ := hL
           obtain ⟨hL, havRcVal⟩ := hL
@@ -1373,12 +1372,14 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
                 · by_cases hpc : p.1 = shape.cmpVar
                   · have hcheck := hsVars p hp
                     simp only [hps, hps3, hpz, ↓reduceIte] at hcheck
-                    simp only [hpc, ↓reduceIte, decide_eq_true_eq] at hcheck
+                    simp only [hpc, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq,
+                      bne_iff_ne, ne_eq] at hcheck
+                    obtain ⟨hpr, hcmpNeLoad⟩ := hcheck
                     have hcmpNeS3 : shape.cmpVar ≠ shape.s3Var := hpc ▸ hps3
                     have hcmpNeSlot : shape.cmpVar ≠ shape.slotVar := hpc ▸ hps
                     refine ⟨.scalar 1, ?_, ?_⟩
                     · simp [e9, e8, e7, MonoEnv.bind, hpc, hcmpNeS3, hcmpNeSlot, hcmpNeLoad]
-                    · rw [hcheck]
+                    · rw [hpr]
                       rfl
                   · have hne1 : p.1 ≠ shape.allocRes := (varMapAvoids_iff _ _).mp havAlloc p hp
                     have hne2 : p.1 ≠ shape.ptrVar := (varMapAvoids_iff _ _).mp havPtr p hp

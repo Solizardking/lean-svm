@@ -56,7 +56,7 @@ def validateLowerNodeABICert (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : L
   | .scalar => LowerScalar.checkScalar ctx n || LowerScalar.checkScalarFactsCertAll rf ctx n
   | .arith => false
   | .mem => LowerMemory.checkMemory ctx n ||
-      LowerStackAlloc.checkStackAllocNodeWithFacts (atLoc ctx.target rf n.irLoc) ctx n
+      LowerStackAlloc.checkStackAllocNodeCert rf ctx n
   | .syscall => LowerEffects.checkSyscall ctx n
   | .rodata => LowerRodata.checkRodataGet ctx n
   | .control => LowerControl.checkControl ctx n
@@ -189,7 +189,7 @@ theorem site_tail {ctx n site dst sizeAtom stateAtom body} {ic : IRCursor} {blk 
       rfl
 
 def checkAllocCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkStackAllocNodeWithFacts (atLoc ctx.target rf n.irLoc) ctx n && n.callDepth?.isSome
+  checkStackAllocNodeCert rf ctx n && n.callDepth?.isSome
 
 def checkAlloc (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkAllocCert (computeRegFacts ctx.target) ctx n
@@ -198,12 +198,13 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkAlloc ctx n = true) : SimulationFacts ctx n := by
   obtain ⟨hcheck, hdepth⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨dst, fn, args, body, j, site, f, s, hcode, hsucc, hsite, hfunc, hnode,
-    hl, hfn, hdecl, hoff, hbody, hpres⟩ := checkStackAllocNode_sound hcheck
+    hl, hfn, hdecl, hbody, hpres⟩ := checkStackAllocNode_sound hcheck
   obtain ⟨dst', sizeAtom, stateAtom, bytes, body', hcode', hsize, herased, hbytes⟩ := site_code hsite
   cases hcode.symm.trans hcode'
   obtain ⟨hloc, hflow, hjps, hjprot, hout, hresult, hvars⟩ := hpres
-  have hinst : checkStackAllocProg ctx.target f site (.stackAddr site.dst site.off) = true := by
-    simp [checkStackAllocProg, hl]
+  have hinst : checkStackAllocSites ctx.target f site
+      (funcAllocSites (computeRegFacts ctx.target) ctx n) (.stackAddr site.dst site.off) = true := by
+    simp [checkStackAllocSites, hl]
   intro ks x ms ic cs hr hready
   obtain ⟨code, env, k, mc, hms, hcursor, hr⟩ := hr
   obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
@@ -221,10 +222,9 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
   obtain ⟨d, hd'⟩ := Option.isSome_iff_exists.mp hdepth
   have hfront : Frontier site mc ic.st := by
     unfold Frontier
-    rw [UInt64.add_assoc, negative_offset hoff, UInt64.add_zero]
-    rw [hready code env k mc hms n hn hc.symm site hsite d hd', hsp, hd d hd']
+    rw [hready code env k mc hms n hn hc.symm site hsite d hd' hcheck, hsp, hd d hd']
   let cursor := AllocationCursor.mk mc.sp mc.host.stackSp ic.env.stackSp
-  have hop := stackAlloc_simulationABI_prog hinst ctx.rodata cursor mc ic ⟨hcursor, hfront⟩
+  have hop := stackAlloc_simulationABI_sites hinst ctx.rodata cursor mc ic ⟨hcursor, hfront⟩
   dsimp only at hop
   let ptr := ic.st.stackPtr + signExt16 site.off
   let ic' : IRCursor := { ic with stmts := rest, st := ic.st.setVReg site.dst ptr }
@@ -893,13 +893,15 @@ private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
   obtain ⟨ha, hpend⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨hcheck, hdepth⟩ := Bool.and_eq_true_iff.mp ha
   obtain ⟨dst, fn, args, body, j, site, f, s, hcode, hsucc, hsite, hfunc, hnode,
-    hl, hfn, hdecl, hoff, hbody, hpres⟩ := LowerStackAlloc.checkStackAllocNode_sound hcheck
+    hl, hfn, hdecl, hbody, hpres⟩ := LowerStackAlloc.checkStackAllocNode_sound hcheck
   obtain ⟨dst', sizeAtom, stateAtom, bytes, body', hcode', hsize, herased, hbytes⟩ :=
     Cursor.site_code hsite
   cases hcode.symm.trans hcode'
   obtain ⟨hloc, hflow, hjps, hjprot, hout, hresult, hvars⟩ := hpres
-  have hinst : LowerStackAlloc.checkStackAllocProg ctx.target f site (.stackAddr site.dst site.off) = true := by
-    simp [LowerStackAlloc.checkStackAllocProg, hl]
+  have hinst : LowerStackAlloc.checkStackAllocSites ctx.target f site
+      (LowerStackAlloc.funcAllocSites (computeRegFacts ctx.target) ctx n)
+      (.stackAddr site.dst site.off) = true := by
+    simp [LowerStackAlloc.checkStackAllocSites, hl]
   intro ks x ms ic cs hr hready
   obtain ⟨code, env, k, mc, hms, hcursor, hr⟩ := hr
   obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
@@ -917,10 +919,10 @@ private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
   obtain ⟨d, hd'⟩ := Option.isSome_iff_exists.mp hdepth
   have hfront : LowerStackAlloc.Frontier site mc ic.st := by
     unfold LowerStackAlloc.Frontier
-    rw [UInt64.add_assoc, Cursor.negative_offset hoff, UInt64.add_zero]
-    rw [hready code env k mc hms n hn hc.symm site hsite d hd', hsp, hd d hd']
+    rw [hready code env k mc hms n hn hc.symm site hsite d hd' hcheck, hsp, hd d hd']
   let cursor := AllocationCursor.mk mc.sp mc.host.stackSp ic.env.stackSp
-  have hop := LowerStackAlloc.stackAlloc_simulationABI_prog hinst ctx.rodata cursor mc ic ⟨hcursor, hfront⟩
+  have hop := LowerStackAlloc.stackAlloc_simulationABI_sites hinst ctx.rodata cursor mc ic
+    ⟨hcursor, hfront⟩
   dsimp only at hop
   let ptr := ic.st.stackPtr + signExt16 site.off
   let ic' : IRCursor := { ic with stmts := rest, st := ic.st.setVReg site.dst ptr }
@@ -1115,16 +1117,22 @@ theorem checkCursorNodeABI_sound {ctx n}
   · obtain halloc | habi := Bool.or_eq_true_iff.mp h1
     · exact Or.inl (lift_cursor_narrow (allocationABI_sound hn halloc))
     · obtain ⟨hsafe, hcore⟩ := Bool.and_eq_true_iff.mp habi
-      have hsim : NodeSimulationWith certifiedNarrowK (ABIInvariant ctx) ctx n := by
-        obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
-        · exact checkABICoreFacts_sound ctx n hkind hn (Bool.and_eq_true_iff.mp habiCore).2
-        · exact narrow_lift_simulation (computeNarrow_checked ctx.target)
-            (LowerCursorDisplaced.checkSafeSyscallABI_sound ctx n hsys)
       have hsimEmpty : NodeSimulationWith certifiedNarrowK LowerEndToEnd.EmptyPrivate ctx n := by
-        intro ks x ms ic cs hr he
-        exact hsim ks x ms ic cs hr
-          ⟨checkNoScratch_sound hscratch x ms,
-            LowerMemory.loadsOutsidePrivate_no_private x he ms⟩
+        obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
+        · intro ks x ms ic cs hr he
+          exact checkABICoreFacts_sound ctx n hkind hn (Bool.and_eq_true_iff.mp habiCore).2
+            ks x ms ic cs hr
+            ⟨checkNoScratch_sound hscratch x ms,
+              LowerMemory.loadsOutsidePrivate_no_private x he ms⟩
+        · have hbase : NodeSimulationWith (withFacts abiK) LowerEndToEnd.EmptyPrivate ctx n := by
+            apply lift_simulation (compute_checked ctx.target)
+            intro ks x ms ic cs hr he
+            refine OrdinaryLift.Effects.checkSyscall_sound_framed
+              (Bool.and_eq_true_iff.mp hsys).1 x ks ms ic cs ?_ hr
+            intro _ _ _ _ _ _ mc _ _ mem _ mem2 _ hm hcall
+            have hmeq : mc.mem = mem2 := funext fun a => hm a (he a)
+            exact ⟨mem, hmeq ▸ hcall, fun _ _ => rfl⟩
+          exact narrow_lift_simulation (computeNarrow_checked ctx.target) hbase
       exact Or.inl (LowerCursorABILift.cursor_ordinary_with_kont hsimEmpty (of_decide_eq_true hsafe))
   · exact Or.inr (lift_terminal_narrow (foldedReturnABI_sound hfold))
 
@@ -1614,12 +1622,11 @@ theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
       · exact lift_scratch_narrow (LowerCursorDisplaced.displacedClock_sim hn hdisp)
     · exact lift_scratch_narrow (allocationABI_step hn halloc)
   · obtain ⟨hsafe, hcore⟩ := Bool.and_eq_true_iff.mp habi
-    have hsim : NodeSimulationWith certifiedNarrowK (ABIInvariant ctx) ctx n := by
-      obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
-      · exact checkABICoreFacts_sound ctx n hkind hn habiCore
-      · exact narrow_lift_simulation (computeNarrow_checked ctx.target)
-          (LowerCursorDisplaced.checkSafeSyscallABI_sound ctx n hsys)
-    exact narrow_scratch_ordinary hsim hn (of_decide_eq_true hsafe)
+    obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
+    · exact narrow_scratch_ordinary (checkABICoreFacts_sound ctx n hkind hn habiCore) hn
+        (of_decide_eq_true hsafe)
+    · exact lift_scratch_narrow
+        (LowerCursorDisplaced.checkSafeSyscallABI_scratch_sim hn (of_decide_eq_true hsafe) hsys)
 
 private theorem checkCursorScratchNodeCertWith_nil_mono (rf : RegFactsCert) (nf : NarrowFactsCert)
     (ctx : LowerCtx) (n : LowerNode)
@@ -1648,28 +1655,13 @@ def validateLowerProgramABICursorScratchWith (rf : RegFactsCert) (nf : NarrowFac
 
 def validateLowerProgramABICursorScratch (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) : Bool :=
-  let rf := computeRegFacts p
-  validateLowerProgramABICursorScratchWith rf [] m ro p cert ||
-    validateLowerProgramABICursorScratchWith rf (computeNarrowFacts p) m ro p cert
+  validateLowerProgramABICursorScratchWith (computeRegFacts p) (computeNarrowFacts p) m ro p cert
 
 private theorem validateLowerProgramABICursorScratch_to_computed {m ro p cert}
     (h : validateLowerProgramABICursorScratch m ro p cert = true) :
     validateLowerProgramABICursorScratchWith (computeRegFacts p) (computeNarrowFacts p)
-      m ro p cert = true := by
-  unfold validateLowerProgramABICursorScratch at h
-  obtain hnil | hcomp := Bool.or_eq_true_iff.mp h
-  · unfold validateLowerProgramABICursorScratchWith at hnil ⊢
-    obtain ⟨⟨hrf, _⟩, hmain⟩ := by simpa only [Bool.and_eq_true] using hnil
-    refine Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨hrf,
-      Bool.or_eq_true_iff.mpr (Or.inr (computeNarrow_checked p))⟩, ?_⟩
-    obtain hdisp | hcur := Bool.or_eq_true_iff.mp hmain
-    · obtain ⟨hpre, hall⟩ := Bool.and_eq_true_iff.mp hdisp
-      refine Bool.or_eq_true_iff.mpr (Or.inl (Bool.and_eq_true_iff.mpr ⟨hpre, List.all_eq_true.mpr ?_⟩))
-      intro n hn
-      exact checkCursorScratchNodeCertWith_nil_mono _ _ _ n (List.all_eq_true.mp hall n hn)
-    · exact Bool.or_eq_true_iff.mpr (Or.inr
-        (validateLowerProgramABICert_nil_to_computed _ m ro p cert .allocationCursor hcur))
-  · exact hcomp
+      m ro p cert = true :=
+  h
 
 /-- Reachable displaced-clock buffer readiness for one runtime input under privacy policy `priv`. -/
 def ReachableDisplacedClockAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : Input) : Prop :=

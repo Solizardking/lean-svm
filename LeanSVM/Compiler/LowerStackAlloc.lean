@@ -492,8 +492,168 @@ theorem allocation_correspondence_prog {p : Program} {f : Func} {s : Site} {stmt
     rw [hp]
   · rw [source_allocation, hp]
 
+/-- Program-aware block reservation scan that also bounds other certified `rawStackAlloc` sites
+    in the same function to their exact aligned byte ranges `[off, off + sz)`. -/
+def blockReservationsSites (p : Program) (f : Func) (s : Site)
+    (extraSites : List (VReg × Int16 × Nat)) : Nat → List Stmt → List Int16
+  | 0, stmts => stmts.flatMap (stmtReservations s)
+  | _ + 1, [] => []
+  | fuel + 1, .stackAddr d off :: rest =>
+    if d = s.dst ∧ off = s.off then
+      blockReservationsSites p f s extraSites fuel rest
+    else
+      match extraSites.find? (fun e => e.1 == d && e.2.1 == off) with
+      | some (_, _, sz) =>
+        (List.range (sz / 8)).map (fun (i : Nat) => Int16.ofInt (off.toInt + (8 * i : Int))) ++
+          blockReservationsSites p f s extraSites fuel rest
+      | none =>
+        match matchConsecutiveStores off 0 rest with
+        | (k, .call _ lbl args :: tail) =>
+          let packedOk :=
+            args.toList.getLast? == some d &&
+            args.toList.count d == 1 &&
+            vregSinglePackDefUse f d &&
+            decide (off.toInt + (8 * (k + 2) : Int) ≤ 0) &&
+            match findHelper? p.helpers.toList lbl with
+            | some hf =>
+              args.size == hf.params.size &&
+              match hf.params.back? with
+              | some ptr => helperPtrUsesBounded hf ptr (8 * (k + 2) : Int)
+              | none => false
+            | none => false
+          if packedOk then
+            (List.range (k + 2)).map (fun (i : Nat) => Int16.ofInt (off.toInt + (8 * i : Int))) ++
+              blockReservationsSites p f s extraSites fuel tail
+          else
+            stmtReservations s (.stackAddr d off) ++
+              blockReservationsSites p f s extraSites fuel rest
+        | _ =>
+          stmtReservations s (.stackAddr d off) ++
+            blockReservationsSites p f s extraSites fuel rest
+  | fuel + 1, stmt :: rest =>
+    stmtReservations s stmt ++ blockReservationsSites p f s extraSites fuel rest
+
+/-- Program-aware IR reservation scan bounding other certified `rawStackAlloc` sites in `f`. -/
+def irReservationsSites (p : Program) (f : Func) (s : Site)
+    (extraSites : List (VReg × Int16 × Nat)) : List Int16 :=
+  let stmts := f.blocks.toList.flatMap (fun b => b.stmts.toList)
+  let selected := stmts.filter (fun stmt => match stmt with
+    | .stackAddr d off => d == s.dst && off == s.off
+    | _ => false)
+  let entryNoLoop := f.blocks.toList.all fun b => !b.term.succs.toList.contains 0
+  f.blocks.toList.flatMap (fun b =>
+    let body := if b.id == 0 && entryNoLoop then dropEntryZeroPrefix f b.stmts.toList
+      else b.stmts.toList
+    blockReservationsSites p f s extraSites body.length body) ++
+    if selected.length ≤ 1 then [] else [s.off]
+
+def reservationsSites (p : Program) (f : Func) (s : Site)
+    (extraSites : List (VReg × Int16 × Nat)) : List Int16 :=
+  s.spills ++ s.abi ++ irReservationsSites p f s extraSites
+
+/-- Multi-site frame layout predicate bounding other certified `rawStackAlloc` sites in `f`. -/
+def LayoutSites (p : Program) (f : Func) (s : Site)
+    (extraSites : List (VReg × Int16 × Nat)) : Prop :=
+  0 < s.bytes ∧ s.bytes ≤ align8 s.bytes ∧
+  slotInFrame f s.off ∧ s.off.toInt + (align8 s.bytes : Int) ≤ 0 ∧
+  ∀ r ∈ reservationsSites p f s extraSites,
+    s.off.toInt + (align8 s.bytes : Int) ≤ r.toInt ∨ r.toInt + 8 ≤ s.off.toInt
+
+instance (p : Program) (f : Func) (s : Site) (extraSites : List (VReg × Int16 × Nat)) :
+    Decidable (LayoutSites p f s extraSites) := by
+  unfold LayoutSites
+  letI : Decidable (∀ r ∈ reservationsSites p f s extraSites,
+      s.off.toInt + (align8 s.bytes : Int) ≤ r.toInt ∨ r.toInt + 8 ≤ s.off.toInt) :=
+    List.decidableBAll _ _
+  infer_instance
+
+def checkStackAllocSites (p : Program) (f : Func) (s : Site)
+    (extraSites : List (VReg × Int16 × Nat)) (stmt : Stmt) : Bool :=
+  decide (LayoutSites p f s extraSites) && match stmt with
+  | .stackAddr d off => d == s.dst && off == s.off
+  | _ => false
+
+theorem checkStackAllocSites_sound {p : Program} {f : Func} {s : Site}
+    {extraSites : List (VReg × Int16 × Nat)} {stmt : Stmt}
+    (h : checkStackAllocSites p f s extraSites stmt = true) :
+    LayoutSites p f s extraSites ∧ stmt = .stackAddr s.dst s.off := by
+  simp only [checkStackAllocSites, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨hl, hi⟩ := h
+  cases stmt
+  all_goals try contradiction
+  next d off =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at hi
+    rcases hi with ⟨rfl, rfl⟩
+    exact ⟨hl, rfl⟩
+
+theorem LayoutSites.size_bound {p : Program} {f : Func} {s : Site}
+    {extraSites : List (VReg × Int16 × Nat)} (h : LayoutSites p f s extraSites) :
+    s.bytes ≤ 4096 := by
+  have hlo := h.2.2.1.2.2.1
+  have hhi := h.2.2.2.1
+  have hn := h.2.1
+  omega
+
+theorem frontier_result_sites {p : Program} {f : Func} {s : Site}
+    {extraSites : List (VReg × Int16 × Nat)} {mc : MonoMach} {st : IRState}
+    (hl : LayoutSites p f s extraSites) (hf : Frontier s mc st) :
+    mc.sp - sourceAlign8 (UInt64.ofNat s.bytes) = st.stackPtr + signExt16 s.off := by
+  rw [hf, alignment_word s.bytes hl.size_bound, UInt64.add_sub_cancel]
+
+theorem allocation_correspondence_sites {p : Program} {f : Func} {s : Site}
+    {extraSites : List (VReg × Int16 × Nat)} {stmt : Stmt}
+    (h : checkStackAllocSites p f s extraSites stmt = true) (ro : MonoRodata)
+    (mc : MonoMach) (st : IRState) (hf : Frontier s mc st) :
+    evalIRStmt stmt st = some (st.setVReg s.dst (mc.sp - sourceAlign8 (UInt64.ofNat s.bytes))) ∧
+    evalMemPrim ro `LeanSVM.rawStackAlloc [.scalar (UInt64.ofNat s.bytes), .erased] mc =
+      .val (okVal (.scalar (st.stackPtr + signExt16 s.off)))
+        { mc with
+          sp := st.stackPtr + signExt16 s.off
+          host := { mc.host with stackSp := st.stackPtr + signExt16 s.off } } := by
+  rw [(checkStackAllocSites_sound h).2]
+  have hp := frontier_result_sites (checkStackAllocSites_sound h).1 hf
+  constructor
+  · change some (st.setVReg s.dst _) = _
+    rw [hp]
+  · rw [source_allocation, hp]
+
+/-- All certified `rawStackAlloc` sites `(dst, off, align8 bytes)` in the same function as `n`. -/
+def funcAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) :
+    List (VReg × Int16 × Nat) :=
+  ctx.cert.nodes.toList.filterMap fun m =>
+    if m.irLoc.helperLabel? == n.irLoc.helperLabel? then
+      match nodeSiteWithFacts? (atLoc ctx.target rf m.irLoc) ctx m with
+      | some site =>
+        if 0 < site.bytes && site.bytes ≤ 4096 &&
+            site.off.toInt + (align8 site.bytes : Int) ≤ 0 then
+          some (site.dst, site.off, align8 site.bytes)
+        else none
+      | none => none
+    else none
+
+/-- An allocation site either starts at frame top (`off = -align8 bytes`) or stacks immediately
+    below another `rawStackAlloc` site in the same function (`prev.off = off + align8 bytes`). -/
+def stackOffsetValid (extraSites : List (VReg × Int16 × Nat)) (site : Site) : Bool :=
+  decide (site.off.toInt = -(align8 site.bytes : Int)) ||
+    extraSites.any fun e => e.2.1.toInt == site.off.toInt + (align8 site.bytes : Int)
+
 /-- Syntax evidence is independent of the operational frontier hypothesis. Reservations
-are scanned from the actual function, including zero stores and bounded packed-call ABI slots. -/
+are scanned from the actual function, including zero stores, bounded packed-call ABI slots,
+and sibling `rawStackAlloc` sites stacked from `r10` downward. -/
+def checkStackAllocNodeCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.srcCode, n.succs, nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n,
+      n.irLoc.func? ctx.target with
+  | .letBind dst (.app fn _) body, [j], some site, some f =>
+    match ctx.cert.nodes[j]? with
+    | none => false
+    | some s =>
+      let extraSites := funcAllocSites rf ctx n
+      checkStackAllocSites ctx.target f site extraSites (.stackAddr site.dst site.off) &&
+        stackOffsetValid extraSites site &&
+        decide (fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
+          s.srcCode = body ∧ NodePreserves ctx n s dst site)
+  | _, _, _, _ => false
+
 def checkStackAllocNodeWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.srcCode, n.succs, nodeSiteWithFacts? fs ctx n, n.irLoc.func? ctx.target with
   | .letBind dst (.app fn _) body, [j], some site, some f =>
@@ -506,7 +666,7 @@ def checkStackAllocNodeWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : Lower
   | _, _, _, _ => false
 
 def checkStackAllocNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkStackAllocNodeWithFacts (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ctx n
+  checkStackAllocNodeCert (computeRegFacts ctx.target) ctx n
 
 /-- Acceptance exposes both checked frame geometry and register-preservation evidence.
 It deliberately does not infer a dynamic frontier from syntax alone. -/
@@ -515,19 +675,20 @@ theorem checkStackAllocNode_sound {ctx : LowerCtx} {n : LowerNode}
     ∃ dst fn args body j site f s,
       n.srcCode = .letBind dst (.app fn args) body ∧ n.succs = [j] ∧
       nodeSite? ctx n = some site ∧ n.irLoc.func? ctx.target = some f ∧
-      ctx.cert.nodes[j]? = some s ∧ LayoutProg ctx.target f site ∧
+      ctx.cert.nodes[j]? = some s ∧
+      LayoutSites ctx.target f site (funcAllocSites (computeRegFacts ctx.target) ctx n) ∧
       fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
-      site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
-      NodePreserves ctx n s dst site := by
-  unfold checkStackAllocNode checkStackAllocNodeWithFacts at h
+      s.srcCode = body ∧ NodePreserves ctx n s dst site := by
+  unfold checkStackAllocNode checkStackAllocNodeCert at h
   split at h
   next dst fn args body j site f hc hs hsite hf =>
     split at h
     next => contradiction
     next s hn =>
-      obtain ⟨hl, hp⟩ := Bool.and_eq_true_iff.mp h
+      simp only [Bool.and_eq_true] at h
+      obtain ⟨⟨hl, _⟩, hp⟩ := h
       exact ⟨dst, fn, args, body, j, site, f, s, hc, hs, hsite, hf, hn,
-        (checkStackAllocProg_sound hl).1, of_decide_eq_true hp⟩
+        (checkStackAllocSites_sound hl).1, of_decide_eq_true hp⟩
   next => contradiction
 
 /-- Allocation writes only its destination register, including for nested live values. -/
@@ -578,6 +739,25 @@ theorem stackAlloc_simulationABI_prog {p : Program} {f : Func} {site : Site} {st
   dsimp only
   have hc := allocation_correspondence_prog h ro mc ic.st hr.2
   have hf := frontier_result_prog (checkStackAllocProg_sound h).1 hr.2
+  rw [hf] at hc
+  refine ⟨hc.1, hc.2, rfl, rfl, hr.1.2.2.1, ?_⟩
+  simpa only using hr.1.2.2.2
+
+theorem stackAlloc_simulationABI_sites {p : Program} {f : Func} {site : Site}
+    {extraSites : List (VReg × Int16 × Nat)} {stmt : Stmt}
+    (h : checkStackAllocSites p f site extraSites stmt = true) (ro : MonoRodata)
+    (cursor : AllocationCursor) (mc : MonoMach) (ic : IRCursor)
+    (hr : StateRelABI site cursor mc ic) :
+    let ptr := ic.st.stackPtr + signExt16 site.off
+    let mc' : MonoMach := { mc with sp := ptr, host := { mc.host with stackSp := ptr } }
+    let ic' := { ic with st := ic.st.setVReg site.dst ptr }
+    evalIRStmt stmt ic.st = some ic'.st ∧
+    evalMemPrim ro `LeanSVM.rawStackAlloc [.scalar (UInt64.ofNat site.bytes), .erased] mc =
+      .val (okVal (.scalar ptr)) mc' ∧
+    (AllocationCursor.mk ptr ptr cursor.hostCursor).Rel mc' ic' := by
+  dsimp only
+  have hc := allocation_correspondence_sites h ro mc ic.st hr.2
+  have hf := frontier_result_sites (checkStackAllocSites_sound h).1 hr.2
   rw [hf] at hc
   refine ⟨hc.1, hc.2, rfl, rfl, hr.1.2.2.1, ?_⟩
   simpa only using hr.1.2.2.2
@@ -1409,9 +1589,153 @@ def rebaseCall (sp : UInt64) (r : Option (UInt64 × (UInt64 → UInt8) × SvmMet
   r.map fun (v, mem, host) => (v, mem, { host with stackSp := sp })
 
 def SafeSyscall (sym : String) : Prop :=
-  sym = "sol_log_64_" ∨ sym = "sol_get_clock_sysvar"
+  sym = "sol_log_64_" ∨ sym = "sol_get_clock_sysvar" ∨
+    sym = "sol_try_find_program_address" ∨ sym = "sol_invoke_signed_c"
 
 theorem clock_meta (p : UInt64) (s : SvmState) : (clockWrite p s).toMeta = s.toMeta := rfl
+
+private theorem writeBytes_stackSp (s : SvmState) (sp p : UInt64) (bs : List UInt8) :
+    ({ s with stackSp := sp } : SvmState).writeBytes p bs =
+      { s.writeBytes p bs with stackSp := sp } := by
+  induction bs generalizing s p with
+  | nil => rfl
+  | cons b bs ih => exact ih (s.writeU8 p b) (p + 1)
+
+private theorem readBytes_stackSp (s : SvmState) (sp p : UInt64) (n : Nat) :
+    ({ s with stackSp := sp } : SvmState).readBytes p n = s.readBytes p n := by
+  induction n generalizing p with
+  | zero => rfl
+  | succ n ih => simp only [SvmState.readBytes, SvmState.readU8, ih]
+
+private def stepRebase (sp : UInt64) : SvmStep UInt64 → SvmStep UInt64
+  | .ok rc s' => .ok rc { s' with stackSp := sp }
+  | .err code s' => .err code { s' with stackSp := sp }
+
+private theorem applyPdaResult_stackSp (d e sp : UInt64) (s : SvmState)
+    (r : Option (List UInt8 × UInt8)) :
+    applyPdaResult d e { s with stackSp := sp } r = stepRebase sp (applyPdaResult d e s r) := by
+  cases r with
+  | none => rfl
+  | some p =>
+    rcases p with ⟨digest, bump⟩
+    dsimp only [applyPdaResult]
+    by_cases h : (d == 0 || e == 0 || (d.toNat ≤ e.toNat && e.toNat < d.toNat + 32)) = true
+    · simp only [h, ↓reduceIte, stepRebase]
+    · simp only [h, Bool.false_eq_true, ↓reduceIte, stepRebase]
+      have hw8 : ({ s with stackSp := sp } : SvmState).writeU8 e bump =
+          { s.writeU8 e bump with stackSp := sp } := rfl
+      rw [hw8, writeBytes_stackSp]
+
+private theorem tryFindPdaDecoded_stackSp (c d e sp : UInt64) (s : SvmState)
+    (r : Option (List UInt8)) :
+    tryFindPdaDecoded c d e { s with stackSp := sp } r =
+      stepRebase sp (tryFindPdaDecoded c d e s r) := by
+  cases r with
+  | none => rfl
+  | some seedBytes =>
+    unfold tryFindPdaDecoded
+    rw [readBytes_stackSp s sp c 32]
+    exact applyPdaResult_stackSp d e sp s _
+
+private theorem pda_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
+    sysTryFindProgramAddress a b c d e { s with stackSp := sp } =
+      stepRebase sp (sysTryFindProgramAddress a b c d e s) := by
+  unfold sysTryFindProgramAddress
+  by_cases h1 : (c == 0 || b > MAX_PDA_SEEDS ||
+      (b != 0 && (a == 0 || a.toNat % 8 != 0))) = true
+  · simp only [h1, ↓reduceIte, stepRebase]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    have hmem : ({ s with stackSp := sp } : SvmState).mem = s.mem := rfl
+    rw [hmem]
+    generalize decodeSignerSeedGroup s.mem a b.toNat = dec
+    cases dec with
+    | none => rfl
+    | some seedBytes =>
+      dsimp only
+      by_cases h2 : (b == MAX_PDA_SEEDS) = true
+      · simp only [h2, ↓reduceIte, stepRebase]
+      · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+        exact tryFindPdaDecoded_stackSp c d e sp s (some seedBytes)
+
+private theorem pda_call_rebase (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) :
+    solanaSyscallSem.call "sol_try_find_program_address" args mem { host with stackSp := sp } =
+      rebaseCall sp (solanaSyscallSem.call "sol_try_find_program_address" args mem host) := by
+  have hL : solanaSyscallSem.call "sol_try_find_program_address" args mem { host with stackSp := sp } =
+      match sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
+          { SvmState.ofMemMeta mem host with stackSp := sp } with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _ => none := rfl
+  have hR : solanaSyscallSem.call "sol_try_find_program_address" args mem host =
+      match sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
+          (SvmState.ofMemMeta mem host) with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _ => none := rfl
+  rw [hL, hR, pda_step_stackSp]
+  generalize sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
+      (SvmState.ofMemMeta mem host) = stepRes
+  cases stepRes with
+  | ok rc s' => rfl
+  | err _ _ => rfl
+
+private theorem invoke_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
+    sysInvokeSignedC a b c d e { s with stackSp := sp } =
+      match sysInvokeSignedC a b c d e s with
+      | .ok rc s' => .ok rc { s' with stackSp := sp }
+      | .err code s' => .err code { s' with stackSp := sp } := by
+  unfold sysInvokeSignedC
+  dsimp only
+  by_cases h1 : (a == 0 || (c != 0 && b == 0) || c > 255) = true
+  · simp only [h1, ↓reduceIte]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    generalize decodeCpiInvocation s.mem a b c d e s.callerProgramId
+      s.txDataAllocated s.callerSlotPrivileges = inv
+    by_cases h2 : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+    · simp only [h2, ↓reduceIte]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : (s.cpiBaselineMem.isSome &&
+          !cpiDirectDiffValid (s.cpiBaselineMem.getD s.mem) s.mem s.callerProgramId
+            s.cpiBaselineSlots) = true
+      · simp only [h3, ↓reduceIte]
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        have hmode : cpiModeOf { s with stackSp := sp } inv = cpiModeOf s inv := rfl
+        rw [hmode]
+        by_cases h4 : ((s.cpiHandler s.mem inv).1 != 0) = true
+        · simp only [h4, ↓reduceIte]
+        · simp only [h4, Bool.false_eq_true, ↓reduceIte]
+          by_cases h5 : (cpiModeOf s inv == .committed &&
+              !cpiCommittedWritebackOk s.mem (s.cpiHandler s.mem inv).2 inv) = true
+          · simp only [h5, ↓reduceIte]
+          · simp only [h5, Bool.false_eq_true, ↓reduceIte]
+            by_cases h6 : (!cpiDataLensValid s.mem (s.cpiHandler s.mem inv).2 inv inv.infos) = true
+            · simp only [h6, ↓reduceIte]
+            · simp only [h6, Bool.false_eq_true, ↓reduceIte]
+              generalize cpiTotalDataIncrease s.mem (s.cpiHandler s.mem inv).2 inv inv.infos = growth
+              by_cases h7 : (s.txDataAllocated + growth < s.txDataAllocated ||
+                  s.txDataAllocated + growth > MAX_TX_DATA_ALLOC) = true
+              · simp only [h7, ↓reduceIte]
+              · simp only [h7, Bool.false_eq_true, ↓reduceIte]
+
+private theorem invoke_call_rebase (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) :
+    solanaSyscallSem.call "sol_invoke_signed_c" args mem { host with stackSp := sp } =
+      rebaseCall sp (solanaSyscallSem.call "sol_invoke_signed_c" args mem host) := by
+  have hL : solanaSyscallSem.call "sol_invoke_signed_c" args mem { host with stackSp := sp } =
+      match sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
+          { SvmState.ofMemMeta mem host with stackSp := sp } with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _ => none := rfl
+  have hR : solanaSyscallSem.call "sol_invoke_signed_c" args mem host =
+      match sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
+          (SvmState.ofMemMeta mem host) with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _ => none := rfl
+  rw [hL, hR, invoke_step_stackSp]
+  generalize sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
+      (SvmState.ofMemMeta mem host) = stepRes
+  cases stepRes with
+  | ok rc s' => rfl
+  | err _ _ => rfl
 
 theorem clock_call (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
     (mem : UInt64 → UInt8) (host : SvmMeta) :
@@ -1435,7 +1759,7 @@ theorem syscall_rebase (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt
     (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) (hs : SafeSyscall sym) :
     solanaSyscallSem.call sym args mem { host with stackSp := sp } =
       rebaseCall sp (solanaSyscallSem.call sym args mem host) := by
-  rcases hs with rfl | rfl
+  rcases hs with rfl | rfl | rfl | rfl
   · rw [LowerSyscallFraming.log64_exact, LowerSyscallFraming.log64_exact]
     rfl
   · rw [clock_call, clock_call]
@@ -1447,6 +1771,8 @@ theorem syscall_rebase (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt
           { SvmState.ofMemMeta mem host with stackSp := sp }).mem, _) = _
         rw [clock_memory_bump]
         rfl
+  · exact pda_call_rebase args mem host sp
+  · exact invoke_call_rebase args mem host sp
 
 def SafeRhs : MonoRhs → Prop
   | .app fn _ => fn ≠ `LeanSVM.rawStackAlloc

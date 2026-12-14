@@ -221,7 +221,8 @@ def canIssue (r : CertifiedCompileResult) : Bool :=
       else
         LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert) &&
         r.lowerValid && r.optValid && r.refinementValid &&
-        (ofResult r).machineValid && (ofResult r).imageValid &&
+        ProgramEndToEnd.validateMachineProgram r.optProg r.entryCert r.helperCerts &&
+        CertifiedElf.checkCertifiedImage r &&
         OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert &&
         r.insns == CertifiedEmission.certifiedInsns r.optProg r.entryCert r.helperCerts
   else r.lowerEvidence?.isNone

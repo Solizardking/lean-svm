@@ -385,7 +385,7 @@ theorem evil_strict_issuance : CertificateArtifact.canIssue evilStrict = true :=
       evilBackend.2.1 evilBackend.2.2.1
     cbv
   simp only [CertificateArtifact.canIssue, ht, he, ↓reduceIte, evil_strict_checks.1,
-    hf.1, hf.2.1, hf.2.2, CertificateArtifact.ofResult, evil_strict_checks.2.1,
+    hf.1, hf.2.1, hf.2.2, evil_strict_checks.2.1,
     CertifiedElf.checkCertifiedImage, evil_strict_checks.2.2, ho]
   change (evilStrict.insns == CertifiedEmission.certifiedInsns evilStrict.optProg
     evilStrict.entryCert evilStrict.helperCerts) = true
@@ -411,7 +411,7 @@ theorem packed_strict_issuance : CertificateArtifact.canIssue packedStrict = tru
       packedBackend.2.1 packedBackend.2.2.1
     cbv
   simp only [CertificateArtifact.canIssue, ht, he, ↓reduceIte, packed_strict_checks.1,
-    hf.1, hf.2.1, hf.2.2, CertificateArtifact.ofResult, packed_strict_checks.2.1,
+    hf.1, hf.2.1, hf.2.2, packed_strict_checks.2.1,
     CertifiedElf.checkCertifiedImage, packed_strict_checks.2.2, ho]
   change (packedStrict.insns == CertifiedEmission.certifiedInsns packedStrict.optProg
     packedStrict.entryCert packedStrict.helperCerts) = true
@@ -437,7 +437,7 @@ theorem packedFallible_strict_issuance : CertificateArtifact.canIssue packedFall
       packedFallibleBackend.2.1 packedFallibleBackend.2.2.1
     cbv
   simp only [CertificateArtifact.canIssue, ht, he, ↓reduceIte, packedFallible_strict_checks.1,
-    hf.1, hf.2.1, hf.2.2, CertificateArtifact.ofResult, packedFallible_strict_checks.2.1,
+    hf.1, hf.2.1, hf.2.2, packedFallible_strict_checks.2.1,
     CertifiedElf.checkCertifiedImage, packedFallible_strict_checks.2.2, ho]
   change (packedFallibleStrict.insns == CertifiedEmission.certifiedInsns packedFallibleStrict.optProg
     packedFallibleStrict.entryCert packedFallibleStrict.helperCerts) = true

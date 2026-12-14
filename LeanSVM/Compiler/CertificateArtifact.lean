@@ -213,7 +213,10 @@ def canIssue (r : CertifiedCompileResult) : Bool :=
     match r.lowerEvidence? with
     | none => false
     | some ev =>
-      LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert &&
+      (if ev.cursorScratch then
+        LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata r.rawProg ev.lowerCert
+      else
+        LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert) &&
         r.lowerValid && r.optValid && r.refinementValid &&
         (ofResult r).machineValid && (ofResult r).imageValid &&
         OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert &&
@@ -245,7 +248,10 @@ theorem checkCertificate_sound (r : CertifiedCompileResult) (bytes : ByteArray)
 theorem strict_evidence_required (r : CertifiedCompileResult)
     (ht : r.translationValid = true) (h : canIssue r = true) :
     ∃ ev, r.lowerEvidence? = some ev ∧
-      LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert = true := by
+      (if ev.cursorScratch then
+        LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata r.rawProg ev.lowerCert
+      else
+        LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert) = true := by
   unfold canIssue at h
   rw [ht] at h
   simp only [↓reduceIte] at h

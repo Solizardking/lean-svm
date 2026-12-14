@@ -713,10 +713,10 @@ structure UnitJoinedArm where
   payloadReg : VReg
   deriving DecidableEq
 
-/-- Recognize an erased or zero-field unit-ctor joined-step ok return. -/
+/-- Recognize an erased, zero-field unit-ctor, or `unitAny` joined-step ok return. -/
 def unitJoinedArm? (p : Program) (loc : IRLoc) (rep : VarRep) : Option UnitJoinedArm := do
   let .ctorTag 0 [pay, .erased] := rep | none
-  if pay != .erased && pay != .ctorTag 0 [] then none
+  if pay != .erased && pay != .ctorTag 0 [] && pay != .unitAny then none
   let f ← loc.func? p
   let blk ← findBlock? f.blocks.toList loc.blockId
   let [.constImm pr immP, .constImm tr immT] := blk.stmts.toList.drop loc.stmtIdx | none
@@ -731,7 +731,7 @@ def unitJoinedArm? (p : Program) (loc : IRLoc) (rep : VarRep) : Option UnitJoine
 private theorem unitJoinedArm?_spec {p : Program} {loc : IRLoc} {rep : VarRep}
     {arm : UnitJoinedArm} (h : unitJoinedArm? p loc rep = some arm) :
     rep = .ctorTag 0 [arm.pay, .erased] ∧
-    (arm.pay = .erased ∨ arm.pay = .ctorTag 0 []) ∧
+    (arm.pay = .erased ∨ arm.pay = .ctorTag 0 [] ∨ arm.pay = .unitAny) ∧
     ∃ f blk tb, loc.func? p = some f ∧
       findBlock? f.blocks.toList loc.blockId = some blk ∧
       blk.stmts.toList.drop loc.stmtIdx = [.constImm arm.p 0, .constImm arm.tr 0] ∧
@@ -756,14 +756,17 @@ private theorem unitJoinedArm?_spec {p : Program} {loc : IRLoc} {rep : VarRep}
               split at h
               · contradiction
               · rename_i hpay
-                have hpay' : pay = .erased ∨ pay = .ctorTag 0 [] := by
+                have hpay' : pay = .erased ∨ pay = .ctorTag 0 [] ∨ pay = .unitAny := by
                   by_cases h1 : pay = .erased
                   · exact Or.inl h1
                   · by_cases h2 : pay = .ctorTag 0 []
-                    · exact Or.inr h2
-                    · have hb1 : (pay != .erased) = true := bne_iff_ne.mpr h1
-                      have hb2 : (pay != .ctorTag 0 []) = true := bne_iff_ne.mpr h2
-                      simp [hb1, hb2] at hpay
+                    · exact Or.inr (Or.inl h2)
+                    · by_cases h3 : pay = .unitAny
+                      · exact Or.inr (Or.inr h3)
+                      · have hb1 : (pay != .erased) = true := bne_iff_ne.mpr h1
+                        have hb2 : (pay != .ctorTag 0 []) = true := bne_iff_ne.mpr h2
+                        have hb3 : (pay != .unitAny) = true := bne_iff_ne.mpr h3
+                        simp [hb1, hb2, hb3] at hpay
                 cases hf : loc.func? p with
                 | none => simp [hf] at h
                 | some f =>
@@ -843,7 +846,7 @@ private theorem unitJoinedArm?_spec {p : Program} {loc : IRLoc} {rep : VarRep}
   | _ => simp at h
 
 private theorem static_step_matches_any (st st' : IRState) (pay : VarRep) (v : MonoVal)
-    (hpay : pay = .erased ∨ pay = .ctorTag 0 [])
+    (hpay : pay = .erased ∨ pay = .ctorTag 0 [] ∨ pay = .unitAny)
     (hm : (VarRep.ctorTag 0 [pay, .erased]).Matches st v) :
     (VarRep.ctorTag 0 [pay, .erased]).Matches st' v := by
   cases v with
@@ -860,7 +863,7 @@ private theorem static_step_matches_any (st st' : IRState) (pay : VarRep) (v : M
         | nil =>
           obtain ⟨ha, hb, _⟩ := hfs
           refine ⟨rfl, ?_, ?_, True.intro⟩
-          · rcases hpay with rfl | rfl
+          · rcases hpay with rfl | rfl | rfl
             · cases a
               all_goals simp_all [VarRep.Matches]
             · cases a with
@@ -870,6 +873,7 @@ private theorem static_step_matches_any (st st' : IRState) (pay : VarRep) (v : M
                 | nil => exact ⟨rfl, True.intro⟩
                 | cons _ _ => simp [VarRep.MatchesList] at has
               | _ => simp [VarRep.Matches] at ha
+            · exact ha
           · cases b
             all_goals simp_all [VarRep.Matches]
   | _ => simp [VarRep.Matches] at hm
@@ -1038,7 +1042,7 @@ theorem checkUnitJoinedReturn_sound (ctx : LowerCtx) (n : LowerNode)
                 · rw [hdst p hp he]
                   simp only [VarRep.Matches, htag0, ↓reduceIte]
                   refine ⟨a, rfl, ?_⟩
-                  rcases hpay with hpe | hpe
+                  rcases hpay with hpe | hpe | hpe
                   · rw [hpe] at ha
                     cases a
                     all_goals simp_all [VarRep.Matches]
@@ -1050,6 +1054,8 @@ theorem checkUnitJoinedReturn_sound (ctx : LowerCtx) (n : LowerNode)
                       | nil => exact Or.inr rfl
                       | cons _ _ => simp [VarRep.MatchesList] at hfs'
                     | _ => simp [VarRep.Matches] at ha
+                  · rw [hpe] at ha
+                    exact ha
             · obtain ⟨val, hval, hm⟩ := hsave p hp he
               exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (hguarded.2 _ (.head ht))⟩
           · exact htjp out (hguarded.2 _ (.head ht))

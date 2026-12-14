@@ -89,22 +89,47 @@ def DirectKont (ctx : LowerCtx) (k : MonoKont) : Prop :=
     ∀ (j : Nat) (t : LowerNode), ctx.cert.nodes[j]? = some t → t.srcCode = body →
       t.kont = .direct none ∧ scalarizedOkLabel ctx t.irLoc.helperLabel? = false
 
-/-- Labels entered by hardware calls from a suspended continuation, closed under nested calls. -/
+/-- Labels entered by hardware calls from a suspended continuation or non-direct resume body,
+    closed under nested calls. -/
 def suspendedLabels (ctx : LowerCtx) : List String :=
   let calls := ctx.cert.nodes.toList.filter fun n =>
     n.rule == .helperCall || n.rule == .argPack
+  let okLabels : List (Option String) := calls.filterMap fun n =>
+    match n.srcCode, n.succs with
+    | .letBind dst (.app _ _) _, [jc, jr] =>
+      match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+      | some c, some r =>
+        if (r.varMap.lookup? dst >>= okPayload?).isSome then some c.irLoc.helperLabel? else none
+      | _, _ => none
+    | _, _ => none
+  let badRetVars : List MonoVar := (ctx.cert.nodes.toList.filterMap fun t =>
+    match t.srcCode with
+    | .ret v =>
+      if decide (t.kont ≠ .direct none) || okLabels.contains t.irLoc.helperLabel? then some v
+      else none
+    | _ => none).eraseDups
+  let nonDirectBody (n : LowerNode) : Bool :=
+    match n.srcCode with
+    | .letBind _ _ (.ret v) => badRetVars.contains v
+    | _ => false
+  let seed : List String := (calls.filterMap fun n =>
+    if decide (n.kont ≠ .direct none) || nonDirectBody n then
+      match n.succs with
+      | j :: _ => (ctx.cert.nodes[j]?).bind (fun c => c.irLoc.helperLabel?)
+      | [] => none
+    else none).eraseDups
   let step (ls : List String) : List String :=
     let next := calls.filterMap fun n =>
-      if decide (n.kont ≠ .direct none) ||
-          match n.irLoc.helperLabel? with
-          | some p => ls.contains p
-          | none => false then
-        match n.succs with
-        | j :: _ => (ctx.cert.nodes[j]?).bind (fun c => c.irLoc.helperLabel?)
-        | [] => none
-      else none
+      match n.irLoc.helperLabel? with
+      | some p =>
+        if ls.contains p then
+          match n.succs with
+          | j :: _ => (ctx.cert.nodes[j]?).bind (fun c => c.irLoc.helperLabel?)
+          | [] => none
+        else none
+      | none => none
     (ls ++ next).eraseDups
-  Nat.repeat step (ctx.target.helpers.size + 1) []
+  Nat.repeat step (ctx.target.helpers.size + 1) seed
 
 /-- Whether `label` can be entered while a source-only continuation is suspended. -/
 def suspendedLabel (ctx : LowerCtx) (label : Option String) : Bool :=

@@ -396,140 +396,173 @@ theorem checkScalarReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
           | some r => exact jp_write (hprotected r hr).2 (jp_mem hjps ic.st.mem) rv
   next => contradiction
 
+/-- Fallible returns restore the saved continuation, including suspended inline and loop frames,
+    using optional location register facts for Bool payloads. -/
+def checkFallibleReturnLiftFacts (facts : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkFallibleReturnWithFacts facts ctx n && decide (n.kont = .direct none)
+
 /-- Fallible returns restore the saved continuation, including suspended inline and loop frames. -/
 def checkFallibleReturnLift (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkFallibleReturn ctx n && decide (n.kont = .direct none)
+  checkFallibleReturnLiftFacts [] ctx n
 
-theorem checkFallibleReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
-    (h : checkFallibleReturnLift ctx n = true) : NodeSimulationABI ctx n := by
+private theorem checkFallibleReturnLiftFacts_step (facts : List RegFact) (ctx : LowerCtx)
+    (n : LowerNode) (h : checkFallibleReturnLiftFacts facts ctx n = true) :
+    ∀ ks x ms ic cs, StateRelWith abiK ctx n ks x ms ic cs → ABIInvariant ctx x ms →
+      FactsHold facts ic.st →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧ ObsEq x y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          StateRelWith abiK ctx n' ks' x (.running code env k mc) ic' cs') := by
   obtain ⟨hf, hmode⟩ := Bool.and_eq_true_iff.mp h
   have hmode' := of_decide_eq_true hmode
-  have hsim : NodeSimulationWith abiK (ABIScratch ctx) ctx n := by
-    rcases Bool.or_eq_true_iff.mp hf with hp | hu
-    · apply checkPayloadReturn_sound_with (K := abiK) ctx n hp
-      · intro x ic ks cs sg hm hk
-        change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
-          n.kont [] ks cs at hk
-        rw [hmode', hm] at hk
-        cases hk with
-        | base hfr _ _ => cases hfr
-      · intro x ic dst body e k ks cs sg hm hk
-        change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
-          n.kont (.call dst body e :: k) ks cs at hk
-        rw [hmode', hm] at hk
-        cases hk with
-        | base hfr hdirect _ =>
-          cases hfr with
-          | @cons _ _ _ _ _ _ fr ks' caller cs' parent hw hout hrest =>
-            obtain ⟨errNode, ok, err, hwf⟩ := hw
-            refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout sg rfl, ?_⟩
-            intro s j resume blk tag reload t off mem host lbl args v _ hs hpar hbody
-              _ _ _ _ _ _ _ hst
-            have htop := hdirect dst body e (List.mem_cons_self ..) j s hs hbody
-            change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) _
-              s.irLoc.helperLabel? s.kont k ks' cs'
-            rw [htop.1, hpar]
-            refine .base (Frames.transport hrest hst)
-              (fun d b ev hmem => hdirect d b ev (List.mem_cons_of_mem _ hmem)) ?_
-            simpa [hpar] using htop.2
-        | scalarCall hnone _ _ _ _ _ _ _ => cases hnone
-        | okCall hnone _ _ _ _ _ _ => cases hnone
-        | @fallibleCall _ _ _ _ _ _ _ fr ks' caller cs' parent sg' errNode ok err callerKont
-            hsg _ _ hwf hout hokKont herrKont hg0 hg1 hgOk hgErr hrest =>
-          cases hsg
-          refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout, ?_⟩
-          intro s j resume blk tag reload t off mem host lbl args v hchoice hs hpar _
-            hcall hblk hbr hres hresP hresHead hloadVal hst
-          let cr : IRCursor := callRet caller (some tag) [] (UInt64.ofNat t) mem host
-          let mid : IRCursor :=
-            { caller with bid := s.irLoc.blockId, stmts := resume.stmts.toList
-                          st := (caller.st.setMem mem).setVReg tag (UInt64.ofNat t)
-                          env := host }
-          let cf : IRCursor :=
-            { caller with bid := s.irLoc.blockId, stmts := resume.stmts.toList.tail
-                          st := ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg reload v
-                          env := host }
-          have hgCall : GuardedFuture ctx callerKont.site caller cr :=
-            GuardedFuture.call hg0 hcall
-          have hjumpStep : IRStep ctx.target cr mid := by
-            have hstep := IRStep.jump (p := ctx.target) (c := cr) (blk := blk) (tb := resume)
-              (args := #[]) rfl hblk hbr hres (by simp [hresP])
-            simpa [cr, mid, callRet, hostResult, LowerProofs.bindBlockParams, hresP,
-              bindParallelVals] using hstep
-          have hgJump : GuardedFuture ctx callerKont.site cr mid :=
-            GuardedFuture.single (fun l hl => hg1 l hl cr rfl rfl rfl) hjumpStep
-          have hhead : resume.stmts.toList = .loadStack .b8 reload off :: resume.stmts.toList.tail := by
-            obtain ⟨rest, hr⟩ := List.head?_eq_some_iff.mp hresHead
-            simp [hr]
-          have hloadStep : IRStep ctx.target mid cf :=
-            IRStep.plain hhead rfl (by simp [mid, evalIRStmt, IRState.setVReg, IRState.setMem, hloadVal])
-          have hskont : s.kont = callerKont := by
-            rcases hchoice with rfl | rfl
-            · exact hokKont
-            · exact herrKont
-          have hgLoad : GuardedFuture ctx callerKont.site mid cf := by
-            apply GuardedFuture.single _ hloadStep
-            intro l hl
-            rcases hchoice with rfl | rfl
-            · exact hgOk l hl resume mid rfl rfl hres rfl
-            · exact hgErr l hl resume mid rfl rfl hres rfl
-          have hfut : GuardedFuture ctx callerKont.site caller cf :=
-            (hgCall.trans hgJump).trans hgLoad
-          change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) cf
+  intro ks x ms ic cs hr hp hhere
+  rcases Bool.or_eq_true_iff.mp hf with hpay | hu
+  · refine checkPayloadReturnWithFacts_step (K := abiK) facts ctx n hpay ?_ ?_ ks x ms ic cs
+      hr hp.1 hhere
+    · intro x ic ks cs sg hm hk
+      change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
+        n.kont [] ks cs at hk
+      rw [hmode', hm] at hk
+      cases hk with
+      | base hfr _ _ => cases hfr
+    · intro x ic dst body e k ks cs sg hm hk
+      change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
+        n.kont (.call dst body e :: k) ks cs at hk
+      rw [hmode', hm] at hk
+      cases hk with
+      | base hfr hdirect _ =>
+        cases hfr with
+        | @cons _ _ _ _ _ _ fr ks' caller cs' parent hw hout hrest =>
+          obtain ⟨errNode, ok, err, hwf⟩ := hw
+          refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout sg rfl, ?_⟩
+          intro s j resume blk tag reload t off mem host lbl args v _ hs hpar hbody
+            _ _ _ _ _ _ _ hst
+          have htop := hdirect dst body e (List.mem_cons_self ..) j s hs hbody
+          change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) _
             s.irLoc.helperLabel? s.kont k ks' cs'
-          rw [hskont, hpar]
-          exact ABIFramesScoped.transport hrest hfut hst
-    · apply checkUnitReturn_sound_with (K := abiK) ctx n hu
-      · intro x ic ks cs sg hm hk
-        change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
-          n.kont [] ks cs at hk
-        rw [hmode', hm] at hk
-        cases hk with
-        | base hfr _ _ => cases hfr
-      · intro x ic dst body e k ks cs sg hm hk
-        change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
-          n.kont (.call dst body e :: k) ks cs at hk
-        rw [hmode', hm] at hk
-        cases hk with
-        | base hfr hdirect _ =>
-          cases hfr with
-          | @cons _ _ _ _ _ _ fr ks' caller cs' parent hw hout hrest =>
-            obtain ⟨errNode, ok, err, hwf⟩ := hw
-            refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout sg rfl, ?_⟩
-            intro blk okBlk tag mem host lbl args hok hpar hbody _ _ _ _ _ hst
-            have htop := hdirect dst body e (List.mem_cons_self ..) fr.retNode ok hok hbody
-            change ABIFramesScoped ctx x (modeOf ctx ok.irLoc.helperLabel?) _
-              ok.irLoc.helperLabel? ok.kont k ks' cs'
-            rw [htop.1, hpar]
-            refine .base (Frames.transport hrest hst)
-              (fun d b ev hmem => hdirect d b ev (List.mem_cons_of_mem _ hmem)) ?_
-            simpa [hpar] using htop.2
-        | scalarCall hnone _ _ _ _ _ _ _ => cases hnone
-        | okCall hnone _ _ _ _ _ _ => cases hnone
-        | @fallibleCall _ _ _ _ _ _ _ fr ks' caller cs' parent sg' errNode ok err callerKont
-            hsg _ _ hwf hout hokKont _ hg0 hg1 _ _ hrest =>
-          cases hsg
-          refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout, ?_⟩
-          intro blk okBlk tag mem host lbl args _ hpar _ hcall hblk hbr hokBlk hokP hst
-          let cr : IRCursor := callRet caller (some tag) [] 0 mem host
-          let cf : IRCursor :=
-            { caller with bid := ok.irLoc.blockId, stmts := okBlk.stmts.toList
-                          st := (caller.st.setMem mem).setVReg tag 0, env := host }
-          have hgCall : GuardedFuture ctx callerKont.site caller cr :=
-            GuardedFuture.call hg0 hcall
-          have hjumpStep : IRStep ctx.target cr cf := by
-            have hstep := IRStep.jump (p := ctx.target) (c := cr) (blk := blk) (tb := okBlk)
-              (args := #[]) rfl hblk hbr hokBlk (by simp [hokP])
-            simpa [cr, cf, callRet, hostResult, LowerProofs.bindBlockParams, hokP,
-              bindParallelVals] using hstep
-          have hgJump : GuardedFuture ctx callerKont.site cr cf :=
-            GuardedFuture.single (fun l hl => hg1 l hl cr rfl rfl rfl) hjumpStep
-          change ABIFramesScoped ctx x (modeOf ctx ok.irLoc.helperLabel?) cf
+          rw [htop.1, hpar]
+          refine .base (Frames.transport hrest hst)
+            (fun d b ev hmem => hdirect d b ev (List.mem_cons_of_mem _ hmem)) ?_
+          simpa [hpar] using htop.2
+      | scalarCall hnone _ _ _ _ _ _ _ => cases hnone
+      | okCall hnone _ _ _ _ _ _ => cases hnone
+      | @fallibleCall _ _ _ _ _ _ _ fr ks' caller cs' parent sg' errNode ok err callerKont
+          hsg _ _ hwf hout hokKont herrKont hg0 hg1 hgOk hgErr hrest =>
+        cases hsg
+        refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout, ?_⟩
+        intro s j resume blk tag reload t off mem host lbl args v hchoice hs hpar _
+          hcall hblk hbr hres hresP hresHead hloadVal hst
+        let cr : IRCursor := callRet caller (some tag) [] (UInt64.ofNat t) mem host
+        let mid : IRCursor :=
+          { caller with bid := s.irLoc.blockId, stmts := resume.stmts.toList
+                        st := (caller.st.setMem mem).setVReg tag (UInt64.ofNat t)
+                        env := host }
+        let cf : IRCursor :=
+          { caller with bid := s.irLoc.blockId, stmts := resume.stmts.toList.tail
+                        st := ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg reload v
+                        env := host }
+        have hgCall : GuardedFuture ctx callerKont.site caller cr :=
+          GuardedFuture.call hg0 hcall
+        have hjumpStep : IRStep ctx.target cr mid := by
+          have hstep := IRStep.jump (p := ctx.target) (c := cr) (blk := blk) (tb := resume)
+            (args := #[]) rfl hblk hbr hres (by simp [hresP])
+          simpa [cr, mid, callRet, hostResult, LowerProofs.bindBlockParams, hresP,
+            bindParallelVals] using hstep
+        have hgJump : GuardedFuture ctx callerKont.site cr mid :=
+          GuardedFuture.single (fun l hl => hg1 l hl cr rfl rfl rfl) hjumpStep
+        have hhead : resume.stmts.toList = .loadStack .b8 reload off :: resume.stmts.toList.tail := by
+          obtain ⟨rest, hr⟩ := List.head?_eq_some_iff.mp hresHead
+          simp [hr]
+        have hloadStep : IRStep ctx.target mid cf :=
+          IRStep.plain hhead rfl (by simp [mid, evalIRStmt, IRState.setVReg, IRState.setMem, hloadVal])
+        have hskont : s.kont = callerKont := by
+          rcases hchoice with rfl | rfl
+          · exact hokKont
+          · exact herrKont
+        have hgLoad : GuardedFuture ctx callerKont.site mid cf := by
+          apply GuardedFuture.single _ hloadStep
+          intro l hl
+          rcases hchoice with rfl | rfl
+          · exact hgOk l hl resume mid rfl rfl hres rfl
+          · exact hgErr l hl resume mid rfl rfl hres rfl
+        have hfut : GuardedFuture ctx callerKont.site caller cf :=
+          (hgCall.trans hgJump).trans hgLoad
+        change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) cf
+          s.irLoc.helperLabel? s.kont k ks' cs'
+        rw [hskont, hpar]
+        exact ABIFramesScoped.transport hrest hfut hst
+  · refine checkUnitReturn_sound_with (K := abiK) ctx n hu ?_ ?_ ks x ms ic cs hr hp.1
+    · intro x ic ks cs sg hm hk
+      change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
+        n.kont [] ks cs at hk
+      rw [hmode', hm] at hk
+      cases hk with
+      | base hfr _ _ => cases hfr
+    · intro x ic dst body e k ks cs sg hm hk
+      change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel?
+        n.kont (.call dst body e :: k) ks cs at hk
+      rw [hmode', hm] at hk
+      cases hk with
+      | base hfr hdirect _ =>
+        cases hfr with
+        | @cons _ _ _ _ _ _ fr ks' caller cs' parent hw hout hrest =>
+          obtain ⟨errNode, ok, err, hwf⟩ := hw
+          refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout sg rfl, ?_⟩
+          intro blk okBlk tag mem host lbl args hok hpar hbody _ _ _ _ _ hst
+          have htop := hdirect dst body e (List.mem_cons_self ..) fr.retNode ok hok hbody
+          change ABIFramesScoped ctx x (modeOf ctx ok.irLoc.helperLabel?) _
             ok.irLoc.helperLabel? ok.kont k ks' cs'
-          rw [hokKont, hpar]
-          exact ABIFramesScoped.transport hrest (hgCall.trans hgJump) hst
+          rw [htop.1, hpar]
+          refine .base (Frames.transport hrest hst)
+            (fun d b ev hmem => hdirect d b ev (List.mem_cons_of_mem _ hmem)) ?_
+          simpa [hpar] using htop.2
+      | scalarCall hnone _ _ _ _ _ _ _ => cases hnone
+      | okCall hnone _ _ _ _ _ _ => cases hnone
+      | @fallibleCall _ _ _ _ _ _ _ fr ks' caller cs' parent sg' errNode ok err callerKont
+          hsg _ _ hwf hout hokKont _ hg0 hg1 _ _ hrest =>
+        cases hsg
+        refine ⟨fr, ks', caller, cs', parent, errNode, ok, err, rfl, rfl, hwf, hout, ?_⟩
+        intro blk okBlk tag mem host lbl args _ hpar _ hcall hblk hbr hokBlk hokP hst
+        let cr : IRCursor := callRet caller (some tag) [] 0 mem host
+        let cf : IRCursor :=
+          { caller with bid := ok.irLoc.blockId, stmts := okBlk.stmts.toList
+                        st := (caller.st.setMem mem).setVReg tag 0, env := host }
+        have hgCall : GuardedFuture ctx callerKont.site caller cr :=
+          GuardedFuture.call hg0 hcall
+        have hjumpStep : IRStep ctx.target cr cf := by
+          have hstep := IRStep.jump (p := ctx.target) (c := cr) (blk := blk) (tb := okBlk)
+            (args := #[]) rfl hblk hbr hokBlk (by simp [hokP])
+          simpa [cr, cf, callRet, hostResult, LowerProofs.bindBlockParams, hokP,
+            bindParallelVals] using hstep
+        have hgJump : GuardedFuture ctx callerKont.site cr cf :=
+          GuardedFuture.single (fun l hl => hg1 l hl cr rfl rfl rfl) hjumpStep
+        change ABIFramesScoped ctx x (modeOf ctx ok.irLoc.helperLabel?) cf
+          ok.irLoc.helperLabel? ok.kont k ks' cs'
+        rw [hokKont, hpar]
+        exact ABIFramesScoped.transport hrest (hgCall.trans hgJump) hst
+
+theorem checkFallibleReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
+    (h : checkFallibleReturnLift ctx n = true) : NodeSimulationABI ctx n :=
+  fun ks x ms ic cs hr hp =>
+    checkFallibleReturnLiftFacts_step [] ctx n h ks x ms ic cs hr hp (by simp [FactsHold])
+
+theorem checkFallibleReturnLiftFacts_sound (ctx : LowerCtx) (n : LowerNode)
+    (h : checkFallibleReturnLiftFacts
+      (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ctx n = true) :
+    NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
   intro ks x ms ic cs hr hp
-  exact hsim ks x ms ic cs hr hp.1
+  obtain ⟨hr, hfacts⟩ := withFacts_rel.mp hr
+  have hhere : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st := by
+    obtain ⟨_, _, _, _, _, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hr
+    exact cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
+  obtain ⟨ht, hn⟩ := checkFallibleReturnLiftFacts_step _ ctx n h ks x ms ic cs hr hp hhere
+  refine ⟨ht, ?_⟩
+  intro code env k mc hs
+  obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ := hn code env k mc hs
+  exact ⟨j, hj, n', ks', ic', cs', hnode, hseg,
+    withFacts_rel.mpr ⟨hr', StackSegs_preserves_facts (compute_checked ctx.target) hseg hfacts⟩⟩
 
 /-- Only an actual successful step may use a scalar hardware return (including erased-unit returns
     that optionally materialize a dummy constant before `.ret`). -/

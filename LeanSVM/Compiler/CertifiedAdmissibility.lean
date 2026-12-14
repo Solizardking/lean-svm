@@ -887,9 +887,71 @@ theorem strict_runtime_outcome
   exact strict_runtime_outcome_of_checked hv ho hm hg he
     (sourceCorrespondence_of_runEntry_refines model hlean hmono) hlower ha hi hr
 
+/-- Cursor-aware strict compiler bridge for programs using `rawStackAlloc` alongside full ABI.
+Preserves exact return code, all non-cursor host effects, every account byte, fault freedom,
+and determinism without weakening `.exactHost` guarantees. -/
+theorem strict_runtime_outcome_cursor
+    (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions) (r : CertifiedCompileResult)
+    {t : LowerEvidence} {f : Entrypoint}
+    (hc : compileEntrypointCertifiedStrict env entry opts = .ok r) (ht : r.lowerEvidence? = some t)
+    (hcurFlag : t.cursorScratch = true)
+    (hs : SourceCorrespondence f t.monoProg t.rodata)
+    {x : Input} {s post : SvmState} {rc : UInt64}
+    {priv : Input → Ptr → Prop}
+    (hscratch : LowerABIEndToEnd.ReachableScratchAt priv
+      ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩ (abiObservationInput x))
+    (haccess : ∀ st, LowerSemantics.MonoStepStar t.monoProg t.rodata
+      (LowerSemantics.MonoState.init t.monoProg (abiObservationInput x)) st →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate
+        ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩
+        { abiObservationInput x with privateRegion := priv (abiObservationInput x) } st)
+    (hfrontier : LowerABIEndToEnd.Cursor.ReachableFrontierAt
+      ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩ (abiObservationInput x))
+    (hclock : LowerABIEndToEnd.ReachableDisplacedClockAt priv
+      ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩ (abiObservationInput x))
+    (hprivate : ∀ addr, priv (abiObservationInput x) addr → (abiObservationInput x).privateRegion addr)
+    (ha : RuntimeAdmissibility r.optProg r.entryCert r.helperCerts x)
+    (hi : InputRep x s) (hr : SolanaM.runEntry (f x.ptr) s = (rc, post)) :
+    ∃ a z, a.elfBytes = r.elfBytes ∧ ArtifactBinding a r.insns r.optProg.rodata ∧
+      MachineHalts r.insns r.optProg.rodata x z ∧ z.retCode = rc ∧
+      observeHost z.finalHost = observeHost post.toMeta ∧
+      (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = post.mem addr) ∧
+      (∀ n, (machineRun r.insns r.optProg.rodata n (initState x)).status ≠ .trapped) ∧
+      (∀ other, MachineHalts r.insns r.optProg.rodata x other → other = z) := by
+  obtain ⟨ev, hev, _, _, _, _, hcur⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
+  have hevt : ev = t := Option.some.inj (hev.symm.trans ht)
+  subst ev
+  have ho := (compileEntrypointCertifiedWith_certifies_all .strict env entry opts r hc).2.1
+  obtain ⟨hm, hg⟩ := CertifiedEndToEnd.strict_checks env entry opts r hc
+  obtain ⟨c, hcore, _, hp, _, hec, hhs, hi', _, _, _, _, _, _⟩ :=
+    compileEntrypointCertifiedWith_facts .strict env entry opts r hc
+  have he : r.insns = certifiedInsns r.optProg r.entryCert r.helperCerts := by
+    rw [hi', hp, hec, hhs]
+    exact (compileEntrypointCertifiedCore_facts env entry c hcore).2.2.2.2.2.2.2
+  let xa := abiObservationInput x
+  have hl := hcur hcurFlag priv xa hscratch haccess hfrontier hclock
+  obtain ⟨y, hy, hrep⟩ := hs xa s hi rc post hr
+  obtain ⟨z, hz, hobs⟩ := compose_validated_lower_and_machine_cursor_obs
+    (spillPriv := fun _ => x.privateRegion) hl ho hm (machineAdmissible_of_runtime ha) hy
+  have hz' : MachineHalts r.insns r.optProg.rodata x z := by
+    rwa [he]
+  have hsep : ∀ addr, ¬ xa.privateRegion addr →
+      ¬ CombinedPrivate priv (fun _ => x.privateRegion) xa addr := by
+    intro addr hvisible hp
+    exact hp.elim (fun h => hvisible (hprivate addr h)) (fun h => hvisible (Or.inr h))
+  have hsourceObs : ObsEq xa ⟨rc, post.mem, post.toMeta⟩ y :=
+    ⟨hrep.1.symm, hrep.2.1.symm, MemAgreeOutside.symm hrep.2.2⟩
+  have hout : CursorObsEq xa ⟨rc, post.mem, post.toMeta⟩ z :=
+    hsourceObs.cursor.trans ⟨hobs.1, hobs.2.1, fun addr hv => hobs.2.2 addr (hsep addr hv)⟩
+  obtain ⟨a, hab, hb⟩ := artifact_of_certifiedImage (checkCertifiedImage_sound r hg)
+  exact ⟨a, z, hab, hb, hz', hout.1.symm, hout.2.1.symm,
+    fun addr had => (hout.2.2 addr (abiObservationInput_account_visible ha addr had)).symm,
+    machineHalts_fault_free hz', fun other ho => machineHalts_deterministic _ _ _ _ _ ho hz'⟩
+
 end LeanSVM.Compiler.CertifiedAdmissibility
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifiedAdmissibility."
 
 
 #print axioms LeanSVM.Compiler.CertifiedAdmissibility.validated_stackAlloc_runtime_observations
+#print axioms LeanSVM.Compiler.CertifiedAdmissibility.strict_runtime_outcome_cursor

@@ -27,15 +27,23 @@ structure Sig where
   extra : Nat
   unitOK : Bool
   unitCtor : Bool := false
+  boolOK : Bool := false
+  anyUnit : Bool := false
   deriving DecidableEq
 
-/-- The source representation of a unit-success payload (either erased or zero-field `Unit.unit`). -/
+/-- The source representation of a unit-success payload (`erased`, `Unit.unit`, or `unitAny`). -/
 def Sig.unitPayload (sg : Sig) : VarRep :=
-  if sg.unitCtor then .ctorTag 0 [] else .erased
+  if sg.anyUnit then .unitAny else if sg.unitCtor then .ctorTag 0 [] else .erased
 
-/-- The source runtime value of a unit-success payload. -/
-def Sig.unitVal (sg : Sig) : MonoVal :=
-  if sg.unitCtor then .ctor 0 [] else .erased
+/-- Source payload representations accepted by a unit/erased fallible success return. -/
+def Sig.unitPayloadAccepts (sg : Sig) (r : VarRep) : Bool :=
+  if sg.anyUnit then r == .erased || r == .ctorTag 0 [] || r == .unitAny
+  else if sg.unitCtor then r == .ctorTag 0 []
+  else r == .erased
+
+/-- Payload representation for a non-unit fallible success arm. -/
+def Sig.okPayloadRep (sg : Sig) (r : VReg) : VarRep :=
+  LowerHelpers.okResultRep sg.boolOK r
 
 /-- `none` uses the scalar return register. -/
 abbrev Mode := Option Sig
@@ -343,17 +351,20 @@ theorem callSyntax_zeros {ctx : LowerCtx} {n : LowerNode} {call : CallSyntax}
           rfl
       next => contradiction
 
-/-- The source destination, both resume nodes, and the erased-success convention. -/
-def fallibleArms? (ctx : LowerCtx) (n : LowerNode) : Option (LowerNode × LowerNode × Bool × Bool) := do
+/-- The source destination, both resume nodes, and the `(unitOK, unitCtor, boolOK, anyUnit)` mode. -/
+def fallibleArms? (ctx : LowerCtx) (n : LowerNode) :
+    Option (LowerNode × LowerNode × Bool × Bool × Bool × Bool) := do
   let .letBind dst (.app _ _) _ := n.srcCode | none
   let [_, ok, err] := n.succs | none
   let s ← ctx.cert.nodes[ok]?
   let e ← ctx.cert.nodes[err]?
   let some (.ctorTag 1 [.reg _, .erased]) := e.varMap.lookup? dst | none
   match s.varMap.lookup? dst with
-  | some (.ctorTag 0 [.reg _, .erased]) => pure (s, e, false, false)
-  | some (.ctorTag 0 [.erased, .erased]) => pure (s, e, true, false)
-  | some (.ctorTag 0 [.ctorTag 0 [], .erased]) => pure (s, e, true, true)
+  | some (.ctorTag 0 [.reg _, .erased]) => pure (s, e, false, false, false, false)
+  | some (.ctorTag 0 [.boolReg _, .erased]) => pure (s, e, false, false, true, false)
+  | some (.ctorTag 0 [.erased, .erased]) => pure (s, e, true, false, false, false)
+  | some (.ctorTag 0 [.ctorTag 0 [], .erased]) => pure (s, e, true, true, false, false)
+  | some (.ctorTag 0 [.unitAny, .erased]) => pure (s, e, true, false, false, true)
   | _ => none
 
 /-- A packed call location starts at its address materialization and retains every store. -/
@@ -419,13 +430,13 @@ def siteMode? (ctx : LowerCtx) (n : LowerNode) : Option Mode := do
   match n.rule, n.succs with
   | .helperCall, [_, _] | .argPack, [_, _] => pure none
   | .helperCall, [_, _, _] | .argPack, [_, _, _] => do
-    let (_, _, unitOK, unitCtor) ← fallibleArms? ctx n
+    let (_, _, unitOK, unitCtor, boolOK, anyUnit) ← fallibleArms? ctx n
     let f ← findHelper? ctx.target.helpers.toList call.label
     let out ← f.params.toList.getLast?
     let extra := match call.pack with
       | none => 0
       | some p => p.stores.length
-    pure (some ⟨out, extra, unitOK, unitCtor⟩)
+    pure (some ⟨out, extra, unitOK, unitCtor, boolOK, anyUnit⟩)
   | _, _ => none
 
 /-- Only call-rule nodes select the convention, even when other nodes share their IR location. -/
@@ -520,7 +531,8 @@ def FallibleWaitFor (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCod
       ResumeWait ctx dst body e c depth parent tag none (.ctorTag 0 [sg.unitPayload, .erased]) ok
     else ∃ r, okPayload = some r ∧ okBlk.stmts.toList.head? = some (.loadStack .b8 r okOff) ∧
       ok.irLoc.stmtIdx = 1 ∧
-      ResumeWait ctx dst body e c depth parent tag (some r) (.ctorTag 0 [.reg r, .erased]) ok) ∧
+      ResumeWait ctx dst body e c depth parent tag (some r)
+        (.ctorTag 0 [sg.okPayloadRep r, .erased]) ok) ∧
     errBlk.stmts.toList.head? = some (.loadStack .b8 errPayload errOff) ∧ err.irLoc.stmtIdx = 1 ∧
     ResumeWait ctx dst body e c depth parent tag (some errPayload)
       (.ctorTag 1 [.reg errPayload, .erased]) err
@@ -1207,10 +1219,15 @@ def checkFallibleResumes (ctx : LowerCtx) (n : LowerNode) (call : CallSyntax)
     return common && decide (ok.irLoc.stmtIdx = 0 ∧
       resumeArmSafe ctx n ok dst body tag none (.ctorTag 0 [sg.unitPayload, .erased]))
   else
-    let some (.ctorTag 0 [.reg okReg, .erased]) := ok.varMap.lookup? dst | return false
+    let okReg? : Option VReg := match ok.varMap.lookup? dst with
+      | some (.ctorTag 0 [.reg r, .erased]) => if !sg.boolOK then some r else none
+      | some (.ctorTag 0 [.boolReg r, .erased]) => if sg.boolOK then some r else none
+      | _ => none
+    let some okReg := okReg? | return false
     return common && decide (okBlk.stmts.toList.head? = some (.loadStack .b8 okReg okOff) ∧
       ok.irLoc.stmtIdx = 1 ∧
-      resumeArmSafe ctx n ok dst body tag (some okReg) (.ctorTag 0 [.reg okReg, .erased]))
+      resumeArmSafe ctx n ok dst body tag (some okReg)
+        (.ctorTag 0 [sg.okPayloadRep okReg, .erased]))
 
 /-- Reconstruct the positional call operands for the packed and standalone forms. -/
 def callArgs? (ctx : LowerCtx) (n : LowerNode) (call : CallSyntax) (pack : Pack)
@@ -1671,7 +1688,7 @@ private theorem checkFallibleResumes_wait {ctx : LowerCtx} {n s : LowerNode}
               else ∃ r, payload = some r ∧ okBlk.stmts.toList.head? = some (.loadStack .b8 r okOff) ∧
                 s.irLoc.stmtIdx = 1 ∧
                 ResumeWait ctx dst body env caller depth n.irLoc.helperLabel? tag (some r)
-                  (.ctorTag 0 [.reg r, .erased]) s) :
+                  (.ctorTag 0 [sg.okPayloadRep r, .erased]) s) :
             ∃ je' err, [je] = [je'] ∧ ctx.cert.nodes[je']? = some err ∧
               FallibleWaitFor ctx x dst body env ⟨jr, call.dst⟩ caller depth n.irLoc.helperLabel? sg je' s err := by
           obtain ⟨hbranch, hsize, hokparams, herrparams, herrload, herridx, herrsafe⟩ := hcommon
@@ -2072,11 +2089,11 @@ theorem checkFallibleCall_sound (ctx : LowerCtx) (n : LowerNode)
 /-- Reloading a selected private result word restores the caller's source constructor. -/
 private theorem resume_payload_with {K : KontSpec} {ctx : LowerCtx} {x : Input} {dst : MonoVar}
     {body : MonoCode} {e : MonoEnv} {caller : IRCursor} {depth : Nat}
-    {parent : Option String} {tag payload : VReg} {t : Nat} {s : LowerNode}
+    {parent : Option String} {tag payload : VReg} {t : Nat} {boolPayload : Bool} {s : LowerNode}
     {off : Int16} {blk : Block} {mem : UInt64 → UInt8} {host : CompileProofs.SvmMeta}
     {mc : MonoMach} {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor}
     (hw : ResumeWait ctx dst body e caller depth parent tag (some payload)
-      (.ctorTag t [.reg payload, .erased]) s)
+      (.ctorTag t [LowerHelpers.okResultRep boolPayload payload, .erased]) s)
     (hb : findBlock? caller.func.blocks.toList s.irLoc.blockId = some blk)
     (hl : blk.stmts.toList.head? = some (.loadStack .b8 payload off))
     (hi : s.irLoc.stmtIdx = 1)
@@ -2085,8 +2102,10 @@ private theorem resume_payload_with {K : KontSpec} {ctx : LowerCtx} {x : Input} 
     (hsp : caller.st.stackPtr = x.initStackSp + UInt64.ofNat (4096 * ks.length))
     (hro : caller.st.rodataBytes = ctx.target.rodata)
     (hd : depth = ks.length)
-    (v : UInt64)
+    (v : UInt64) (payVal : MonoVal)
     (hv : loadBytes mem (caller.st.stackPtr + signExt16 off) .b8 = v)
+    (hpay : ∀ st' : IRState, st'.vregs payload = v →
+      (LowerHelpers.okResultRep boolPayload payload).Matches st' payVal)
     (hk : stable (modeOf ctx parent) caller.st
         (((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg payload v) →
       K ctx s x
@@ -2098,7 +2117,7 @@ private theorem resume_payload_with {K : KontSpec} {ctx : LowerCtx} {x : Input} 
                     st := (caller.st.setMem mem).setVReg tag (UInt64.ofNat t), env := host }
     ∃ ce, IRSegs ctx.target cr ce ∧
       StateRelWith K ctx s ks x
-        (.running body (e.bind dst (.ctor t [.scalar v, .erased])) k mc) ce cs := by
+        (.running body (e.bind dst (.ctor t [payVal, .erased])) k mc) ce cs := by
   dsimp only
   let st := ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg payload v
   let ce : IRCursor :=
@@ -2122,9 +2141,9 @@ private theorem resume_payload_with {K : KontSpec} {ctx : LowerCtx} {x : Input} 
   · exact ⟨blk, hb, by simp [ce, hi, List.drop_one]⟩
   · intro p hpm
     by_cases heq : p.1 = dst
-    · refine ⟨.ctor t [.scalar v, .erased], by simp [MonoEnv.bind, heq], ?_⟩
+    · refine ⟨.ctor t [payVal, .erased], by simp [MonoEnv.bind, heq], ?_⟩
       rw [hdst p hpm heq]
-      simp [VarRep.Matches, VarRep.MatchesList, ce, st, IRState.setVReg]
+      exact ⟨rfl, hpay st (by simp [st, IRState.setVReg]), True.intro, True.intro⟩
     · obtain ⟨w, he, hw⟩ := hvars p hpm heq
       refine ⟨w, by simpa [MonoEnv.bind, heq] using he, ?_⟩
       exact matches_write payload v _ p.2 w ((hprotect payload (by simp)).1 p hpm heq)
@@ -2136,12 +2155,12 @@ private theorem resume_payload_with {K : KontSpec} {ctx : LowerCtx} {x : Input} 
 /-- Pop the helper, take its tag branch, and execute the selected payload reload. -/
 private theorem return_payload_step_with {K : KontSpec} {ctx : LowerCtx} {x : Input} {dst : MonoVar}
     {body : MonoCode} {e : MonoEnv} {caller ic ce : IRCursor}
-    {parent : Option String} {tag payload : VReg} {t : Nat} {s : LowerNode}
+    {parent : Option String} {tag payload : VReg} {t : Nat} {boolPayload : Bool} {s : LowerNode}
     {off : Int16} {blk resume : Block} {mem : UInt64 → UInt8}
     {mc : MonoMach} {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor}
     {lbl : String} {args : Array VReg}
     (hw : ResumeWait ctx dst body e caller ks.length parent tag (some payload)
-      (.ctorTag t [.reg payload, .erased]) s)
+      (.ctorTag t [LowerHelpers.okResultRep boolPayload payload, .erased]) s)
     (hc : caller.stmts = .call (some tag) lbl args :: [])
     (hb : findBlock? caller.func.blocks.toList caller.bid = some blk)
     (hbranch : evalIRTerm blk.term ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)) =
@@ -2154,8 +2173,10 @@ private theorem return_payload_step_with {K : KontSpec} {ctx : LowerCtx} {x : In
     (hh : ic.env = mc.host)
     (hsp : caller.st.stackPtr = x.initStackSp + UInt64.ofNat (4096 * ks.length))
     (hro : caller.st.rodataBytes = ctx.target.rodata)
-    (v : UInt64)
+    (v : UInt64) (payVal : MonoVal)
     (hv : loadBytes mem (caller.st.stackPtr + signExt16 off) .b8 = v)
+    (hpay : ∀ st' : IRState, st'.vregs payload = v →
+      (LowerHelpers.okResultRep boolPayload payload).Matches st' payVal)
     (hseg : IRSegs ctx.target ic ce)
     (hret : ce.Ret (UInt64.ofNat t) mem ic.env)
     (hk : stable (modeOf ctx parent) caller.st
@@ -2166,8 +2187,8 @@ private theorem return_payload_step_with {K : KontSpec} {ctx : LowerCtx} {x : In
                       env := ic.env } k ks cs) :
     ∃ cf, StackSegs ctx.target (ic :: caller :: cs) (cf :: cs) ∧
       StateRelWith K ctx s ks x
-        (.running body (e.bind dst (.ctor t [.scalar v, .erased])) k mc) cf cs := by
-  obtain ⟨cf, hload, hrel⟩ := resume_payload_with hw hr hl hi hm hh hsp hro rfl v hv hk
+        (.running body (e.bind dst (.ctor t [payVal, .erased])) k mc) cf cs := by
+  obtain ⟨cf, hload, hrel⟩ := resume_payload_with hw hr hl hi hm hh hsp hro rfl v payVal hv hpay hk
   refine ⟨cf, (StackSegs.of_segs hseg _).trans
     (.step (.pop hc hret) (StackSegs.of_segs ?_ _)), hrel⟩
   refine .step (.jump rfl hb hbranch hr (by simp [hp])) ?_
@@ -2182,32 +2203,62 @@ structure TaggedReturn where
   tagReg : VReg
   relative : Int16
 
+/-- Payload compatibility check for a tagged fallible return. -/
+def checkTaggedPayload (facts : List LowerRegFacts.RegFact) (t : Nat) (sg : Sig)
+    (payRep : VarRep) (source : VReg) : Bool :=
+  if t == 0 && sg.boolOK then
+    LowerHelpers.checkPayloadReturn true facts payRep source &&
+      LowerHelpers.payloadModeCompatible true payRep
+  else payRep == .reg source
+
 /-- Unsupported representations, including unproved dynamic tags, are rejected. -/
-def taggedReturn? (ctx : LowerCtx) (n : LowerNode) : Option TaggedReturn := do
+def taggedReturnWithFacts? (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx)
+    (n : LowerNode) : Option TaggedReturn := do
   let .ret v := n.srcCode | none
   let some sg := modeOf ctx n.irLoc.helperLabel? | none
-  let some (.ctorTag t [.reg payload, .erased]) := n.varMap.lookup? v | none
+  let some (.ctorTag t [payRep, .erased]) := n.varMap.lookup? v | none
   let f ← n.irLoc.func? ctx.target
   let b ← findBlock? f.blocks.toList n.irLoc.blockId
   let [.store .b8 out off source, .constImm tagReg tag] :=
     b.stmts.toList.drop n.irLoc.stmtIdx | none
-  if out = sg.out ∧ source = payload ∧ tag = UInt64.ofNat t ∧ b.term = .ret tagReg ∧
+  if out = sg.out ∧ checkTaggedPayload facts t sg payRep source = true ∧
+      tag = UInt64.ofNat t ∧ b.term = .ret tagReg ∧
       (t = 0 ∨ t = 1) ∧ (t = 0 → sg.unitOK = false) ∧
       off.toInt = resultOffset sg (t = 1) then
-    pure ⟨v, sg, t, payload, tagReg, off⟩
+    pure ⟨v, sg, t, source, tagReg, off⟩
   else none
 
+def taggedReturn? (ctx : LowerCtx) (n : LowerNode) : Option TaggedReturn :=
+  taggedReturnWithFacts? [] ctx n
+
 /-- Tagged returns require a pinned positive helper depth and complete dynamic edge coverage. -/
-def checkPayloadReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkPayloadReturnWithFacts (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
   n.rule == .fallibleRet && n.irLoc.helperLabel?.isSome &&
   (match n.irLoc.func? ctx.target with | some f => f.isEntry == false | none => false) &&
   (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
   canonicalReturnCoverage ctx.cert.nodes.size n.succs &&
-  (taggedReturn? ctx n).isSome
+  (taggedReturnWithFacts? facts ctx n).isSome
 
-theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
-    (h : VarRep.Matches st (.ctorTag t [.reg r, .erased]) val) :
-    ∃ v, val = .ctor t [.scalar v, .erased] ∧ st.vregs r = v := by
+def checkPayloadReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkPayloadReturnWithFacts [] ctx n
+
+private theorem okResultRep_transfer {boolPayload : Bool} {src dst : VReg}
+    {st st' : IRState} {v : MonoVal}
+    (h : (LowerHelpers.okResultRep boolPayload src).Matches st v)
+    (heq : st'.vregs dst = st.vregs src) :
+    (LowerHelpers.okResultRep boolPayload dst).Matches st' v := by
+  cases boolPayload with
+  | false =>
+    cases v
+    all_goals simp_all [LowerHelpers.okResultRep, VarRep.Matches]
+  | true =>
+    cases v
+    all_goals simp_all [LowerHelpers.okResultRep, VarRep.Matches]
+
+private theorem ctor_pair_matches {st : IRState} {t : Nat} {rep : VarRep} {val : MonoVal}
+    (h : VarRep.Matches st (.ctorTag t [rep, .erased]) val) :
+    ∃ a, val = .ctor t [a, .erased] ∧ rep.Matches st a := by
   cases val with
   | scalar => contradiction
   | nat => contradiction
@@ -2223,9 +2274,202 @@ theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
         cases vs with
         | cons => simp [VarRep.MatchesList] at h
         | nil =>
-          cases a
-          all_goals cases b
-          all_goals simp_all [VarRep.MatchesList, VarRep.Matches]
+          obtain ⟨ha, hb, _⟩ := h
+          have hb' : b = .erased := by
+            cases b
+            all_goals simp [VarRep.Matches] at hb
+            rfl
+          exact ⟨a, by rw [hb'], ha⟩
+
+theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
+    (h : VarRep.Matches st (.ctorTag t [.reg r, .erased]) val) :
+    ∃ v, val = .ctor t [.scalar v, .erased] ∧ st.vregs r = v := by
+  obtain ⟨a, rfl, ha⟩ := ctor_pair_matches h
+  cases a
+  all_goals simp_all [VarRep.Matches]
+
+/-- A checked tagged helper return stores the exact payload (with optional register facts) and
+    resumes its selected caller arm. -/
+theorem checkPayloadReturnWithFacts_step {K : KontSpec}
+    (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx) (n : LowerNode)
+    (h : checkPayloadReturnWithFacts facts ctx n = true)
+    (hempty : ∀ {x ic ks cs sg}, modeOf ctx n.irLoc.helperLabel? = some sg →
+      K ctx n x ic [] ks cs → False)
+    (hpop : ∀ {x ic dst body e k ks cs sg}, modeOf ctx n.irLoc.helperLabel? = some sg →
+      K ctx n x ic (.call dst body e :: k) ks cs →
+      ∃ fr ks' caller cs' parent errNode ok err,
+        ks = fr :: ks' ∧ cs = caller :: cs' ∧
+        FallibleWaitFor ctx x dst body e fr caller ks'.length parent sg errNode ok err ∧
+        (∃ ptr,
+          caller.stmts.head?.bind (fun st => match st with
+            | .call _ _ args => args.toList.getLast?
+            | _ => none) = some ptr ∧
+          ic.st.vregs sg.out = caller.st.vregs ptr) ∧
+        (∀ (s : LowerNode) (j : Nat) (resume blk : Block) (tag reload : VReg) (t : Nat) (off : Int16)
+            (mem : UInt64 → UInt8) (host : CompileProofs.SvmMeta) (lbl : String) (args : Array VReg) (v : UInt64),
+          (s = ok ∨ s = err) → ctx.cert.nodes[j]? = some s →
+          s.irLoc.helperLabel? = parent → s.srcCode = body →
+          caller.stmts = .call (some tag) lbl args :: [] →
+          findBlock? caller.func.blocks.toList caller.bid = some blk →
+          evalIRTerm blk.term ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)) =
+            .jump s.irLoc.blockId #[] →
+          findBlock? caller.func.blocks.toList s.irLoc.blockId = some resume →
+          resume.params = #[] →
+          resume.stmts.toList.head? = some (.loadStack .b8 reload off) →
+          loadBytes mem (caller.st.stackPtr + signExt16 off) .b8 = v →
+          stable (modeOf ctx parent) caller.st
+            (((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg reload v) →
+          K ctx s x
+            { caller with bid := s.irLoc.blockId, stmts := resume.stmts.toList.tail
+                          st := ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg reload v
+                          env := host } k ks' cs')) :
+    ∀ ks x ms ic cs, StateRelWith K ctx n ks x ms ic cs → ABIScratch ctx x ms →
+      LowerRegFacts.FactsHold facts ic.st →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧ ObsEq x y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          StateRelWith K ctx n' ks' x (.running code env k mc) ic' cs') := by
+  simp only [checkPayloadReturnWithFacts, LowerHelpers.canonicalReturnCoverage_iff,
+    Bool.and_eq_true, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hedges⟩, h⟩ := h
+  obtain ⟨site, hsite⟩ := Option.isSome_iff_exists.mp h
+  unfold taggedReturnWithFacts? at hsite
+  dsimp only [Bind.bind, Option.bind, Pure.pure] at hsite
+  split at hsite
+  all_goals try contradiction
+  rename_i v hcode
+  split at hsite
+  all_goals try contradiction
+  rename_i sg hmode
+  split at hsite
+  all_goals try contradiction
+  rename_i t payRep hlookup
+  split at hsite
+  all_goals try contradiction
+  rename_i f hf
+  try dsimp only at hsite
+  split at hsite
+  all_goals try contradiction
+  rename_i blk hblk
+  try dsimp only at hsite
+  split at hsite
+  all_goals try contradiction
+  rename_i out off source tagReg tag hstmts
+  split at hsite
+  all_goals try contradiction
+  rename_i hchecks
+  obtain ⟨hout, hpayOK, htag, hterm, htags, hunit, hoff⟩ := hchecks
+  subst out tag
+  intro ks x ms ic cs hrel _ hhere
+  obtain ⟨code, env, k, mc, hms, hc, hk, hd, hfunc, hb,
+    ⟨b, hblock, htail⟩, hm, hh, hsp, hro, hv, hj⟩ := hrel
+  have hff : f = ic.func := Option.some.inj (hf.symm.trans hfunc)
+  subst f
+  rw [← hb, hblock] at hblk
+  cases Option.some.inj hblk
+  obtain ⟨val, heval, hmatch⟩ := hv _ (LowerControl.lookup_mem hlookup)
+  obtain ⟨payVal, rfl, hpayMatch⟩ := ctor_pair_matches hmatch
+  have hboolMatch : (LowerHelpers.okResultRep (t == 0 && sg.boolOK) source).Matches ic.st payVal := by
+    unfold checkTaggedPayload at hpayOK
+    by_cases htb : (t == 0 && sg.boolOK) = true
+    · simp only [htb, ↓reduceIte, Bool.and_eq_true] at hpayOK ⊢
+      exact LowerHelpers.payloadReturn_sound hpayOK.1 hpayOK.2 hhere hpayMatch
+    · have htbf : (t == 0 && sg.boolOK) = false := Bool.eq_false_iff.mpr htb
+      simp only [htbf, Bool.false_eq_true, ↓reduceIte, beq_iff_eq] at hpayOK ⊢
+      subst payRep
+      exact hpayMatch
+  let value : UInt64 := ic.st.vregs source
+  obtain ⟨ce, hseg, hret⟩ := tagged_return_run ctx.target ic blk sg.out source tagReg off
+    (UInt64.ofNat t) hblock (htail.trans hstmts) hterm
+  subst ms
+  rw [hc, hcode]
+  refine ⟨?_, ?_⟩
+  · intro y hstep
+    cases hstep with
+    | retTop he =>
+      exact False.elim (hempty hmode hk)
+  · intro code' env' k' mc' hstep
+    cases hstep with
+    | @retFrame _ _ dst _ saved _ _ _ he =>
+      rw [heval] at he
+      cases he
+      obtain ⟨fr, ks, caller, cs, parent, errNode, ok, err, rfl, rfl, hw, hp, hrestore⟩ :=
+        hpop hmode hk
+      obtain ⟨lbl, args, rest, tag, ptr, base, okOff, errOff,
+        blk, okBlk, errBlk, okPayload, errPayload, hcall, hdst, hlast, hptr,
+        hclass, hstack, hro', hparent, hok, herr, hb', hrest, hbranch,
+        hokBlk, herrBlk, hokParams, herrParams, hokOff, herrOff, hokExact,
+        herrExact, hokSlot, herrSlot, hsep, hokPrivate, herrPrivate,
+        hokWait, herrLoad, herrIdx, herrWait⟩ := hw
+      obtain ⟨ptr', hptr', houtput⟩ := hp
+      have hptrEq : ptr' = ptr := by
+        rw [hcall] at hptr'
+        simp only [List.head?_cons, Option.bind_some] at hptr'
+        exact Option.some.inj (hptr'.symm.trans hlast)
+      subst ptr'
+      subst rest
+      have finish (boolPayload : Bool) (s : LowerNode) (j : Nat) (resume : Block) (reload : VReg)
+          (slot : Int16) (hchoice : s = ok ∨ s = err)
+          (hbm : (LowerHelpers.okResultRep boolPayload source).Matches ic.st payVal)
+          (hs : ctx.cert.nodes[j]? = some s)
+          (hsBlk : findBlock? caller.func.blocks.toList s.irLoc.blockId = some resume)
+          (hsParams : resume.params = #[])
+          (hsLoad : resume.stmts.toList.head? = some (.loadStack .b8 reload slot))
+          (hsIdx : s.irLoc.stmtIdx = 1)
+          (hsWait : ResumeWait ctx dst code' saved caller ks.length parent tag (some reload)
+            (.ctorTag t [LowerHelpers.okResultRep boolPayload reload, .erased]) s)
+          (hsOffset : slot.toInt = base.toInt + off.toInt)
+          (hsPrivate : PrivateWord x caller.st.stackPtr slot)
+          (hsBranch : evalIRTerm blk.term
+            ((caller.st.setMem (storeBytes ic.st.mem
+              (ic.st.vregs sg.out + signExt16 off) .b8 value)).setVReg tag
+                (UInt64.ofNat t)) = .jump s.irLoc.blockId #[]) :
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: caller :: cs) (ic' :: cs') ∧
+            StateRelWith K ctx n' ks' x
+              (.running code' (saved.bind dst (.ctor t [payVal, .erased])) k' mc) ic' cs' := by
+        have haddr : ic.st.vregs sg.out + signExt16 off =
+            caller.st.stackPtr + signExt16 slot := by
+          rw [houtput, hptr]
+          exact offset_add _ _ _ _ hsOffset
+        have hm' := private_store hm hsPrivate value
+        rw [← haddr] at hm'
+        have hv' : loadBytes
+            (storeBytes ic.st.mem (ic.st.vregs sg.out + signExt16 off) .b8 value)
+            (caller.st.stackPtr + signExt16 slot) .b8 = value := by
+          rw [haddr]
+          exact pack_roundtrip _ _ _ _
+        obtain ⟨cf, hsteps, hrel⟩ := return_payload_step_with hsWait hcall hb' hsBranch hsBlk
+          hsParams hsLoad hsIdx hm' hh hstack hro' value payVal hv'
+          (fun st' hreg => okResultRep_transfer hbm hreg) hseg hret
+          (fun hst => hrestore s j resume blk tag reload t slot _ ic.env lbl args value
+            hchoice hs hsWait.2.1 hsWait.1 hcall hb' hsBranch hsBlk hsParams hsLoad hv' hst)
+        have hj : j ∈ n.succs := by
+          have hlt := Array.getElem?_eq_some_iff.mp hs
+          exact List.contains_iff_mem.mp (hedges j (List.mem_range.mpr hlt.1))
+        exact ⟨j, hj, s, ks, cf, cs, hs, hsteps, hrel⟩
+      rcases htags with ht | ht
+      · subst t
+        have hu := hunit rfl
+        simp only [hu, Bool.false_eq_true, ↓reduceIte] at hokWait
+        obtain ⟨r, hr, hload, hidx, hwait⟩ := hokWait
+        apply finish sg.boolOK ok fr.retNode okBlk r okOff (Or.inl rfl)
+          (by simpa using hboolMatch) hok hokBlk hokParams hload hidx
+          (by simpa [Sig.okPayloadRep] using hwait)
+        · simpa [hoff] using hokOff
+        · exact hokPrivate
+        · simp [hbranch, evalIRTerm, IRState.setVReg, CmpOp.evalU64,
+            show signExt32 (0 : Int32) = 0 from rfl]
+      · subst t
+        apply finish false err errNode errBlk errPayload errOff (Or.inr rfl)
+          (by simpa using hboolMatch) herr herrBlk herrParams
+          herrLoad herrIdx (by simpa [LowerHelpers.okResultRep] using herrWait)
+        · simpa [hoff] using herrOff
+        · exact herrPrivate
+        · simp [hbranch, evalIRTerm, IRState.setVReg, CmpOp.evalU64,
+            show signExt32 (0 : Int32) = 0 from rfl]
 
 /-- A checked tagged helper return stores the exact payload and resumes its selected caller arm. -/
 theorem checkPayloadReturn_sound_with {K : KontSpec} (ctx : LowerCtx) (n : LowerNode)
@@ -2260,137 +2504,10 @@ theorem checkPayloadReturn_sound_with {K : KontSpec} (ctx : LowerCtx) (n : Lower
             { caller with bid := s.irLoc.blockId, stmts := resume.stmts.toList.tail
                           st := ((caller.st.setMem mem).setVReg tag (UInt64.ofNat t)).setVReg reload v
                           env := host } k ks' cs')) :
-    NodeSimulationWith K (ABIScratch ctx) ctx n := by
-  simp only [checkPayloadReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, hdepth⟩, hedges⟩, h⟩ := h
-  have hpositive : ∃ d, n.callDepth? = some (d + 1) := by
-    cases heq : n.callDepth? with
-    | none => simp [heq] at hdepth
-    | some depth =>
-      cases depth with
-      | zero => simp [heq] at hdepth
-      | succ d => exact ⟨d, rfl⟩
-  obtain ⟨d, hpositive⟩ := hpositive
-  obtain ⟨site, hsite⟩ := Option.isSome_iff_exists.mp h
-  unfold taggedReturn? at hsite
-  dsimp only [Bind.bind, Option.bind, Pure.pure] at hsite
-  split at hsite
-  all_goals try contradiction
-  rename_i v hcode
-  split at hsite
-  all_goals try contradiction
-  rename_i sg hmode
-  split at hsite
-  all_goals try contradiction
-  rename_i t payload hlookup
-  split at hsite
-  all_goals try contradiction
-  rename_i f hf
-  try dsimp only at hsite
-  split at hsite
-  all_goals try contradiction
-  rename_i blk hblk
-  try dsimp only at hsite
-  split at hsite
-  all_goals try contradiction
-  rename_i out off source tagReg tag hstmts
-  split at hsite
-  all_goals try contradiction
-  rename_i hchecks
-  obtain ⟨hout, hsource, htag, hterm, htags, hunit, hoff⟩ := hchecks
-  subst out source tag
-  intro ks x ms ic cs hrel _
-  obtain ⟨code, env, k, mc, hms, hc, hk, hd, hfunc, hb,
-    ⟨b, hblock, htail⟩, hm, hh, hsp, hro, hv, hj⟩ := hrel
-  have hff : f = ic.func := Option.some.inj (hf.symm.trans hfunc)
-  subst f
-  rw [← hb, hblock] at hblk
-  cases Option.some.inj hblk
-  obtain ⟨val, heval, hmatch⟩ := hv _ (LowerControl.lookup_mem hlookup)
-  obtain ⟨value, rfl, hpayload⟩ := scalar_ctor_matches hmatch
-  obtain ⟨ce, hseg, hret⟩ := tagged_return_run ctx.target ic blk sg.out payload tagReg off
-    (UInt64.ofNat t) hblock (htail.trans hstmts) hterm
-  subst ms
-  rw [hc, hcode]
-  refine ⟨?_, ?_⟩
-  · intro y hstep
-    cases hstep with
-    | retTop he =>
-      exact False.elim (hempty hmode hk)
-  · intro code' env' k' mc' hstep
-    cases hstep with
-    | @retFrame _ _ dst _ saved _ _ _ he =>
-      rw [heval] at he
-      cases he
-      obtain ⟨fr, ks, caller, cs, parent, errNode, ok, err, rfl, rfl, hw, hp, hrestore⟩ :=
-        hpop hmode hk
-      obtain ⟨lbl, args, rest, tag, ptr, base, okOff, errOff,
-        blk, okBlk, errBlk, okPayload, errPayload, hcall, hdst, hlast, hptr,
-        hclass, hstack, hro', hparent, hok, herr, hb', hrest, hbranch,
-        hokBlk, herrBlk, hokParams, herrParams, hokOff, herrOff, hokExact,
-        herrExact, hokSlot, herrSlot, hsep, hokPrivate, herrPrivate,
-        hokWait, herrLoad, herrIdx, herrWait⟩ := hw
-      obtain ⟨ptr', hptr', houtput⟩ := hp
-      have hptrEq : ptr' = ptr := by
-        rw [hcall] at hptr'
-        simp only [List.head?_cons, Option.bind_some] at hptr'
-        exact Option.some.inj (hptr'.symm.trans hlast)
-      subst ptr'
-      subst rest
-      have finish (s : LowerNode) (j : Nat) (resume : Block) (reload : VReg)
-          (slot : Int16) (hchoice : s = ok ∨ s = err)
-          (hs : ctx.cert.nodes[j]? = some s)
-          (hsBlk : findBlock? caller.func.blocks.toList s.irLoc.blockId = some resume)
-          (hsParams : resume.params = #[])
-          (hsLoad : resume.stmts.toList.head? = some (.loadStack .b8 reload slot))
-          (hsIdx : s.irLoc.stmtIdx = 1)
-          (hsWait : ResumeWait ctx dst code' saved caller ks.length parent tag (some reload)
-            (.ctorTag t [.reg reload, .erased]) s)
-          (hsOffset : slot.toInt = base.toInt + off.toInt)
-          (hsPrivate : PrivateWord x caller.st.stackPtr slot)
-          (hsBranch : evalIRTerm blk.term
-            ((caller.st.setMem (storeBytes ic.st.mem
-              (ic.st.vregs sg.out + signExt16 off) .b8 value)).setVReg tag
-                (UInt64.ofNat t)) = .jump s.irLoc.blockId #[]) :
-          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
-            StackSegs ctx.target (ic :: caller :: cs) (ic' :: cs') ∧
-            StateRelWith K ctx n' ks' x
-              (.running code' (saved.bind dst (.ctor t [.scalar value, .erased])) k' mc) ic' cs' := by
-        have haddr : ic.st.vregs sg.out + signExt16 off =
-            caller.st.stackPtr + signExt16 slot := by
-          rw [houtput, hptr]
-          exact offset_add _ _ _ _ hsOffset
-        have hm' := private_store hm hsPrivate value
-        rw [← haddr] at hm'
-        have hv' : loadBytes
-            (storeBytes ic.st.mem (ic.st.vregs sg.out + signExt16 off) .b8 value)
-            (caller.st.stackPtr + signExt16 slot) .b8 = value := by
-          rw [haddr]
-          exact pack_roundtrip _ _ _ _
-        rw [hpayload] at hret
-        obtain ⟨cf, hsteps, hrel⟩ := return_payload_step_with hsWait hcall hb' hsBranch hsBlk
-          hsParams hsLoad hsIdx hm' hh hstack hro' value hv' hseg hret
-          (fun hst => hrestore s j resume blk tag reload t slot _ ic.env lbl args value
-            hchoice hs hsWait.2.1 hsWait.1 hcall hb' hsBranch hsBlk hsParams hsLoad hv' hst)
-        have hj : j ∈ n.succs := by
-          have hlt := Array.getElem?_eq_some_iff.mp hs
-          exact List.contains_iff_mem.mp (hedges j (List.mem_range.mpr hlt.1))
-        exact ⟨j, hj, s, ks, cf, cs, hs, hsteps, hrel⟩
-      rcases htags with ht | ht
-      · subst t
-        have hu := hunit rfl
-        simp only [hu, Bool.false_eq_true, ↓reduceIte] at hokWait
-        obtain ⟨r, hr, hload, hidx, hwait⟩ := hokWait
-        apply finish ok fr.retNode okBlk r okOff (Or.inl rfl) hok hokBlk hokParams hload hidx hwait
-        · simpa [hoff] using hokOff
-        · exact hokPrivate
-        · simp [hbranch, evalIRTerm, IRState.setVReg, CmpOp.evalU64, show signExt32 (0 : Int32) = 0 from rfl]
-      · subst t
-        apply finish err errNode errBlk errPayload errOff (Or.inr rfl) herr herrBlk herrParams
-          herrLoad herrIdx herrWait
-        · simpa [hoff] using herrOff
-        · exact herrPrivate
-        · simp [hbranch, evalIRTerm, IRState.setVReg, CmpOp.evalU64, show signExt32 (0 : Int32) = 0 from rfl]
+    NodeSimulationWith K (ABIScratch ctx) ctx n :=
+  fun ks x ms ic cs hrel hinv =>
+    checkPayloadReturnWithFacts_step [] ctx n h hempty hpop ks x ms ic cs hrel hinv
+      (fun _ hf => nomatch hf)
 
 theorem checkPayloadReturn_sound (ctx : LowerCtx) (n : LowerNode)
     (h : checkPayloadReturn ctx n = true) : ABISim ctx n := by
@@ -2413,7 +2530,8 @@ theorem checkPayloadReturn_sound (ctx : LowerCtx) (n : LowerNode)
 def unitReturn? (ctx : LowerCtx) (n : LowerNode) : Option (Sig × VReg × VReg × Int16) := do
   let .ret v := n.srcCode | none
   let some sg := modeOf ctx n.irLoc.helperLabel? | none
-  if sg.unitOK = false ∨ n.varMap.lookup? v ≠ some (.ctorTag 0 [sg.unitPayload, .erased]) then none else do
+  let some (.ctorTag 0 [payRep, .erased]) := n.varMap.lookup? v | none
+  if sg.unitOK = false ∨ sg.unitPayloadAccepts payRep = false then none else do
     let f ← n.irLoc.func? ctx.target
     let b ← findBlock? f.blocks.toList n.irLoc.blockId
     let [.constImm payload 0, .store .b8 out off source, .constImm tagReg 0] :=
@@ -2442,10 +2560,49 @@ private theorem unit_return_run (p : Program) (ic : IRCursor) (blk : Block)
   refine ⟨ce, .step (.plain hstmts rfl rfl) hs, ?_⟩
   simpa [c1, IRState.setVReg, Ne.symm hne] using hr
 
+private theorem unitPayload_of_accepts (sg : Sig) (r : VarRep) (st st' : IRState) (a : MonoVal)
+    (ha : sg.unitPayloadAccepts r = true) (hm : r.Matches st a) :
+    sg.unitPayload.Matches st' a := by
+  cases hany : sg.anyUnit with
+  | true =>
+    simp only [Sig.unitPayloadAccepts, Sig.unitPayload, hany, ↓reduceIte,
+      Bool.or_eq_true, beq_iff_eq] at ha ⊢
+    rcases ha with (rfl | rfl) | rfl
+    · cases a
+      all_goals simp_all [VarRep.Matches]
+    · cases a with
+      | ctor t fs =>
+        obtain ⟨rfl, hfs⟩ := hm
+        cases fs
+        · exact Or.inr rfl
+        · simp [VarRep.MatchesList] at hfs
+      | _ => simp [VarRep.Matches] at hm
+    · exact hm
+  | false =>
+    cases huc : sg.unitCtor with
+    | true =>
+      simp only [Sig.unitPayloadAccepts, Sig.unitPayload, hany, huc, Bool.false_eq_true,
+        ↓reduceIte, beq_iff_eq] at ha ⊢
+      subst r
+      cases a with
+      | ctor t fs =>
+        obtain ⟨rfl, hfs⟩ := hm
+        cases fs
+        · exact ⟨rfl, True.intro⟩
+        · simp [VarRep.MatchesList] at hfs
+      | _ => simp [VarRep.Matches] at hm
+    | false =>
+      simp only [Sig.unitPayloadAccepts, Sig.unitPayload, hany, huc, Bool.false_eq_true,
+        ↓reduceIte, beq_iff_eq] at ha ⊢
+      subst r
+      cases a
+      all_goals simp_all [VarRep.Matches]
+
 private theorem resume_unit_with {K : KontSpec} {ctx : LowerCtx} {x : Input} {dst : MonoVar} {sg : Sig}
     {body : MonoCode} {e : MonoEnv} {caller : IRCursor} {parent : Option String}
     {tag : VReg} {s : LowerNode} {blk : Block} {mem : UInt64 → UInt8} {host : CompileProofs.SvmMeta}
     {mc : MonoMach} {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor}
+    (pay : MonoVal) (hpay : sg.unitPayload.Matches ((caller.st.setMem mem).setVReg tag 0) pay)
     (hw : ResumeWait ctx dst body e caller ks.length parent tag none
       (.ctorTag 0 [sg.unitPayload, .erased]) s)
     (hb : findBlock? caller.func.blocks.toList s.irLoc.blockId = some blk)
@@ -2459,7 +2616,7 @@ private theorem resume_unit_with {K : KontSpec} {ctx : LowerCtx} {x : Input} {ds
         { caller with bid := s.irLoc.blockId, stmts := blk.stmts.toList
                       st := (caller.st.setMem mem).setVReg tag 0, env := host } k ks cs) :
     StateRelWith K ctx s ks x
-      (.running body (e.bind dst (.ctor 0 [sg.unitVal, .erased])) k mc)
+      (.running body (e.bind dst (.ctor 0 [pay, .erased])) k mc)
       { caller with bid := s.irLoc.blockId, stmts := blk.stmts.toList
                     st := (caller.st.setMem mem).setVReg tag 0, env := host } cs := by
   obtain ⟨hbody, hparent, hf, hdepth, hmem, hdst, hvars, hjps, hprotect, hout⟩ := hw
@@ -2472,12 +2629,9 @@ private theorem resume_unit_with {K : KontSpec} {ctx : LowerCtx} {x : Input} {ds
     ⟨blk, hb, by simp [hi]⟩, hm, hh, hsp, hro, ?_, ?_⟩
   · intro p hp
     by_cases heq : p.1 = dst
-    · refine ⟨.ctor 0 [sg.unitVal, .erased], by simp [MonoEnv.bind, heq], ?_⟩
+    · refine ⟨.ctor 0 [pay, .erased], by simp [MonoEnv.bind, heq], ?_⟩
       rw [hdst p hp heq]
-      cases huc : sg.unitCtor
-      · exact ⟨rfl, by simp [Sig.unitPayload, Sig.unitVal, huc, VarRep.Matches], True.intro, True.intro⟩
-      · exact ⟨rfl, by simp [Sig.unitPayload, Sig.unitVal, huc, VarRep.Matches, VarRep.MatchesList],
-          True.intro, True.intro⟩
+      exact ⟨rfl, hpay, True.intro, True.intro⟩
     · obtain ⟨v, he, hw⟩ := hvars p hp heq
       exact ⟨v, by simpa [MonoEnv.bind, heq] using he,
         matches_write tag 0 _ p.2 v ((hprotect tag (by simp)).1 p hp heq)
@@ -2527,15 +2681,18 @@ theorem checkUnitReturn_sound_with {K : KontSpec} (ctx : LowerCtx) (n : LowerNod
   rename_i sg hmode
   split at hsite
   all_goals try contradiction
+  rename_i payRep hlookup
+  split at hsite
+  all_goals try contradiction
   rename_i hchecks
   have hunit : sg.unitOK = true := by
     cases hu : sg.unitOK
     · exact False.elim (hchecks (Or.inl hu))
     · rfl
-  have hlookup : n.varMap.lookup? v = some (.ctorTag 0 [sg.unitPayload, .erased]) := by
-    by_cases hl : n.varMap.lookup? v = some (.ctorTag 0 [sg.unitPayload, .erased])
-    · exact hl
-    · exact False.elim (hchecks (Or.inr hl))
+  have hacc : sg.unitPayloadAccepts payRep = true := by
+    cases ha : sg.unitPayloadAccepts payRep
+    · exact False.elim (hchecks (Or.inr ha))
+    · rfl
   try dsimp only at hsite
   split at hsite
   all_goals try contradiction
@@ -2561,42 +2718,7 @@ theorem checkUnitReturn_sound_with {K : KontSpec} (ctx : LowerCtx) (n : LowerNod
   rw [← hb, hblock] at hblk
   cases Option.some.inj hblk
   obtain ⟨val, heval, hmatch⟩ := hv _ (LowerControl.lookup_mem hlookup)
-  have hval : val = .ctor 0 [sg.unitVal, .erased] := by
-    cases val with
-    | scalar => contradiction
-    | nat => contradiction
-    | erased => contradiction
-    | ctor tag vs =>
-      obtain ⟨rfl, hm⟩ := hmatch
-      cases vs with
-      | nil => contradiction
-      | cons a vs =>
-        cases vs with
-        | nil => simp [VarRep.MatchesList] at hm
-        | cons b vs =>
-          cases vs with
-          | cons => simp [VarRep.MatchesList] at hm
-          | nil =>
-            obtain ⟨ha, hb', _⟩ := hm
-            have hbEq : b = .erased := by
-              cases b
-              all_goals simp_all [VarRep.Matches]
-            subst hbEq
-            have haEq : a = sg.unitVal := by
-              cases huc : sg.unitCtor
-              · simp only [Sig.unitPayload, Sig.unitVal, huc, Bool.false_eq_true, ↓reduceIte] at ha ⊢
-                cases a
-                all_goals simp_all [VarRep.Matches]
-              · simp only [Sig.unitPayload, Sig.unitVal, huc, ↓reduceIte] at ha ⊢
-                cases a with
-                | ctor t' fs' =>
-                  obtain ⟨rfl, hfs'⟩ := ha
-                  cases fs' with
-                  | nil => rfl
-                  | cons _ _ => simp [VarRep.MatchesList] at hfs'
-                | _ => simp [VarRep.Matches] at ha
-            rw [haEq]
-  subst val
+  obtain ⟨pay, rfl, hpayMatch⟩ := ctor_pair_matches hmatch
   obtain ⟨ce, hseg, hret⟩ := unit_return_run ctx.target ic blk sg.out payload tagReg off
     hblock (htail.trans hstmts) hterm hne
   subst ms
@@ -2645,7 +2767,9 @@ theorem checkUnitReturn_sound_with {K : KontSpec} (ctx : LowerCtx) (n : LowerNod
         simpa [cf, LowerProofs.bindBlockParams, hokParams, bindParallelVals] using
           (IRSegs.single (IRStep.jump (p := ctx.target) (c := cr) rfl hb' hbr hokBlk
             (by simp [hokParams])))
-      have hrel := resume_unit_with hwait hokBlk hidx hm' hh hstack hro'
+      have hrel := resume_unit_with pay
+        (unitPayload_of_accepts sg payRep ic.st _ pay hacc hpayMatch)
+        hwait hokBlk hidx hm' hh hstack hro'
         (fun hst => hrestore blk okBlk tag mem ic.env lbl args hok hwait.2.1 hwait.1
           hcall hb' hbr hokBlk hokParams hst)
       have hj : fr.retNode ∈ n.succs := by
@@ -2673,9 +2797,14 @@ theorem checkUnitReturn_sound (ctx : LowerCtx) (n : LowerNode)
       intro blk okBlk tag mem host lbl args _ hpar _ _ _ _ _ _ hst
       simpa only [abiK, hpar] using Frames.transport hrest hst
 
+/-- Public tagged-return validator with register facts, including Bool and Unit conventions. -/
+def checkFallibleReturnWithFacts (facts : List LowerRegFacts.RegFact) (ctx : LowerCtx)
+    (n : LowerNode) : Bool :=
+  checkPayloadReturnWithFacts facts ctx n || checkUnitReturn ctx n
+
 /-- Public tagged-return validator, including the erased Unit-success convention. -/
 def checkFallibleReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkPayloadReturn ctx n || checkUnitReturn ctx n
+  checkFallibleReturnWithFacts [] ctx n
 
 /-- Every accepted tagged return follows the saved caller protocol. -/
 theorem checkFallibleReturn_sound (ctx : LowerCtx) (n : LowerNode)
@@ -2824,7 +2953,8 @@ def fallCtx (tag : Nat) (errOff : Int16) : LowerCtx :=
     ⟨#[callN, layoutN tag, retN tag, okN, errN], 0, #[⟨`fall, "fall", 1⟩]⟩⟩
 
 theorem fallible_mode_checked :
-    classification? (fallCtx 1 (-8)) "fall" = some (some ⟨1, 0, false, false⟩) := by decide
+    classification? (fallCtx 1 (-8)) "fall" = some (some ⟨1, 0, false, false, false, false⟩) := by
+  decide
 
 theorem fallible_layout_checked :
     checkLayoutABI (fallCtx 1 (-8)) (layoutN 1) = true ∧

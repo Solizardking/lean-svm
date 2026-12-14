@@ -1595,16 +1595,20 @@ theorem checkInline_sound : RuleSound checkInline := by
 
 def checkTailCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
   pendingNotAt ctx n.kont.site n.irLoc && (OrdinaryLift.checkJumpSafe ctx n && n.rule == .inline &&
-    match n.srcCode, n.succs, n.kont with
-  | .letBind dst (.app fn args) cont, [j], .loop i ds => Id.run do
+    match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) cont, [j] => Id.run do
     let some decl := findDecl ctx.source fn | return false
     let some s := ctx.cert.nodes[j]? | return false
+    let .loop i ds := s.kont | return false
+    let kontOk := match n.kont with
+      | .direct j => j == i
+      | .loop j ds' => j == i && ds' == ds
     let some f := n.irLoc.func? ctx.target | return false
     let some blk := findBlock? f.blocks.toList n.irLoc.blockId | return false
     let some hdr := findBlock? f.blocks.toList s.irLoc.blockId | return false
     let .jmp tgt irArgs := blk.term | return false
     return decide (
-      cont = .ret dst ∧ dst ∈ ds ∧ s.kont = .loop i ds ∧ s.srcCode = decl.body ∧
+      kontOk = true ∧ cont = .ret dst ∧ dst ∈ ds ∧ s.srcCode = decl.body ∧
       s.jpMap = [] ∧ s.callDepth? = n.callDepth? ∧ decl.params.Nodup ∧
       (∀ p ∈ s.varMap, p.1 ∈ decl.params) ∧
       s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧
@@ -1612,7 +1616,7 @@ def checkTailCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
       irArgs.size = hdr.params.size ∧ listNoDup hdr.params.toList = true ∧
       checkUnique s.varMap = true ∧
       checkLoopParams n.varMap s.varMap decl.params args hdr.params.toList irArgs.toList = true)
-  | _, _, _ => false)
+  | _, _ => false)
 
 theorem checkTailCall_sound : RuleSound checkTailCall := by
   intro ctx n h
@@ -1620,7 +1624,7 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
   obtain ⟨hprefix, h⟩ := Bool.and_eq_true_iff.mp h
   have hsafe := (Bool.and_eq_true_iff.mp hprefix).1
   split at h
-  next dst fn args cont j i ds hcode hsucc hmode =>
+  next dst fn args cont j hcode hsucc =>
     dsimp only [Id.run, Bind.bind, Pure.pure] at h
     split at h
     all_goals try contradiction
@@ -1628,6 +1632,9 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
     split at h
     all_goals try contradiction
     rename_i s hnodeS
+    split at h
+    all_goals try contradiction
+    rename_i i ds hmode'
     split at h
     all_goals try contradiction
     rename_i f hfunc
@@ -1640,14 +1647,13 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
     split at h
     all_goals try contradiction
     rename_i tgt irArgs hterm
-    obtain ⟨hcont, hdst, hmode', hsrc, hjpS, hdepthS, hnodupP, huns,
+    obtain ⟨hkontOk, hcont, hdst, hsrc, hjpS, hdepthS, hnodupP, huns,
       hslabel, hstmtidx, hs0, htgt, hsize, hnodupHdr, huniqS, htailparams⟩ := of_decide_eq_true h
     subst cont
     intro ks x ms ic cs hrel _
     obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb,
       ⟨blk0, hblk0, hstmts⟩, hmem2, henv, hsp, hro, hv, hjp2⟩ := hrel
     change ABIFramesScoped ctx x _ _ n.irLoc.helperLabel? n.kont _ _ _ at hk
-    rw [hmode] at hk
     subst ms
     rw [hc, hcode]
     have hfjk : ic.func = f := Option.some.inj (hf.symm.trans hfunc)
@@ -1681,18 +1687,28 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
           ?_, henv, ?_, ?_, ?_, ?_⟩
         · change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) _ s.irLoc.helperLabel? s.kont _ _ _
           rw [hmode', hslabel]
-          apply ABIFramesScoped.tail hdst
-          apply ABIFramesScoped.transport hk
-            (.single_checked (by simpa only [hmode, KontMode.site] using hguard) ⟨hf, hb, blk, hblk0, hstmts⟩ hjump)
-          intro sg hsg
-          have hs := hsafe
-          simp only [OrdinaryLift.checkJumpSafe, hsg, hf] at hs
-          have hn := of_decide_eq_true
-            (List.all_eq_true.mp hs hdrBlk (List.mem_of_find?_eq_some htarget))
-          apply Eq.symm
-          apply bindParallelVals_vregs_not_mem
-          intro r v hr he
-          exact hn (he ▸ (List.of_mem_zip hr).1)
+          have htrans := ABIFramesScoped.transport hk
+            (.single_checked hguard ⟨hf, hb, blk, hblk0, hstmts⟩ hjump) (by
+              intro sg hsg
+              have hs := hsafe
+              simp only [OrdinaryLift.checkJumpSafe, hsg, hf] at hs
+              have hn := of_decide_eq_true
+                (List.all_eq_true.mp hs hdrBlk (List.mem_of_find?_eq_some htarget))
+              apply Eq.symm
+              apply bindParallelVals_vregs_not_mem
+              intro r v hr he
+              exact hn (he ▸ (List.of_mem_zip hr).1))
+          cases hnk : n.kont with
+          | direct j0 =>
+            simp only [hnk, beq_iff_eq] at hkontOk
+            subst hkontOk
+            rw [hnk] at htrans
+            exact ABIFramesScoped.tail hdst (ABIFramesScoped.lift htrans)
+          | loop j0 ds' =>
+            simp only [hnk, Bool.and_eq_true, beq_iff_eq] at hkontOk
+            obtain ⟨rfl, rfl⟩ := hkontOk
+            rw [hnk] at htrans
+            exact ABIFramesScoped.tail hdst htrans
         · intro d hs
           exact hd d (hdepthS.symm.trans hs)
         · show s.irLoc.func? ctx.target = some ic.func

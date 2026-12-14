@@ -208,12 +208,11 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
     have heq : b = blk := (Option.some.inj hblk).symm
     subst b
     have hcall' := hstmts.trans hcall
-    have heval := arguments_sound hvars hrs
-    have hbind := bind_source ic.st hsm
-    change bindAll MonoEnv.empty decl.params (rs.map (value ic.st)) =
-      some (symbolicEnv ic.st sm) at hbind
+    obtain ⟨vs, heval, hvs⟩ := arguments_sound_ex hvars hrs
+    obtain ⟨e', hbind, he'⟩ := bind_source_ex ic.st (e := MonoEnv.empty)
+      (fun _ _ hnil => by simp [VarMap.lookup?] at hnil) hvs hsm
     have happ : evalRhs ctx.source ctx.rodata env mc (.app fn args) =
-        .call decl.body (symbolicEnv ic.st sm) := by
+        .call decl.body e' := by
       simp only [evalRhs, heval, hdecl, hbind]
     have hrest : rest = blk.stmts.toList.drop s.irLoc.stmtIdx := by
       rw [hresume.2.1]
@@ -281,8 +280,9 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
           | none => simp [hsm'] at hvp
           | some sr =>
             simp only [hsm'] at hvp
-            refine ⟨value ic.st sr, by simp [symbolicEnv, hsm'], ?_⟩
-            apply repMatchesMap_sound (im := im) ?_ p.2 sr hvp
+            obtain ⟨v, hvv, hmv⟩ := he' p.1 sr hsm'
+            refine ⟨v, hvv, ?_⟩
+            apply repMatchesMap_transport (im := im) ?_ p.2 sr v hvp hmv
             intro r s hrs'
             have hi := bind_regs ic.st
               { vregs := fun _ => 0, mem := ic.st.mem,

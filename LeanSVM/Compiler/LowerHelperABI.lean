@@ -1910,12 +1910,11 @@ theorem checkedCall_sound_with {K : KontSpec} (ctx : LowerCtx) (n : LowerNode)
             rw [hcallee, hsource]
             intro r hr
             exact (bindParallelVals_congr_at (zeroState ci.st zeros) ci.st _ r rfl).trans (hvalues r hr))
-        have hev := arguments_sound hvarsrel hrs
-        have hbind := bind_source ic.st hsm
-        change bindAll MonoEnv.empty decl.params (rs.map (value ic.st)) =
-          some (symbolicEnv ic.st sm) at hbind
+        obtain ⟨vs, hev, hvs⟩ := arguments_sound_ex hvarsrel hrs
+        obtain ⟨e', hbind, he'⟩ := bind_source_ex ic.st (e := MonoEnv.empty)
+          (fun _ _ hnil => by simp [VarMap.lookup?] at hnil) hvs hsm
         have happ : evalRhs ctx.source ctx.rodata env mc (.app fn args) =
-            .call decl.body (symbolicEnv ic.st sm) := by
+            .call decl.body e' := by
           simp only [evalRhs, hev, hdecl, hbind]
         have hcallerFunc : n.irLoc.func? ctx.target = some caller.func := hfunc
         have hcallerSp : caller.st.stackPtr =
@@ -2046,8 +2045,9 @@ theorem checkedCall_sound_with {K : KontSpec} (ctx : LowerCtx) (n : LowerNode)
               | none => simp [hsm'] at hvp
               | some sr =>
                 simp only [hsm'] at hvp
-                refine ⟨value ic.st sr, by simp [symbolicEnv, hsm'], ?_⟩
-                apply repMatchesMap_sound (im := im) ?_ p.2 sr hvp
+                obtain ⟨v, hvv, hmv⟩ := he' p.1 sr hsm'
+                refine ⟨v, hvv, ?_⟩
+                apply repMatchesMap_transport (im := im) ?_ p.2 sr v hvp hmv
                 intro r s hrs'
                 simpa [hrs', word] using hbound r (by simp [hrs'])
             · rw [hjnil]
@@ -3171,14 +3171,25 @@ theorem six_simulates : ABISim (sixCtx (-8)) sixCall := by
     simpa [hb0, sixIR, sixCall] using htail
   obtain ⟨caller, ce, hprefix, hpush, _, hmem, hcaller, hce⟩ := six_pack_runs ic hstart
   subst caller ce
-  have hev := arguments_sound hv
+  obtain ⟨vs, hev, hvs⟩ := arguments_sound_ex hv
     (show argumentReps sixCall.varMap
       [.var 0, .var 1, .var 2, .var 3, .var 4, .var 5] [0, 1, 2, 3, 4, 5] =
       some [.reg 0, .reg 1, .reg 2, .reg 3, .reg 4, .reg 5] by decide)
+  rcases vs with _ | ⟨v0, _ | ⟨v1, _ | ⟨v2, _ | ⟨v3, _ | ⟨v4, _ | ⟨v5, _ | _⟩⟩⟩⟩⟩⟩
+  all_goals try simp [VarRep.MatchesList] at hvs
+  obtain ⟨h0, h1, h2, h3, h4, h5⟩ := hvs
+  cases v0 with | scalar w0 => _ | _ => simp [VarRep.Matches] at h0
+  cases v1 with | scalar w1 => _ | _ => simp [VarRep.Matches] at h1
+  cases v2 with | scalar w2 => _ | _ => simp [VarRep.Matches] at h2
+  cases v3 with | scalar w3 => _ | _ => simp [VarRep.Matches] at h3
+  cases v4 with | scalar w4 => _ | _ => simp [VarRep.Matches] at h4
+  cases v5 with | scalar w5 => _ | _ => simp [VarRep.Matches] at h5
+  simp only [VarRep.Matches] at h0 h1 h2 h3 h4 h5
+  subst h0 h1 h2 h3 h4 h5
   have happ : evalRhs sixSrc [] env mc (.app `six
       [.var 0, .var 1, .var 2, .var 3, .var 4, .var 5]) =
       .call (.ret 15) (sixSourceEnv ic.st) := by
-    simp [evalRhs, hev, sixSrc, findDecl, bindAll, value, word, sixSourceEnv]
+    simp [evalRhs, hev, sixSrc, findDecl, bindAll, sixSourceEnv]
   have hstack : ic.st.stackPtr = x.initStackSp := by simpa using hsp
   subst ms
   rw [hc]

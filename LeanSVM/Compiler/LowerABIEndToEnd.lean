@@ -94,6 +94,7 @@ def validateLowerNodeABICert (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : L
   | .zeroFold => LowerFold.checkZeroFold ctx n
   | .inline =>
       (LowerInline.checkInline ctx n || LowerInline.checkTailCall ctx n ||
+      InlineLift.checkTailCall ctx n ||
       LowerInline.checkInlineRet ctx n || InlineLift.checkInlineRet ctx n ||
       ScopedInlineLift.checkInlineBody ctx n || ScopedInlineLift.checkInlineLoopEntry ctx n ||
       LowerTailWrapper.checkTailWrapper ctx n || LowerScalarJoin.checkScalarJoinReturn ctx n ||

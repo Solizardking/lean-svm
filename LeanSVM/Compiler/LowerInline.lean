@@ -1685,9 +1685,9 @@ theorem checkLoopParams_sound {cm sm : VarMap} {env : MonoEnv} {st : IRState}
   rename_i im him
   obtain ⟨hh, hall⟩ := Bool.and_eq_true_iff.mp h
   have hh := of_decide_eq_true hh
-  have heval := LowerHelpers.Support.arguments_sound hm hr
-  have hbind := LowerHelpers.Support.bind_source st hb
-  change bindAll MonoEnv.empty ps _ = some _ at hbind
+  obtain ⟨vs, heval, hvs⟩ := LowerHelpers.Support.arguments_sound_ex hm hr
+  obtain ⟨e', hbind, he'⟩ := LowerHelpers.Support.bind_source_ex st (e := MonoEnv.empty)
+    (fun _ _ hnil => by simp [VarMap.lookup?] at hnil) hvs hb
   have hlen : hps.size = irs.size := by simpa using hh.2.1
   have hbound : ∀ r s, im.lookup? r = some (.reg s) →
       (LowerProofs.bindBlockParams hps irs st).vregs r = st.vregs s := by
@@ -1699,15 +1699,15 @@ theorem checkLoopParams_sound {cm sm : VarMap} {env : MonoEnv} {st : IRState}
     have hri : irs.toList[i]'(by simpa [hlen] using hi') = r := (List.getElem?_eq_some_iff.mp hr').2
     have hv := (ProgramRefinement.bindBlockParams_lookup st hps irs hlen hn).1 i hi'
     simpa only [← hpi, ← hri] using hv
-  refine ⟨_, _, heval, hbind, ?_⟩
+  refine ⟨vs, e', heval, hbind, ?_⟩
   intro q hq
   have hqall := List.all_eq_true.mp hall q hq
   cases hbm : bm.lookup? q.1 with
   | none => simp [hbm] at hqall
   | some sr =>
     simp only [hbm] at hqall
-    refine ⟨LowerHelpers.Support.value st sr, by simp [LowerHelpers.Support.symbolicEnv, hbm], ?_⟩
-    exact LowerHelpers.Support.repMatchesMap_sound hbound q.2 sr hqall
+    obtain ⟨v, hvv, hmv⟩ := he' q.1 sr hbm
+    exact ⟨v, hvv, LowerHelpers.Support.repMatchesMap_transport hbound q.2 sr v hqall hmv⟩
 
 /-- View of the first value binding after an outlined recursive preheader. -/
 def headerView (n s : LowerNode) (dst : MonoVar) : LowerNode :=

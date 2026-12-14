@@ -542,7 +542,7 @@ theorem struct_ok_joinedStruct_match (st : IRState) (tr tagP errP : VReg)
     (hnd : listNoDup (tagP :: valParams) = true)
     (hlen : valParams.length = okRegs.length)
     (htr : tr ∉ okRegs)
-    (hcons : consumeRegs? okRep okRegs = some [])
+    (_hcons : consumeRegs? okRep okRegs = some [])
     (him : bindReps [] valParams (okRegs.map VarRep.reg) = some im)
     (hrm : repMatchesMap im okRep' okRep = true)
     (hok : (VarRep.ctorTag 0 [okRep, .erased]).Matches st v) :
@@ -576,10 +576,7 @@ theorem struct_ok_joinedStruct_match (st : IRState) (tr tagP errP : VReg)
             simpa [IRState.setVReg] using h0
           simp only [VarRep.Matches, htag0, ite_true]
           refine ⟨payload, rfl, ?_⟩
-          have hvalEq : payload = value st okRep :=
-            consumeRegs_value st okRep okRegs [] payload hcons hpay
-          rw [hvalEq]
-          apply repMatchesMap_sound (im := im) ?_ okRep' okRep hrm
+          apply repMatchesMap_transport (im := im) ?_ okRep' okRep payload hrm hpay
           apply bindReps_reg_sound (m := []) (ps := valParams) (rs := okRegs)
             (fun _ _ hnil => by simp [VarMap.lookup?] at hnil) ?_ him
           intro i hi p r hp hr
@@ -1254,10 +1251,7 @@ theorem checkFlatJoinReturn_sound (ctx : LowerCtx) (n : LowerNode)
             · obtain ⟨val, hval, hm⟩ := hv _ (LowerInline.lookup_mem hr)
               refine ⟨val, by simpa [MonoEnv.bind, he] using hx.symm.trans hval, ?_⟩
               rw [hdst p hp he]
-              have hvalEq : val = value ic.st rep :=
-                consumeRegs_value ic.st rep arm.args [] val hcons hm
-              rw [hvalEq]
-              apply repMatchesMap_sound (im := im) ?_ rep' rep hrm
+              apply repMatchesMap_transport (im := im) ?_ rep' rep val hrm hm
               apply bindReps_reg_sound (m := []) (ps := arm.params) (rs := arm.args)
                 (fun _ _ hnil => by simp [VarMap.lookup?] at hnil) ?_ him
               intro i hi pr ar hpr har

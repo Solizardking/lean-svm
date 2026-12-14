@@ -117,6 +117,21 @@ private def passesToJoin (dst : MonoVar) : Nat → MonoCode → Bool
     | _ => false
   | _ + 1, _ => false
 
+private def passesToApp (dst : MonoVar) : Nat → MonoCode → Bool
+  | 0, _ => false
+  | fuel + 1, .letBind x rhs body =>
+    let usedHere := match rhs with
+      | .app _ args => args.any fun
+        | .var v => v == dst
+        | _ => false
+      | _ => false
+    usedHere || (if x == dst then false else passesToApp dst fuel body)
+  | fuel + 1, .jp _ _ jb body => passesToApp dst fuel body || passesToApp dst fuel jb
+  | fuel + 1, .cases _ alts dflt =>
+    alts.any (fun (_, ps, b) => !ps.contains dst && passesToApp dst fuel b) ||
+      dflt.any (passesToApp dst fuel)
+  | _ + 1, _ => false
+
 /-- Bindings use emitted destinations. Entry error literals stay static except at pending
     joined inline returns. Helper error payloads materialize before their output-slot stores. -/
 private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
@@ -162,16 +177,24 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
       if let [.constImm r w] := ss then
         if blk.term == .ret r && w == UInt64.ofNat tag then
           return (.layout, rep, advance loc 1)
-    if args.isEmpty && tag ≤ 1 && (kont.site.isSome || loc.helperLabel?.isSome) &&
-        (returnsBoolPayloadDeep dst 16 body || passesToJoin dst 16 body) then
+    if args.isEmpty && tag ≤ 1 && (kont.site.isSome || loc.helperLabel?.isSome ||
+        passesToApp dst 16 body) &&
+        (returnsBoolPayloadDeep dst 16 body || passesToJoin dst 16 body ||
+          passesToApp dst 16 body) then
       if let .constImm r w :: rest := ss then
+        let appUseOk := returnsBoolPayloadDeep dst 16 body || passesToJoin dst 16 body ||
+          rest.any fun
+            | .store _ _ _ v => v == r
+            | .storeStack _ _ v => v == r
+            | .call _ _ rs => rs.toList.contains r
+            | _ => false
         let isFallibleUnitStore := isUnitFallible && match rest, blk.term with
           | [.store .b8 _ _ src, .constImm tr 0], .ret tr' => tag == 0 && src == r && tr == tr'
           | _, _ => false
         let isFallibleUnitJoin := !wantsBool && match rest, blk.term with
           | [.constImm tr 0], .jmp _ args => tag == 0 && args == #[tr, r]
           | _, _ => false
-        if w == UInt64.ofNat tag && !isFallibleUnitStore && !isFallibleUnitJoin &&
+        if w == UInt64.ofNat tag && appUseOk && !isFallibleUnitStore && !isFallibleUnitJoin &&
             !(loc.helperLabel?.isNone && rest.isEmpty && blk.term == .ret r) then
           return (.layout, .boolReg r, advance loc 1)
     return (.layout, rep, loc)
@@ -676,7 +699,7 @@ private def taggedHelper (hf : Func) (ptr : VReg) (extra : Nat) : Bool :=
     The independent return checker still checks each constructor against its source node. -/
 private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Option Bool :=
   let returns := nodes.toList.filter fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
     | _ => false
   let payloads := returns.map fun n => match n.srcCode with
@@ -695,7 +718,7 @@ private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Opti
 /-- True when every exposed helper return is an erased-unit `Step.ok () s` constructor. -/
 private def scalarizedOkErasedHelper (nodes : Array LowerNode) (label : String) : Bool :=
   let returns := nodes.toList.filter fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
     | _ => false
   !returns.isEmpty && returns.all fun n => match n.srcCode with
@@ -705,7 +728,7 @@ private def scalarizedOkErasedHelper (nodes : Array LowerNode) (label : String) 
 /-- True when every exposed helper return is a zero-field unit-ctor `Step.ok () s` constructor. -/
 private def scalarizedOkUnitHelper (nodes : Array LowerNode) (label : String) : Bool :=
   let returns := nodes.toList.filter fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
     | _ => false
   !returns.isEmpty && returns.all fun n => match n.srcCode with
@@ -716,7 +739,7 @@ private def scalarizedOkUnitHelper (nodes : Array LowerNode) (label : String) : 
     `.unitAny` if mixed or already `.unitAny`, `.ctorTag 0 []` if all unit-ctor, `.erased` otherwise. -/
 private def unitFallibleOkPayload (nodes : Array LowerNode) (label : String) : VarRep :=
   let pays := nodes.toList.filterMap fun n =>
-    if n.irLoc.helperLabel? == some label then
+    if n.irLoc.helperLabel? == some label && n.kont.site.isNone then
       match n.srcCode with
       | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload?
       | _ => none
@@ -731,7 +754,7 @@ private def unitFallibleOkPayload (nodes : Array LowerNode) (label : String) : V
 /-- True when every exposed helper return is an erased or zero-field unit `Step.ok () s`. -/
 private def scalarizedOkUnitAnyHelper (nodes : Array LowerNode) (label : String) : Bool :=
   let returns := nodes.toList.filter fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
     | _ => false
   !returns.isEmpty && returns.all fun n => match n.srcCode with
@@ -743,21 +766,21 @@ private def scalarizedOkUnitAnyHelper (nodes : Array LowerNode) (label : String)
 /-- True when any exposed helper return is a zero-field unit-ctor `Step.ok () s` constructor. -/
 private def hasAnyUnitCtorOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
   nodes.toList.any fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some (.ctorTag 0 [])
     | _ => false
 
 /-- True when any exposed helper return is an erased-payload `Step.ok () s` constructor. -/
 private def hasAnyErasedOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
   nodes.toList.any fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .erased
     | _ => false
 
 /-- True when any exposed helper return is a `unitAny`-payload `Step.ok () s` constructor. -/
 private def hasAnyUnitAnyOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
   nodes.toList.any fun n =>
-    n.irLoc.helperLabel? == some label && match n.srcCode with
+    n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .unitAny
     | _ => false
 
@@ -1113,6 +1136,25 @@ private def replayUserApp (source : MonoProgram) (p : Program)
     else none
   let tryTailWrapperBody : ReplayM Nat := do
     let some nextKont := tailKont? | throw "missing tail wrapper kont"
+    if !(recursiveDests decl).isEmpty then
+      if let .jmp tgt irArgs := blk.term then
+        if loc.stmtIdx == blk.stmts.size then
+          let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
+          if let some cm := LowerInline.loopParams? vars decl.params args
+              hdr.params.toList irArgs.toList then
+            let jumpKont := match kont with
+              | .direct i => KontMode.loop i ((dst :: recursiveDests decl).eraseDups)
+              | .loop _ _ => nextKont
+            let id ← node code loc vars .inline kont jpMap depth reuse
+            let callee ← withFreshJpScope (recur decl.body
+              ⟨loc.helperLabel?, tgt, 0⟩ cm [] jumpKont depth none)
+            link id [callee]
+            let ctx ← context source p
+            let n ← requireSome "missing tail replay node" ctx.cert.nodes[id]?
+            unless LowerInline.checkTailCall ctx n ||
+                LowerABIEndToEnd.InlineLift.checkTailCall ctx n do
+              throw "replay tail call rejected"
+            return id
     let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
     let id ← node code loc vars .inline kont jpMap depth reuse
     let callee ← withFreshJpScope (recur decl.body loc (decl.params.zip reps) []

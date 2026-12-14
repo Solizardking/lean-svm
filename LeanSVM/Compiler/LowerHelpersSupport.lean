@@ -38,6 +38,7 @@ mutual
 def consumeRegs? : VarRep → List VReg → Option (List VReg)
   | .erased, regs => some regs
   | .reg r, r' :: regs => if r == r' then some regs else none
+  | .boolReg r, r' :: regs => if r == r' then some regs else none
   | .ctorTag _ fs, regs => consumeRegsList? fs regs
   | _, _ => none
 
@@ -46,52 +47,13 @@ def consumeRegsList? : List VarRep → List VReg → Option (List VReg)
   | f :: fs, regs => (consumeRegs? f regs).bind (consumeRegsList? fs)
 end
 
-theorem consumeRegs_value (st : IRState) (rep : VarRep) :
-    ∀ regs rest v, consumeRegs? rep regs = some rest → rep.Matches st v → v = value st rep := by
-  induction rep using VarRep.rec
-    (motive_2 := fun fs => ∀ regs rest vs, consumeRegsList? fs regs = some rest →
-      VarRep.MatchesList st fs vs → vs = valueList st fs)
-  case reg r =>
-    intro regs rest v hc hm
-    cases regs with
-    | nil => simp [consumeRegs?] at hc
-    | cons r' regs' =>
-      cases v
-      all_goals simp_all [VarRep.Matches, value, word]
-  case erased =>
-    intro regs rest v hc hm
-    cases v
-    all_goals simp_all [VarRep.Matches, value]
-  case ctorTag t fs ih =>
-    intro regs rest v hc hm
-    cases v with
-    | ctor t' vs =>
-      obtain ⟨rfl, hms⟩ := hm
-      simp only [value, ih regs rest vs hc hms]
-    | _ => simp [VarRep.Matches] at hm
-  case nil =>
-    rename_i regs rest vs hc hm
-    cases vs with
-    | nil => rfl
-    | cons _ _ => simp [VarRep.MatchesList] at hm
-  case cons =>
-    rename_i head tail ihf ihfs regs rest vs hc hm
-    cases vs with
-    | nil => simp [VarRep.MatchesList] at hm
-    | cons v vs =>
-      simp only [consumeRegsList?, Option.bind_eq_some_iff] at hc
-      obtain ⟨mid, h1, h2⟩ := hc
-      obtain ⟨hm1, hm2⟩ := hm
-      simp only [valueList, ihf regs mid v h1 hm1, ihfs mid rest vs h2 hm2]
-  all_goals intro regs rest v hc hm
-  all_goals simp [consumeRegs?] at hc
-
 mutual
 /-- Verify that callee representation `cr` matches caller representation `sr` under the
     callee-to-caller register map `im`. -/
 def repMatchesMap (im : VarMap) : VarRep → VarRep → Bool
   | .erased, .erased => true
   | .reg r, .reg s => decide (im.lookup? r = some (.reg s))
+  | .boolReg r, .boolReg s => decide (im.lookup? r = some (.reg s))
   | .ctorTag t fs, .ctorTag t' gs => t == t' && repMatchesMapList im fs gs
   | _, _ => false
 
@@ -101,46 +63,69 @@ def repMatchesMapList (im : VarMap) : List VarRep → List VarRep → Bool
   | _, _ => false
 end
 
-theorem repMatchesMap_sound {im : VarMap} {st st' : IRState}
+theorem repMatchesMap_transport {im : VarMap} {st st' : IRState}
     (hbound : ∀ r s, im.lookup? r = some (.reg s) → st'.vregs r = st.vregs s)
     (cr : VarRep) :
-    ∀ sr, repMatchesMap im cr sr = true → cr.Matches st' (value st sr) := by
+    ∀ sr v, repMatchesMap im cr sr = true → sr.Matches st v → cr.Matches st' v := by
   induction cr using VarRep.rec
-    (motive_2 := fun fs => ∀ gs, repMatchesMapList im fs gs = true →
-      VarRep.MatchesList st' fs (valueList st gs))
+    (motive_2 := fun fs => ∀ gs vs, repMatchesMapList im fs gs = true →
+      VarRep.MatchesList st gs vs → VarRep.MatchesList st' fs vs)
   case erased =>
-    intro sr h
-    cases sr
-    all_goals simp_all [repMatchesMap, value, VarRep.Matches]
+    intro sr v h hm
+    cases sr with
+    | erased =>
+      cases v
+      all_goals exact hm
+    | _ => simp [repMatchesMap] at h
   case reg r =>
-    intro sr h
+    intro sr v h hm
     cases sr with
     | reg s =>
       simp only [repMatchesMap, decide_eq_true_eq] at h
-      simp only [value, word, VarRep.Matches]
-      exact hbound r s h
+      cases v with
+      | scalar w => exact (hbound r s h).trans hm
+      | _ => simp [VarRep.Matches] at hm
+    | _ => simp [repMatchesMap] at h
+  case boolReg r =>
+    intro sr v h hm
+    cases sr with
+    | boolReg s =>
+      simp only [repMatchesMap, decide_eq_true_eq] at h
+      have heq := hbound r s h
+      cases v with
+      | scalar w => exact ⟨heq.trans hm.1, hm.2⟩
+      | ctor t fs => exact ⟨hm.1, hm.2.1, heq.trans hm.2.2⟩
+      | _ => simp [VarRep.Matches] at hm
     | _ => simp [repMatchesMap] at h
   case ctorTag t fs ih =>
-    intro sr h
+    intro sr v h hm
     cases sr with
     | ctorTag t' gs =>
       simp only [repMatchesMap, Bool.and_eq_true, beq_iff_eq] at h
       obtain ⟨rfl, hlist⟩ := h
-      exact ⟨rfl, ih gs hlist⟩
+      cases v with
+      | ctor tv vs =>
+        obtain ⟨rfl, hms⟩ := hm
+        exact ⟨rfl, ih gs vs hlist hms⟩
+      | _ => simp [VarRep.Matches] at hm
     | _ => simp [repMatchesMap] at h
   case nil =>
-    rename_i gs h
-    cases gs
-    · exact True.intro
-    · simp [repMatchesMapList] at h
+    rename_i gs vs h hm
+    cases gs with
+    | nil =>
+      cases vs
+      all_goals exact hm
+    | cons _ _ => simp [repMatchesMapList] at h
   case cons =>
-    rename_i head tail ihf ihfs gs h
+    rename_i head tail ihf ihfs gs vs h hm
     cases gs with
     | nil => simp [repMatchesMapList] at h
     | cons g gs =>
       simp only [repMatchesMapList, Bool.and_eq_true] at h
-      exact ⟨ihf g h.1, ihfs gs h.2⟩
-  all_goals intro sr h
+      cases vs with
+      | nil => simp [VarRep.MatchesList] at hm
+      | cons v vs => exact ⟨ihf g v h.1 hm.1, ihfs gs vs h.2 hm.2⟩
+  all_goals intro sr v h hm
   all_goals cases sr
   all_goals simp [repMatchesMap] at h
 
@@ -149,6 +134,7 @@ mutual
 def rebindFlat : VarRep → List VReg → Option (VarRep × List VReg)
   | .erased, regs => some (.erased, regs)
   | .reg _, r :: regs => some (.reg r, regs)
+  | .boolReg _, r :: regs => some (.boolReg r, regs)
   | .ctorTag t fs, regs =>
     (rebindFlatList fs regs).map fun (fs', rest) => (.ctorTag t fs', rest)
   | _, _ => none
@@ -228,6 +214,44 @@ theorem bind_source (st : IRState) {m ps rs bs}
     | cons r rs =>
       simpa only [List.map_cons, bindAll, symbolic_bind] using ih h
 
+theorem bind_source_ex (st : IRState) {m : VarMap} {e : MonoEnv} {ps : List Nat}
+    {rs : List VarRep} {vs : List MonoVal} {bs : VarMap}
+    (he : ∀ x r, m.lookup? x = some r → ∃ v, e.vars x = some v ∧ r.Matches st v)
+    (hvs : VarRep.MatchesList st rs vs)
+    (h : bindReps m ps rs = some bs) :
+    ∃ e', bindAll e ps vs = some e' ∧
+      ∀ x r, bs.lookup? x = some r → ∃ v, e'.vars x = some v ∧ r.Matches st v := by
+  induction ps generalizing m e rs vs with
+  | nil =>
+    cases rs with
+    | nil =>
+      cases vs with
+      | nil =>
+        cases h
+        exact ⟨e, rfl, he⟩
+      | cons _ _ => simp [VarRep.MatchesList] at hvs
+    | cons _ _ => contradiction
+  | cons p ps ih =>
+    cases rs with
+    | nil => contradiction
+    | cons r rs =>
+      cases vs with
+      | nil => simp [VarRep.MatchesList] at hvs
+      | cons v vs =>
+        obtain ⟨hrv, hrest⟩ := hvs
+        apply ih (m := (p, r) :: m) (e := e.bind p v) ?_ hrest h
+        intro x rx hlk
+        by_cases hxp : p = x
+        · subst hxp
+          simp only [VarMap.lookup?, List.find?, beq_self_eq_true, Option.map_some,
+            Option.some.injEq] at hlk
+          cases hlk
+          exact ⟨v, by simp [MonoEnv.bind], hrv⟩
+        · have hne : (p == x) = false := beq_eq_false_iff_ne.mpr hxp
+          simp only [VarMap.lookup?, List.find?, hne] at hlk
+          obtain ⟨w, hw, hmw⟩ := he x rx hlk
+          exact ⟨w, by simp [MonoEnv.bind, Ne.symm hxp, hw], hmw⟩
+
 theorem bind_regs (st base : IRState) {m ps rs bs}
     (hm : ∀ r, base.vregs r = word st ((m.lookup? r).getD (.constScalar 0)))
     (h : bindReps m ps rs = some bs) :
@@ -260,6 +284,8 @@ def argumentReps (m : VarMap) : List MonoAtom → List VReg → Option (List Var
       | r :: regs' =>
         if ValueRel m a (.reg r) then
           (argumentReps m args regs').map (.reg r :: ·)
+        else if ValueRel m a (.boolReg r) then
+          (argumentReps m args regs').map (.boolReg r :: ·)
         else match a with
           | .var v =>
             match m.lookup? v with
@@ -291,15 +317,15 @@ private theorem lookup_mem_pair {m : VarMap} {v : MonoVar} {rep : VarRep}
   have hpair : p = (v, p.2) := Prod.ext heq rfl
   exact hpair ▸ hmem
 
-theorem arguments_sound {m : VarMap} {env : MonoEnv} {st : IRState}
+theorem arguments_sound_ex {m : VarMap} {env : MonoEnv} {st : IRState}
     (hm : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
     {args regs rs} (h : argumentReps m args regs = some rs) :
-    evalAtoms env args = some (rs.map (value st)) := by
+    ∃ vs, evalAtoms env args = some vs ∧ VarRep.MatchesList st rs vs := by
   induction args generalizing regs rs with
   | nil =>
     cases regs
     · cases h
-      rfl
+      exact ⟨[], rfl, trivial⟩
     · contradiction
   | cons a args ih =>
     simp only [argumentReps] at h
@@ -307,10 +333,8 @@ theorem arguments_sound {m : VarMap} {env : MonoEnv} {st : IRState}
     next he =>
       obtain ⟨tail, ht, rfl⟩ := Option.map_eq_some_iff.mp h
       obtain ⟨v, hv, hv'⟩ := value_sound hm he
-      have heq : v = .erased := by
-        cases v
-        all_goals simp_all [VarRep.Matches]
-      simp [evalAtoms, hv, heq, ih ht, value]
+      obtain ⟨vs, hevs, hfor⟩ := ih ht
+      exact ⟨v :: vs, by simp [evalAtoms, hv, hevs], ⟨hv', hfor⟩⟩
     next =>
       split at h
       next r regs' =>
@@ -318,29 +342,34 @@ theorem arguments_sound {m : VarMap} {env : MonoEnv} {st : IRState}
         next he =>
           obtain ⟨tail, ht, rfl⟩ := Option.map_eq_some_iff.mp h
           obtain ⟨v, hv, hv'⟩ := value_sound hm he
-          have heq : v = .scalar (st.vregs r) := by
-            cases v
-            all_goals simp_all [VarRep.Matches]
-          simp [evalAtoms, hv, heq, ih ht, value, word]
+          obtain ⟨vs, hevs, hfor⟩ := ih ht
+          exact ⟨v :: vs, by simp [evalAtoms, hv, hevs], ⟨hv', hfor⟩⟩
         next =>
-          cases a with
-          | var x =>
-            cases hl : m.lookup? x with
-            | none => simp [hl] at h
-            | some rep =>
-              cases rep with
-              | ctorTag t fs =>
-                simp only [hl] at h
-                cases hc : consumeRegs? (.ctorTag t fs) (r :: regs') with
-                | none => simp [hc] at h
-                | some rest =>
-                  simp only [hc] at h
-                  obtain ⟨tail, ht, rfl⟩ := Option.map_eq_some_iff.mp h
-                  obtain ⟨v, hv, hmv⟩ := hm (x, .ctorTag t fs) (lookup_mem_pair hl)
-                  have heq := consumeRegs_value st (.ctorTag t fs) (r :: regs') rest v hc hmv
-                  simp [evalAtoms, evalAtom, hv, heq, ih ht]
-              | _ => simp [hl] at h
-          | _ => simp at h
+          split at h
+          next he =>
+            obtain ⟨tail, ht, rfl⟩ := Option.map_eq_some_iff.mp h
+            obtain ⟨v, hv, hv'⟩ := value_sound hm he
+            obtain ⟨vs, hevs, hfor⟩ := ih ht
+            exact ⟨v :: vs, by simp [evalAtoms, hv, hevs], ⟨hv', hfor⟩⟩
+          next =>
+            cases a with
+            | var x =>
+              cases hl : m.lookup? x with
+              | none => simp [hl] at h
+              | some rep =>
+                cases rep with
+                | ctorTag t fs =>
+                  simp only [hl] at h
+                  cases hc : consumeRegs? (.ctorTag t fs) (r :: regs') with
+                  | none => simp [hc] at h
+                  | some rest =>
+                    simp only [hc] at h
+                    obtain ⟨tail, ht, rfl⟩ := Option.map_eq_some_iff.mp h
+                    obtain ⟨v, hv, hmv⟩ := hm (x, .ctorTag t fs) (lookup_mem_pair hl)
+                    obtain ⟨vs, hevs, hfor⟩ := ih ht
+                    exact ⟨v :: vs, by simp [evalAtoms, evalAtom, hv, hevs], ⟨hmv, hfor⟩⟩
+                | _ => simp [hl] at h
+            | _ => simp at h
       next =>
         cases a with
         | var x =>
@@ -356,8 +385,8 @@ theorem arguments_sound {m : VarMap} {env : MonoEnv} {st : IRState}
                 simp only [hc] at h
                 obtain ⟨tail, ht, rfl⟩ := Option.map_eq_some_iff.mp h
                 obtain ⟨v, hv, hmv⟩ := hm (x, .ctorTag t fs) (lookup_mem_pair hl)
-                have heq := consumeRegs_value st (.ctorTag t fs) [] rest v hc hmv
-                simp [evalAtoms, evalAtom, hv, heq, ih ht]
+                obtain ⟨vs, hevs, hfor⟩ := ih ht
+                exact ⟨v :: vs, by simp [evalAtoms, evalAtom, hv, hevs], ⟨hmv, hfor⟩⟩
             | _ => simp [hl] at h
         | _ => simp at h
 

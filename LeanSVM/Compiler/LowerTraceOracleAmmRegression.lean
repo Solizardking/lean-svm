@@ -102,10 +102,12 @@ private def unrelatedCallAllocProg : Program :=
   let noop : Func :=
     { name := "noop", labelPrefix := "noop", isEntry := false, params := #[0]
       blocks := #[⟨0, #[], #[], .ret 0⟩] }
+  let pad (bid : Nat) : Block := ⟨bid, #[], #[], .ret 0⟩
   { entry :=
       { name := "e", params := #[0], isEntry := true, stackAllocBytes := 40
         blocks := #[⟨0, #[],
-          #[.constImm 1 40, .stackAddr 2 (-40), .call (some 3) "noop" #[0]], .ret 3⟩] }
+          #[.constImm 1 40, .stackAddr 2 (-40), .call (some 3) "noop" #[0]], .ret 3⟩,
+          pad 1, pad 2, pad 3, pad 4, pad 5, pad 6, pad 7, pad 8] }
     helpers := #[noop], rodata := ByteArray.empty }
 
 theorem regFacts_unrelatedCall_keeps_allocSize :
@@ -232,15 +234,16 @@ theorem fallibleUnitAny_accepted_and_rejected :
 /-! ## 6. `suspendedLabels` non-direct continuation body collision -/
 
 theorem suspendedLabels_nonDirectBody_detected :
-    let src : MonoProgram := ⟨`e, [⟨`e, [0], .ret 1⟩, ⟨`h, [10], .ret 10⟩]⟩
+    let body : MonoCode := .letBind 2 (.atom (.var 1)) (.ret 2)
+    let src : MonoProgram := ⟨`e, [⟨`e, [0], body⟩, ⟨`h, [10], .ret 10⟩]⟩
     let n0 : LowerNode :=
-      ⟨0, .letBind 1 (.app `h [.var 0]) (.ret 1), ⟨none, 0, 0⟩, [(0, .reg 0)], [],
+      ⟨0, .letBind 1 (.app `h [.var 0]) body, ⟨none, 0, 0⟩, [(0, .reg 0)], [],
         some 0, .helperCall, [1, 2, 3], .direct none⟩
     let n1 : LowerNode := ⟨1, .ret 10, ⟨some "h", 0, 0⟩, [], [], some 1, .fallibleRet, [], .direct none⟩
-    let n2 : LowerNode := ⟨2, .ret 1, ⟨none, 1, 0⟩, [], [], some 0, .ret, [], .direct none⟩
-    let n3 : LowerNode := ⟨3, .ret 1, ⟨none, 2, 1⟩, [], [], some 0, .ret, [], .direct none⟩
+    let n2 : LowerNode := ⟨2, body, ⟨none, 1, 0⟩, [], [], some 0, .ret, [], .direct none⟩
+    let n3 : LowerNode := ⟨3, body, ⟨none, 2, 1⟩, [], [], some 0, .ret, [], .direct none⟩
     let nCollide : LowerNode :=
-      ⟨4, .ret 1, ⟨none, 1, 0⟩, [], [], some 0, .inline, [], .direct (some (2, 1))⟩
+      ⟨4, body, ⟨none, 1, 0⟩, [], [], some 0, .inline, [], .direct (some (2, 1))⟩
     let ctxHit : LowerCtx := ⟨src, [], mixFallProg, ⟨#[n0, n1, n2, n3, nCollide], 0, #[]⟩⟩
     let ctxClean : LowerCtx := ⟨src, [], mixFallProg, ⟨#[n0, n1, n2, n3], 0, #[]⟩⟩
     suspendedLabel ctxHit (some "h") = true ∧ suspendedLabel ctxClean (some "h") = false := by

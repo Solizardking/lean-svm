@@ -43,10 +43,12 @@ section AcctDeltas
 def DataOwnerEq (before after : ChainAcct) : Prop :=
   after.owner = before.owner ∧ after.data = before.data
 
-/-- Rent-reclaim / external-program lamport-only credit: data and runtime owner are preserved
-    byte-for-byte, and lamports cannot decrease. -/
+/-- Rent-reclaim / external-program lamport-only credit: data, runtime owner, executable flag,
+    and account key are preserved, and lamports cannot decrease. -/
 def LamportCreditOnly (before after : ChainAcct) : Prop :=
-  after.data = before.data ∧ after.owner = before.owner ∧ before.lamports ≤ after.lamports
+  after.data = before.data ∧ after.owner = before.owner ∧
+    after.executable = before.executable ∧ after.key = before.key ∧
+    before.lamports ≤ after.lamports
 
 theorem DataOwnerEq.refl (a : ChainAcct) : DataOwnerEq a a :=
   ⟨rfl, rfl⟩
@@ -91,7 +93,7 @@ theorem DataOwnerEq.readPubkey_eq {a b : ChainAcct} (h : DataOwnerEq a b) (off :
   congrArg (fun bs => byteArrayReadPubkey bs off) h.2
 
 theorem LamportCreditOnly.refl (a : ChainAcct) : LamportCreditOnly a a :=
-  ⟨rfl, rfl, UInt64.le_iff_toNat_le.mpr (Nat.le_refl _)⟩
+  ⟨rfl, rfl, rfl, rfl, UInt64.le_iff_toNat_le.mpr (Nat.le_refl _)⟩
 
 theorem LamportCreditOnly.of_eq {a b : ChainAcct} (h : b = a) : LamportCreditOnly a b :=
   h ▸ LamportCreditOnly.refl a
@@ -100,8 +102,18 @@ theorem LamportCreditOnly.trans {a b c : ChainAcct}
     (h1 : LamportCreditOnly a b) (h2 : LamportCreditOnly b c) :
     LamportCreditOnly a c :=
   ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1,
+    h2.2.2.1.trans h1.2.2.1, h2.2.2.2.1.trans h1.2.2.2.1,
     UInt64.le_iff_toNat_le.mpr
-      (Nat.le_trans (UInt64.le_iff_toNat_le.mp h1.2.2) (UInt64.le_iff_toNat_le.mp h2.2.2))⟩
+      (Nat.le_trans (UInt64.le_iff_toNat_le.mp h1.2.2.2.2)
+        (UInt64.le_iff_toNat_le.mp h2.2.2.2.2))⟩
+
+theorem LamportCreditOnly.eq_with_lamports {a b : ChainAcct} (h : LamportCreditOnly a b) :
+    b = { a with lamports := b.lamports } := by
+  cases a
+  cases b
+  simp only [LamportCreditOnly] at h
+  obtain ⟨rfl, rfl, rfl, rfl, -⟩ := h
+  rfl
 
 theorem LamportCreditOnly.toDataOwnerEq {a b : ChainAcct} (h : LamportCreditOnly a b) :
     DataOwnerEq a b :=
@@ -375,7 +387,7 @@ theorem codec_readBytes_eq_of_accts_eq {α : Type} (codec : TypedStructCodec α)
   congrArg (fun a => codec.readBytes a.data) (acctOrEmpty_eq_of_accts_eq hEq)
 
 /-- Foreign programs (`extProgId ≠ progId`) can only credit lamports on `progId`-owned accounts,
-    preserving `data`, `owner`, and `executable`. -/
+    preserving `data`, `owner`, `executable`, and `key`. -/
 theorem externalTx_lamportCreditOnly {progId extProgId : Pubkey} {isOffCurve : IsOffCurvePda}
     {isProgPda allowedSigners : Pubkey → Prop} {c c' : Chain} {k : Pubkey} {before : ChainAcct}
     (hNe : extProgId ≠ progId)
@@ -385,7 +397,7 @@ theorem externalTx_lamportCreditOnly {progId extProgId : Pubkey} {isOffCurve : I
       after = { before with lamports := after.lamports } := by
   obtain ⟨lam', hMono, hPost⟩ := ProgramAgaveStep.externalTx_preserves_progOwned hNe hExt hLk hOwn
   exact ⟨{ before with lamports := lam' }, hPost,
-    ⟨rfl, rfl, UInt64.le_iff_toNat_le.mpr hMono⟩, rfl⟩
+    ⟨rfl, rfl, rfl, rfl, UInt64.le_iff_toNat_le.mpr hMono⟩, rfl⟩
 
 /-- Any foreign-program transaction preserves any data/owner-determined `AcctAt P` predicate on
     `progId`-owned accounts. -/

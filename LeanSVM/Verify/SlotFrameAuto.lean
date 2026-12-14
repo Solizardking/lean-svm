@@ -156,7 +156,8 @@ theorem token_slot_present {b : TxSlotBundle c metas signers ix pid n} {i : Fin 
   present_of_data_size_pos (show 0 < (b.acct i).data.size from h ▸ by decide)
 
 /-- Generic SPL Token v1 transfer precondition bundle on a `TxSlotBundle` of arbitrary arity,
-    including mint linkage, writable flags, and account distinctness. -/
+    including mint linkage, writable flags, non-duplication, and strict source/destination/mint
+    distinctness (excluding self-transfers and duplicate-index aliasing). -/
 structure StandardSplTransfer (b : TxSlotBundle c metas signers ix pid n)
     (src dst mint : Fin n) : Prop where
   source : (b.acct src).isInitSplTokenV1
@@ -165,8 +166,14 @@ structure StandardSplTransfer (b : TxSlotBundle c metas signers ix pid n)
   dstMint : (b.acct dst).splMint = b.key mint
   srcWritable : metaIsWritable metas (b.key src) = true
   dstWritable : metaIsWritable metas (b.key dst) = true
+  srcNonDup : b.nonDup src = true
+  dstNonDup : b.nonDup dst = true
+  srcNeDst : src ≠ dst
   srcNeMint : src ≠ mint
   dstNeMint : dst ≠ mint
+  srcKeyNeDst : b.key src ≠ b.key dst
+  srcKeyNeMint : b.key src ≠ b.key mint
+  dstKeyNeMint : b.key dst ≠ b.key mint
   noDelegate : (b.acct src).splDelegateOpt = 0
   nonNative : (b.acct src).splIsNative = 0
   mintSize : 82 ≤ (b.acct mint).data.size

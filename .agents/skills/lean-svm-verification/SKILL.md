@@ -340,6 +340,18 @@ Provides `LossBudget` (`.zero`/`.add`/`.addStep`/`.scale`/`.le`), `LossBoundedRa
 **C21. Exact compiled multi-tx trace & snapshot continuity (`LeanSVM.Verify.ExactTrace`; standalone import).**
 Provides `CompiledTxStep`, `CompiledTickStep`, and `CompiledTxSeq` (`.single`/`.append`/`.snoc`/`.length`/`.toProgramAgaveTrace*`) parameterized by any `(progId, prog, hCpi)`, plus `SnapLogContinuous`/`SnapLogBounded` and `snapLogContinuous_of_compiledTxSeq`.
 
+**C22. Linked-CPI writeback & Agave commit-check automation (`LeanSVM.Verify.CpiCommitAuto`; standalone import).**
+Provides `CpiSlotShape`/`CpiSlotsGeom`, `commitCpiCalleeWritable` readbacks (`commitCpiCalleeWritable_{slot_readback,data_readU64,ro_slot,outside_views}`), `cpiLamportsSumDedup_eq_of_{pointwise,transfer}`, `cpiTotalDataIncrease_{eq_zero_of_pointwise,toNat_le}`, and runtime-bound post-CPI commit checks (`agave_commit_checks_ok`, `agave_commit_checks_ok_general` bound to `s.txDataAllocated` and `MAX_TX_DATA_ALLOC`).
+
+**C23. Generic `TxSlotBundle` slot frames & `ExecFrame` combinators (`LeanSVM.Verify.SlotFrameAuto`; standalone import).**
+Provides arbitrary-arity `StateSlot` (`.readPre`/`.keep`/`.keep_many`), `StandardSplTransfer` (non-dup & key distinctness), `ExecFrame` (`.refl`/`.mono`/`.trans`/`.toMemStackOr`/`.w*`/`.rd*`/`.readStruct`), constructive `getClockSlot_succeeds`, and `inAccMem`/`Avoids` sub-span algebra.
+
+**C24. Owner-scoped non-interference & `OwnerScopedAgaveHistory` (`LeanSVM.Verify.OwnerNiAuto`; standalone import).**
+Provides `DataOwnerEq`, `LamportCreditOnly` (preserving data, owner, executable, and key), `AcctDelta`/`AcctDeltaTrace`, `AcctAt` discrimination, read-only chain framing (`executeChainTxn*_readOnly_eq`, `externalTx_lamportCreditOnly`), `Type`-valued `OwnerScopedAgaveStep`/`OwnerScopedAgaveHistory` lifters, and `FieldSpan`/`TxSlotBundle` multi-field preservation combinators.
+
+**C25. Delayed-withdrawal queues, sequential drain traces & multi-leg `UInt64` algebra (`LeanSVM.Verify.QueueDrainAuto`; standalone import).**
+Provides `QueueMaturity`, `QueueState` (`Covers`, `OtherQueueStep`/`OtherQueueTrace` non-interference, `cancel_requeue_conserves`, `partial_withdraw_pending_split`, `prorated_cap_*`, `queued_vs_liquid_solvency`), `DrainTrace` (`.preserves_inv`, `.measure_exact`, `.measure_zero_of_full`, `.exists_of_step`), `seqProRataPayouts`/`seqCappedPayouts`, and multi-leg `UInt64` waterfall/rebalance algebra (`satAddRoom_no_wrap`, `three_tier_shortfall_toNat`, `senior_credit_u64_conservation`, `lock_rebalance_dichotomy`).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

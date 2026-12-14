@@ -79,13 +79,16 @@ def QueueState.liquidShares (q : QueueState) : Nat :=
 def QueueState.WellFormed (q : QueueState) : Prop :=
   q.totalPending ≤ q.totalShares
 
-/-- Coverage of a protected holder with `b` total shares and `p` pending shares. -/
+/-- Coverage of a protected holder with `b` total shares and `p ≤ b` pending shares,
+    ensuring both their pending shares fit in `totalPending` and their un-queued liquid shares
+    `b - p` fit in `liquidShares`. -/
 def QueueState.Covers (b p : Nat) (q : QueueState) : Prop :=
-  b ≤ q.totalShares ∧ p ≤ q.totalPending ∧ q.totalPending ≤ q.totalShares
+  b ≤ q.totalShares ∧ p ≤ b ∧ p ≤ q.totalPending ∧
+    q.totalPending ≤ q.totalShares ∧ b - p ≤ q.liquidShares
 
 theorem QueueState.covers_wellFormed {b p : Nat} {q : QueueState} (h : q.Covers b p) :
     q.WellFormed :=
-  h.2.2
+  h.2.2.2.1
 
 theorem QueueState.liquid_add_pending {q : QueueState} (h : q.WellFormed) :
     q.liquidShares + q.totalPending = q.totalShares :=
@@ -95,15 +98,16 @@ theorem QueueState.totalShares_pos {b p : Nat} {q : QueueState} (hb : 0 < b) (h 
     0 < q.totalShares :=
   Nat.lt_of_lt_of_le hb h.1
 
-/-- One queue/pool operation by another participant that leaves the protected holder's `b` shares
-    and `p` pending shares untouched. -/
+/-- One queue/pool operation by another participant that leaves the protected holder's `b` shares,
+    `p` pending shares, and `b - p` un-queued liquid shares untouched. -/
 inductive OtherQueueStep (b p : Nat) : QueueState → QueueState → Prop where
   | deposit (q : QueueState) (amt mint : Nat)
       (hMint : mint * q.cash ≤ amt * q.totalShares) :
       OtherQueueStep b p q ⟨q.cash + amt, q.totalShares + mint, q.totalPending⟩
   | donate (q : QueueState) (amt : Nat) :
       OtherQueueStep b p q ⟨q.cash + amt, q.totalShares, q.totalPending⟩
-  | request (q : QueueState) (req : Nat) (hFit : q.totalPending + req ≤ q.totalShares) :
+  | request (q : QueueState) (req : Nat)
+      (hFit : q.totalPending + req + (b - p) ≤ q.totalShares) :
       OtherQueueStep b p q ⟨q.cash, q.totalShares, q.totalPending + req⟩
   | cancel (q : QueueState) (canc : Nat) (hFit : canc + p ≤ q.totalPending) :
       OtherQueueStep b p q ⟨q.cash, q.totalShares, q.totalPending - canc⟩
@@ -112,7 +116,8 @@ inductive OtherQueueStep (b p : Nat) : QueueState → QueueState → Prop where
       (hPay : pay ≤ burn * q.cash / q.totalShares) :
       OtherQueueStep b p q ⟨q.cash - pay, q.totalShares - burn, q.totalPending - burn⟩
   | withdrawInstant (q : QueueState) (burn pay : Nat)
-      (hBurn : burn + b ≤ q.totalShares) (hLiq : q.totalPending + burn ≤ q.totalShares)
+      (hBurn : burn + b ≤ q.totalShares)
+      (hLiq : q.totalPending + burn + (b - p) ≤ q.totalShares)
       (hPay : pay ≤ burn * q.cash / q.totalShares) :
       OtherQueueStep b p q ⟨q.cash - pay, q.totalShares - burn, q.totalPending⟩
 
@@ -137,18 +142,18 @@ theorem otherQueueStep_preserves {b p c0 s0 : Nat} {q1 q2 : QueueState}
     (hb : 0 < b) (hCov : q1.Covers b p) (hRat : c0 * q1.totalShares ≤ q1.cash * s0)
     (st : OtherQueueStep b p q1 q2) :
     q2.Covers b p ∧ c0 * q2.totalShares ≤ q2.cash * s0 := by
-  obtain ⟨hbS, hpP, hPS⟩ := hCov
+  obtain ⟨hbS, hpb, hpP, hPS, hLiqCov⟩ := hCov
   have hSpos : 0 < q1.totalShares := Nat.lt_of_lt_of_le hb hbS
   cases st with
   | deposit amt mint hMint =>
-    dsimp only at hbS hpP hPS hRat hSpos ⊢
+    dsimp only [QueueState.Covers, QueueState.liquidShares] at hbS hpb hpP hPS hLiqCov hRat hSpos ⊢
     have hStep : q1.cash * (q1.totalShares + mint) ≤ (q1.cash + amt) * q1.totalShares := by
       calc q1.cash * (q1.totalShares + mint)
           = q1.cash * q1.totalShares + mint * q1.cash := by
             rw [Nat.mul_add, Nat.mul_comm q1.cash mint]
         _ ≤ q1.cash * q1.totalShares + amt * q1.totalShares := Nat.add_le_add_left hMint _
         _ = (q1.cash + amt) * q1.totalShares := (Nat.add_mul q1.cash amt q1.totalShares).symm
-    refine ⟨⟨Nat.le_add_right_of_le hbS, hpP, Nat.le_add_right_of_le hPS⟩, ?_⟩
+    refine ⟨⟨Nat.le_add_right_of_le hbS, hpb, hpP, Nat.le_add_right_of_le hPS, by omega⟩, ?_⟩
     apply Nat.le_of_mul_le_mul_right _ hSpos
     calc c0 * (q1.totalShares + mint) * q1.totalShares
         = (c0 * q1.totalShares) * (q1.totalShares + mint) := by ac_rfl
@@ -157,19 +162,19 @@ theorem otherQueueStep_preserves {b p c0 s0 : Nat} {q1 q2 : QueueState}
       _ ≤ s0 * ((q1.cash + amt) * q1.totalShares) := Nat.mul_le_mul_left _ hStep
       _ = (q1.cash + amt) * s0 * q1.totalShares := by ac_rfl
   | donate amt =>
-    dsimp only at hbS hpP hPS hRat ⊢
-    refine ⟨⟨hbS, hpP, hPS⟩, ?_⟩
+    dsimp only [QueueState.Covers, QueueState.liquidShares] at hbS hpb hpP hPS hLiqCov hRat ⊢
+    refine ⟨⟨hbS, hpb, hpP, hPS, hLiqCov⟩, ?_⟩
     exact Nat.le_trans hRat (Nat.mul_le_mul_right s0 (Nat.le_add_right q1.cash amt))
   | request req hFit =>
-    dsimp only at hbS hpP hPS hRat ⊢
-    exact ⟨⟨hbS, Nat.le_add_right_of_le hpP, hFit⟩, hRat⟩
+    dsimp only [QueueState.Covers, QueueState.liquidShares] at hbS hpb hpP hPS hLiqCov hRat ⊢
+    exact ⟨⟨hbS, hpb, Nat.le_add_right_of_le hpP, by omega, by omega⟩, hRat⟩
   | cancel canc hFit =>
-    dsimp only [QueueState.Covers] at hbS hpP hPS hRat ⊢
-    exact ⟨⟨hbS, by omega, by omega⟩, hRat⟩
+    dsimp only [QueueState.Covers, QueueState.liquidShares] at hbS hpb hpP hPS hLiqCov hRat ⊢
+    exact ⟨⟨hbS, hpb, by omega, by omega, by omega⟩, hRat⟩
   | withdrawQueued burn pay hBurn hPend hPay =>
-    dsimp only [QueueState.Covers] at hbS hpP hPS hRat hSpos ⊢
+    dsimp only [QueueState.Covers, QueueState.liquidShares] at hbS hpb hpP hPS hLiqCov hRat hSpos ⊢
     have hStep := withdraw_capped_nonDilutive (by omega) hPay
-    refine ⟨⟨by omega, by omega, by omega⟩, ?_⟩
+    refine ⟨⟨by omega, hpb, by omega, by omega, by omega⟩, ?_⟩
     apply Nat.le_of_mul_le_mul_right _ hSpos
     calc c0 * (q1.totalShares - burn) * q1.totalShares
         = (c0 * q1.totalShares) * (q1.totalShares - burn) := by ac_rfl
@@ -178,9 +183,9 @@ theorem otherQueueStep_preserves {b p c0 s0 : Nat} {q1 q2 : QueueState}
       _ ≤ s0 * ((q1.cash - pay) * q1.totalShares) := Nat.mul_le_mul_left _ hStep
       _ = (q1.cash - pay) * s0 * q1.totalShares := by ac_rfl
   | withdrawInstant burn pay hBurn hLiq hPay =>
-    dsimp only [QueueState.Covers] at hbS hpP hPS hRat hSpos ⊢
+    dsimp only [QueueState.Covers, QueueState.liquidShares] at hbS hpb hpP hPS hLiqCov hRat hSpos ⊢
     have hStep := withdraw_capped_nonDilutive (by omega) hPay
-    refine ⟨⟨by omega, hpP, by omega⟩, ?_⟩
+    refine ⟨⟨by omega, hpb, hpP, by omega, by omega⟩, ?_⟩
     apply Nat.le_of_mul_le_mul_right _ hSpos
     calc c0 * (q1.totalShares - burn) * q1.totalShares
         = (c0 * q1.totalShares) * (q1.totalShares - burn) := by ac_rfl
@@ -225,15 +230,30 @@ theorem cancel_requeue_conserves {q : QueueState} {oldP newP : Nat}
   dsimp only
   omega
 
-/-- Partial withdrawal split: burning `0 < burn ≤ p` from a pending claim reduces both
-    `totalShares` and `totalPending` by `burn`, preserves `WellFormed`, and clears `p` when
-    `burn = p`. -/
+/-- Partial withdrawal split: burning `0 < burn ≤ p` from a pending claim with payout bounded by
+    pro-rata floor `pay ≤ burn * q.cash / q.totalShares` reduces `totalShares` and `totalPending`
+    by `burn`, preserves `WellFormed`, satisfies `pay ≤ q.cash`, preserves the remaining
+    cash-per-share ratio (`q.cash * q'.totalShares ≤ q'.cash * q.totalShares`), and clears `p`
+    when `burn = p`. -/
 theorem partial_withdraw_pending_split {q : QueueState} {p burn pay : Nat}
-    (hWf : q.WellFormed) (hp : p ≤ q.totalPending) (hBurn : burn ≤ p) :
+    (hWf : q.WellFormed) (hp : p ≤ q.totalPending) (hBurnPos : 0 < burn) (hBurn : burn ≤ p)
+    (hPay : pay ≤ burn * q.cash / q.totalShares) :
     let q' : QueueState := ⟨q.cash - pay, q.totalShares - burn, q.totalPending - burn⟩
-    q'.WellFormed ∧ p - burn ≤ q'.totalPending ∧ (burn = p → p - burn = 0) := by
+    q'.WellFormed ∧ p - burn ≤ q'.totalPending ∧ pay ≤ q.cash ∧
+      q.cash * q'.totalShares ≤ q'.cash * q.totalShares ∧ (burn = p → p - burn = 0) := by
   dsimp only [QueueState.WellFormed] at hWf ⊢
-  refine ⟨by omega, by omega, fun h => by omega⟩
+  have hSpos : 0 < q.totalShares := by omega
+  have hBurnLe : burn ≤ q.totalShares := by omega
+  have hRatio := withdraw_capped_nonDilutive hBurnLe hPay
+  have hPayLe : pay ≤ q.cash := by
+    apply Nat.le_of_mul_le_mul_right _ hSpos
+    have h1 : pay * q.totalShares ≤ burn * q.cash :=
+      Nat.le_trans (Nat.mul_le_mul_right q.totalShares hPay) (Nat.div_mul_le_self _ _)
+    have h2 : burn * q.cash ≤ q.cash * q.totalShares := by
+      rw [Nat.mul_comm q.cash q.totalShares]
+      exact Nat.mul_le_mul_right q.cash hBurnLe
+    exact Nat.le_trans h1 h2
+  refine ⟨by omega, by omega, hPayLe, hRatio, fun h => by omega⟩
 
 /-- Floor-division superadditivity: `⌊a / d⌋ + ⌊b / d⌋ ≤ ⌊(a + b) / d⌋`. -/
 theorem div_add_div_le_add_div (a b d : Nat) :
@@ -295,6 +315,19 @@ theorem queued_vs_liquid_solvency {q : QueueState} {pay : Nat}
       exact Nat.mul_le_mul_right q.cash hWf
     exact Nat.le_trans h1 h2
   exact ⟨hpLe, hRatio⟩
+
+/-- Protected-holder queued-vs-liquid solvency: under `q.Covers b p` with `0 < b`, draining all
+    queued shares at most pro-rata (`pay ≤ q.totalPending * q.cash / q.totalShares`) leaves
+    `pay ≤ q.cash`, preserves `b - p ≤ q.liquidShares`, and keeps the remaining liquid cash ratio
+    non-decreasing for the protected holder's `b - p` liquid shares. -/
+theorem covers_queued_vs_liquid_solvency {q : QueueState} {b p pay : Nat}
+    (hb : 0 < b) (hCov : q.Covers b p)
+    (hPay : pay ≤ q.totalPending * q.cash / q.totalShares) :
+    pay ≤ q.cash ∧ b - p ≤ q.liquidShares ∧
+      q.cash * q.liquidShares ≤ (q.cash - pay) * q.totalShares := by
+  have ⟨hPayLe, hRatio⟩ := queued_vs_liquid_solvency (q.totalShares_pos hb hCov)
+    (q.covers_wellFormed hCov) hPay
+  exact ⟨hPayLe, hCov.2.2.2.2, hRatio⟩
 
 end DelayedQueue
 
@@ -453,6 +486,22 @@ theorem DrainTrace.measure_zero_of_full {S α : Type} {Step : S → α → S →
     measure s1 = 0 := by
   have hEx := tr.measure_exact measure weight hStep
   omega
+
+/-- Constructive existence of a full `DrainTrace` from a per-element progress hypothesis:
+    if every element `x ∈ xs` can be stepped from any `Inv`-satisfying state while preserving
+    `Inv`, then there exists a post-state `s1` reachable via `DrainTrace Step s0 xs s1` with
+    `Inv s1`. -/
+theorem DrainTrace.exists_of_step {S α : Type} {Step : S → α → S → Prop} {Inv : S → Prop}
+    {s0 : S} {xs : List α} (h0 : Inv s0)
+    (hProg : ∀ s x, Inv s → x ∈ xs → ∃ s', Step s x s' ∧ Inv s') :
+    ∃ s1, DrainTrace Step s0 xs s1 ∧ Inv s1 := by
+  induction xs generalizing s0 with
+  | nil => exact ⟨s0, .nil s0, h0⟩
+  | cons a rest ih =>
+    obtain ⟨s1, hSt, hInv1⟩ := hProg s0 a h0 List.mem_cons_self
+    obtain ⟨s2, hTr, hInv2⟩ :=
+      ih hInv1 (fun s x hInv hx => hProg s x hInv (List.mem_cons_of_mem a hx))
+    exact ⟨s2, .cons hSt hTr, hInv2⟩
 
 /-- Monotone measure decrease: if each step decreases `measure` by at least `1`, then
     `measure sEnd + xs.length ≤ measure s0`. -/
@@ -744,14 +793,18 @@ theorem senior_credit_u64_conservation (fronted senior pool amt : UInt64)
   rw [hSubF, UInt64.toNat_zero]
   omega
 
-/-- Generic `UInt64` lock-rebalance dichotomy: topping up `oldLock` toward `target` using free
-    capital `cap` (or releasing excess when `target ≤ oldLock`) either reaches `target` exactly
-    or exhausts `cap` to `0`. -/
-theorem lock_rebalance_dichotomy (oldLock target cap : UInt64) :
+/-- Generic `UInt64` lock-rebalance dichotomy and exact conservation: topping up `oldLock`
+    toward `target` using free capital `cap` (or releasing excess when `target ≤ oldLock` under
+    explicit non-overflow headroom `cap + (oldLock - target) < UInt64.size`) either reaches
+    `target` exactly or exhausts `cap` to `0`, and strictly conserves
+    `newCap.toNat + newLock.toNat = cap.toNat + oldLock.toNat` with zero `UInt64` wrap. -/
+theorem lock_rebalance_dichotomy (oldLock target cap : UInt64)
+    (hHeadroom : target ≤ oldLock → cap.toNat + (oldLock.toNat - target.toNat) < UInt64.size) :
     let newLock := if oldLock < target then oldLock + minU64 (target - oldLock) cap else target
     let newCap := if oldLock < target then cap - minU64 (target - oldLock) cap
       else cap + (oldLock - target)
-    newLock = target ∨ newCap = 0 := by
+    (newLock = target ∨ newCap = 0) ∧
+      newCap.toNat + newLock.toNat = cap.toNat + oldLock.toNat := by
   dsimp only
   by_cases hlt : oldLock < target
   · simp only [hlt, ↓reduceIte]
@@ -759,23 +812,47 @@ theorem lock_rebalance_dichotomy (oldLock target cap : UInt64) :
     have hDiff : (target - oldLock).toNat = target.toNat - oldLock.toNat :=
       u64_sub_toNat_noWrap (Nat.le_of_lt hltN)
     have hMin := minU64_toNat (target - oldLock) cap
+    have hMinLeCap : (minU64 (target - oldLock) cap).toNat ≤ cap.toNat :=
+      minU64_le_right_toNat (target - oldLock) cap
+    have hMinLeDiff : (minU64 (target - oldLock) cap).toNat ≤ target.toNat - oldLock.toNat := by
+      have hL := minU64_le_left_toNat (target - oldLock) cap
+      omega
+    have hFit : oldLock.toNat + (minU64 (target - oldLock) cap).toNat < 2 ^ 64 := by
+      have := target.toNat_lt
+      omega
+    have hAddLock : (oldLock + minU64 (target - oldLock) cap).toNat =
+        oldLock.toNat + (minU64 (target - oldLock) cap).toNat :=
+      u64_add_toNat_noWrap hFit
+    have hSubCap : (cap - minU64 (target - oldLock) cap).toNat =
+        cap.toNat - (minU64 (target - oldLock) cap).toNat :=
+      u64_sub_toNat_noWrap hMinLeCap
+    refine ⟨?_, by omega⟩
     by_cases hCover : (target - oldLock).toNat ≤ cap.toNat
     · left
       apply UInt64.toNat_inj.mp
       have hEq : (minU64 (target - oldLock) cap).toNat = target.toNat - oldLock.toNat := by
         rw [hMin, Nat.min_eq_left hCover, hDiff]
-      have hFit : oldLock.toNat + (minU64 (target - oldLock) cap).toNat < 2 ^ 64 := by
-        have := target.toNat_lt
-        omega
-      rw [u64_add_toNat_noWrap hFit, hEq]
       omega
     · right
       apply UInt64.toNat_inj.mp
       have hEq : (minU64 (target - oldLock) cap).toNat = cap.toNat := by
         rw [hMin, Nat.min_eq_right (Nat.le_of_not_le hCover)]
-      rw [u64_sub_toNat_noWrap (by omega), hEq, UInt64.toNat_zero]
+      rw [hSubCap, hEq, UInt64.toNat_zero]
       omega
-  · simp only [hlt, ↓reduceIte, true_or]
+  · simp only [hlt, ↓reduceIte]
+    have hLeN : target.toNat ≤ oldLock.toNat :=
+      Nat.le_of_not_lt fun h => hlt (UInt64.lt_iff_toNat_lt.mpr h)
+    have hLe : target ≤ oldLock := UInt64.le_iff_toNat_le.mpr hLeN
+    have hDiff : (oldLock - target).toNat = oldLock.toNat - target.toNat :=
+      u64_sub_toNat_noWrap hLeN
+    have hRoom : cap.toNat + (oldLock - target).toNat < 2 ^ 64 := by
+      have hR := hHeadroom hLe
+      have hSz : UInt64.size = 2 ^ 64 := rfl
+      omega
+    have hAddCap : (cap + (oldLock - target)).toNat =
+        cap.toNat + (oldLock - target).toNat :=
+      u64_add_toNat_noWrap hRoom
+    exact ⟨Or.inl trivial, by omega⟩
 
 end MultiLegU64
 

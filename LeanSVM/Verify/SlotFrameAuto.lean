@@ -119,8 +119,10 @@ theorem writes_join {b : TxSlotBundle c metas signers ix pid n} {s t u : SvmStat
   (writes_mono (fun _ => List.mem_append_left _) h).trans_same
     (writes_mono (fun _ => List.mem_append_right _) g)
 
-/-- Any prefix of width `≤ 88 + maxPermittedDataIncrease` lies `WithinSlot b i`. -/
+/-- Any prefix of width `≤ 88 + maxPermittedDataIncrease` on a non-duplicate slot lies
+    `WithinSlot b i`. -/
 theorem slotPrefix {b : TxSlotBundle c metas signers ix pid n} {i : Fin n} {w : UInt64}
+    (_nd : b.nonDup i = true)
     (fits : w.toNat ≤ 88 + ABI.maxPermittedDataIncrease.toNat) :
     FrameAuto.WithinSlot b i (b.slotPtr i.val) w :=
   FrameAuto.slot_base_span (by
@@ -153,11 +155,18 @@ theorem token_slot_present {b : TxSlotBundle c metas signers ix pid n} {i : Fin 
     c.accts (b.key i) = some (b.acct i) :=
   present_of_data_size_pos (show 0 < (b.acct i).data.size from h ▸ by decide)
 
-/-- Generic SPL Token v1 transfer precondition bundle on a `TxSlotBundle` of arbitrary arity. -/
+/-- Generic SPL Token v1 transfer precondition bundle on a `TxSlotBundle` of arbitrary arity,
+    including mint linkage, writable flags, and account distinctness. -/
 structure StandardSplTransfer (b : TxSlotBundle c metas signers ix pid n)
     (src dst mint : Fin n) : Prop where
   source : (b.acct src).isInitSplTokenV1
   destination : (b.acct dst).isInitSplTokenV1
+  srcMint : (b.acct src).splMint = b.key mint
+  dstMint : (b.acct dst).splMint = b.key mint
+  srcWritable : metaIsWritable metas (b.key src) = true
+  dstWritable : metaIsWritable metas (b.key dst) = true
+  srcNeMint : src ≠ mint
+  dstNeMint : dst ≠ mint
   noDelegate : (b.acct src).splDelegateOpt = 0
   nonNative : (b.acct src).splIsNative = 0
   mintSize : 82 ≤ (b.acct mint).data.size
@@ -167,34 +176,56 @@ end SlotBundle
 /-! ### 2. Generic Stack + Write-Footprint Execution Frame (`ExecFrame`) -/
 
 /-- Compact execution-frame invariant from pre-state `t` to post-state `z`:
-    `stackSp` does not grow, all runtime metadata fields are preserved, and every memory byte
-    at or above `STACK_MEM_HI` outside `W` is unchanged. -/
+    `stackSp` does not grow, all non-memory/non-stack/non-log runtime metadata and sysvar fields
+    are preserved (`slot`, clock/rent sysvars, return data, `txDataAllocated`, `cpiHandler`,
+    `callerProgramId`, `callerSlotPrivileges`, `cpiBaselineMem`, `cpiBaselineSlots`,
+    `linkedCalleeProgs`, `cpiReturnDataHandler`, `cpiTrace`, `secp256k1RecoverHandler`), and every
+    memory byte at or above `STACK_MEM_HI` outside `W` is unchanged. -/
 structure ExecFrame (t z : SvmState) (W : Ptr → Prop) : Prop where
   spLe : z.stackSp.toNat ≤ t.stackSp.toNat
   slotEq : z.slot = t.slot
+  epochStartEq : z.epochStartTimestamp = t.epochStartTimestamp
+  epochEq : z.epoch = t.epoch
+  leaderEpochEq : z.leaderScheduleEpoch = t.leaderScheduleEpoch
+  unixTsEq : z.unixTimestamp = t.unixTimestamp
+  rentEq : z.rent = t.rent
+  retDataEq : z.returnData = t.returnData
+  retProgEq : z.returnDataProgramId = t.returnDataProgramId
+  txAllocEq : z.txDataAllocated = t.txDataAllocated
   cpiEq : z.cpiHandler = t.cpiHandler
   progEq : z.callerProgramId = t.callerProgramId
   privEq : z.callerSlotPrivileges = t.callerSlotPrivileges
   baseEq : z.cpiBaselineMem = t.cpiBaselineMem
+  baseSlotsEq : z.cpiBaselineSlots = t.cpiBaselineSlots
   linkEq : z.linkedCalleeProgs = t.linkedCalleeProgs
+  cpiRetEq : z.cpiReturnDataHandler = t.cpiReturnDataHandler
+  cpiTraceEq : z.cpiTrace = t.cpiTrace
+  secpEq : z.secp256k1RecoverHandler = t.secp256k1RecoverHandler
   memEq : ∀ x : Ptr, STACK_MEM_HI.toNat ≤ x.toNat → ¬ W x → z.mem x = t.mem x
 
 /-- Reflexivity of `ExecFrame`. -/
 theorem ExecFrame.refl (s : SvmState) (W : Ptr → Prop) : ExecFrame s s W :=
-  ⟨Nat.le_refl _, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩
+  ⟨Nat.le_refl _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    rfl, rfl, fun _ _ _ => rfl⟩
 
 /-- Footprint monotonicity of `ExecFrame`. -/
 theorem ExecFrame.mono {t z : SvmState} {W V : Ptr → Prop}
     (h : ExecFrame t z W) (sub : ∀ x, W x → V x) : ExecFrame t z V :=
-  ⟨h.spLe, h.slotEq, h.cpiEq, h.progEq, h.privEq, h.baseEq, h.linkEq,
+  ⟨h.spLe, h.slotEq, h.epochStartEq, h.epochEq, h.leaderEpochEq, h.unixTsEq, h.rentEq,
+    h.retDataEq, h.retProgEq, h.txAllocEq, h.cpiEq, h.progEq, h.privEq, h.baseEq, h.baseSlotsEq,
+    h.linkEq, h.cpiRetEq, h.cpiTraceEq, h.secpEq,
     fun x hx hnv => h.memEq x hx (fun hw => hnv (sub x hw))⟩
 
 /-- Transitivity of `ExecFrame` under a shared footprint `W`. -/
 theorem ExecFrame.trans {t z u : SvmState} {W : Ptr → Prop}
     (a : ExecFrame t z W) (b : ExecFrame z u W) : ExecFrame t u W :=
-  ⟨Nat.le_trans b.spLe a.spLe, b.slotEq.trans a.slotEq, b.cpiEq.trans a.cpiEq,
+  ⟨Nat.le_trans b.spLe a.spLe, b.slotEq.trans a.slotEq, b.epochStartEq.trans a.epochStartEq,
+    b.epochEq.trans a.epochEq, b.leaderEpochEq.trans a.leaderEpochEq,
+    b.unixTsEq.trans a.unixTsEq, b.rentEq.trans a.rentEq, b.retDataEq.trans a.retDataEq,
+    b.retProgEq.trans a.retProgEq, b.txAllocEq.trans a.txAllocEq, b.cpiEq.trans a.cpiEq,
     b.progEq.trans a.progEq, b.privEq.trans a.privEq, b.baseEq.trans a.baseEq,
-    b.linkEq.trans a.linkEq,
+    b.baseSlotsEq.trans a.baseSlotsEq, b.linkEq.trans a.linkEq, b.cpiRetEq.trans a.cpiRetEq,
+    b.cpiTraceEq.trans a.cpiTraceEq, b.secpEq.trans a.secpEq,
     fun x hx hnw => (b.memEq x hx hnw).trans (a.memEq x hx hnw)⟩
 
 /-- Transitivity of `ExecFrame` unioning footprints `W₁` and `W₂`. -/
@@ -216,7 +247,9 @@ theorem ExecFrame.toMemStackOr {t z : SvmState} {W : Ptr → Prop}
 theorem ExecFrame.w8 {t z : SvmState} {W : Ptr → Prop}
     (h : ExecFrame t z W) (a : Ptr) (v : UInt8) (ha : W a) :
     ExecFrame t (z.writeU8 a v) W :=
-  ⟨h.spLe, h.slotEq, h.cpiEq, h.progEq, h.privEq, h.baseEq, h.linkEq, fun x hx hnw => by
+  ⟨h.spLe, h.slotEq, h.epochStartEq, h.epochEq, h.leaderEpochEq, h.unixTsEq, h.rentEq,
+    h.retDataEq, h.retProgEq, h.txAllocEq, h.cpiEq, h.progEq, h.privEq, h.baseEq, h.baseSlotsEq,
+    h.linkEq, h.cpiRetEq, h.cpiTraceEq, h.secpEq, fun x hx hnw => by
     have hne : x ≠ a := fun hEq => hnw (hEq ▸ ha)
     have hm : (z.writeU8 a v).mem x = z.mem x := by
       simp [SvmState.writeU8, hne]
@@ -228,7 +261,9 @@ theorem ExecFrame.w16 {t z : SvmState} {W : Ptr → Prop}
     (hNW : a.toNat + 2 ≤ 2 ^ 64)
     (ha : ∀ x, inSpan a 2 x → W x) :
     ExecFrame t (z.writeU16 a v) W :=
-  ⟨h.spLe, h.slotEq, h.cpiEq, h.progEq, h.privEq, h.baseEq, h.linkEq, fun x hx hnw => by
+  ⟨h.spLe, h.slotEq, h.epochStartEq, h.epochEq, h.leaderEpochEq, h.unixTsEq, h.rentEq,
+    h.retDataEq, h.retProgEq, h.txAllocEq, h.cpiEq, h.progEq, h.privEq, h.baseEq, h.baseSlotsEq,
+    h.linkEq, h.cpiRetEq, h.cpiTraceEq, h.secpEq, fun x hx hnw => by
     have hout : ¬ inSpan a 2 x := fun hin => hnw (ha x hin)
     have hm : (z.writeU16 a v).mem x = z.mem x := by
       unfold SvmState.writeU16
@@ -442,19 +477,11 @@ theorem getClockSlot_succeeds (s : SvmState) (hSp : StackRoom s 41)
   have hSpLo : 40 < s.stackSp.toNat := Nat.lt_of_lt_of_le (by decide) hSp1
   obtain ⟨-, hSlot, hSpEq, hStackOut, -⟩ := do_getSlot_ok hSpLo hSp2 hFull
   refine ⟨t, hFull, ?_, ?_, ?_⟩
-  · refine ⟨?_, hSlot, ?_, ?_, ?_, ?_, ?_, fun x hxGe _ => ?_⟩
+  · refine ⟨?_, hSlot, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl,
+      hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl,
+      hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, hUnf ▸ rfl, fun x hxGe _ => ?_⟩
     · rw [hSpEq, hSub]
       omega
-    · rw [hUnf]
-      rfl
-    · rw [hUnf]
-      rfl
-    · rw [hUnf]
-      rfl
-    · rw [hUnf]
-      rfl
-    · rw [hUnf]
-      rfl
     · exact hStackOut x (Nat.not_lt.mpr hxGe)
   · rw [hSpEq, hSub]
   · rw [hSpEq]

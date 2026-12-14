@@ -800,9 +800,12 @@ theorem cpiTotalDataIncrease_eq_zero_of_pointwise {origMem prop : UInt64 → UIn
     · simp
     · simp [hLen info List.mem_cons_self hW]
 
-/-- One-shot discharge of all three Agave runtime post-CPI commit checks (`cpiDataLensValid`,
-    `cpiCommittedWritebackOk`, and `cpiTotalDataIncrease = 0`) for any linked callee execution
-    that preserves lamports, data lengths, and owners on writable slots. -/
+/-- Canonical fast-path discharge of all three Agave runtime post-CPI commit checks
+    (`cpiDataLensValid`, `cpiCommittedWritebackOk`, and `cpiTotalDataIncrease = 0`) when
+    `inv.infos = resolved` and the linked callee preserves lamports pointwise, preserves data
+    lengths with zero growth, and preserves owners on writable slots.
+    For reordered/extra `inv.infos`, lamport-conserving transfers, or bounded data-length growth
+    within a transaction allocation budget, use `agave_commit_checks_ok_general`. -/
 theorem agave_commit_checks_ok {origMem : UInt64 → UInt8}
     {inv : CpiInvocation} {cs' : SvmState} {resolved : List CpiAccountInfo}
     {views : List AccountView}
@@ -876,6 +879,188 @@ theorem agave_commit_checks_ok {origMem : UInt64 → UInt8}
       simp [memEq32Across, h0, hWord 8 (by decide), hWord 16 (by decide), hWord 24 (by decide)]
   · exact cpiTotalDataIncrease_eq_zero_of_pointwise inv.infos
       (fun info hMem hW => (hInfoPt info hMem hW).2.1)
+
+/-- Upper bound on `cpiTotalDataIncrease` from per-info data-growth bounds (in `Nat`),
+    provided the sum of per-info bounds fits in `UInt64`. -/
+theorem cpiTotalDataIncrease_toNat_le {origMem prop : UInt64 → UInt8}
+    {inv : CpiInvocation} (l : List CpiAccountInfo) (cap : CpiAccountInfo → Nat)
+    (hCap : ∀ info ∈ l,
+      cpiMetaAllowsWrite origMem inv info = true →
+      memEq32 origMem info.ownerPtr inv.progKeyPtr = true →
+      (memReadU64 prop (info.infoPtr + 16)).toNat ≤ info.dataLen.toNat + cap info)
+    (hFit : (l.map cap).sum < 2 ^ 64) :
+    (cpiTotalDataIncrease origMem prop inv l).toNat ≤ (l.map cap).sum := by
+  induction l with
+  | nil => simp [cpiTotalDataIncrease]
+  | cons info rest ih =>
+    simp only [List.map_cons, List.sum_cons] at hFit ⊢
+    unfold cpiTotalDataIncrease
+    have hRec := ih (fun x hx hw ho => hCap x (List.mem_cons_of_mem _ hx) hw ho) (by omega)
+    let inc : UInt64 :=
+      if !cpiMetaAllowsWrite origMem inv info || !memEq32 origMem info.ownerPtr inv.progKeyPtr then 0
+      else
+        let newLen := memReadU64 prop (info.infoPtr + 16)
+        if newLen > info.dataLen then
+          let delta := newLen - info.dataLen
+          if delta ≤ MAX_PERMITTED_DATA_INCREASE then delta else MAX_PERMITTED_DATA_INCREASE
+        else 0
+    have hIncLe : inc.toNat ≤ cap info := by
+      dsimp only [inc]
+      cases hW : cpiMetaAllowsWrite origMem inv info
+      · simp
+      · cases hO : memEq32 origMem info.ownerPtr inv.progKeyPtr
+        · simp
+        · simp only [Bool.not_true, Bool.false_or, Bool.false_eq_true, ↓reduceIte]
+          by_cases hGt : memReadU64 prop (info.infoPtr + 16) > info.dataLen
+          · simp only [hGt, ↓reduceIte]
+            have hBound := hCap info List.mem_cons_self hW hO
+            have hLt : info.dataLen.toNat < (memReadU64 prop (info.infoPtr + 16)).toNat :=
+              UInt64.lt_iff_toNat_lt.mp hGt
+            have hSub : (memReadU64 prop (info.infoPtr + 16) - info.dataLen).toNat =
+                (memReadU64 prop (info.infoPtr + 16)).toNat - info.dataLen.toNat :=
+              u64_sub_toNat_noWrap (Nat.le_of_lt hLt)
+            by_cases hM : memReadU64 prop (info.infoPtr + 16) - info.dataLen ≤
+                MAX_PERMITTED_DATA_INCREASE
+            · simp only [hM, ↓reduceIte]
+              omega
+            · simp only [hM, ↓reduceIte]
+              have hMgt : MAX_PERMITTED_DATA_INCREASE.toNat <
+                  (memReadU64 prop (info.infoPtr + 16) - info.dataLen).toNat :=
+                Nat.lt_of_not_le fun hle => hM (UInt64.le_iff_toNat_le.mpr hle)
+              omega
+          · simp only [hGt, ↓reduceIte, UInt64.toNat_zero, Nat.zero_le]
+    have hAdd : (inc + cpiTotalDataIncrease origMem prop inv rest).toNat =
+        inc.toNat + (cpiTotalDataIncrease origMem prop inv rest).toNat :=
+      u64_add_toNat_noWrap (by omega)
+    change (inc + cpiTotalDataIncrease origMem prop inv rest).toNat ≤ _
+    omega
+
+/-- Generalized Agave post-CPI commit check discharge supporting:
+    1. Arbitrary reordered or extra `inv.infos` (resolved via slot lookup or untouched in `prop`),
+    2. General lamport conservation (`cpiLamportsSumDedup` sum equality, allowing cross-account
+       lamport transfers rather than requiring pointwise lamport equality),
+    3. Bounded callee-owned data-length growth (`≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE`
+       and `≤ MAX_ACCOUNT_DATA_LEN`) within a transaction allocation budget `budget`. -/
+theorem agave_commit_checks_ok_general {origMem : UInt64 → UInt8}
+    {inv : CpiInvocation} {cs' : SvmState} {resolved : List CpiAccountInfo}
+    {views : List AccountView} {txDataAllocated budget : UInt64}
+    {growthCap : CpiAccountInfo → Nat}
+    (hRes : resolveCpiInfos origMem inv = some resolved)
+    (hNd : (resolved.map (cpiInfoKey origMem)).Nodup)
+    (geom : CpiSlotsGeom resolved views)
+    (hLamSum :
+      let prop := commitCpiCalleeWritable origMem inv cs'
+      cpiLamportsSumDedup origMem prop inv prop inv.infos =
+        cpiLamportsSumDedup origMem prop inv origMem inv.infos)
+    (hSlot : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
+      let prop := commitCpiCalleeWritable origMem inv cs'
+      (∃ (i : Nat) (hi : i < resolved.length), resolved[i]'hi = info ∧
+        (memEq32 origMem info.ownerPtr inv.progKeyPtr = true →
+          let slot := accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i
+          let newLen := cs'.readU64 (slot + ABI.accDataLenOffset)
+          info.dataLen = memReadU64 origMem (info.lamportsPtr + 8) ∧
+          info.dataLen ≤ MAX_ACCOUNT_DATA_LEN ∧
+          newLen.toNat ≤ info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat ∧
+          newLen.toNat ≤ info.dataLen.toNat + growthCap info ∧
+          newLen ≤ MAX_ACCOUNT_DATA_LEN) ∧
+        (((info.dataLen == 0 ||
+            memEq32 prop info.ownerPtr inv.progKeyPtr ||
+            memEq32 origMem info.ownerPtr inv.progKeyPtr) = true) ∨
+          (∀ k : Nat, k < 32 →
+            cs'.mem (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i +
+              ABI.accOwnerOffset + UInt64.ofNat k) =
+            origMem (info.ownerPtr + UInt64.ofNat k)))) ∨
+      ((memEq32 origMem info.ownerPtr inv.progKeyPtr = true →
+          info.dataLen = memReadU64 origMem (info.lamportsPtr + 8) ∧
+          info.dataLen ≤ MAX_ACCOUNT_DATA_LEN ∧
+          memReadU64 prop (info.infoPtr + 16) = memReadU64 prop (info.lamportsPtr + 8) ∧
+          (memReadU64 prop (info.infoPtr + 16)).toNat ≤
+            info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat ∧
+          (memReadU64 prop (info.infoPtr + 16)).toNat ≤ info.dataLen.toNat + growthCap info ∧
+          memReadU64 prop (info.infoPtr + 16) ≤ MAX_ACCOUNT_DATA_LEN) ∧
+        (info.dataLen == 0 ||
+          memEq32 prop info.ownerPtr inv.progKeyPtr ||
+          memEq32 origMem info.ownerPtr inv.progKeyPtr ||
+          memEq32Across prop origMem info.ownerPtr info.ownerPtr) = true))
+    (hBudget : txDataAllocated.toNat + (inv.infos.map growthCap).sum ≤ budget.toNat) :
+    let prop := commitCpiCalleeWritable origMem inv cs'
+    cpiDataLensValid origMem prop inv inv.infos = true ∧
+    cpiCommittedWritebackOk origMem prop inv = true ∧
+    txDataAllocated.toNat + (cpiTotalDataIncrease origMem prop inv inv.infos).toNat ≤
+      budget.toNat := by
+  dsimp only
+  have hCapBound : ∀ info ∈ inv.infos,
+      cpiMetaAllowsWrite origMem inv info = true →
+      memEq32 origMem info.ownerPtr inv.progKeyPtr = true →
+      info.dataLen = memReadU64 origMem (info.lamportsPtr + 8) ∧
+      info.dataLen ≤ MAX_ACCOUNT_DATA_LEN ∧
+      memReadU64 (commitCpiCalleeWritable origMem inv cs') (info.infoPtr + 16) =
+        memReadU64 (commitCpiCalleeWritable origMem inv cs') (info.lamportsPtr + 8) ∧
+      (memReadU64 (commitCpiCalleeWritable origMem inv cs') (info.infoPtr + 16)).toNat ≤
+        info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat ∧
+      (memReadU64 (commitCpiCalleeWritable origMem inv cs') (info.infoPtr + 16)).toNat ≤
+        info.dataLen.toNat + growthCap info ∧
+      memReadU64 (commitCpiCalleeWritable origMem inv cs') (info.infoPtr + 16) ≤
+        MAX_ACCOUNT_DATA_LEN := by
+    intro info hMem hW hOwn
+    rcases hSlot info hMem hW with ⟨i, hi, rfl, hLenInfo, -⟩ | ⟨hExt, -⟩
+    · obtain ⟨-, rb2, rb3, -, -⟩ := commitCpiCalleeWritable_slot_readback hRes hNd geom hi hW
+      obtain ⟨e1, e2, e3, e4, e5⟩ := hLenInfo hOwn
+      refine ⟨e1, e2, rb2.trans rb3.symm, ?_, ?_, ?_⟩
+      · rw [rb2]
+        exact e3
+      · rw [rb2]
+        exact e4
+      · rw [rb2]
+        exact e5
+    · exact hExt hOwn
+  refine ⟨?_, ?_, ?_⟩
+  · unfold cpiDataLensValid
+    rw [List.all_eq_true]
+    intro info hMem
+    cases hW : cpiMetaAllowsWrite origMem inv info
+    · simp
+    · cases hO : memEq32 origMem info.ownerPtr inv.progKeyPtr
+      · simp
+      · obtain ⟨e1, e2, e3, e4, -, e6⟩ := hCapBound info hMem hW hO
+        simp only [Bool.not_true, Bool.false_or, Bool.false_eq_true, ↓reduceIte,
+          Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+        exact ⟨⟨⟨⟨e1, e2⟩, e3⟩, e4⟩, e6⟩
+  · unfold cpiCommittedWritebackOk
+    simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true]
+    refine ⟨hLamSum.symm, ?_⟩
+    intro info hMem
+    cases hW : cpiMetaAllowsWrite origMem inv info
+    · simp
+    · simp only [Bool.not_true, Bool.false_or]
+      rcases hSlot info hMem hW with ⟨i, hi, rfl, -, hOwnOk⟩ | ⟨-, hExtOwn⟩
+      · rcases hOwnOk with hRest | hBytes
+        · simp [hRest]
+        · obtain ⟨-, -, -, rb4, -⟩ := commitCpiCalleeWritable_slot_readback hRes hNd geom hi hW
+          have hWord : ∀ off : UInt64, off.toNat + 8 ≤ 32 →
+              memReadU64 (commitCpiCalleeWritable origMem inv cs')
+                ((resolved[i]'hi).ownerPtr + off) =
+                memReadU64 origMem ((resolved[i]'hi).ownerPtr + off) := fun off hoff =>
+            memReadU64_eq_of_8bytes fun k hk => by
+              rw [u64_add_assoc (resolved[i]'hi).ownerPtr off (UInt64.ofNat k)]
+              have hSum : off + UInt64.ofNat k = UInt64.ofNat (off.toNat + k) :=
+                UInt64.toNat_inj.mp (by
+                  simp [UInt64.toNat_add, UInt64.toNat_ofNat',
+                    Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
+                    Nat.mod_eq_of_lt (by omega : off.toNat + k < 2 ^ 64)])
+              rw [hSum]
+              exact (rb4 (off.toNat + k) (by omega)).trans (hBytes (off.toNat + k) (by omega))
+          have h0 : memReadU64 (commitCpiCalleeWritable origMem inv cs') (resolved[i]'hi).ownerPtr =
+              memReadU64 origMem (resolved[i]'hi).ownerPtr := by
+            simpa [u64_add_0] using hWord 0 (by decide)
+          simp [memEq32Across, h0, hWord 8 (by decide), hWord 16 (by decide), hWord 24 (by decide)]
+      · exact hExtOwn
+  · have hFit : (inv.infos.map growthCap).sum < 2 ^ 64 := by
+      have hb := budget.toNat_lt
+      omega
+    have hInc := cpiTotalDataIncrease_toNat_le inv.infos growthCap
+      (fun info hMem hW hO => (hCapBound info hMem hW hO).2.2.2.2.1) hFit
+    omega
 
 end LeanSVM.Verify.CpiCommitAuto
 

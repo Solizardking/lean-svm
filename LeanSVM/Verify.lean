@@ -72,3 +72,5 @@ import LeanSVM.Verify.SplTransport
 import LeanSVM.Verify.ReadBytesInverse
 import LeanSVM.Verify.CpiCommitAuto
 import LeanSVM.Verify.SlotFrameAuto
+import LeanSVM.Verify.OwnerNiAuto
+import LeanSVM.Verify.QueueDrainAuto

@@ -622,6 +622,12 @@ theorem multiBase_disjoint_sound {regs : List BaseRegion}
     exact spansDisjoint_of_sub_disjoint_nat (hSep r₁ r₂ hr₁ hr₂ hEq) hNW1 hNW2
       (by omega) (by omega)
 
+/-- Congruence helper for normalizing bare base pointers to `base + 0` individually. -/
+theorem spansDisjoint_congr_bases {a₁ a₂ b₁ b₂ l₁ l₂ : UInt64}
+    (h₁ : a₁ = a₂) (h₂ : b₁ = b₂)
+    (h : spansDisjoint a₂ l₁ b₂ l₂) : spansDisjoint a₁ l₁ b₁ l₂ :=
+  h₁ ▸ h₂ ▸ h
+
 /-- 1-step reflective single-base pair disjointness from a common `base.toNat + bound < 2 ^ 64`. -/
 theorem spansDisjoint_of_bound_check {base off₁ len₁ off₂ len₂ : UInt64} {bound : Nat}
     (hNW : base.toNat + bound < 2 ^ 64)
@@ -717,8 +723,21 @@ private partial def resolveEnv (env : Array Expr) : Expr → Expr
     else .bvar i
   | e => e
 
+private partial def betaHeadEnv (env : Array Expr) (e : Expr) : Expr :=
+  let e := resolveEnv env e
+  let fn := resolveEnv env e.getAppFn
+  if fn.isLambda && e.isApp then
+    let args := e.getAppArgs
+    let rec go (f : Expr) (i : Nat) : Expr :=
+      match f with
+      | .lam _ _ body _ =>
+        if h : i < args.size then go (body.instantiate1 args[i]) (i + 1) else f
+      | _ => mkAppN f (args.extract i args.size)
+    betaHeadEnv env (go fn 0)
+  else e
+
 private def isOffTopicLeaf (env : Array Expr) (e : Expr) : Bool :=
-  let e := e.consumeMData
+  let e := betaHeadEnv env e
   if e.isConstOf ``True then true
   else match e.eq? with
     | some (ty, _, _) => (resolveEnv env ty).consumeMData.isConstOf ``String
@@ -747,6 +766,11 @@ private partial def checkConjTargetM (leafPred : Array Expr → Expr → MetaM B
     else return false
   | _ =>
     if (← get).2.contains e then return true
+    let e' := betaHeadEnv env e
+    if e' != e then
+      let ok ← checkConjTargetM leafPred env e'
+      if ok then modify fun (c, v) => (c, v.insert e)
+      return ok
     if e.isAppOfArity ``And 2 then
       if ← checkConjTargetM leafPred env e.appFn!.appArg! then
         if ← checkConjTargetM leafPred env e.appArg! then
@@ -766,6 +790,82 @@ private def closeMainWith (g : MVarId) (pf : Expr) : TacticM Bool := do
   replaceMainGoal []
   return true
 
+private partial def solveConjMemo (memo : IO.Ref (Std.HashMap Expr FVarId))
+    (pred : Expr → MetaM Bool) (atom : Expr → TacticM Bool) (e : Expr) :
+    TacticM (Option Expr) := withMainContext do
+  let e := (← instantiateMVars e).consumeMData
+  if let some fv := (← memo.get)[e]? then
+    return some (mkFVar fv)
+  if let .fvar fvid := e then
+    if let some ldecl := (← getLCtx).find? fvid then
+      if let some val := ldecl.value? then
+        if let some pf ← solveConjMemo memo pred atom val then
+          let g ← getMainGoal
+          let (fv, g') ← g.note (← mkFreshUserName `hConj) pf e
+          replaceMainGoal [g']
+          memo.modify (·.insert e fv)
+          return some (mkFVar fv)
+        return none
+  if e.isLet then
+    let gSub ← mkFreshExprSyntheticOpaqueMVar e
+    let orig ← getGoals
+    setGoals [gSub.mvarId!]
+    let mut go := true
+    let mut reducedNonProp := false
+    while go && !(← getGoals).isEmpty do
+      go := false
+      if let .letE _ ty _ _ _ := (← instantiateMVars (← getMainTarget)).consumeMData then
+        if ty.consumeMData.isProp || (← withMainContext (isProp ty)) then
+          replaceMainGoal [(← (← getMainGoal).intro1).2]
+        else
+          evalTactic (← `(tactic| dsimp only))
+          reducedNonProp := true
+        go := true
+    if (← getGoals).isEmpty then
+      setGoals orig
+      return some (← instantiateMVars gSub)
+    let subTgt ← withMainContext (instantiateMVars (← getMainTarget))
+    if reducedNonProp then
+      unless ← withMainContext (pred subTgt) do
+        setGoals orig
+        return none
+    let subMemo ← IO.mkRef ({} : Std.HashMap Expr FVarId)
+    let ok? ← solveConjMemo subMemo pred atom subTgt
+    if let some pf := ok? then
+      (← getMainGoal).assign pf
+      setGoals orig
+      return some (← instantiateMVars gSub)
+    setGoals orig
+    return none
+  if e.isAppOfArity ``And 2 then
+    let a := e.appFn!.appArg!
+    let b := e.appArg!
+    let some pfA ← solveConjMemo memo pred atom a | return none
+    let some pfB ← solveConjMemo memo pred atom b | return none
+    let pf := mkApp4 (mkConst ``And.intro) a b pfA pfB
+    let g ← getMainGoal
+    let (fv, g') ← g.note (← mkFreshUserName `hConj) pf e
+    replaceMainGoal [g']
+    memo.modify (·.insert e fv)
+    return some (mkFVar fv)
+  let gSub ← mkFreshExprSyntheticOpaqueMVar e
+  let orig ← getGoals
+  setGoals [gSub.mvarId!]
+  let mut solved := false
+  if ← withTransparency .reducible gSub.mvarId!.assumptionCore then
+    solved := true
+  else if ← withMainContext (atom e) then
+    solved := true
+  setGoals orig
+  if solved then
+    let pf ← instantiateMVars gSub
+    let g ← getMainGoal
+    let (fv, g') ← g.note (← mkFreshUserName `hConj) pf e
+    replaceMainGoal [g']
+    memo.modify (·.insert e fv)
+    return some (mkFVar fv)
+  return none
+
 private partial def runConjTactic (pred : Expr → MetaM Bool) (atom : Expr → TacticM Bool) :
     TacticM Bool := do
   if (← getGoals).isEmpty then return true
@@ -776,25 +876,33 @@ private partial def runConjTactic (pred : Expr → MetaM Bool) (atom : Expr → 
       restoreState saved
       return false
     let mut go := true
+    let mut reducedNonProp := false
     while go && !(← getGoals).isEmpty do
       go := false
       if let .letE _ ty _ _ _ := (← instantiateMVars (← getMainTarget)).consumeMData then
-        if ← isProp ty then
+        if ty.consumeMData.isProp || (← withMainContext (isProp ty)) then
           replaceMainGoal [(← (← getMainGoal).intro1).2]
         else
           evalTactic (← `(tactic| dsimp only))
+          reducedNonProp := true
         go := true
     if (← getGoals).isEmpty then return true
-    let tgt := (← instantiateMVars (← getMainTarget)).consumeMData
-    if tgt.isAppOfArity ``And 2 then
-      evalTactic (← `(tactic| constructor))
-      let mut ok := true
-      for g in ← getGoals do
-        if ok then
-          setGoals [g]
-          ok := ← runConjTactic pred atom
-      if ok then
-        setGoals []
+    let tgt ← withMainContext (instantiateMVars (← getMainTarget))
+    if reducedNonProp then
+      unless ← withMainContext (pred tgt) do
+        restoreState saved
+        return false
+    let tgt := tgt.consumeMData
+    let isLetPropFVar ← withMainContext do
+      if let .fvar fvid := tgt then
+        if let some ldecl := (← getLCtx).find? fvid then
+          return ldecl.value?.isSome
+      return false
+    if tgt.isAppOfArity ``And 2 || isLetPropFVar then
+      let memo ← IO.mkRef ({} : Std.HashMap Expr FVarId)
+      if let some pf ← solveConjMemo memo pred atom tgt then
+        (← getMainGoal).assign pf
+        replaceMainGoal []
         return true
     else
       if ← withTransparency .reducible (← getMainGoal).assumptionCore then
@@ -898,9 +1006,7 @@ private def closeWritableSubGoal : TacticM Bool := do
       evalTactic (← `(tactic| first | rfl | assumption | decide | omega))
       if (← getGoals).isEmpty then return true
     catch _ => pure ()
-    evalTactic (← `(tactic| first
-      | (repeat (first | rcases ‹_ ∨ _› with rfl | _ | simp_all))
-      | simp_all))
+    evalTactic (← `(tactic| simp_all))
     if (← getGoals).isEmpty then return true
   catch _ => pure ()
   restoreState saved
@@ -993,15 +1099,31 @@ private partial def solveFrameOnGoal : TacticM Bool := do
         let s0 ← saveState
         try
           let gs ← withTransparency .reducible
-            ((← getMainGoal).apply (← mkAppM ``frameOn_antitone #[d.toExpr]))
-          let mut ok := true
+            ((← getMainGoal).apply (← mkConstWithFreshMVarLevels ``frameOn_antitone))
+          let mut gFrame? : Option MVarId := none
+          let mut subGs : Array MVarId := #[]
           for g in gs do
-            if ok && !(← g.isAssigned) then
-              setGoals [g]
-              ok := ← closeWritableSubGoal
-          if ok then
-            setGoals []
-            return true
+            let gty := (← g.withContext (instantiateMVars (← g.getType))).consumeMData
+            if gty.isAppOfArity ``FrameOn 2 && gFrame?.isNone then
+              gFrame? := some g
+            else
+              subGs := subGs.push g
+          if let some gFrame := gFrame? then
+            if ← gFrame.withContext (withTransparency .reducible
+                (isDefEq dty (← instantiateMVars (← gFrame.getType)))) then
+              gFrame.assign d.toExpr
+              let mut ok := true
+              for g in subGs do
+                if ok && !(← g.isAssigned) then
+                  let isP ← g.withContext (isProp (← instantiateMVars (← g.getType)))
+                  if isP then
+                    setGoals [g]
+                    ok := ← closeWritableSubGoal
+                  else
+                    ok := false
+              if ok then
+                setGoals []
+                return true
         catch _ => pure ()
         restoreState s0
   catch _ => pure ()
@@ -1126,7 +1248,8 @@ private partial def acctFrameAtom (tgt : Expr) : TacticM Bool := do
       ``ownsNone_of_modifiesOnly, ``ownsOpt_of_modifiesOnly,
       ``sepFrame_multiSlotCommit, ``sepFrame_commitTx, ``sepFrame_commitTx_ro,
       ``sepFrame_executeChainTxn, ``sepFrame_executeChainTxnWithCpi,
-      ``sepFrame_accts_eq, ``acct_frame_rule, ``acct_frame_rule_symm,
+      ``sepFrame_accts_eq, ``acct_frame_rule_modifiesOnly, ``sepFrame_chain_step,
+      ``acct_frame_rule, ``acct_frame_rule_symm,
       ``sepFrame_trans_split, ``sepFrame_trans] do
     if ← tryApplyFrameConst nm then return true
   if let some (_, l, r) := tgt.eq? then
@@ -1300,6 +1423,7 @@ private def tryReflectiveTableDisjoint (base : Expr) (o1 l1 o2 l2 : Nat) : Tacti
     let isLayout := lhs.isAppOfArity ``checkLayoutDisjoint 2
     unless isSorted || isLayout do continue
     let xsExpr := lhs.appFn!.appArg!
+    let boundExpr := lhs.appArg!
     let some pairs ← extractListPairs xsExpr | continue
     let mut idxs1 : Array Nat := #[]
     let mut idxs2 : Array Nat := #[]
@@ -1308,34 +1432,49 @@ private def tryReflectiveTableDisjoint (base : Expr) (o1 l1 o2 l2 : Nat) : Tacti
       if pairs[idx]! == (o2, l2) then idxs2 := idxs2.push idx
     let thmNm := if isSorted then ``checkSortedDisjoint_sound else ``checkLayoutDisjoint_sound
     let lenExpr ← mkAppM ``List.length #[xsExpr]
+    let nwTy ← mkAppM ``LT.lt #[
+      ← mkAppM ``HAdd.hAdd #[← mkAppM ``UInt64.toNat #[base], boundExpr],
+      ← mkAppM ``HPow.hPow #[mkNatLit 2, mkNatLit 64]]
     for i in idxs1 do
       for j in idxs2 do
         if i != j then
           let s0 ← saveState
           try
-            let iE := mkNatLit i
-            let jE := mkNatLit j
-            let hi ← mkDecideProof (← mkAppM ``LT.lt #[iE, lenExpr])
-            let hj ← mkDecideProof (← mkAppM ``LT.lt #[jE, lenExpr])
-            let hne ← mkDecideProof (← mkAppM ``Ne #[iE, jE])
-            let pf ← mkAppOptM thmNm
-              #[none, none, some base, some d.toExpr, none, some iE, some jE,
-                some hi, some hj, some hne]
-            if ← tryApplyLayoutLemma pf (useDefault := true) then return true
+            let hNWMVar ← mkFreshExprSyntheticOpaqueMVar nwTy
+            if ← closeDecideOrArith hNWMVar.mvarId! then
+              let hNW ← instantiateMVars hNWMVar
+              let iE := mkNatLit i
+              let jE := mkNatLit j
+              let hi ← mkDecideProof (← mkAppM ``LT.lt #[iE, lenExpr])
+              let hj ← mkDecideProof (← mkAppM ``LT.lt #[jE, lenExpr])
+              let hne ← mkDecideProof (← mkAppM ``Ne #[iE, jE])
+              let pf ← mkAppOptM thmNm
+                #[none, none, some base, some d.toExpr, some hNW, some iE, some jE,
+                  some hi, some hj, some hne]
+              if ← isDefEq (← inferType pf) (← instantiateMVars (← getMainTarget)) then
+                return ← closeMainWith (← getMainGoal) pf
           catch _ => pure ()
           restoreState s0
   return false
 
-private def rewriteBareBaseToZero (p : Expr) : TacticM Bool := do
-  let p := p.consumeMData
-  if p.isAppOfArity ``HAdd.hAdd 6 then return false
-  let eqPf ← mkEqSymm (mkApp (mkConst ``u64_add_0) p)
-  let g ← getMainGoal
-  let r ← g.rewrite (← instantiateMVars (← g.getType)) eqPf
-  replaceMainGoal [← g.replaceTargetEq r.eNew r.eqProof]
-  return true
+private def normalizeBareBases (p1 l1 p2 l2 : Expr) : TacticM Bool := do
+  let bare1 := !p1.consumeMData.isAppOfArity ``HAdd.hAdd 6
+  let bare2 := !p2.consumeMData.isAppOfArity ``HAdd.hAdd 6
+  unless bare1 || bare2 do return false
+  let h1 ← if bare1 then mkEqSymm (mkApp (mkConst ``u64_add_0) p1) else mkEqRefl p1
+  let h2 ← if bare2 then mkEqSymm (mkApp (mkConst ``u64_add_0) p2) else mkEqRefl p2
+  let pf ← mkAppOptM ``spansDisjoint_congr_bases
+    #[none, none, none, none, some l1, some l2, some h1, some h2]
+  let gs ← withTransparency .reducible ((← getMainGoal).apply pf)
+  if gs.length == 1 then
+    replaceMainGoal gs
+    return true
+  return false
 
 private def solveSpansDisjointGoal (tgt : Expr) : TacticM Bool := do
+  if ← withTransparency .reducible (← getMainGoal).assumptionCore then
+    replaceMainGoal []
+    return true
   let a := tgt.getAppArgs
   let (p1, l1, p2, l2) := (a[0]!, a[1]!, a[2]!, a[3]!)
   let (b1, _, o1?) ← splitBaseOff p1
@@ -1347,9 +1486,8 @@ private def solveSpansDisjointGoal (tgt : Expr) : TacticM Bool := do
       if ← tryReflectiveTableDisjoint b1 o1 l1n o2 l2n then return true
       let s0 ← saveState
       try
-        let _ ← rewriteBareBaseToZero p1
-        let _ ← rewriteBareBaseToZero p2
-        if ← tryReflectiveTableDisjoint b1 o1 l1n o2 l2n then return true
+        if ← normalizeBareBases p1 l1 p2 l2 then
+          if ← tryReflectiveTableDisjoint b1 o1 l1n o2 l2n then return true
       catch _ => pure ()
       restoreState s0
     for nm in #[``spansDisjoint_of_inAccMem_check, ``spansDisjoint_of_bound_check,
@@ -1357,9 +1495,7 @@ private def solveSpansDisjointGoal (tgt : Expr) : TacticM Bool := do
       if ← tryApplyLayoutLemma (← mkConstWithFreshMVarLevels nm) then return true
     let s1 ← saveState
     try
-      let changed1 ← rewriteBareBaseToZero p1
-      let changed2 ← rewriteBareBaseToZero p2
-      if changed1 || changed2 then
+      if ← normalizeBareBases p1 l1 p2 l2 then
         for nm in #[``spansDisjoint_of_inAccMem_check, ``spansDisjoint_of_bound_check,
             ``spansDisjoint_of_offset_check] do
           if ← tryApplyLayoutLemma (← mkConstWithFreshMVarLevels nm) then return true
@@ -1369,9 +1505,7 @@ private def solveSpansDisjointGoal (tgt : Expr) : TacticM Bool := do
     if ← tryApplyLayoutLemma (← mkConstWithFreshMVarLevels nm) then return true
   let s2 ← saveState
   try
-    let changed1 ← rewriteBareBaseToZero p1
-    let changed2 ← rewriteBareBaseToZero p2
-    if changed1 || changed2 then
+    if ← normalizeBareBases p1 l1 p2 l2 then
       for nm in #[``spansDisjoint_of_sub_disjoint, ``spansDisjoint_of_sub_disjoint_nat] do
         if ← tryApplyLayoutLemma (← mkConstWithFreshMVarLevels nm) then return true
   catch _ => pure ()

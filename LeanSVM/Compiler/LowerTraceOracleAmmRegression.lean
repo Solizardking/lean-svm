@@ -105,14 +105,15 @@ private def unrelatedCallAllocProg : Program :=
   let pad (bid : Nat) : Block := ⟨bid, #[], #[], .ret 0⟩
   { entry :=
       { name := "e", params := #[0], isEntry := true, stackAllocBytes := 40
-        blocks := #[⟨0, #[],
-          #[.constImm 1 40, .stackAddr 2 (-40), .call (some 3) "noop" #[0]], .ret 3⟩,
-          pad 1, pad 2, pad 3, pad 4, pad 5, pad 6, pad 7, pad 8] }
+        blocks := #[
+          ⟨0, #[], #[.constImm 1 40], .jmp 1 #[]⟩,
+          ⟨1, #[], #[.stackAddr 2 (-40), .call (some 3) "noop" #[0]], .ret 3⟩,
+          pad 2, pad 3, pad 4, pad 5, pad 6, pad 7, pad 8] }
     helpers := #[noop], rodata := ByteArray.empty }
 
 theorem regFacts_unrelatedCall_keeps_allocSize :
     let rf := computeRegFacts unrelatedCallAllocProg
-    (atLoc unrelatedCallAllocProg rf ⟨none, 0, 1⟩).contains (.eqImm 1 40) = true ∧
+    (atLoc unrelatedCallAllocProg rf ⟨none, 1, 0⟩).contains (.eqImm 1 40) = true ∧
       checkRegFacts unrelatedCallAllocProg rf = true := by
   decide +kernel
 

@@ -355,6 +355,7 @@ private def isArithType (ty : Expr) : Bool :=
   ty.isConstOf ``Nat || ty.isConstOf ``UInt64 || ty.isConstOf ``Int
 
 private partial def stripLets : Expr → Expr
+  | .mdata _ e => stripLets e
   | .letE _ _ v b _ => stripLets (b.instantiate1 v)
   | e => e
 

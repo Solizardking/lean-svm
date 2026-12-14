@@ -30,6 +30,8 @@ abbrev bpsCeil (amt bps : Nat) : Nat := (amt * bps + 9999) / 10000
 theorem nat_add_bps_sub_one (x : Nat) : x + 10000 - 1 = x + 9999 := by omega
 theorem bpsFloor_zero_left (b : Nat) : bpsFloor 0 b = 0 := by simp [bpsFloor]
 theorem bpsFloor_zero_right (x : Nat) : bpsFloor x 0 = 0 := by simp [bpsFloor]
+theorem bpsCeil_zero_left (b : Nat) : bpsCeil 0 b = 0 := by simp [bpsCeil]
+theorem bpsCeil_zero_right (x : Nat) : bpsCeil x 0 = 0 := by simp [bpsCeil]
 theorem bpsFloor_full (x : Nat) : bpsFloor x 10000 = x := Nat.mul_div_cancel x (by decide)
 theorem bpsCeil_full (x : Nat) : bpsCeil x 10000 = x := by
   have h : x * 10000 + 9999 = 10000 * x + 9999 := by omega
@@ -113,6 +115,17 @@ theorem clampMove_idempotent_in_band {prev raw maxMoveBps : Nat}
   unfold clampMoveNat
   dsimp only [bpsFloor] at hLo hHi ⊢
   omega
+theorem clampMove_lower (prev raw maxMoveBps : Nat) :
+    prev - bpsFloor prev maxMoveBps ≤ clampMoveNat prev raw maxMoveBps :=
+  (clampMove_band prev raw maxMoveBps).1
+theorem clampMove_upper (prev raw maxMoveBps : Nat) :
+    clampMoveNat prev raw maxMoveBps ≤ prev + bpsFloor prev maxMoveBps :=
+  (clampMove_band prev raw maxMoveBps).2.1
+theorem clampMove_diff_le (prev raw maxMoveBps : Nat) :
+    natAbsDiff (clampMoveNat prev raw maxMoveBps) prev ≤ bpsFloor prev maxMoveBps :=
+  (clampMove_band prev raw maxMoveBps).2.2
+theorem clampMove_zero_steps_mul_lower (p : Nat → Nat) (maxMoveBps : Nat) :
+    p 0 * (10000 - maxMoveBps) ^ 0 ≤ p 0 * 10000 ^ 0 := by simp
 theorem clampMove_step_mul_upper (prev raw maxMoveBps : Nat) :
     clampMoveNat prev raw maxMoveBps * 10000 ≤ prev * (10000 + maxMoveBps) :=
   step_mul_upper_of_le (clampMove_band prev raw maxMoveBps).2.1
@@ -248,7 +261,13 @@ open Lean Elab Tactic Meta
 private def isArithType (ty : Expr) : Bool :=
   ty.isConstOf ``Nat || ty.isConstOf ``UInt64 || ty.isConstOf ``Int
 
+private partial def stripMetaLets : Expr → Expr
+  | .mdata _ e => stripMetaLets e
+  | .letE _ _ v b _ => stripMetaLets (b.instantiate1 v)
+  | e => e
+
 private partial def isOracleArithTarget (e : Expr) : Bool :=
+  let e := stripMetaLets e
   match e.getAppFn.constName? with
   | some ``LE.le | some ``LT.lt | some ``GE.ge | some ``GT.gt => true
   | some ``And =>
@@ -298,13 +317,15 @@ private def bpsLemmas : Array Name := #[
   ``bpsFloor_mono, ``bpsCeil_mono, ``bpsFloor_mul_le, ``bpsFloor_mul_le_comm, ``le_bpsCeil_mul,
   ``bpsFloor_add_le, ``bpsFloor_add_amt_le, ``bps_complement_sum, ``bps_complement_ceil_ge,
   ``im_covers_mm_plus_move, ``im_covers_mm_plus_move_ceil, ``im_ceil_covers_mm_plus_move_slack,
+  ``clampMove_lower, ``clampMove_upper, ``clampMove_diff_le,
   ``clampMove_idempotent_in_band, ``clampMove_step_mul_upper, ``staleness_window_mono,
   ``staleness_slot_mono, ``confidence_ratio_le_band, ``confidence_band_le_ratio,
   ``confidence_band_mono, ``worstOfTwo_spread_le, ``bpsFloor_zero_left, ``bpsFloor_zero_right,
-  ``bpsFloor_full, ``bpsCeil_full
+  ``bpsCeil_zero_left, ``bpsCeil_zero_right, ``bpsFloor_full, ``bpsCeil_full
 ]
 
 private def powLemmas : Array Name := #[
+  ``clampMove_zero_steps_mul_lower,
   ``clampMove_k_steps_upper, ``clampMove_k_steps_mul_upper, ``clampMove_k_steps_mul_lower
 ]
 
@@ -349,7 +370,7 @@ private partial def runBpsAll : TacticM Bool := do
   if (← getGoals).isEmpty then return true
   let saved ← saveState
   try
-    let tgt ← instantiateMVars (← getMainTarget)
+    let tgt := stripMetaLets (← instantiateMVars (← getMainTarget))
     unless isOracleArithTarget tgt do
       restoreState saved
       return false

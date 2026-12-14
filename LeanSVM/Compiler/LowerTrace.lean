@@ -1212,7 +1212,9 @@ def replay (source : MonoProgram) (p : Program) :
             link id first.succs
             let ctx ← context source p
             let n ← requireSome "missing replay recursive header" ctx.cert.nodes[id]?
-            unless LowerInline.checkRecursiveHeader ctx n do throw "replay recursive header rejected"
+            unless LowerInline.checkRecursiveHeader ctx n ||
+                LowerCursorHeader.checkRecursiveScalarHeaderCert (← get).regFacts ctx n do
+              throw "replay recursive header rejected"
             return id
     match code with
     | .letBind dst rhs body =>
@@ -1269,7 +1271,9 @@ def replay (source : MonoProgram) (p : Program) :
           match blk.stmts.toList.drop loc.stmtIdx with
           | .stackAddr rPtr off :: .syscall dRc "sol_get_clock_sysvar" args ::
               .load .b8 rSlot rPtr2 0 :: _ =>
-            if args == #[rPtr] && rPtr2 == rPtr &&
+            let fs := LowerRegFacts.atLoc p (← get).regFacts loc
+            if LowerStackAlloc.allocSize? fs vars shape.sizeAtom == some 40 &&
+                args == #[rPtr] && rPtr2 == rPtr &&
                 off.toInt + (LowerStackAlloc.align8 40 : Int) ≤ -16 then
               let optAvoids (r? : Option VReg) (rep : VarRep) : Bool :=
                 match r? with
@@ -1289,10 +1293,54 @@ def replay (source : MonoProgram) (p : Program) :
               link id [succ]
               let ctx ← context source p
               let n ← requireSome "missing replay displaced clock node" ctx.cert.nodes[id]?
-              unless LowerCursorDisplaced.checkDisplacedClock ctx n do
+              unless LowerCursorDisplaced.checkDisplacedClockCert (← get).regFacts ctx n do
                 throw "replay displaced clock allocation rejected"
               return id
           | _ => pure ()
+        let probeNode : LowerNode :=
+          { id := 0, srcCode := code, irLoc := loc, varMap := vars,
+            jpMap := jpMap, callDepth? := depth, rule := .mem, succs := [], kont := kont }
+        let probeCtx : LowerCtx := ⟨source, [], p, ⟨#[], 0, #[]⟩⟩
+        if let some (shape, ir) := LowerCursorDisplaced.branchedClockSite? probeCtx probeNode then
+          let fs := LowerRegFacts.atLoc p (← get).regFacts loc
+          if LowerStackAlloc.allocSize? fs vars shape.sizeAtom == some 40 &&
+              ir.off.toInt + (LowerStackAlloc.align8 40 : Int) ≤ -16 then
+            let optAvoids (r? : Option VReg) (rep : VarRep) : Bool :=
+              match r? with
+              | none => true
+              | some r => LowerValue.avoids r rep
+            let isTemp (v : MonoVar) : Bool :=
+              v == shape.allocRes || v == shape.ptrVar || v == shape.s1Var ||
+                v == shape.rcVar || v == shape.rcPair || v == shape.rcValVar ||
+                v == shape.s2Var || v == shape.cmpVar || v == shape.loadRes ||
+                v == shape.slotVar || v == shape.s3Var ||
+                (match shape.zeroVar? with | none => false | some zv => v == zv)
+            let survived := vars.filter fun q =>
+              !isTemp q.1 && LowerValue.avoids ir.rPtr q.2 &&
+                LowerValue.avoids ir.rRc q.2 && optAvoids ir.rZeroImm? q.2 &&
+                LowerValue.avoids ir.rCmp q.2 && LowerValue.avoids ir.rSlot q.2
+            let zeroRep := match ir.rZeroImm? with
+              | some rZ =>
+                if rZ != ir.rCmp && rZ != ir.rSlot then VarRep.reg rZ else VarRep.constScalar 0
+              | none => VarRep.constScalar 0
+            let zeroEntry := match shape.zeroVar? with
+              | some zv =>
+                if zv != shape.slotVar && zv != shape.s3Var then
+                  [(zv, zeroRep)]
+                else []
+              | none => []
+            let postVars :=
+              (shape.slotVar, VarRep.reg ir.rSlot) :: (shape.s3Var, VarRep.erased) ::
+                (zeroEntry ++ survived)
+            let id ← node code loc vars .mem kont jpMap depth reuse
+            let succ ← replay source p fuel shape.body ⟨loc.helperLabel?, ir.okBid, 1⟩ postVars
+              jpMap kont depth none
+            link id [succ]
+            let ctx ← context source p
+            let n ← requireSome "missing replay branched clock node" ctx.cert.nodes[id]?
+            unless LowerCursorDisplacedBranched.checkBranchedClockCert (← get).regFacts ctx n do
+              throw "replay branched clock allocation rejected"
+            return id
       let (rule, rep, next) ← binding p (← get).regFacts vars loc dst rhs body jpMap kont depth
       let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
         let id ← node code loc vars rule kont jpMap depth reuse

@@ -4,6 +4,8 @@ import LeanSVM.Compiler.LowerScalarJoin
 import LeanSVM.Compiler.LowerCursorCore
 import LeanSVM.Compiler.LowerCursorABILift
 import LeanSVM.Compiler.LowerCursorDisplaced
+import LeanSVM.Compiler.LowerCursorDisplacedBranched
+import LeanSVM.Compiler.LowerCursorHeader
 
 namespace LeanSVM.Compiler.LowerABIEndToEnd
 
@@ -1102,7 +1104,9 @@ theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : P
 
 /-- Node gate for scratch-aware cursor validation with ABI scratch and displaced clock regions. -/
 def checkCursorScratchNodeCert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  LowerCursorDisplaced.checkDisplacedClockCert rf ctx n ||
+  LowerCursorHeader.checkRecursiveScalarHeaderCert rf ctx n ||
+    LowerCursorDisplacedBranched.checkBranchedClockCert rf ctx n ||
+    LowerCursorDisplaced.checkDisplacedClockCert rf ctx n ||
     checkAllocABICert rf ctx n ||
     (decide (LowerStackAlloc.Cursor.SafeCode n.srcCode) &&
       ((validateLowerNodeABICert rf ctx n && checkABICoreFactsCert rf ctx n) ||
@@ -1117,15 +1121,19 @@ theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
     LowerCursorDisplaced.ScratchNodeSim priv ctx n := by
   unfold checkCursorScratchNode checkCursorScratchNodeCert at h
   obtain h1 | habi := Bool.or_eq_true_iff.mp h
-  · obtain hdisp | halloc := Bool.or_eq_true_iff.mp h1
-    · exact LowerCursorDisplaced.displacedClock_sim hn hdisp
+  · obtain h2 | halloc := Bool.or_eq_true_iff.mp h1
+    · obtain h3 | hdisp := Bool.or_eq_true_iff.mp h2
+      · obtain hhdr | hbr := Bool.or_eq_true_iff.mp h3
+        · exact LowerCursorHeader.recursiveScalarHeader_sim hn hhdr
+        · exact LowerCursorDisplacedBranched.branchedClock_sim hn hbr
+      · exact LowerCursorDisplaced.displacedClock_sim hn hdisp
     · exact allocationABI_step hn halloc
   · obtain ⟨hsafe, hcore⟩ := Bool.and_eq_true_iff.mp habi
     have hsim : NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
       obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
       · exact checkABICoreFacts_sound ctx n hkind hn (Bool.and_eq_true_iff.mp habiCore).2
       · exact LowerCursorDisplaced.checkSafeSyscallABI_sound ctx n hsys
-    exact LowerCursorDisplaced.scratch_ordinary hsim (of_decide_eq_true hsafe)
+    exact LowerCursorDisplaced.scratch_ordinary hsim hn (of_decide_eq_true hsafe)
 
 /-- Whole-program scratch-aware cursor validator supporting ABI scratch (fallible/packed helpers)
     together with displaced 40-byte clock-buffer stack allocations strictly below `-16..-8`. -/
@@ -1145,13 +1153,16 @@ def ReachableDisplacedClockAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (
     LowerCursorDisplaced.DisplacedClockReady priv ctx x s
 
 /-- Whole-program soundness for scratch-aware cursor validation with ABI scratch and displaced
-    clock buffers, yielding `LowerRefinesCursorAt priv` ready for `LowerScratchObs` composition. -/
+    clock buffers, yielding `LowerRefinesCursorAt priv` ready for `LowerScratchObs` composition.
+    Load separation is scoped to certificate-node boundaries (`BoundaryLoadsOutsidePrivate`),
+    allowing the internally verified clock load inside a displaced clock region. -/
 theorem validateLowerProgramABICursorScratch_sound_at (m : MonoProgram) (ro : MonoRodata)
     (p : Program) (cert : LowerCert) (priv : Input → Ptr → Prop) (x : Input)
     (h : validateLowerProgramABICursorScratch m ro p cert = true)
     (hscratch : ReachableScratchAt priv ⟨m, ro, p, cert⟩ x)
     (haccess : ∀ s, MonoStepStar m ro (MonoState.init m x) s →
-      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s)
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate ⟨m, ro, p, cert⟩
+        { x with privateRegion := priv x } s)
     (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x)
     (hclock : ReachableDisplacedClockAt priv ⟨m, ro, p, cert⟩ x) :
     LowerRefinesCursorAt priv m ro p x := by

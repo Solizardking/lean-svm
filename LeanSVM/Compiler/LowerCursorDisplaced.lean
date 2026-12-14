@@ -213,6 +213,160 @@ def displacedClockSite? (ctx : LowerCtx) (n : LowerNode) :
     else none
   | _ => none
 
+/-- Matched source shape for a real `LeanSVM.getClockSlot` displaced 40-byte clock-slot region:
+    `rawStackAlloc 40` -> `cases` -> `sol_get_clock_sysvar` -> `ctor 0` -> `cases` ->
+    optional `const 0` -> `UInt64.decEq rc 0` -> `cases` (ok arm = tag 1) ->
+    `rawLoadU64` -> `cases` (tag 0 -> `[slotVar, s3Var]`). -/
+structure BranchedClockShape where
+  allocRes : MonoVar
+  sizeAtom : MonoAtom
+  stateAtom : MonoAtom
+  ptrVar : MonoVar
+  s1Var : MonoVar
+  rcVar : MonoVar
+  rcPair : MonoVar
+  rcValVar : MonoVar
+  s2Var : MonoVar
+  zeroVar? : Option MonoVar
+  cmpVar : MonoVar
+  zeroAtom : MonoAtom
+  cmpSwap : Bool
+  loadRes : MonoVar
+  loadStateAtom : MonoAtom
+  slotVar : MonoVar
+  s3Var : MonoVar
+  body : MonoCode
+  deriving DecidableEq
+
+/-- Matched IR shape for a branched displaced 40-byte clock-slot region. -/
+structure BranchedClockIR where
+  func : Func
+  rPtr : VReg
+  off : Int16
+  rRc : VReg
+  rZeroImm? : Option VReg
+  rZero : VReg
+  rCmp : VReg
+  errBid : BlockId
+  okBid : BlockId
+  rSlot : VReg
+
+def matchClockOkArm (ptrVar : MonoVar) :
+    MonoCode → Option (MonoVar × MonoAtom × MonoVar × MonoVar × MonoCode)
+  | .letBind loadRes (.app loadFn [.var ptrVar2, loadStateAtom])
+      (.cases loadRes' altsLoad _) =>
+    if loadFn == `LeanSVM.rawLoadU64 && ptrVar2 == ptrVar && loadRes' == loadRes then
+      match altsLoad.find? (fun a => a.1 == 0) with
+      | some (_, [slotVar, s3Var], body) =>
+        some (loadRes, loadStateAtom, slotVar, s3Var, body)
+      | _ => none
+    else none
+  | _ => none
+
+def matchClockCmp (ptrVar rcValVar : MonoVar) :
+    MonoCode → Option (Option MonoVar × MonoVar × MonoAtom × Bool ×
+      MonoVar × MonoAtom × MonoVar × MonoVar × MonoCode)
+  | .letBind zeroVar (.atom (.lit (.uint64 0)))
+      (.letBind cmpVar (.app cmpFn [a1, a2]) (.cases cmpVar' altsCmp _)) =>
+    if cmpFn == `UInt64.decEq && cmpVar' == cmpVar then
+      match altsCmp.find? (fun a => a.1 == 1) with
+      | some (_, [], okArm) =>
+        match matchClockOkArm ptrVar okArm with
+        | some (loadRes, loadStateAtom, slotVar, s3Var, body) =>
+          if a1 == .var rcValVar then
+            some (some zeroVar, cmpVar, a2, false, loadRes, loadStateAtom, slotVar, s3Var, body)
+          else if a2 == .var rcValVar then
+            some (some zeroVar, cmpVar, a1, true, loadRes, loadStateAtom, slotVar, s3Var, body)
+          else none
+        | none => none
+      | _ => none
+    else none
+  | .letBind cmpVar (.app cmpFn [a1, a2]) (.cases cmpVar' altsCmp _) =>
+    if cmpFn == `UInt64.decEq && cmpVar' == cmpVar then
+      match altsCmp.find? (fun a => a.1 == 1) with
+      | some (_, [], okArm) =>
+        match matchClockOkArm ptrVar okArm with
+        | some (loadRes, loadStateAtom, slotVar, s3Var, body) =>
+          if a1 == .var rcValVar then
+            some (none, cmpVar, a2, false, loadRes, loadStateAtom, slotVar, s3Var, body)
+          else if a2 == .var rcValVar then
+            some (none, cmpVar, a1, true, loadRes, loadStateAtom, slotVar, s3Var, body)
+          else none
+        | none => none
+      | _ => none
+    else none
+  | _ => none
+
+/-- Extract the source shape of a branched `getClockSlot` displaced clock-slot region. -/
+def matchBranchedClockCode : MonoCode → Option BranchedClockShape
+  | .letBind allocRes (.app fn [sizeAtom, stateAtom]) (.cases allocRes' altsAlloc _) =>
+    if fn == `LeanSVM.rawStackAlloc && allocRes' == allocRes then
+      match altsAlloc.find? (fun a => a.1 == 0) with
+      | some (_, [ptrVar, s1Var],
+          .letBind rcVar (.externCall sym [.var ptrVar1])
+            (.letBind rcPair (.ctor 0 [.var rcVar', .erased])
+              (.cases rcPair' altsRc _))) =>
+        if sym == "sol_get_clock_sysvar" && ptrVar1 == ptrVar &&
+            rcVar' == rcVar && rcPair' == rcPair then
+          match altsRc.find? (fun a => a.1 == 0) with
+          | some (_, [rcValVar, s2Var], rest) =>
+            match matchClockCmp ptrVar rcValVar rest with
+            | some (zeroVar?, cmpVar, zeroAtom, cmpSwap,
+                loadRes, loadStateAtom, slotVar, s3Var, body) =>
+              some ⟨allocRes, sizeAtom, stateAtom, ptrVar, s1Var, rcVar, rcPair,
+                rcValVar, s2Var, zeroVar?, cmpVar, zeroAtom, cmpSwap,
+                loadRes, loadStateAtom, slotVar, s3Var, body⟩
+            | none => none
+          | _ => none
+        else none
+      | _ => none
+    else none
+  | _ => none
+
+/-- Extract the IR target site of a branched displaced clock-slot region. -/
+def branchedClockSite? (ctx : LowerCtx) (n : LowerNode) :
+    Option (BranchedClockShape × BranchedClockIR) := do
+  let shape ← matchBranchedClockCode n.srcCode
+  let f ← n.irLoc.func? ctx.target
+  let b ← findBlock? f.blocks.toList n.irLoc.blockId
+  let (rPtr, off, rRc, rZeroImm?, rZero, rCmp) ←
+    match b.stmts.toList.drop n.irLoc.stmtIdx with
+    | [.stackAddr rPtr off, .syscall (some rRc) sym args,
+       .constImm rZ 0, .cmp .eq rCmp l r] =>
+      if sym == "sol_get_clock_sysvar" && args == #[rPtr] then
+        if l == rRc && r == rZ then some (rPtr, off, rRc, some rZ, rZ, rCmp)
+        else if l == rZ && r == rRc then some (rPtr, off, rRc, some rZ, rZ, rCmp)
+        else none
+      else none
+    | [.stackAddr rPtr off, .syscall (some rRc) sym args,
+       .cmp .eq rCmp l r] =>
+      if sym == "sol_get_clock_sysvar" && args == #[rPtr] then
+        if l == rRc then some (rPtr, off, rRc, none, r, rCmp)
+        else if r == rRc then some (rPtr, off, rRc, none, l, rCmp)
+        else none
+      else none
+    | _ => none
+  match b.term with
+  | .brCmpImm .eq rCmp2 0 errBid errArgs okBid okArgs =>
+    if rCmp2 == rCmp && errArgs.isEmpty && okArgs.isEmpty then
+      let okBlk ← findBlock? f.blocks.toList okBid
+      if okBlk.params.isEmpty then
+        match okBlk.stmts.toList with
+        | .load .b8 rSlot rPtr2 0 :: _ =>
+          if rPtr2 == rPtr then
+            some (shape, ⟨f, rPtr, off, rRc, rZeroImm?, rZero, rCmp, errBid, okBid, rSlot⟩)
+          else none
+        | _ => none
+      else none
+    else none
+  | _ => none
+
+/-- Unified displaced-clock stack offset extractor for both straight-line and branched sites. -/
+def displacedClockOff? (ctx : LowerCtx) (n : LowerNode) : Option Int16 :=
+  match displacedClockSite? ctx n with
+  | some (_, _, _, off, _, _) => some off
+  | none => (branchedClockSite? ctx n).map (fun t => t.2.off)
+
 /-- Check that `atom` does not reference a variable shadowed inside the clock region. -/
 def loadStateUnshadowed (shape : DisplacedClockShape) : MonoAtom → Bool
   | .erased => true
@@ -321,8 +475,8 @@ def DisplacedClockReady (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : In
     (ms : MonoState) : Prop :=
   ∀ code env k mc, ms = .running code env k mc →
     ∀ n ∈ ctx.cert.nodes.toList, n.srcCode = code →
-      ∀ shape f rPtr off dRc rSlot d,
-        displacedClockSite? ctx n = some (shape, f, rPtr, off, dRc, rSlot) →
+      ∀ off d,
+        displacedClockOff? ctx n = some off →
         n.callDepth? = some d →
         let r10 := x.initStackSp + UInt64.ofNat (4096 * d)
         let a := mc.sp - 40
@@ -354,11 +508,23 @@ theorem displaced_ir_buffer_ready {f : Func} {site : Site} {r10 : Ptr} {priv : I
     exact displaced_buffer_avoids_abi16 site.off site.bytes hdisp hl.2.1 i j
       (by omega) hj
 
+/-- Node-boundary load separation: every raw load at a certificate-node boundary
+    reads outside `x.privateRegion`. Internal loads executed inside a multi-step
+    displaced clock region (which have no separate certificate node) are verified
+    directly by `displacedClock_sim`. -/
+def BoundaryLoadsOutsidePrivate (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
+  (∃ n ∈ ctx.cert.nodes.toList, ∃ env k mc, ms = .running n.srcCode env k mc) →
+    LowerMemory.LoadsOutsidePrivate x ms
+
+/-- Combined ABI invariant scoped to certificate-node boundaries. -/
+def BoundaryABIInvariant (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
+  ABIScratch ctx x ms ∧ BoundaryLoadsOutsidePrivate ctx x ms
+
 /-- Combined per-node simulation under `ScratchRel`: either a single-step transition or a
     deterministic multi-step region transition (such as a displaced clock buffer). -/
 def ScratchNodeSim (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNode) : Prop :=
   ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
-    ABIInvariant ctx { x with privateRegion := priv x } ms →
+    BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
     Cursor.AllocationReady ctx x ms →
     DisplacedClockReady priv ctx x ms →
     (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
@@ -377,6 +543,7 @@ def ScratchNodeSim (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNo
     using `LowerCursorScratch.cursor_abiInvariant_rebase` and `cursor_obs_outside_of_rebase`. -/
 theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
     (hsim : NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx n)
+    (hn : n ∈ ctx.cert.nodes.toList)
     (hsafe : SafeCode n.srcCode) :
     ScratchNodeSim priv ctx n := by
   intro ks x ms ic cs hr habi _ _
@@ -386,10 +553,12 @@ theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
     cases he
     exact hc
   subst ms
+  have habiFull : ABIInvariant ctx { x with privateRegion := priv x } (.running code env k mc) :=
+    ⟨habi.1, habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩⟩
   have habi' : ABIInvariant ctx { x with privateRegion := priv x }
       (.running code env k (rebaseMach ic.env.stackSp mc)) :=
     (cursor_abiInvariant_rebase ctx { x with privateRegion := priv x }
-      ic.env.stackSp code env k mc).mp habi
+      ic.env.stackSp code env k mc).mp habiFull
   obtain ⟨hh, hn⟩ := hsim ks { x with privateRegion := priv x } _ ic cs hr habi'
   constructor
   · intro y hstep
@@ -480,7 +649,7 @@ private theorem matchDisplacedClockCode_spec {code : MonoCode} {shape : Displace
     next => contradiction
   next => contradiction
 
-private theorem matches_regs_eq {a b : IRState} (h : a.vregs = b.vregs) (rep : VarRep) :
+theorem matches_regs_eq {a b : IRState} (h : a.vregs = b.vregs) (rep : VarRep) :
     ∀ v, rep.Matches a v → rep.Matches b v := by
   induction rep using VarRep.rec
     (motive_2 := fun rs => ∀ vs, VarRep.MatchesList a rs vs → VarRep.MatchesList b rs vs)
@@ -499,7 +668,7 @@ private theorem matches_regs_eq {a b : IRState} (h : a.vregs = b.vregs) (rep : V
   all_goals cases v
   all_goals simp_all [VarRep.Matches, VarRep.MatchesList]
 
-private theorem jp_regs_eq {ctx jm js a b} (h : a.vregs = b.vregs) (hj : JpEnvRel ctx jm js a) :
+theorem jp_regs_eq {ctx jm js a b} (h : a.vregs = b.vregs) (hj : JpEnvRel ctx jm js a) :
     JpEnvRel ctx jm js b := by
   induction hj with
   | mk hv hj ih =>
@@ -543,7 +712,7 @@ private theorem hostResult_vreg_ne (st : IRState) (d : Option VReg) (rv : UInt64
     have hne' : r ≠ dr := fun he => hne (by rw [he])
     simp [hostResult, IRState.setVReg, IRState.setMem, hne']
 
-private theorem displacedClockSite?_spec {ctx n shape f rPtr off dRc rSlot}
+theorem displacedClockSite?_spec {ctx n shape f rPtr off dRc rSlot}
     (h : displacedClockSite? ctx n = some (shape, f, rPtr, off, dRc, rSlot)) :
     matchDisplacedClockCode n.srcCode = some shape ∧
     n.irLoc.func? ctx.target = some f ∧
@@ -650,8 +819,10 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
             allocArgs_evalAtoms hsize40 herasedSt hhere hv
           have hldErased : evalAtom env shape.loadStateAtom = some .erased :=
             allocErased_sound herasedLd hv
+          have hoffDisp : displacedClockOff? ctx n = some off := by
+            simp [displacedClockOff?, hsite]
           have hcr := hclockReady code env k mc rfl n hn hc.symm
-            shape ic.func rPtr off dRc rSlot d hsite hd'
+            off d hoffDisp hd'
           dsimp only at hcr
           obtain ⟨ha1, ha2, ha3, ha4, hb1, hb2, hb3, hb4, hPa, hPb⟩ := hcr
           have hr10 : ic.st.stackPtr =
@@ -1035,7 +1206,7 @@ theorem scratch_star (priv : Input → Ptr → Prop) (ctx : LowerCtx)
       ScratchRel priv ctx n ks x ms ic cs →
       StackGood ctx.target (ic :: cs) →
       (∀ s, MonoStepStar ctx.source ctx.rodata ms s →
-        ABIInvariant ctx { x with privateRegion := priv x } s) →
+        BoundaryABIInvariant ctx { x with privateRegion := priv x } s) →
       (∀ s, MonoStepStar ctx.source ctx.rodata ms s → Cursor.AllocationReady ctx x s) →
       (∀ s, MonoStepStar ctx.source ctx.rodata ms s → DisplacedClockReady priv ctx x s) →
       ∃ ic' z, IRSegs ctx.target (bottom ic cs) ic' ∧
@@ -1100,7 +1271,7 @@ theorem scratch_compose (priv : Input → Ptr → Prop) (ctx : LowerCtx)
     (hsim : ∀ n ∈ ctx.cert.nodes.toList, ScratchNodeSim priv ctx n)
     (x : Input)
     (habi : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
-      ABIInvariant ctx { x with privateRegion := priv x } s)
+      BoundaryABIInvariant ctx { x with privateRegion := priv x } s)
     (hready : Cursor.ReachableFrontierAt ctx x)
     (hclock : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
       DisplacedClockReady priv ctx x s) :

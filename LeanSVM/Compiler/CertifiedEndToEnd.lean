@@ -564,8 +564,99 @@ theorem constant_success_image (ptr : Ptr) (s : SvmState) (hsp : 4096 ≤ s.stac
   (constant_refines (constant_admissible ptr s hsp)
     (InputRep.ofSvmState ptr s 0 (fun _ => False))).2
 
+/-- Cursor-scratch lowering obligations combining `validateLowerProgramABICursorScratch` with
+    ABI scratch ownership, node-boundary load separation, exact-frontier readiness, and
+    displaced 40-byte clock-buffer readiness under privacy policy `priv`. -/
+def LowerEvidence.CursorScratchRefinementConditions (t : LowerEvidence) (raw : Program)
+    (priv : Input → Ptr → Prop) (x : Input) : Prop :=
+  LowerABIEndToEnd.validateLowerProgramABICursorScratch t.monoProg t.rodata raw t.lowerCert = true ∧
+    LowerABIEndToEnd.ReachableScratchAt priv ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x ∧
+    (∀ s, LowerSemantics.MonoStepStar t.monoProg t.rodata
+      (LowerSemantics.MonoState.init t.monoProg x) s →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩
+        { x with privateRegion := priv x } s) ∧
+    LowerABIEndToEnd.Cursor.ReachableFrontierAt ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x ∧
+    LowerABIEndToEnd.ReachableDisplacedClockAt priv ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x
+
+/-- Strictly additive end-to-end refinement composing `validateLowerProgramABICursorScratch_sound_at`
+    with `LowerScratchObs.compose_validated_lower_and_machine_cursor_obs`. Every account/input byte
+    at or above `ACC_MEM_LO` remains 100% exact between source and machine execution. -/
+theorem validated_cursorScratch_refines_machine_obs
+    {t : LowerEvidence} {raw opt : Program} {oc : OptimizeProofs.OptProgramCert}
+    {ec : FuncCert} {hs : List FuncCert} {x : Input} {source : Output}
+    {lowerPriv spillPriv : Input → Ptr → Prop}
+    (hlower : LowerEvidence.CursorScratchRefinementConditions t raw lowerPriv x)
+    (hopt : OptimizeProofs.validateOptProgram raw opt oc = true)
+    (hmac : validateMachineProgram opt ec hs = true)
+    (hadm : MachineAdmissible opt ec hs { x with privateRegion := spillPriv x })
+    (haccLower : ∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → ¬ lowerPriv x addr)
+    (haccSpill : ∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → ¬ spillPriv x addr)
+    (hsource : LowerSemantics.MonoHalts t.monoProg t.rodata x source) :
+    ∃ machine, MachineHalts (certifiedInsns opt ec hs) opt.rodata x machine ∧
+      LowerScratchObs.CursorObsEqOutside
+        (LowerScratchObs.CombinedPrivate lowerPriv spillPriv) x source machine ∧
+      (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat →
+        source.finalMem addr = machine.finalMem addr) := by
+  have hl := LowerABIEndToEnd.validateLowerProgramABICursorScratch_sound_at
+    t.monoProg t.rodata raw t.lowerCert lowerPriv x
+    hlower.1 hlower.2.1 hlower.2.2.1 hlower.2.2.2.1 hlower.2.2.2.2
+  obtain ⟨machine, hm, hobs⟩ :=
+    LowerScratchObs.compose_validated_lower_and_machine_cursor_obs hl hopt hmac hadm hsource
+  refine ⟨machine, hm, hobs, fun addr hacc => ?_⟩
+  exact hobs.2.2 addr (fun hp => hp.elim (haccLower addr hacc) (haccSpill addr hacc))
+
+/-- End-to-end refinement for a strict compile result certified under the cursor-scratch policy
+    (`t.cursorScratch = true`): every accepted ELF is certified and refines source execution under
+    `CursorScratchRefinementConditions`, keeping account/input memory (`≥ ACC_MEM_LO`) 100% exact. -/
+theorem compileEntrypointCertified_cursorScratch_refines_obs
+    (env : Lean.Environment) (entry : Lean.Name)
+    (opts : CompileOptions) (r : CertifiedCompileResult)
+    {t : LowerEvidence} {x : Input} {source : Output}
+    {lowerPriv spillPriv : Input → Ptr → Prop}
+    (hc : compileEntrypointCertifiedStrict env entry opts = .ok r)
+    (ht : r.lowerEvidence? = some t)
+    (hcs : t.cursorScratch = true)
+    (hscratch : LowerABIEndToEnd.ReachableScratchAt lowerPriv ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩ x)
+    (haccess : ∀ s, LowerSemantics.MonoStepStar t.monoProg t.rodata
+      (LowerSemantics.MonoState.init t.monoProg x) s →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩
+        { x with privateRegion := lowerPriv x } s)
+    (hfrontier : LowerABIEndToEnd.Cursor.ReachableFrontierAt ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩ x)
+    (hclock : LowerABIEndToEnd.ReachableDisplacedClockAt lowerPriv
+      ⟨t.monoProg, t.rodata, r.rawProg, t.lowerCert⟩ x)
+    (hadm : MachineAdmissible r.optProg r.entryCert r.helperCerts { x with privateRegion := spillPriv x })
+    (haccLower : ∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → ¬ lowerPriv x addr)
+    (haccSpill : ∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → ¬ spillPriv x addr)
+    (hsource : LowerSemantics.MonoHalts t.monoProg t.rodata x source) :
+    CertifiedImage r.elfBytes r.insns r.optProg.rodata ∧
+      ∃ machine, MachineHalts r.insns r.optProg.rodata x machine ∧
+        LowerScratchObs.CursorObsEqOutside
+          (LowerScratchObs.CombinedPrivate lowerPriv spillPriv) x source machine ∧
+        (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat →
+          source.finalMem addr = machine.finalMem addr) := by
+  obtain ⟨ev, hev, _, _, hv, _, _⟩ :=
+    Proofs.compileEntrypointCertified_certifies_lower env entry opts r hc
+  have hevt : ev = t := Option.some.inj (hev.symm.trans ht)
+  subst ev
+  have hv' : LowerABIEndToEnd.validateLowerProgramABICursorScratch
+      t.monoProg t.rodata r.rawProg t.lowerCert = true := by
+    simpa [hcs] using hv
+  have hopt := (Proofs.compileEntrypointCertifiedWith_certifies_all .strict env entry opts r hc).2.1
+  obtain ⟨hmac, hg⟩ := strict_checks env entry opts r hc
+  obtain ⟨c, hcore, _, hp, _, hec, hhs, hi', _, _, _, _, _, _⟩ :=
+    Proofs.compileEntrypointCertifiedWith_facts .strict env entry opts r hc
+  have he : r.insns = certifiedInsns r.optProg r.entryCert r.helperCerts := by
+    rw [hi', hp, hec, hhs]
+    exact (Proofs.compileEntrypointCertifiedCore_facts env entry c hcore).2.2.2.2.2.2.2
+  obtain ⟨machine, hm, hobs, hacc⟩ := validated_cursorScratch_refines_machine_obs
+    ⟨hv', hscratch, haccess, hfrontier, hclock⟩ hopt hmac hadm haccLower haccSpill hsource
+  refine ⟨checkCertifiedImage_sound r hg, machine, ?_, hobs, hacc⟩
+  rwa [he]
+
 end LeanSVM.Compiler.CertifiedEndToEnd
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifiedEndToEnd."
 
 #print axioms LeanSVM.Compiler.CertifiedEndToEnd.validated_stackAlloc_refines_machine
+#print axioms LeanSVM.Compiler.CertifiedEndToEnd.validated_cursorScratch_refines_machine_obs
+#print axioms LeanSVM.Compiler.CertifiedEndToEnd.compileEntrypointCertified_cursorScratch_refines_obs

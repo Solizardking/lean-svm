@@ -244,12 +244,24 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
 def CertifiedCompileResult.formatCertStats (r : CertifiedCompileResult) : String :=
   r.toCompileResult.formatStats ++
   "\n  ELF verify   : PASSED (sBPF v3 headers, load segments, and .text roundtrip)" ++
-  (if r.translationValid then "\n  translation  : CERTIFIED (validateLowerProgramABI = true)"
+  (if r.translationValid then
+      if r.lowerEvidence?.any (·.cursorScratch) then
+        "\n  translation  : CERTIFIED (validateLowerProgramABICursorScratch = true)"
+      else "\n  translation  : CERTIFIED (validateLowerProgramABI = true)"
     else "\n  translation  : UNVERIFIED (compatibility mode)") ++
   s!"\n  lower cert   : CERTIFIED (certifyLoweredProg = {r.lowerValid})" ++
   s!"\n  opt cert     : CERTIFIED (validateOptProgram = {r.optValid}, {r.optStepsCount} verified pass steps)" ++
   s!"\n  refinement   : CERTIFIED (validateProgramRefinement = {r.refinementValid}," ++
     s!" shipped ELF = certified pre-peephole ELF = {r.elfBytes.size} B, 0 unverified peephole rewrites)"
+
+/-- Diagnostic helper listing certificate nodes rejected by `checkCursorScratchNodeCert`. -/
+def strictFailedCursorScratchNodes (p : Program) (ev : LowerEvidence) :
+    List (Nat × LowerCertificate.LowerRule) :=
+  let rf := LowerRegFacts.computeRegFacts p
+  let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
+  ev.lowerCert.nodes.toList.filterMap fun n =>
+    if LowerABIEndToEnd.checkCursorScratchNodeCert rf ctx n then none
+    else some (n.id, n.rule)
 
 end LeanSVM.Compiler
 
@@ -385,7 +397,9 @@ theorem compileEntrypointCertified_certifies_lower
             ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ x →
           (∀ s, LowerSemantics.MonoStepStar ev.monoProg ev.rodata
             (LowerSemantics.MonoState.init ev.monoProg x) s →
-            LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) →
+            LowerCursorDisplaced.BoundaryLoadsOutsidePrivate
+              ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩
+              { x with privateRegion := priv x } s) →
           LowerABIEndToEnd.Cursor.ReachableFrontierAt
             ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ x →
           LowerABIEndToEnd.ReachableDisplacedClockAt priv

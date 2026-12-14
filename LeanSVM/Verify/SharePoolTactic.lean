@@ -379,7 +379,7 @@ private def runRoundAtom : TacticM Bool := withMainContext do
 private partial def runShareRoundAll : TacticM Bool := do
   let saved ← saveState
   try
-    if (← instantiateMVars (← getMainTarget)).isAppOfArity ``And 2 then
+    if (stripLets (← instantiateMVars (← getMainTarget))).isAppOfArity ``And 2 then
       evalTactic (← `(tactic| constructor))
       for g in ← getGoals do
         setGoals [g]
@@ -466,7 +466,7 @@ private partial def closeNormShareGoals : TacticM Bool := do
   if gs.isEmpty then return true
   for g in gs do
     setGoals [g]
-    if (← instantiateMVars (← getMainTarget)).isAppOfArity ``And 2 then
+    if (stripLets (← instantiateMVars (← getMainTarget))).isAppOfArity ``And 2 then
       evalTactic (← `(tactic| constructor))
       unless ← closeNormShareGoals do return false
     else if ← runShareRoundAll then continue

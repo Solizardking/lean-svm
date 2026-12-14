@@ -2728,17 +2728,26 @@ private theorem syscall_run {ctx n d sym rs}
       rw [List.drop_add_one_eq_tail_drop, hd]
       exact .syscall (hs.trans hd) hc
 
-/-- Local simulation at every input whose private region is respected by the source syscall. -/
-theorem checkSyscall_sound_observable {ctx n} (hc : checkSyscall ctx n = true)
-    (x : Input) (ho : ∀ dst sym args body,
-      n.srcCode = .letBind dst (.externCall sym args) body → Respects x.privateRegion sym) :
-    ∀ ks ms ic cs, StateRel ctx n ks x ms ic cs →
-      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
-        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧ ObsEq x y z) ∧
-      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
-        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
-          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
-          StateRel ctx n' ks' x (.running code env k mc) ic' cs') := by
+/-- Local simulation at one actual runtime state whose syscall preserves `MemAgreeOutside`. -/
+theorem checkSyscall_sound_at {ctx n} (hc : checkSyscall ctx n = true)
+    (x : Input) (ks : List CallFrameRel) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor)
+    (hrel : StateRel ctx n ks x ms ic cs)
+    (ho : ∀ dst sym args body env k mc rv mem host,
+      n.srcCode = .letBind dst (.externCall sym args) body →
+      ms = .running n.srcCode env k mc →
+      ∀ (rs : List VReg),
+        evalAtoms env args = some (rs.map (fun r => MonoVal.scalar (ic.st.vregs r))) →
+        args.length = rs.length →
+        solanaSyscallSem.call sym (evalCallArgs ic.st rs.toArray) mc.mem mc.host =
+          some (rv, mem, host) →
+        ∃ mem', solanaSyscallSem.call sym (evalCallArgs ic.st rs.toArray) ic.st.mem mc.host =
+          some (rv, mem', host) ∧ MemAgreeOutside x.privateRegion mem mem') :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧ ObsEq x y z) ∧
+    (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRel ctx n' ks' x (.running code env k mc) ic' cs') := by
   obtain ⟨hguard, hc⟩ := Bool.and_eq_true_iff.mp hc
   simp only [Bool.and_eq_true] at hc
   obtain ⟨_, hc⟩ := hc
@@ -2750,10 +2759,10 @@ theorem checkSyscall_sound_observable {ctx n} (hc : checkSyscall ctx n = true)
       simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at hc
       obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨houtSafe, hbody⟩, hloc⟩, hdepth⟩, hjps⟩, hsym⟩, hlen⟩, hargs⟩, hwrite⟩, hvars⟩ := hc
       subst irSym
-      intro ks ms ic cs hrel
       obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
         hm, hh, hsp, hro, hv, hj⟩ := hrel
       subst ms
+      have hms0 : MonoState.running code env k mc = .running n.srcCode env k mc := by rw [hc]
       rw [hc, hcode]
       obtain ⟨heval, hlength⟩ := arguments_eval hv hargs
       have hpack := packed ic.st rs (hlength ▸ hlen)
@@ -2770,7 +2779,8 @@ theorem checkSyscall_sound_observable {ctx n} (hc : checkSyscall ctx n = true)
             rcases result with ⟨rv, mem, host⟩
             simp only [hcall, RhsOut.val.injEq] at he
             obtain ⟨rfl, rfl⟩ := he
-            obtain ⟨mem', hcall', hm'⟩ := ho dst sym args body hcode _ _ _ _ _ _ _ hm hcall
+            obtain ⟨mem', hcall', hm'⟩ :=
+              ho dst sym args body env k mc rv mem host hcode hms0 rs heval hlength hcall
             rw [← hh] at hcall'
             have hseg := syscall_run ha ic blk hf hb hblk hstmts hcall'
             refine ⟨j, by simp [hsucc], s, ks, _, cs, hn, StackSegs.of_segs (.single hseg) cs, ?_⟩
@@ -2822,6 +2832,25 @@ theorem checkSyscall_sound_observable {ctx n} (hc : checkSyscall ctx n = true)
           split at he
           all_goals contradiction
   next => contradiction
+
+/-- Local simulation at every input whose private region is respected by the source syscall. -/
+theorem checkSyscall_sound_observable {ctx n} (hc : checkSyscall ctx n = true)
+    (x : Input) (ho : ∀ dst sym args body,
+      n.srcCode = .letBind dst (.externCall sym args) body → Respects x.privateRegion sym) :
+    ∀ ks ms ic cs, StateRel ctx n ks x ms ic cs →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧ ObsEq x y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          StateRel ctx n' ks' x (.running code env k mc) ic' cs') := by
+  intro ks ms ic cs hrel
+  apply checkSyscall_sound_at hc x ks ms ic cs hrel
+  intro dst sym args body env k mc rv mem host hcode hms rs _ _ hcall
+  obtain ⟨_, _, _, _, hms', _, _, _, _, _, _, hm, _⟩ := hrel
+  rw [hms'] at hms
+  cases hms
+  exact ho dst sym args body hcode _ _ _ _ _ _ _ hm hcall
 
 /-- These two host operations respect arbitrary compiler-private scratch. -/
 def check (ctx : LowerCtx) (n : LowerNode) : Bool :=

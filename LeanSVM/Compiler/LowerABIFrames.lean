@@ -39,7 +39,8 @@ def scalarizedOkLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       | some c, some r => decide (c.irLoc.helperLabel? = label) &&
         match r.varMap.lookup? dst with
         | some (.ctorTag 0 [.reg _, .erased]) | some (.ctorTag 0 [.boolReg _, .erased])
-        | some (.ctorTag 0 [.erased, .erased]) | some (.ctorTag 0 [.ctorTag 0 [], .erased]) => true
+        | some (.ctorTag 0 [.erased, .erased]) | some (.ctorTag 0 [.ctorTag 0 [], .erased])
+        | some (.ctorTag 0 [.unitAny, .erased]) => true
         | _ => false
       | _, _ => false
     | _, _ => false
@@ -83,37 +84,50 @@ def scalarizedOkUnitLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       | _, _ => false
     | _, _ => false
 
+/-- All callers of this label agree on a mixed unit/erased (`unitAny`) payload when any caller uses one. -/
+def scalarizedOkUnitAnyLabel (ctx : LowerCtx) (label : Option String) : Bool :=
+  ctx.cert.nodes.toList.any fun n =>
+    match n.srcCode, n.succs with
+    | .letBind dst (.app _ _) _, [jc, jr] =>
+      match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+      | some c, some r => decide (c.irLoc.helperLabel? = label) &&
+        match r.varMap.lookup? dst with
+        | some (.ctorTag 0 [.unitAny, .erased]) => true
+        | _ => false
+      | _, _ => false
+    | _, _ => false
+
 /-- Hardware continuations resume at ordinary source sites. Inline frames live in the layer below. -/
 def DirectKont (ctx : LowerCtx) (k : MonoKont) : Prop :=
   ∀ dst body env, MonoFrame.call dst body env ∈ k →
     ∀ (j : Nat) (t : LowerNode), ctx.cert.nodes[j]? = some t → t.srcCode = body →
       t.kont = .direct none ∧ scalarizedOkLabel ctx t.irLoc.helperLabel? = false
 
-/-- Labels entered by hardware calls from a suspended continuation or non-direct resume body,
-    closed under nested calls. -/
+/-- Labels entered by hardware calls from a suspended continuation (or a continuation body
+    sharing syntax with a non-direct or scalarized-ok node), closed under nested calls. -/
 def suspendedLabels (ctx : LowerCtx) : List String :=
   let calls := ctx.cert.nodes.toList.filter fun n =>
     n.rule == .helperCall || n.rule == .argPack
-  let okLabels : List (Option String) := calls.filterMap fun n =>
+  let scalarOkLbls : List (Option String) := (ctx.cert.nodes.toList.filterMap fun n =>
     match n.srcCode, n.succs with
     | .letBind dst (.app _ _) _, [jc, jr] =>
       match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
       | some c, some r =>
-        if (r.varMap.lookup? dst >>= okPayload?).isSome then some c.irLoc.helperLabel? else none
+        match r.varMap.lookup? dst with
+        | some (.ctorTag 0 [.reg _, .erased]) | some (.ctorTag 0 [.boolReg _, .erased])
+        | some (.ctorTag 0 [.erased, .erased]) | some (.ctorTag 0 [.ctorTag 0 [], .erased])
+        | some (.ctorTag 0 [.unitAny, .erased]) => some c.irLoc.helperLabel?
+        | _ => none
       | _, _ => none
-    | _, _ => none
-  let badRetVars : List MonoVar := (ctx.cert.nodes.toList.filterMap fun t =>
-    match t.srcCode with
-    | .ret v =>
-      if decide (t.kont ≠ .direct none) || okLabels.contains t.irLoc.helperLabel? then some v
-      else none
-    | _ => none).eraseDups
-  let nonDirectBody (n : LowerNode) : Bool :=
-    match n.srcCode with
-    | .letBind _ _ (.ret v) => badRetVars.contains v
-    | _ => false
+    | _, _ => none).eraseDups
+  let badNodes := ctx.cert.nodes.toList.filter fun t =>
+    decide (t.kont ≠ .direct none) || scalarOkLbls.contains t.irLoc.helperLabel?
   let seed : List String := (calls.filterMap fun n =>
-    if decide (n.kont ≠ .direct none) || nonDirectBody n then
+    let nonDirect := decide (n.kont ≠ .direct none) ||
+      match n.srcCode with
+      | .letBind _ _ body => badNodes.any (fun t => decide (t.srcCode = body))
+      | _ => false
+    if nonDirect then
       match n.succs with
       | j :: _ => (ctx.cert.nodes[j]?).bind (fun c => c.irLoc.helperLabel?)
       | [] => none
@@ -139,7 +153,7 @@ def suspendedLabel (ctx : LowerCtx) (label : Option String) : Bool :=
 
 def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCode) (e : MonoEnv)
     (fr : CallFrameRel) (c : IRCursor) (depth : Nat) (boolMode : Bool)
-    (erasedMode : Bool := false) (unitMode : Bool := false) : Prop :=
+    (erasedMode : Bool := false) (unitMode : Bool := false) (unitAnyMode : Bool := false) : Prop :=
   ∃ lbl args rest s,
     c.stmts = .call fr.dst? lbl args :: rest ∧ ctx.cert.nodes[fr.retNode]? = some s ∧
     s.srcCode = body ∧ s.irLoc.func? ctx.target = some c.func ∧ s.irLoc.blockId = c.bid ∧
@@ -153,6 +167,7 @@ def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCo
     (∀ p ∈ s.varMap, p.1 = dst →
       if erasedMode then p.2 = .ctorTag 0 [.erased, .erased]
       else if unitMode then p.2 = .ctorTag 0 [.ctorTag 0 [], .erased]
+      else if unitAnyMode then p.2 = .ctorTag 0 [.unitAny, .erased]
       else ∃ r, fr.dst? = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased]) ∧
     (∀ r, fr.dst? = some r →
       (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
@@ -235,6 +250,7 @@ private theorem mem_take_mono {α : Type} {xs : List α} {x : α} :
     along every local execution path from `n` to `t`. -/
 def jpMapSavedTo (ctx : LowerCtx) (n t : LowerNode) (roots : List (MonoVar × Nat)) : Bool :=
   let ids := jpClosure ctx roots
+  let cache := LowerInline.mkSavedToCache ctx n t
   roots.all (fun q => decide (q ∈ n.jpMap ∧ q.2 ∈ ids)) &&
   ids.all fun i =>
     match ctx.cert.nodes[i]? with
@@ -247,7 +263,7 @@ def jpMapSavedTo (ctx : LowerCtx) (n t : LowerNode) (roots : List (MonoVar × Na
         | none => false
         | some blk =>
           (e.varMap.drop (livePrefixLen e.varMap blk.params.size)).all
-            (fun p => LowerInline.savedTo ctx n t p.2) &&
+            (fun p => cache.check ctx n t p.2) &&
           e.jpMap.all (fun q => decide (q.2 ∈ ids))
 
 private theorem jpEnvRel_future_aux {ctx : LowerCtx} {n t : LowerNode} {ids : List Nat}
@@ -331,7 +347,8 @@ theorem jpMapSavedTo_sound {ctx : LowerCtx} {n t : LowerNode} {roots : List (Mon
         | none => simp [hbe] at hh
         | some blk =>
           simp only [hbe, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hh
-          exact ⟨e, f, blk, rfl, hfe, hbe, hh.1, hh.2⟩
+          exact ⟨e, f, blk, rfl, hfe, hbe,
+            fun p hp => LowerInline.savedToCache_sound (hh.1 p hp), hh.2⟩
   intro c hfut
   exact jpEnvRel_future_aux hf0 hb0 hblk0 hstmts0 hfut hclosed rfl
     (fun q hq => (hroots' q hq).2) (jp_subset (fun q hq => (hroots' q hq).1) hj)
@@ -372,7 +389,7 @@ inductive ABIFramesWith
       m = none → scalarizedOkLabel ctx label = true →
       ScalarizedOkWait ctx x dst body env fr caller ks.length
         (scalarizedOkBoolLabel ctx label) (scalarizedOkErasedLabel ctx label)
-        (scalarizedOkUnitLabel ctx label) →
+        (scalarizedOkUnitLabel ctx label) (scalarizedOkUnitAnyLabel ctx label) →
       ctx.cert.nodes[fr.retNode]? = some t →
       (∀ l, Pending ctx t.kont.site l → ¬ l.AtCursor ctx.target caller) →
       (∀ sg r, modeOf ctx t.irLoc.helperLabel? = some sg → fr.dst? = some r → sg.out ≠ r) →

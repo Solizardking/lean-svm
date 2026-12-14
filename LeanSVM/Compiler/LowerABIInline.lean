@@ -576,6 +576,7 @@ def scalarizedOkReturn? (ctx : LowerCtx) (n : LowerNode)
   let .ret r := b.term | none
   let erasedMode := scalarizedOkErasedLabel ctx n.irLoc.helperLabel?
   let unitMode := scalarizedOkUnitLabel ctx n.irLoc.helperLabel?
+  let unitAnyMode := scalarizedOkUnitAnyLabel ctx n.irLoc.helperLabel?
   let boolMode := scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
   if erasedMode then
     if payload == .erased then
@@ -586,6 +587,13 @@ def scalarizedOkReturn? (ctx : LowerCtx) (n : LowerNode)
     else none
   else if unitMode then
     if payload == .ctorTag 0 [] then
+      match b.stmts.toList.drop n.irLoc.stmtIdx with
+      | [] => some (v, r, none)
+      | [.constImm d c] => if d == r then some (v, r, some (d, c)) else none
+      | _ => none
+    else none
+  else if unitAnyMode then
+    if payload == .erased || payload == .ctorTag 0 [] || payload == .unitAny then
       match b.stmts.toList.drop n.irLoc.stmtIdx with
       | [] => some (v, r, none)
       | [.constImm d c] => if d == r then some (v, r, some (d, c)) else none
@@ -612,6 +620,8 @@ private theorem scalarizedOkReturn_run {ctx n v r act facts}
       ce.st.mem = ic.st.mem ∧ ce.env = ic.env ∧
       (if scalarizedOkErasedLabel ctx n.irLoc.helperLabel? then val = .erased
        else if scalarizedOkUnitLabel ctx n.irLoc.helperLabel? then val = .ctor 0 []
+       else if scalarizedOkUnitAnyLabel ctx n.irLoc.helperLabel? then
+         val = .erased ∨ val = .ctor 0 []
        else (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) r).Matches ce.st val ∧
          rv = ce.st.vregs r) ∧
       IRSegs ctx.target ic ce ∧ ce.Ret rv ce.st.mem ce.env := by
@@ -717,17 +727,54 @@ private theorem scalarizedOkReturn_run {ctx n v r act facts}
                       next => contradiction
                     | false =>
                       simp only [hun, Bool.false_eq_true, ↓reduceIte] at hs
-                      split at hs
-                      next hcheck =>
-                        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcheck
-                        obtain ⟨⟨hend, hpay⟩, hmode⟩ := hcheck
-                        cases hs
-                        refine ⟨hc, ic, ic.st.vregs r, val, hval, rfl, rfl,
-                          by simp [payloadReturn_sound hpay hmode hfacts hm.1],
-                          .refl _, ?_, blk, hblk, by simp [ht, evalIRTerm], rfl, rfl⟩
-                        rw [hst, ← hend]
-                        simp
-                      next => contradiction
+                      cases hua : scalarizedOkUnitAnyLabel ctx n.irLoc.helperLabel? with
+                      | true =>
+                        simp only [hua, ↓reduceIte] at hs
+                        split at hs
+                        next hpeq =>
+                          have hvua : val = .erased ∨ val = .ctor 0 [] := by
+                            simp only [Bool.or_eq_true, beq_iff_eq] at hpeq
+                            rcases hpeq with (rfl | rfl) | rfl
+                            · cases val
+                              all_goals simp_all [VarRep.Matches]
+                            · cases val with
+                              | ctor t fs =>
+                                obtain ⟨rfl, hfs⟩ := hm.1
+                                cases fs with
+                                | nil => exact Or.inr rfl
+                                | cons _ _ => simp [VarRep.MatchesList] at hfs
+                              | _ => simp [VarRep.Matches] at hm
+                            · exact hm.1
+                          split at hs
+                          next hnil =>
+                            cases hs
+                            refine ⟨hc, ic, ic.st.vregs r, val, hval, rfl, rfl, by simp [hvua],
+                              .refl _, hst.trans hnil, blk, hblk, by simp [ht, evalIRTerm], rfl, rfl⟩
+                          next d c htail =>
+                            split at hs
+                            next hdeq =>
+                              have hdr : d = r' := beq_iff_eq.mp hdeq
+                              cases hs
+                              refine ⟨hc, { ic with stmts := [], st := ic.st.setVReg d c }, c,
+                                val, hval, rfl, rfl, by simp [hvua],
+                                IRSegs.single (.plain (hst.trans htail) rfl rfl),
+                                rfl, blk, hblk, by simp [ht, evalIRTerm, hdr, IRState.setVReg], rfl, rfl⟩
+                            next => contradiction
+                          next => contradiction
+                        next => contradiction
+                      | false =>
+                        simp only [hua, Bool.false_eq_true, ↓reduceIte] at hs
+                        split at hs
+                        next hcheck =>
+                          simp only [Bool.and_eq_true, decide_eq_true_eq] at hcheck
+                          obtain ⟨⟨hend, hpay⟩, hmode⟩ := hcheck
+                          cases hs
+                          refine ⟨hc, ic, ic.st.vregs r, val, hval, rfl, rfl,
+                            by simp [payloadReturn_sound hpay hmode hfacts hm.1],
+                            .refl _, ?_, blk, hblk, by simp [ht, evalIRTerm], rfl, rfl⟩
+                          rw [hst, ← hend]
+                          simp
+                        next => contradiction
         next => contradiction
   next => contradiction
 
@@ -830,16 +877,23 @@ private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (
                 simp [hdp, VarRep.Matches, VarRep.MatchesList]
               | false =>
                 simp only [hun, Bool.false_eq_true, ↓reduceIte] at hdp hmatch
-                obtain ⟨rd, hr, hrep⟩ := hdp
-                obtain ⟨hvm, hrv⟩ := hmatch
-                refine ⟨.ctor 0 [val, .erased], by simp [MonoEnv.bind, he], ?_⟩
-                rw [hrep]
-                have hmatch' : (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) rd).Matches
-                    (hostResult caller.st (some rd) rv ce.st.mem) val := by
-                  cases hmBool : scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
-                  all_goals cases val
-                  all_goals simp_all [okResultRep, VarRep.Matches, hostResult, IRState.setVReg]
-                simpa [callRet, hr, VarRep.Matches, VarRep.MatchesList] using hmatch'
+                cases hua : scalarizedOkUnitAnyLabel ctx n.irLoc.helperLabel? with
+                | true =>
+                  simp only [hua, ↓reduceIte] at hdp hmatch
+                  refine ⟨.ctor 0 [val, .erased], by simp [MonoEnv.bind, he], ?_⟩
+                  simp [hdp, VarRep.Matches, VarRep.MatchesList, hmatch]
+                | false =>
+                  simp only [hua, Bool.false_eq_true, ↓reduceIte] at hdp hmatch
+                  obtain ⟨rd, hr, hrep⟩ := hdp
+                  obtain ⟨hvm, hrv⟩ := hmatch
+                  refine ⟨.ctor 0 [val, .erased], by simp [MonoEnv.bind, he], ?_⟩
+                  rw [hrep]
+                  have hmatch' : (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) rd).Matches
+                      (hostResult caller.st (some rd) rv ce.st.mem) val := by
+                    cases hmBool : scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
+                    all_goals cases val
+                    all_goals simp_all [okResultRep, VarRep.Matches, hostResult, IRState.setVReg]
+                  simpa [callRet, hr, VarRep.Matches, VarRep.MatchesList] using hmatch'
           · obtain ⟨val, hval, hmatch⟩ := hvars p hp he
             refine ⟨val, by simpa [MonoEnv.bind, he] using hval, ?_⟩
             cases hr : fr.dst? with

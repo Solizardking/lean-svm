@@ -127,7 +127,6 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
     Except String (LowerRule × VarRep × IRLoc) := do
   let blk ← blockAt p loc
   let ss := blk.stmts.toList.drop loc.stmtIdx
-  let fs := LowerRegFacts.atLoc p regFacts loc ++ LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc
   match rhs with
   | .atom a =>
     let rep ← atomRep vars a
@@ -146,6 +145,8 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
           if v == c then return (.val, .reg r, advance loc 1)
       if !staticError || loc.helperLabel?.isSome then
         if let some r := consumerReg? vars dst body blk ss then
+          let fs := LowerRegFacts.atLoc p regFacts loc ++
+            LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc
           if LowerRegFacts.RegFact.eqImm r c ∈ fs then
             return (.val, .reg r, loc)
       return (.val, rep, loc)
@@ -188,6 +189,8 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert)
     let n : LowerNode := ⟨0, .unreach, loc, vars, jpMap, depth, .mem, [], kont⟩
     if let some a := LowerMemory.access? ctx n then
       if fn == a.name then return (.mem, a.rep, advance loc 1)
+    let fs := LowerRegFacts.atLoc p regFacts loc ++
+      LowerNarrowMask.regFactsAtLocNarrow p narrowFacts loc
     let candidates := LowerScalar.planWithFacts true fs vars fn args ++
       LowerScalar.planWithFacts false fs vars fn args
     let fitsSlice : (LowerScalar.Shape × VReg × VReg) → Bool := fun (sh, a, b) =>
@@ -285,9 +288,51 @@ theorem indexedMemo_lookup_eq (entries : List (ReplayKey × Nat)) (key : ReplayK
 def replayRegFacts (p : Program) (budget : Option Nat := none) : LowerRegFacts.RegFactsCert :=
   LowerRegFacts.computeRegFactsBudget p budget
 
+/-- Pure kernel-reducible binary radix trie keyed by `Nat` with O(log K) lookup/insert
+    and O(1) persistent rollback under speculative backtracking. -/
+private inductive NatTrie (α : Type) where
+  | leaf
+  | node (val : Option α) (zero one : NatTrie α)
+
+private def NatTrie.getAux : Nat → NatTrie α → Nat → Option α
+  | _, .leaf, _ => none
+  | 0, .node v _ _, _ => v
+  | d + 1, .node v z o, k =>
+    if k == 0 then v
+    else if k % 2 == 0 then NatTrie.getAux d z (k / 2)
+    else NatTrie.getAux d o (k / 2)
+
+private def NatTrie.setAux : Nat → NatTrie α → Nat → α → NatTrie α
+  | 0, .leaf, _, a => .node (some a) .leaf .leaf
+  | 0, .node _ z o, _, a => .node (some a) z o
+  | d + 1, .leaf, k, a =>
+    if k == 0 then .node (some a) .leaf .leaf
+    else if k % 2 == 0 then .node none (NatTrie.setAux d .leaf (k / 2) a) .leaf
+    else .node none .leaf (NatTrie.setAux d .leaf (k / 2) a)
+  | d + 1, .node v z o, k, a =>
+    if k == 0 then .node (some a) z o
+    else if k % 2 == 0 then .node v (NatTrie.setAux d z (k / 2) a) o
+    else .node v z (NatTrie.setAux d o (k / 2) a)
+
+private def locHashKey (loc : IRLoc) : Nat :=
+  loc.blockId * 64 + loc.stmtIdx
+
+private abbrev MemoTree := NatTrie (List (IRLoc × List (ReplayKey × Nat)))
+
+private def memoTreeLookup (tree : MemoTree) (key : ReplayKey) : Option (ReplayKey × Nat) :=
+  match NatTrie.getAux 20 tree (locHashKey key.loc) with
+  | none => none
+  | some bucket => memoLookup bucket key
+
+private def memoTreeInsert (tree : MemoTree) (key : ReplayKey) (id : Nat) : MemoTree :=
+  let k := locHashKey key.loc
+  let bucket := (NatTrie.getAux 20 tree k).getD []
+  NatTrie.setAux 20 tree k (memoInsert bucket key id)
+
 structure ReplayState where
   nodes : Array LowerNode := #[]
   memo : IndexedMemo := []
+  memoTree : MemoTree := .leaf
   helpers : Array HelperBinding := #[]
   progress : Nat := 0
   joinAttempts : Nat := 0
@@ -314,6 +359,12 @@ structure ReplayState where
   failedTailCalls : List (Lean.Name × IRLoc) := []
   jpBlockHints : List ((Option String × MonoVar) × BlockId) := []
   unitFallibleLabels : List String := []
+  pinnedJps : List (Nat × BlockId) := []
+
+private def stateMemoLookup (st : ReplayState) (key : ReplayKey) : Option (ReplayKey × Nat) :=
+  match memoTreeLookup st.memoTree key with
+  | some hit => some hit
+  | none => if st.memo.isEmpty then none else memoLookup st.memo key
 
 private def mergeVars (src dst : List Nat) : List Nat :=
   src.foldl (fun acc v => if v ∈ acc then acc else v :: acc) dst
@@ -442,6 +493,7 @@ where
         realMatchedJps := st.realMatchedJps.filter (· != jpSid)
         anyMatchedJps := st.anyMatchedJps.filter (· != jpSid)
         failedBoolSlots := st.failedBoolSlots.filter (·.1 != jpSid)
+        pinnedJps := st.pinnedJps.filter (·.1 != jpSid)
       }
       match EStateM.run (attempt b) counted with
       | .ok result next =>
@@ -453,6 +505,7 @@ where
           realMatchedJps := next.realMatchedJps.filter (· != jpSid)
           anyMatchedJps := next.anyMatchedJps.filter (· != jpSid)
           failedBoolSlots := next.failedBoolSlots.filter (·.1 != jpSid)
+          pinnedJps := next.pinnedJps.filter (·.1 != jpSid)
         }
       | .error cause failed =>
         let candidate := (s!"replay join block {b.id}: {cause}", failed.progress)
@@ -465,6 +518,8 @@ where
         let outerLooked := mergeVars (failed.lookedUpJps.filter (· != jpSid)) st.lookedUpJps
         let outerSlots := mergeSlots (failed.failedBoolSlots.filter (·.1 != jpSid)) st.failedBoolSlots
         let allHints := mergeHints failed.jpBlockHints st.jpBlockHints
+        let pinned? := (failed.pinnedJps.find? (fun q => q.1 == jpSid)).map (·.2)
+        let outerPins := failed.pinnedJps.filter (·.1 != jpSid)
         if !wasLookedUp || wasRealMatched || bs.isEmpty ||
             (wasZeroMatched && failed.zeroJoinRetriesLeft == 0) then
           .error best.1 {
@@ -481,10 +536,17 @@ where
             anyMatchedJps := mergeVars (failed.anyMatchedJps.filter (· != jpSid)) st.anyMatchedJps
             failedBoolSlots := outerSlots
             jpBlockHints := allHints
+            pinnedJps := outerPins ++ st.pinnedJps
           }
         else
           let nextZeroRetries := if wasZeroMatched then failed.zeroJoinRetriesLeft - 1 else failed.zeroJoinRetriesLeft
-          go initZeroRetries fuel (prioritizeHint jpKey allHints bs) {
+          let nextBs :=
+            if st.pruneJoins then
+              match pinned? with
+              | some tgt => bs.filter (·.id == tgt)
+              | none => prioritizeHint jpKey allHints bs
+            else bs
+          go initZeroRetries fuel nextBs {
             st with
             joinAttempts := failed.joinAttempts
             scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
@@ -548,7 +610,8 @@ private def inlineCaptures (source : MonoProgram) (p : Program) (probe : LowerNo
     (id dst : Nat) (vars : VarMap) : ReplayM LowerNode := do
   let ctx ← context source p
   let resume ← requireSome "missing replay inline resume" ctx.cert.nodes[id]?
-  let saved := vars.filter (fun q => q.1 != dst && LowerInline.savedTo ctx probe resume q.2)
+  let cache := LowerInline.mkSavedToCache ctx probe resume
+  let saved := vars.filter (fun q => q.1 != dst && cache.check ctx probe resume q.2)
   let resume := { resume with varMap := resume.varMap.filter (fun q => q.1 == dst) ++ saved }
   modify fun st => { st with nodes := st.nodes.set! id resume }
   return resume
@@ -659,6 +722,39 @@ private def unitFallibleOkPayload (nodes : Array LowerNode) (label : String) : V
   if hasUnitAny || (hasErased && hasUnitCtor) then .unitAny
   else if hasUnitCtor then .ctorTag 0 []
   else .erased
+
+/-- True when every exposed helper return is an erased or zero-field unit `Step.ok () s`. -/
+private def scalarizedOkUnitAnyHelper (nodes : Array LowerNode) (label : String) : Bool :=
+  let returns := nodes.toList.filter fun n =>
+    n.irLoc.helperLabel? == some label && match n.srcCode with
+    | .ret _ => true
+    | _ => false
+  !returns.isEmpty && returns.all fun n => match n.srcCode with
+    | .ret v => match n.varMap.lookup? v >>= LowerHelpers.okPayload? with
+      | some .erased | some (.ctorTag 0 []) | some .unitAny => true
+      | _ => false
+    | _ => false
+
+/-- True when any exposed helper return is a zero-field unit-ctor `Step.ok () s` constructor. -/
+private def hasAnyUnitCtorOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
+  nodes.toList.any fun n =>
+    n.irLoc.helperLabel? == some label && match n.srcCode with
+    | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some (.ctorTag 0 [])
+    | _ => false
+
+/-- True when any exposed helper return is an erased-payload `Step.ok () s` constructor. -/
+private def hasAnyErasedOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
+  nodes.toList.any fun n =>
+    n.irLoc.helperLabel? == some label && match n.srcCode with
+    | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .erased
+    | _ => false
+
+/-- True when any exposed helper return is a `unitAny`-payload `Step.ok () s` constructor. -/
+private def hasAnyUnitAnyOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
+  nodes.toList.any fun n =>
+    n.irLoc.helperLabel? == some label && match n.srcCode with
+    | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .unitAny
+    | _ => false
 
 /-- Recognize both the callee's hidden-slot ABI and the caller's exact error-word reload. -/
 private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
@@ -773,10 +869,23 @@ private def flatJoinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option
   let (rep', []) ← LowerHelpers.Support.rebindFlat arm.rep arm.params | none
   some (⟨loc.helperLabel?, arm.tgt, 0⟩, rep')
 
+/-- Join blocks targeted by arithmetic zero-guard diamonds (never user `jp` targets first). -/
+private def arithJoinBlocks (f : Func) : List BlockId :=
+  f.blocks.toList.filterMap fun b =>
+    match LowerArithmetic.zeroGuard? b.term with
+    | some (_, nz, _, _) =>
+      match findBlock? f.blocks.toList nz with
+      | some nb => match nb.term with | .jmp tgt _ => some tgt | _ => none
+      | none => none
+    | none => none
+
 /-- Prioritize join destinations with actual incoming IR edges. Preserve block order. -/
 def joinCandidates (f : Func) (arity : Nat) : List Block :=
   let incoming := f.blocks.toList.flatMap (fun b => b.term.succs.toList)
-  f.blocks.toList.filter (fun b => b.params.size == arity && incoming.contains b.id)
+  let arithJoins := arithJoinBlocks f
+  let hits := f.blocks.toList.filter (fun b => b.params.size == arity && incoming.contains b.id)
+  hits.filter (fun b => !arithJoins.contains b.id) ++
+    hits.filter (fun b => arithJoins.contains b.id)
 
 /-- A source join with no jumps still needs its independently checked body reservation. -/
 private def usesJoin (j : MonoVar) : Nat → MonoCode → Bool
@@ -984,149 +1093,257 @@ private def replayUserApp (source : MonoProgram) (p : Program)
           jpBlockHints := mergeHints next.jpBlockHints failed.jpBlockHints
         }
         throw msg
+  let rec nameDotString : Lean.Name → String
+    | .anonymous => ""
+    | .str .anonymous s => s
+    | .str parent s => nameDotString parent ++ "." ++ s
+    | .num .anonymous n => toString n
+    | .num parent n => nameDotString parent ++ "." ++ toString n
+  let fnStr := nameDotString fn
+  let helperMatchesFn (lbl : String) : Bool :=
+    match ProgramRefinement.findHelper? p.helpers.toList lbl with
+    | none => true
+    | some hf =>
+      hf.name == fnStr || !source.decls.any (fun d => nameDotString d.name == hf.name)
   if let some call := LowerHelperABI.callSyntax? ctx probe then
-    if let some pack := call.pack then
-      let abiCall : ReplayM Nat := do
-        let hf ← requireSome "missing replay ABI helper"
-          (ProgramRefinement.findHelper? p.helpers.toList call.label)
-        let cb ← blockAt p ⟨some call.label, 0, 0⟩
+    if helperMatchesFn call.label then
+      if let some pack := call.pack then
+        let abiCall : ReplayM Nat := do
+          let hf ← requireSome "missing replay ABI helper"
+            (ProgramRefinement.findHelper? p.helpers.toList call.label)
+          let cb ← blockAt p ⟨some call.label, 0, 0⟩
+          let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
+          let ptr ← requireSome "missing replay pack parameter" hf.params.toList.getLast?
+          let unpacked ← requireSome "invalid replay unpack prefix"
+            (LowerHelperABI.unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length))
+          let packed := !pack.stores.isEmpty
+          let fallible := fallibleCall p loc blk call pack hf ptr
+          let payloadOff := pack.base.toInt + Int.ofNat (8 * pack.stores.length)
+          let sourceRegs := if packed then
+              call.args.toList.take 4 ++ pack.stores.map Prod.snd
+            else call.args.toList.dropLast
+          let calleeRegs := if packed then hf.params.toList.take 4 ++ unpacked
+            else hf.params.toList.dropLast
+          let rs ← requireSome "replay ABI arguments"
+            (LowerHelpers.Support.argumentReps vars args sourceRegs)
+          let hs ← requireSome "replay ABI parameter arity"
+            (LowerHelpers.Support.rebindFlatAll rs calleeRegs)
+          let cm ← requireSome "replay ABI parameters"
+            (LowerHelpers.Support.bindReps [] decl.params hs)
+          let cm := cm.reverse
+          let rule := if packed then LowerRule.argPack else .helperCall
+          let id ← node code loc vars rule kont jpMap depth reuse
+          -- Reserve resumes before replaying the callee so its ABI mode is visible.
+          let saved := vars.filter (fun q => q.1 != dst)
+          let mut resumes := []
+          if fallible then
+            let .brCmpImm .eq _ 0 ok _ err _ := blk.term | throw "missing replay tagged branch"
+            let eb ← blockAt p ⟨loc.helperLabel?, err, 0⟩
+            let some (Stmt.loadStack .b8 er _) := eb.stmts[0]? | throw "missing replay error reload"
+            let ob ← blockAt p ⟨loc.helperLabel?, ok, 0⟩
+            let (value, start, isUnit) := match ob.stmts[0]? with
+              | some (Stmt.loadStack .b8 r off) =>
+                if off.toInt == payloadOff then
+                  let rep := if hasBoolCtorReturn [] [] 512 decl.body then
+                      VarRep.boolReg r else VarRep.reg r
+                  (rep, 1, false)
+                else (.erased, 0, true)
+              | _ => (.erased, 0, true)
+            if isUnit then
+              modify fun st => { st with unitFallibleLabels := call.label :: st.unitFallibleLabels }
+            let oi ← node body ⟨loc.helperLabel?, ok, start⟩
+              ((dst, .ctorTag 0 [value, .erased]) :: saved) .control kont jpMap depth
+            let ei ← node body ⟨loc.helperLabel?, err, 1⟩
+              ((dst, .ctorTag 1 [.reg er, .erased]) :: saved) .control kont jpMap depth
+            resumes := [oi, ei]
+          else
+            let rd ← requireSome "missing replay packed destination" call.dst
+            let ri ← node body (advance loc (pack.stores.length + 2))
+              ((dst, .reg rd) :: saved) .control kont jpMap depth
+            resumes := [ri]
+          let callee ← node decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm .control
+            (.direct none) [] (depth.map (· + 1))
+          link id (callee :: resumes)
+          modify fun st => { st with helpers := st.helpers.push ⟨fn, call.label, callee⟩ }
+          let _ ← withFreshJpScope (recur decl.body
+            ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm []
+            (.direct none) (depth.map (· + 1)) (some callee))
+          if fallible then
+            if let [oi, _] := resumes then
+              if let some okNode := (← get).nodes[oi]? then
+                if okNode.varMap.lookup? dst == some (.ctorTag 0 [.erased, .erased]) then
+                  let pay := unitFallibleOkPayload (← get).nodes call.label
+                  if pay != .erased then
+                    let okNode' := {
+                      okNode with
+                      varMap := (dst, .ctorTag 0 [pay, .erased]) :: saved
+                    }
+                    modify fun st => { st with nodes := st.nodes.set! oi okNode' }
+          for ri in resumes do
+            let rn ← requireSome "missing replay ABI resume" (← get).nodes[ri]?
+            let _ ← recur body rn.irLoc rn.varMap jpMap kont depth (some ri)
+          return id
+        return ← runWithTailFallback abiCall
+  if let some (.call rd lbl regs) := blk.stmts[loc.stmtIdx]? then
+    if helperMatchesFn lbl then
+      let scalarCall : ReplayM Nat := do
+        let hf ← requireSome "missing replay helper" (ProgramRefinement.findHelper? p.helpers.toList lbl)
+        let cb ← blockAt p ⟨some lbl, 0, 0⟩
         let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
-        let ptr ← requireSome "missing replay pack parameter" hf.params.toList.getLast?
-        let unpacked ← requireSome "invalid replay unpack prefix"
-          (LowerHelperABI.unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length))
-        let packed := !pack.stores.isEmpty
-        let fallible := fallibleCall p loc blk call pack hf ptr
-        let payloadOff := pack.base.toInt + Int.ofNat (8 * pack.stores.length)
-        let sourceRegs := if packed then
-            call.args.toList.take 4 ++ pack.stores.map Prod.snd
-          else call.args.toList.dropLast
-        let calleeRegs := if packed then hf.params.toList.take 4 ++ unpacked
-          else hf.params.toList.dropLast
-        let rs ← requireSome "replay ABI arguments"
-          (LowerHelpers.Support.argumentReps vars args sourceRegs)
-        let hs ← requireSome "replay ABI parameter arity"
-          (LowerHelpers.Support.rebindFlatAll rs calleeRegs)
-        let cm ← requireSome "replay ABI parameters"
+        let rs ← requireSome "replay helper arguments"
+          (LowerHelpers.Support.argumentReps vars args regs.toList)
+        let hs ← requireSome "replay helper parameter arity"
+          (LowerHelpers.Support.rebindFlatAll rs hf.params.toList)
+        let cm ← requireSome "replay helper parameters"
           (LowerHelpers.Support.bindReps [] decl.params hs)
         let cm := cm.reverse
-        let rule := if packed then LowerRule.argPack else .helperCall
-        let id ← node code loc vars rule kont jpMap depth reuse
-        -- Reserve resumes before replaying the callee so its ABI mode is visible.
-        let saved := vars.filter (fun q => q.1 != dst)
-        let mut resumes := []
-        if fallible then
-          let .brCmpImm .eq _ 0 ok _ err _ := blk.term | throw "missing replay tagged branch"
-          let eb ← blockAt p ⟨loc.helperLabel?, err, 0⟩
-          let some (Stmt.loadStack .b8 er _) := eb.stmts[0]? | throw "missing replay error reload"
-          let ob ← blockAt p ⟨loc.helperLabel?, ok, 0⟩
-          let (value, start, isUnit) := match ob.stmts[0]? with
-            | some (Stmt.loadStack .b8 r off) =>
-              if off.toInt == payloadOff then
-                let rep := if hasBoolCtorReturn [] [] 512 decl.body then
-                    VarRep.boolReg r else VarRep.reg r
-                (rep, 1, false)
-              else (.erased, 0, true)
-            | _ => (.erased, 0, true)
-          if isUnit then
-            modify fun st => { st with unitFallibleLabels := call.label :: st.unitFallibleLabels }
-          let oi ← node body ⟨loc.helperLabel?, ok, start⟩
-            ((dst, .ctorTag 0 [value, .erased]) :: saved) .control kont jpMap depth
-          let ei ← node body ⟨loc.helperLabel?, err, 1⟩
-            ((dst, .ctorTag 1 [.reg er, .erased]) :: saved) .control kont jpMap depth
-          resumes := [oi, ei]
-        else
-          let rd ← requireSome "missing replay packed destination" call.dst
-          let ri ← node body (advance loc (pack.stores.length + 2))
-            ((dst, .reg rd) :: saved) .control kont jpMap depth
-          resumes := [ri]
-        let callee ← node decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm .control
-          (.direct none) [] (depth.map (· + 1))
-        link id (callee :: resumes)
-        modify fun st => { st with helpers := st.helpers.push ⟨fn, call.label, callee⟩ }
-        let _ ← withFreshJpScope (recur decl.body
-          ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm []
-          (.direct none) (depth.map (· + 1)) (some callee))
-        if fallible then
-          if let [oi, _] := resumes then
-            if let some okNode := (← get).nodes[oi]? then
-              if okNode.varMap.lookup? dst == some (.ctorTag 0 [.erased, .erased]) then
-                let pay := unitFallibleOkPayload (← get).nodes call.label
-                if pay != .erased then
-                  let okNode' := {
-                    okNode with
-                    varMap := (dst, .ctorTag 0 [pay, .erased]) :: saved
-                  }
-                  modify fun st => { st with nodes := st.nodes.set! oi okNode' }
-        for ri in resumes do
-          let rn ← requireSome "missing replay ABI resume" (← get).nodes[ri]?
-          let _ ← recur body rn.irLoc rn.varMap jpMap kont depth (some ri)
+        let id ← node code loc vars .helperCall kont jpMap depth reuse
+        let callee ← withFreshJpScope (recur decl.body
+          ⟨some lbl, 0, zeros.length⟩ cm [] (.direct none) (depth.map (· + 1)) none)
+        modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
+        let result ←
+          if scalarizedOkErasedHelper (← get).nodes lbl then
+            pure (VarRep.ctorTag 0 [.erased, .erased])
+          else if scalarizedOkUnitHelper (← get).nodes lbl then
+            pure (VarRep.ctorTag 0 [.ctorTag 0 [], .erased])
+          else if scalarizedOkUnitAnyHelper (← get).nodes lbl then
+            pure (VarRep.ctorTag 0 [.unitAny, .erased])
+          else do
+            let rd ← requireSome "replay scalar helper destination" rd
+            pure (match scalarizedOkHelper (← get).nodes lbl with
+              | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
+              | none => .reg rd)
+        let resume ← recur body (advance loc 1)
+          ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
+        link id [callee, resume]
         return id
-      return ← runWithTailFallback abiCall
-  if let some (.call rd lbl regs) := blk.stmts[loc.stmtIdx]? then
-    let scalarCall : ReplayM Nat := do
-      let hf ← requireSome "missing replay helper" (ProgramRefinement.findHelper? p.helpers.toList lbl)
-      let cb ← blockAt p ⟨some lbl, 0, 0⟩
-      let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
-      let rs ← requireSome "replay helper arguments"
-        (LowerHelpers.Support.argumentReps vars args regs.toList)
-      let hs ← requireSome "replay helper parameter arity"
-        (LowerHelpers.Support.rebindFlatAll rs hf.params.toList)
-      let cm ← requireSome "replay helper parameters"
-        (LowerHelpers.Support.bindReps [] decl.params hs)
-      let cm := cm.reverse
-      let id ← node code loc vars .helperCall kont jpMap depth reuse
-      let callee ← withFreshJpScope (recur decl.body
-        ⟨some lbl, 0, zeros.length⟩ cm [] (.direct none) (depth.map (· + 1)) none)
-      modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
-      let result ←
-        if scalarizedOkErasedHelper (← get).nodes lbl then
-          pure (VarRep.ctorTag 0 [.erased, .erased])
-        else if scalarizedOkUnitHelper (← get).nodes lbl then
-          pure (VarRep.ctorTag 0 [.ctorTag 0 [], .erased])
-        else do
-          let rd ← requireSome "replay scalar helper destination" rd
-          pure (match scalarizedOkHelper (← get).nodes lbl with
-            | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
-            | none => .reg rd)
-      let resume ← recur body (advance loc 1)
-        ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
-      link id [callee, resume]
+      return ← runWithTailFallback scalarCall
+    else if tailKont?.isSome then
+      return ← runWithTailFallback (throw "replay helper name mismatch")
+  let runWithScalarJoinRetry (action : ReplayM Nat) : ReplayM Nat := do
+    let saved ← get
+    match EStateM.run action saved with
+    | .ok id next =>
+      set next
       return id
-    return ← runWithTailFallback scalarCall
+    | .error msg failed =>
+      let addedCount := failed.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
+      if addedCount > 0 && failed.scalarJoinRetriesLeft > 0 then
+        let newLocs := (failed.usedScalarJoinLocs.take addedCount).eraseDups
+        let initQueue := (newLocs.map fun l => [l]) ++
+          (if newLocs.length > 1 then [newLocs] else [])
+        let budget := min failed.scalarJoinRetriesLeft (max 32 (4 * newLocs.length))
+        let mut retriesLeft := failed.scalarJoinRetriesLeft
+        let mut jvRetriesLeft := failed.jumpValueRetriesLeft
+        let mut zjRetriesLeft := failed.zeroJoinRetriesLeft
+        let mut totalAttempts := failed.joinAttempts
+        let mut seenLookedUp := mergeVars failed.lookedUpJps saved.lookedUpJps
+        let mut seenSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
+        let mut seenHints := mergeHints failed.jpBlockHints saved.jpBlockHints
+        let mut queue := initQueue
+        let mut visited : List (List IRLoc) := []
+        let mut bestMsg := msg
+        let mut bestSt := failed
+        for _ in List.range budget do
+          if retriesLeft == 0 then break
+          match queue with
+          | [] => break
+          | drop :: rest =>
+            queue := rest
+            let seen := visited.any fun v =>
+              v.length == drop.length && drop.all (· ∈ v)
+            if !seen then
+              visited := drop :: visited
+              retriesLeft := retriesLeft - 1
+              let retryState := {
+                saved with
+                joinAttempts := totalAttempts
+                noScalarJoinLocs := drop ++ saved.noScalarJoinLocs
+                scalarJoinRetriesLeft := retriesLeft
+                jumpValueRetriesLeft := jvRetriesLeft
+                zeroJoinRetriesLeft := zjRetriesLeft
+                jpBlockHints := seenHints
+              }
+              match EStateM.run action retryState with
+              | .ok id next =>
+                set {
+                  next with
+                  lookedUpJps := mergeVars seenLookedUp next.lookedUpJps
+                  failedBoolSlots := mergeSlots seenSlots next.failedBoolSlots
+                  jpBlockHints := mergeHints seenHints next.jpBlockHints
+                }
+                return id
+              | .error msg2 failed2 =>
+                retriesLeft := failed2.scalarJoinRetriesLeft
+                jvRetriesLeft := failed2.jumpValueRetriesLeft
+                zjRetriesLeft := failed2.zeroJoinRetriesLeft
+                totalAttempts := failed2.joinAttempts
+                seenLookedUp := mergeVars failed2.lookedUpJps seenLookedUp
+                seenSlots := mergeSlots failed2.failedBoolSlots seenSlots
+                seenHints := mergeHints failed2.jpBlockHints seenHints
+                let improved := failed2.progress > bestSt.progress
+                if improved then
+                  bestMsg := msg2
+                  bestSt := failed2
+                let extraCount := failed2.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
+                if extraCount > 0 then
+                  let extraLocs := (failed2.usedScalarJoinLocs.take extraCount).eraseDups
+                  let more := extraLocs.filterMap fun l =>
+                    if l ∈ drop then none else some (l :: drop)
+                  queue := if improved then more ++ queue else queue ++ more
+        set {
+          bestSt with
+          joinAttempts := totalAttempts
+          scalarJoinRetriesLeft := retriesLeft
+          jumpValueRetriesLeft := jvRetriesLeft
+          zeroJoinRetriesLeft := zjRetriesLeft
+          lookedUpJps := seenLookedUp
+          matchedJps := saved.matchedJps
+          realMatchedJps := saved.realMatchedJps
+          anyMatchedJps := saved.anyMatchedJps
+          failedBoolSlots := seenSlots
+          jpBlockHints := seenHints
+        }
+        throw bestMsg
+      else
+        set failed
+        throw msg
   if body != .ret dst && !(recursiveDests decl).isEmpty then
     if let .jmp tgt irArgs := blk.term then
       if loc.stmtIdx == blk.stmts.size then
         let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
         if let some cm := LowerInline.loopParams? vars decl.params args
             hdr.params.toList irArgs.toList then
-          -- Both reservations precede descent into the recursive region.
-          let id ← node code loc vars .inline kont jpMap depth reuse
-          let resumeId ← node body loc [] .control kont [] depth
-          if hasBoolCtorReturn [] [] 64 decl.body then
-            modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
-          let mode := KontMode.loop (some (resumeId, dst)) (recursiveDests decl)
-          let callee ← withFreshJpScope (recur decl.body
-            ⟨loc.helperLabel?, tgt, 0⟩ cm [] mode depth none)
-          link id [callee]
-          let resume ← inlineCaptures source p probe resumeId dst vars
-          let wantedJps := jpMap.filter (fun q => usesJoin q.1 64 body)
-          let ctx' ← context source p
-          let resumeJps := if !wantedJps.isEmpty &&
-              LowerABIEndToEnd.jpMapSavedTo ctx' probe resume wantedJps then wantedJps else []
-          let resume := if resumeJps.isEmpty then resume else { resume with jpMap := resumeJps }
-          if !resumeJps.isEmpty then
-            modify fun st => { st with nodes := st.nodes.set! resumeId resume }
-          let _ ← (if resumeJps.isEmpty then
-              withFreshJpScope (recur body resume.irLoc resume.varMap []
-                kont depth (some resumeId))
-            else
-              recur body resume.irLoc resume.varMap resumeJps
-                kont depth (some resumeId))
-          let ctx ← context source p
-          let n ← requireSome "missing inline loop entry" ctx.cert.nodes[id]?
-          unless LowerABIEndToEnd.ScopedInlineLift.checkInlineLoopEntry ctx n do
-            throw "replay inline loop entry rejected"
-          return id
+          let runLoopInline : ReplayM Nat := do
+            -- Both reservations precede descent into the recursive region.
+            let id ← node code loc vars .inline kont jpMap depth reuse
+            let resumeId ← node body loc [] .control kont [] depth
+            if hasBoolCtorReturn [] [] 64 decl.body then
+              modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
+            let mode := KontMode.loop (some (resumeId, dst)) (recursiveDests decl)
+            let callee ← withFreshJpScope (recur decl.body
+              ⟨loc.helperLabel?, tgt, 0⟩ cm [] mode depth none)
+            link id [callee]
+            let resume ← inlineCaptures source p probe resumeId dst vars
+            let wantedJps := jpMap.filter (fun q => usesJoin q.1 64 body)
+            let ctx' ← context source p
+            let resumeJps := if !wantedJps.isEmpty &&
+                LowerABIEndToEnd.jpMapSavedTo ctx' probe resume wantedJps then wantedJps else []
+            let resume := if resumeJps.isEmpty then resume else { resume with jpMap := resumeJps }
+            if !resumeJps.isEmpty then
+              modify fun st => { st with nodes := st.nodes.set! resumeId resume }
+            let _ ← (if resumeJps.isEmpty then
+                withFreshJpScope (recur body resume.irLoc resume.varMap []
+                  kont depth (some resumeId))
+              else
+                recur body resume.irLoc resume.varMap resumeJps
+                  kont depth (some resumeId))
+            let ctx ← context source p
+            let n ← requireSome "missing inline loop entry" ctx.cert.nodes[id]?
+            unless LowerABIEndToEnd.ScopedInlineLift.checkInlineLoopEntry ctx n do
+              throw "replay inline loop entry rejected"
+            return id
+          return ← runWithScalarJoinRetry runLoopInline
   if body == .ret dst then
     if let .loop _ _ := kont then
       if let .jmp tgt irArgs := blk.term then
@@ -1176,7 +1393,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
         return id
       | .error msg failed => pure (some (msg, failed))
     else pure none
-  match EStateM.run runInline saved with
+  match EStateM.run (runWithScalarJoinRetry runInline) saved with
   | .ok id next =>
     set next
     return id
@@ -1184,87 +1401,8 @@ private def replayUserApp (source : MonoProgram) (p : Program)
     let (msg, failed) := match tailErr? with
       | some (tm, tf) => if tf.progress > failed.progress then (tm, tf) else (msg, failed)
       | none => (msg, failed)
-    let addedCount := failed.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
-    if addedCount > 0 && failed.scalarJoinRetriesLeft > 0 then
-      let newLocs := (failed.usedScalarJoinLocs.take addedCount).eraseDups
-      let initQueue := (newLocs.map fun l => [l]) ++
-        (if newLocs.length > 1 then [newLocs] else [])
-      let budget := min failed.scalarJoinRetriesLeft (max 32 (4 * newLocs.length))
-      let mut retriesLeft := failed.scalarJoinRetriesLeft
-      let mut jvRetriesLeft := failed.jumpValueRetriesLeft
-      let mut zjRetriesLeft := failed.zeroJoinRetriesLeft
-      let mut totalAttempts := failed.joinAttempts
-      let mut seenLookedUp := mergeVars failed.lookedUpJps saved.lookedUpJps
-      let mut seenSlots := mergeSlots failed.failedBoolSlots saved.failedBoolSlots
-      let mut seenHints := mergeHints failed.jpBlockHints saved.jpBlockHints
-      let mut queue := initQueue
-      let mut visited : List (List IRLoc) := []
-      let mut bestMsg := msg
-      let mut bestSt := failed
-      for _ in List.range budget do
-        if retriesLeft == 0 then break
-        match queue with
-        | [] => break
-        | drop :: rest =>
-          queue := rest
-          let seen := visited.any fun v =>
-            v.length == drop.length && drop.all (· ∈ v)
-          if !seen then
-            visited := drop :: visited
-            retriesLeft := retriesLeft - 1
-            let retryState := {
-              saved with
-              joinAttempts := totalAttempts
-              noScalarJoinLocs := drop ++ saved.noScalarJoinLocs
-              scalarJoinRetriesLeft := retriesLeft
-              jumpValueRetriesLeft := jvRetriesLeft
-              zeroJoinRetriesLeft := zjRetriesLeft
-              jpBlockHints := seenHints
-            }
-            match EStateM.run runInline retryState with
-            | .ok id next =>
-              set {
-                next with
-                lookedUpJps := mergeVars seenLookedUp next.lookedUpJps
-                failedBoolSlots := mergeSlots seenSlots next.failedBoolSlots
-                jpBlockHints := mergeHints seenHints next.jpBlockHints
-              }
-              return id
-            | .error msg2 failed2 =>
-              retriesLeft := failed2.scalarJoinRetriesLeft
-              jvRetriesLeft := failed2.jumpValueRetriesLeft
-              zjRetriesLeft := failed2.zeroJoinRetriesLeft
-              totalAttempts := failed2.joinAttempts
-              seenLookedUp := mergeVars failed2.lookedUpJps seenLookedUp
-              seenSlots := mergeSlots failed2.failedBoolSlots seenSlots
-              seenHints := mergeHints failed2.jpBlockHints seenHints
-              let improved := failed2.progress > bestSt.progress
-              if improved then
-                bestMsg := msg2
-                bestSt := failed2
-              let extraCount := failed2.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
-              if extraCount > 0 then
-                let extraLocs := (failed2.usedScalarJoinLocs.take extraCount).eraseDups
-                let more := extraLocs.filterMap fun l =>
-                  if l ∈ drop then none else some (l :: drop)
-                queue := if improved then more ++ queue else queue ++ more
-      set {
-        bestSt with
-        joinAttempts := totalAttempts
-        scalarJoinRetriesLeft := retriesLeft
-        jumpValueRetriesLeft := jvRetriesLeft
-        zeroJoinRetriesLeft := zjRetriesLeft
-        lookedUpJps := seenLookedUp
-        matchedJps := saved.matchedJps
-        realMatchedJps := saved.realMatchedJps
-        anyMatchedJps := saved.anyMatchedJps
-        failedBoolSlots := seenSlots
-        jpBlockHints := seenHints
-      }
-      throw bestMsg
-    else
-      set failed
-      throw msg
+    set failed
+    throw msg
 
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
@@ -1273,7 +1411,7 @@ def replay (source : MonoProgram) (p : Program) :
       Option Nat → ReplayM Nat
   | fuel, code, loc, vars, jpMap, kont, depth, reuse => do
     let key : ReplayKey := ⟨code, loc, vars, jpMap, kont, depth⟩
-    if let some (_, id) := memoLookup (← get).memo key then
+    if let some (_, id) := stateMemoLookup (← get) key then
       if let some slot := reuse then
         let hit ← requireSome "missing replay memo node" (← get).nodes[id]?
         modify fun st => { st with nodes := st.nodes.set! slot { hit with id := slot } }
@@ -1281,7 +1419,7 @@ def replay (source : MonoProgram) (p : Program) :
       return id
     let fuel + 1 := fuel | throw "replay fuel exhausted"
     let reserved ← node code loc vars .control kont jpMap depth reuse
-    modify fun st => { st with memo := memoInsert st.memo key reserved }
+    modify fun st => { st with memoTree := memoTreeInsert st.memoTree key reserved }
     let reuse := some reserved
     if let .direct _ := kont then
       if let some decl := source.decls.find? (fun d => d.body == code && !(recursiveDests d).isEmpty) then
@@ -1350,7 +1488,18 @@ def replay (source : MonoProgram) (p : Program) :
           link id [succ]
           let ctx ← context source p
           let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
-          unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
+          unless LowerArithmetic.checkArithmeticDiamond ctx n do
+            let entrySids := (← get).jpEntrySids
+            let badSids := (LowerCertificate.jpClosure ctx jpMap).filterMap fun ei =>
+              match ctx.cert.nodes[ei]? with
+              | some en =>
+                if !en.varMap.all (fun q => LowerValue.avoids out q.2) then
+                  (entrySids.find? (fun q => q.1 == ei)).map (·.2)
+                else none
+              | none => none
+            if !badSids.isEmpty then
+              modify fun st => { st with lookedUpJps := mergeVars badSids st.lookedUpJps }
+            throw "replay arithmetic diamond rejected"
           return id
       if let .app `LeanSVM.rawStackAlloc _ := rhs then
         if let some shape := LowerCursorDisplaced.matchDisplacedClockCode code then
@@ -1624,7 +1773,9 @@ def replay (source : MonoProgram) (p : Program) :
         let compatible := f.blocks.toList.filter (fun b => b.params.size == arity)
         if prune then
           let inc := joinCandidates f arity
-          inc ++ compatible.filter (fun b => !(inc.any (·.id == b.id)))
+          let incSet : NatTrie Bool :=
+            inc.foldl (fun m b => NatTrie.setAux 16 m b.id true) .leaf
+          inc ++ compatible.filter (fun b => (NatTrie.getAux 16 incSet b.id).isNone)
         else compatible
       let candidates := (match liveArity with
         | some arity => if arity < ps.length then ordered arity else []
@@ -1642,7 +1793,7 @@ def replay (source : MonoProgram) (p : Program) :
           let entryVars := ps.zip reps ++ captured
           let entryLoc : IRLoc := ⟨loc.helperLabel?, blk.id, 0⟩
           let key : ReplayKey := ⟨jb, entryLoc, entryVars, jpMap, kont, depth⟩
-          let entry ← match memoLookup (← get).memo key with
+          let entry ← match stateMemoLookup (← get) key with
             | some (_, entry) => pure entry
             | none => node jb entryLoc entryVars .control kont jpMap depth
           let outerScopes := (← get).jpScopes
@@ -1750,26 +1901,59 @@ def replay (source : MonoProgram) (p : Program) :
       link reserved [entry]
       let ctx ← context source p
       let n ← requireSome "missing replay jump node" ctx.cert.nodes[reserved]?
-      let narrowFs := LowerNarrowMask.regFactsAtLocNarrow p (← get).narrowFacts loc
-      let isRealJmp := LowerControl.checkJmp ctx n j args ||
-        LowerControl.checkJmpFacts narrowFs ctx n j args
-      unless isRealJmp || LowerControl.checkJmpZero ctx n j args ||
-          LowerControl.checkJmpZeroFacts narrowFs ctx n j args do
+      let isBasicRealJmp := LowerControl.checkJmp ctx n j args
+      let isBasicZeroJmp := !isBasicRealJmp && LowerControl.checkJmpZero ctx n j args
+      let narrowCert := (← get).narrowFacts
+      let (isRealJmp, isAnyJmp) :=
+        if isBasicRealJmp then (true, true)
+        else if isBasicZeroJmp then (false, true)
+        else
+          let narrowFs := LowerNarrowMask.regFactsAtLocNarrow p narrowCert loc
+          if LowerControl.checkJmpFacts narrowFs ctx n j args then (true, true)
+          else (false, LowerControl.checkJmpZeroFacts narrowFs ctx n j args)
+      unless isAnyJmp do
         if let some en := ctx.cert.nodes[entry]? then
           let blk? := (loc.func? p).bind (fun f => findBlock? f.blocks.toList loc.blockId)
           if let some blk := blk? then
             if let .jmp tgt _ := blk.term then
               if tgt != en.irLoc.blockId then
+                if !(← get).inDeadJp then
+                  modify fun st => {
+                    st with
+                    jpBlockHints := mergeHints [((loc.helperLabel?, j), tgt)] st.jpBlockHints
+                    pinnedJps := match sid? with
+                      | some sid => (sid, tgt) :: st.pinnedJps
+                      | none => st.pinnedJps
+                  }
+              if tgt == en.irLoc.blockId then
+                let stCur ← get
+                let tb? := (loc.func? p).bind (fun f => findBlock? f.blocks.toList tgt)
+                let outerSids := match tb? with
+                  | none => []
+                  | some tb =>
+                    let colliding := tb.params.toList.any fun pr =>
+                      !(decide (LowerCertificate.jpProtected ctx pr en.jpMap))
+                    if !colliding then []
+                    else
+                      (LowerCertificate.jpClosure ctx en.jpMap).filterMap fun oe =>
+                        match ctx.cert.nodes[oe]? with
+                        | some e =>
+                          if e.irLoc.blockId == tgt || e.varMap.any (fun q =>
+                              tb.params.toList.any (fun pr => !LowerCertificate.avoids pr q.2)) then
+                            (stCur.jpEntrySids.find? (fun q => q.1 == oe)).map (·.2)
+                          else none
+                        | none => none
+                let altZero := loc.stmtIdx == 0 && blk.id != tgt && blk.params.size <= args.length
                 modify fun st => {
                   st with
-                  jpBlockHints := mergeHints [((loc.helperLabel?, j), tgt)] st.jpBlockHints
+                  lookedUpJps := mergeVars outerSids st.lookedUpJps
+                  matchedJps := match sid?, st.inDeadJp with
+                    | some sid, false => mergeVars [sid] st.matchedJps
+                    | _, _ => st.matchedJps
+                  realMatchedJps := match !altZero, sid?, st.inDeadJp with
+                    | true, some sid, false => mergeVars [sid] st.realMatchedJps
+                    | _, _, _ => st.realMatchedJps
                 }
-              if tgt == en.irLoc.blockId then
-                let entrySids := (← get).jpEntrySids
-                let outerSids := (LowerCertificate.jpClosure ctx en.jpMap).filterMap fun oe =>
-                  (entrySids.find? (fun q => q.1 == oe)).map (·.2)
-                if !outerSids.isEmpty then
-                  modify fun st => { st with lookedUpJps := mergeVars outerSids st.lookedUpJps }
             else if loc.stmtIdx == 0 && loc.blockId != en.irLoc.blockId then
               modify fun st => {
                 st with
@@ -1845,10 +2029,20 @@ def replay (source : MonoProgram) (p : Program) :
           let st ← get
           let wantsBool := resumeId ∈ st.boolResumes
           let existing? := (st.nodes[resumeId]?).bind (fun n => n.varMap.lookup? dst)
-          let (resumeLoc, resumeRep) :=
-            (joinedResume p st.regFacts loc rep wantsBool <|>
-              pairJoinedResume p loc rep <|>
-              structJoinedResume p loc rep existing?).getD (loc, rep)
+          let fallback? := joinedResume p st.regFacts loc rep wantsBool <|>
+            pairJoinedResume p loc rep <|>
+            structJoinedResume p loc rep existing?
+          let (resumeLoc, resumeRep) ←
+            match fallback? with
+            | some res => pure res
+            | none =>
+              if !(loc ∈ st.noScalarJoinLocs) then
+                match LowerScalarJoin.scalarJoin? p loc rep with
+                | some res =>
+                  modify fun s => { s with usedScalarJoinLocs := loc :: s.usedScalarJoinLocs }
+                  pure res
+                | none => pure (loc, rep)
+              else pure (loc, rep)
           inlineReturn resumeId dst resumeLoc resumeRep
         node code loc vars .inline kont jpMap depth reuse
       | _ =>
@@ -1860,6 +2054,11 @@ def replay (source : MonoProgram) (p : Program) :
         node code loc vars rule kont jpMap depth reuse
     | _ => throw "unsupported replay control flow"
 
+private def replayFuel (p : Program) : Nat :=
+  let totalBlocks := p.entry.blocks.size +
+    p.helpers.toList.foldl (fun acc f => acc + f.blocks.size) 0
+  if totalBlocks < 128 then 512 else totalBlocks * 4
+
 /-- Replay the extracted source against the final program before independent validation. -/
 def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     (ro : LowerSemantics.MonoRodata) (prune : Bool := true) : Except String LowerEvidence :=
@@ -1868,7 +2067,7 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
   | some d =>
     match d.params with
     | [arg] =>
-      match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
+      match (replay m p (replayFuel p) d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
           (.direct none)
           (some 0) none).run {
             pruneJoins := prune
@@ -1887,7 +2086,7 @@ def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
   let [arg] := d.params | throw "replay entry must be unary"
   let facts := replayRegFacts p
   let narrow := LowerNarrowMask.computeNarrowFacts p
-  let (_, st) ← (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
+  let (_, st) ← (replay m p (replayFuel p) d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
     (.direct none) (some 0) none).run {
       pruneJoins := prune
       regFacts := facts

@@ -14,12 +14,13 @@ inductive NarrowFact where
   deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
 
 def NarrowFact.reg? : NarrowFact → Option VReg
-  | .reg f => some f.reg
+  | .reg f => f.reg?
   | .stackBase r _ => some r
   | .stackSlot _ _ => none
   | .packSlot ptr _ _ => some ptr
 
 def NarrowFact.isMem : NarrowFact → Bool
+  | .reg f => f.isMem
   | .stackSlot _ _ | .packSlot _ _ _ => true
   | _ => false
 
@@ -102,6 +103,7 @@ theorem hasMaskNarrow_sound {fs r m st} (hf : NarrowFactsHold fs st)
       rcases hh with hh | hh
       · simp [hh]
       · simpa [hh] using hw
+    | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ => simp at hm
   | stackBase _ _ => simp at hm
   | stackSlot _ _ => simp at hm
   | packSlot _ _ _ => simp at hm
@@ -164,7 +166,7 @@ theorem entailsNarrowFact_sound {fs : List NarrowFact} {st : IRState} {f : Narro
       exact hasMaskNarrow_sound hf he
     | isBit r =>
       exact bit_of_mask1 (hasMaskNarrow_sound hf he)
-    | eqImm r w =>
+    | eqImm _ _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
       exact hf _ (List.contains_iff_mem.mp he)
   | stackBase r base => exact hf _ (List.contains_iff_mem.mp he)
   | stackSlot off m => exact hf _ (List.contains_iff_mem.mp he)
@@ -201,13 +203,14 @@ def killMemNarrow (d : Option VReg) (fs : List NarrowFact) : List NarrowFact :=
 
 def copyNarrowFacts (fs : List NarrowFact) (d s : VReg) : List NarrowFact :=
   fs.filterMap fun
-    | .reg f => if f.reg == s then some (.reg (f.atReg d)) else none
+    | .reg f => if f.reg? == some s then some (.reg (f.atReg d)) else none
     | .stackBase r base => if r == s then some (.stackBase d base) else none
     | .packSlot ptr off m => if ptr == s then some (.packSlot d off m) else none
     | .stackSlot _ _ => none
 
 def keepStackStore8 (off : Int16) (fs : List NarrowFact) : List NarrowFact :=
   fs.filter fun
+    | .reg f => !f.isMem
     | .stackSlot o _ => Nat.ble 8 (Int.natAbs (o.toInt - off.toInt))
     | .packSlot _ _ _ => inFrame8 off
     | _ => true
@@ -390,13 +393,15 @@ theorem killNarrow_sound {fs : List NarrowFact} {a b : IRState} {d : Option VReg
   have hh := h f hmem
   cases f with
   | reg rf =>
-    have hne : d ≠ some rf.reg := by
+    have hreg : ∀ r, rf.reg? = some r → b.vregs r = a.vregs r := by
+      intro r hr
+      apply hv r
       cases d with
       | none => simp
-      | some r =>
-        have : r ≠ rf.reg := by simpa [NarrowFact.reg?] using hkeep
+      | some dr =>
+        have : dr ≠ r := by simpa [NarrowFact.reg?, hr] using hkeep
         simp [this]
-    exact (holds_congr (hv rf.reg hne)).mpr hh
+    exact (holds_congr hreg (fun _ => hm) hsp).mpr hh
   | stackBase r base =>
     have hne : d ≠ some r := by
       cases d with
@@ -427,13 +432,18 @@ theorem killMemNarrow_sound {fs : List NarrowFact} {a b : IRState} {d : Option V
   have hh := h f hmem
   cases f with
   | reg rf =>
-    have hne : d ≠ some rf.reg := by
+    have hreg : ∀ r, rf.reg? = some r → b.vregs r = a.vregs r := by
+      intro r hr
+      apply hv r
       cases d with
       | none => simp
-      | some r =>
-        have : r ≠ rf.reg := by simpa [NarrowFact.reg?] using hkeep
+      | some dr =>
+        have : dr ≠ r := by simpa [NarrowFact.reg?, hr] using hkeep
         simp [this]
-    exact (holds_congr (hv rf.reg hne)).mpr hh
+    have hmem : rf.isMem = true → b.mem = a.mem := by
+      intro hmem
+      simp [NarrowFact.isMem, hmem] at hnm
+    exact (holds_congr hreg hmem hsp).mpr hh
   | stackBase r base =>
     have hne : d ≠ some r := by
       cases d with
@@ -459,9 +469,8 @@ theorem copyNarrow_sound {fs : List NarrowFact} {a b : IRState} {d s : VReg}
     next hs =>
       injection hmap with hmap
       subst hmap
-      have hs : rf.reg = s := by simpa using hs
       cases rf
-      all_goals simp_all [NarrowFact.Holds, RegFact.Holds, RegFact.reg, RegFact.atReg]
+      all_goals simp_all [NarrowFact.Holds, RegFact.Holds, RegFact.reg?, RegFact.atReg]
     next => simp at hmap
   | stackBase r base =>
     dsimp only at hmap
@@ -494,8 +503,9 @@ theorem keepStackStore8_sound {fs : List NarrowFact} {st : IRState} {off : Int16
   have hh := h f hmem
   cases f with
   | reg rf =>
-    cases rf
-    all_goals exact hh
+    cases rf with
+    | eqImm _ _ | isBit _ | masked _ _ | stackPtrOff _ _ => exact hh
+    | stackSlotMask _ _ | packMask _ _ _ => simp [RegFact.isMem] at hkeep
   | stackBase r base => exact hh
   | stackSlot o mask =>
     have hdisj : Int.natAbs (o.toInt - off.toInt) ≥ 8 := Nat.le_of_ble_eq_true hkeep

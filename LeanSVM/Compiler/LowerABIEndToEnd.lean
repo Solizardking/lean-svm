@@ -1444,7 +1444,7 @@ private theorem narrow_scratch_ordinary {priv ctx n}
     exact hc
   subst ms
   have habiFull : ABIInvariant ctx { x with privateRegion := priv x } (.running code env k mc) :=
-    ⟨habi.1, habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩⟩
+    ⟨habi.1, (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).1⟩
   have habi' : ABIInvariant ctx { x with privateRegion := priv x }
       (.running code env k (LowerStackAlloc.Cursor.rebaseMach ic.env.stackSp mc)) :=
     (LowerCursorScratch.cursor_abiInvariant_rebase ctx { x with privateRegion := priv x }
@@ -1580,7 +1580,9 @@ private theorem narrow_scratch_compose (priv : Input → Ptr → Prop) (ctx : Lo
 /-- Node gate for scratch-aware cursor validation with ABI scratch and displaced clock regions. -/
 def checkCursorScratchNodeCertWith (rf : RegFactsCert) (nf : NarrowFactsCert) (ctx : LowerCtx)
     (n : LowerNode) : Bool :=
-  LowerCursorHeader.checkRecursiveScalarHeaderCert rf ctx n ||
+  LowerCursorDisplaced.checkSha256ABI ctx n ||
+    LowerCursorHeader.checkLoopScalarJoinReturn ctx n ||
+    LowerCursorHeader.checkRecursiveScalarHeaderCert rf ctx n ||
     LowerCursorDisplacedBranched.checkBranchedClockCert rf ctx n ||
     LowerCursorDisplaced.checkDisplacedClockCert rf ctx n ||
     checkAllocABICert rf ctx n ||
@@ -1602,8 +1604,12 @@ theorem checkCursorScratchNode_sound {priv : Input → Ptr → Prop} {ctx n}
   obtain h1 | habi := Bool.or_eq_true_iff.mp h
   · obtain h2 | halloc := Bool.or_eq_true_iff.mp h1
     · obtain h3 | hdisp := Bool.or_eq_true_iff.mp h2
-      · obtain hhdr | hbr := Bool.or_eq_true_iff.mp h3
-        · exact lift_scratch_narrow (LowerCursorHeader.recursiveScalarHeader_sim hn hhdr)
+      · obtain h4 | hbr := Bool.or_eq_true_iff.mp h3
+        · obtain h5 | hhdr := Bool.or_eq_true_iff.mp h4
+          · obtain hsha | hlsj := Bool.or_eq_true_iff.mp h5
+            · exact lift_scratch_narrow (LowerCursorDisplaced.checkSha256ABI_sim hn hsha)
+            · exact lift_scratch_narrow (LowerCursorHeader.loopScalarJoinReturn_sim hn hlsj)
+          · exact lift_scratch_narrow (LowerCursorHeader.recursiveScalarHeader_sim hn hhdr)
         · exact lift_scratch_narrow (LowerCursorDisplacedBranched.branchedClock_sim hn hbr)
       · exact lift_scratch_narrow (LowerCursorDisplaced.displacedClock_sim hn hdisp)
     · exact lift_scratch_narrow (allocationABI_step hn halloc)

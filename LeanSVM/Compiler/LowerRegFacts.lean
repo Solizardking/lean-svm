@@ -5,38 +5,73 @@ namespace LeanSVM.Compiler.LowerRegFacts
 
 open LeanSVM SBPF Compiler Proofs LowerProofs LowerIRBridge LowerCertificate
 
-/-- Finite, register-only assertions. No memory or caller assertions enter a callee. -/
+/-- Finite register and intra-block ABI-pack mask assertions. -/
 inductive RegFact where
   | eqImm (r : VReg) (w : UInt64)
   | isBit (r : VReg)
   | masked (r : VReg) (mask : UInt64)
+  | stackPtrOff (r : VReg) (off : Int16)
+  | stackSlotMask (off : Int16) (mask : UInt64)
+  | packMask (ptr : VReg) (off : Int16) (mask : UInt64)
   deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
 
 def RegFact.reg : RegFact → VReg
-  | .eqImm r _ | .isBit r | .masked r _ => r
+  | .eqImm r _ | .isBit r | .masked r _ | .stackPtrOff r _ | .packMask r _ _ => r
+  | .stackSlotMask _ _ => 0
+
+def RegFact.reg? : RegFact → Option VReg
+  | .eqImm r _ | .isBit r | .masked r _ | .stackPtrOff r _ | .packMask r _ _ => some r
+  | .stackSlotMask _ _ => none
+
+def RegFact.isMem : RegFact → Bool
+  | .stackSlotMask _ _ | .packMask _ _ _ => true
+  | _ => false
+
+def RegFact.isBlockLocal : RegFact → Bool
+  | .stackPtrOff _ _ | .stackSlotMask _ _ | .packMask _ _ _ => true
+  | _ => false
 
 def RegFact.atReg : RegFact → VReg → RegFact
   | .eqImm _ w, r => .eqImm r w
   | .isBit _, r => .isBit r
   | .masked _ m, r => .masked r m
+  | .stackPtrOff _ off, r => .stackPtrOff r off
+  | .stackSlotMask off m, _ => .stackSlotMask off m
+  | .packMask _ off m, r => .packMask r off m
 
 def RegFact.Holds (f : RegFact) (st : IRState) : Prop :=
   match f with
   | .eqImm r w => st.vregs r = w
   | .isBit r => st.vregs r = 0 ∨ st.vregs r = 1
   | .masked r m => st.vregs r &&& m = st.vregs r
+  | .stackPtrOff r off => st.vregs r = st.stackPtr + signExt16 off
+  | .stackSlotMask off m =>
+      loadBytes st.mem (st.stackPtr + signExt16 off) .b8 &&& m =
+        loadBytes st.mem (st.stackPtr + signExt16 off) .b8
+  | .packMask ptr off m =>
+      loadBytes st.mem (st.vregs ptr + signExt16 off) .b8 &&& m =
+        loadBytes st.mem (st.vregs ptr + signExt16 off) .b8
 
 def FactsHold (fs : List RegFact) (st : IRState) : Prop :=
   ∀ f ∈ fs, f.Holds st
 
 def kill (d : Option VReg) (fs : List RegFact) : List RegFact :=
-  fs.filter (fun f => d != some f.reg)
+  fs.filter fun f =>
+    match d, f.reg? with
+    | some r, some r' => r != r'
+    | _, _ => true
+
+def killMem (fs : List RegFact) : List RegFact :=
+  fs.filter (!·.isMem)
+
+def killHost (d : Option VReg) (fs : List RegFact) : List RegFact :=
+  killMem (kill d fs)
 
 def known (r : VReg) (w : UInt64) : List RegFact :=
   .eqImm r w :: if w == 0 || w == 1 then [.isBit r] else []
 
 def copyFacts (fs : List RegFact) (d s : VReg) : List RegFact :=
-  (fs.filter (fun f => f.reg == s)).map (fun f => f.atReg d)
+  (fs.filter (fun f => f.reg? == some s)).map (fun f => f.atReg d)
 
 /-- Widen checked masks, also reusing the existing constant and bit assertions. -/
 def hasMask (fs : List RegFact) (r : VReg) (m : UInt64) : Bool :=
@@ -44,6 +79,12 @@ def hasMask (fs : List RegFact) (r : VReg) (m : UInt64) : Bool :=
     | .masked r' m' => r' == r && (m' &&& m == m')
     | .eqImm r' w => r' == r && (w &&& m == w)
     | .isBit r' => r' == r && (1 &&& m == 1)
+    | _ => false
+
+/-- Check whether `fact` is semantically implied by `fs` (widening `.masked` via `hasMask`). -/
+def factImplied (fs : List RegFact) : RegFact → Bool
+  | .masked r m => hasMask fs r m
+  | f => decide (f ∈ fs)
 
 theorem mask_widen {v small big : UInt64} (hv : v &&& small = v)
     (hm : small &&& big = small) : v &&& big = v := by
@@ -68,6 +109,14 @@ theorem hasMask_sound {fs r m st} (hf : FactsHold fs st)
     rcases hh with hh | hh
     · simp [hh]
     · simpa [hh] using hw
+  | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ => simp at hm
+
+theorem factImplied_sound {fs : List RegFact} {f : RegFact} {st : IRState}
+    (h : FactsHold fs st) (hi : factImplied fs f = true) : f.Holds st := by
+  cases f with
+  | masked r m => exact hasMask_sound h hi
+  | eqImm _ _ | isBit _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
+    exact h _ (of_decide_eq_true hi)
 
 /-- Only one, strongest canonical mask is emitted for an AND result. -/
 def andFacts (d : VReg) (p : UInt64 → Bool) : List RegFact :=
@@ -169,7 +218,21 @@ def transferStmt (fs : List RegFact) (s : Stmt) : List RegFact :=
   | .constImm d w => kept ++ known d w
   | .mov d r => kept ++ copyFacts fs d r
   | .cmp _ d _ _ => kept ++ [.isBit d]
+  | .stackAddr d off => kept ++ [.stackPtrOff d off]
+  | .load .b8 d ptr off =>
+    kept ++ fs.filterMap fun
+      | .packMask p o m => if p == ptr && o == off then some (.masked d m) else none
+      | _ => none
   | .load sz d _ _ | .loadStack sz d _ => kept ++ (loadMask sz).toList.map (.masked d)
+  | .storeStack .b8 off src =>
+    let surv := fs.filter fun
+      | .stackSlotMask o _ => decide (Int.natAbs (o.toInt - off.toInt) ≥ 8)
+      | .packMask _ _ _ => false
+      | _ => true
+    surv ++ (([0xff, 0xffff, 0xffffffff] : List UInt64).find? (hasMask fs src)).toList.map
+      (.stackSlotMask off)
+  | .store .. | .storeImm .. | .storeStack .. | .storeStackImm .. => killMem kept
+  | .call d _ _ | .syscall d _ _ => killHost d fs
   | .binImm .and64 d _ imm => kept ++ andFacts d (fun m => signExt32 imm == m)
   | .binImm op d _ _ => if op.is32 then kept ++ [.masked d 0xffffffff] else kept
   | .binOp .and64 d l r => kept ++ andFacts d (fun m => hasMask fs l m || hasMask fs r m)
@@ -181,17 +244,69 @@ def transferStmt (fs : List RegFact) (s : Stmt) : List RegFact :=
 def transferBlock (fs : List RegFact) (ss : List Stmt) : List RegFact :=
   ss.foldl transferStmt fs
 
-theorem holds_congr {f : RegFact} {a b : IRState} (he : a.vregs f.reg = b.vregs f.reg) :
+theorem holds_congr {f : RegFact} {a b : IRState}
+    (he : ∀ r, f.reg? = some r → a.vregs r = b.vregs r)
+    (hmem : f.isMem = true → a.mem = b.mem)
+    (hsp : a.stackPtr = b.stackPtr) :
     f.Holds a ↔ f.Holds b := by
-  cases f
-  all_goals simp_all [RegFact.Holds, RegFact.reg]
+  cases f with
+  | eqImm r w =>
+    have hr := he r rfl
+    simp [RegFact.Holds, hr]
+  | isBit r =>
+    have hr := he r rfl
+    simp [RegFact.Holds, hr]
+  | masked r m =>
+    have hr := he r rfl
+    simp [RegFact.Holds, hr]
+  | stackPtrOff r off =>
+    have hr := he r rfl
+    simp [RegFact.Holds, hr, hsp]
+  | stackSlotMask off m =>
+    have hm := hmem rfl
+    simp [RegFact.Holds, hm, hsp]
+  | packMask ptr off m =>
+    have hr := he ptr rfl
+    have hm := hmem rfl
+    simp [RegFact.Holds, hr, hm]
 
 theorem kill_sound {fs : List RegFact} {a b : IRState} {d : Option VReg}
-    (h : FactsHold fs a) (he : ∀ r, d ≠ some r → b.vregs r = a.vregs r) :
+    (h : FactsHold fs a) (he : ∀ r, d ≠ some r → b.vregs r = a.vregs r)
+    (hmem : b.mem = a.mem) (hsp : b.stackPtr = a.stackPtr) :
     FactsHold (kill d fs) b := by
   intro f hf
   obtain ⟨hf, hd⟩ := List.mem_filter.mp hf
-  exact (holds_congr (he f.reg (by simpa using hd))).mpr (h f hf)
+  refine (holds_congr ?_ (fun _ => hmem.symm) hsp.symm).mp (h f hf)
+  intro r hr
+  have hne : d ≠ some r := by
+    cases d with
+    | none => simp
+    | some dr =>
+      simp only [hr, bne_iff_ne] at hd
+      intro heq
+      exact hd (Option.some.inj heq)
+  exact (he r hne).symm
+
+theorem killHost_sound {fs : List RegFact} {a b : IRState} {d : Option VReg}
+    (h : FactsHold fs a) (he : ∀ r, d ≠ some r → b.vregs r = a.vregs r)
+    (hsp : b.stackPtr = a.stackPtr) :
+    FactsHold (killHost d fs) b := by
+  intro f hf
+  obtain ⟨hfk, hnm⟩ := List.mem_filter.mp hf
+  obtain ⟨hfm, hd⟩ := List.mem_filter.mp hfk
+  have hnm' : f.isMem = false := by simpa using hnm
+  refine (holds_congr ?_ (fun hm => by
+    rw [hnm'] at hm
+    cases hm) hsp.symm).mp (h f hfm)
+  intro r hr
+  have hne : d ≠ some r := by
+    cases d with
+    | none => simp
+    | some dr =>
+      simp only [hr, bne_iff_ne] at hd
+      intro heq
+      exact hd (Option.some.inj heq)
+  exact (he r hne).symm
 
 theorem known_sound {r w st} (h : st.vregs r = w) : FactsHold (known r w) st := by
   intro f hf
@@ -207,34 +322,104 @@ theorem known_sound {r w st} (h : st.vregs r = w) : FactsHold (known r w) st := 
     next => simp at hf
 
 theorem copy_sound {fs : List RegFact} {a b : IRState} {d s : VReg}
-    (h : FactsHold fs a) (he : b.vregs d = a.vregs s) : FactsHold (copyFacts fs d s) b := by
+    (h : FactsHold fs a) (he : b.vregs d = a.vregs s)
+    (hmem : b.mem = a.mem) (hsp : b.stackPtr = a.stackPtr) :
+    FactsHold (copyFacts fs d s) b := by
   intro f hf
   obtain ⟨g, hg, rfl⟩ := List.mem_map.mp hf
   obtain ⟨hg, hs⟩ := List.mem_filter.mp hg
-  have hs : g.reg = s := by simpa using hs
   have hv := h g hg
-  cases g
-  all_goals simp_all [RegFact.Holds, RegFact.reg, RegFact.atReg]
+  cases g with
+  | stackSlotMask _ _ => simp [RegFact.reg?] at hs
+  | eqImm r w =>
+    have hs : r = s := by simpa [RegFact.reg?] using hs
+    subst hs
+    simpa [RegFact.Holds, RegFact.atReg, he] using hv
+  | isBit r =>
+    have hs : r = s := by simpa [RegFact.reg?] using hs
+    subst hs
+    simpa [RegFact.Holds, RegFact.atReg, he] using hv
+  | masked r m =>
+    have hs : r = s := by simpa [RegFact.reg?] using hs
+    subst hs
+    simpa [RegFact.Holds, RegFact.atReg, he] using hv
+  | stackPtrOff r off =>
+    have hs : r = s := by simpa [RegFact.reg?] using hs
+    subst hs
+    simpa [RegFact.Holds, RegFact.atReg, he, hsp] using hv
+  | packMask ptr off m =>
+    have hs : ptr = s := by simpa [RegFact.reg?] using hs
+    subst hs
+    simpa [RegFact.Holds, RegFact.atReg, he, hmem] using hv
 
 theorem append_sound {xs ys : List RegFact} {st : IRState}
     (hx : FactsHold xs st) (hy : FactsHold ys st) : FactsHold (xs ++ ys) st := by
   intro f hf
   exact (List.mem_append.mp hf).elim (hx f) (hy f)
 
+private theorem evalIRStmt_stackPtr {s : Stmt} {st st' : IRState}
+    (he : evalIRStmt s st = some st') : st'.stackPtr = st.stackPtr := by
+  cases s with
+  | binOp op _ _ _ | binImm op _ _ _ =>
+    cases op
+    all_goals simp only [evalIRStmt] at he
+    all_goals try
+      (cases he
+       rfl)
+    all_goals (
+      split at he
+      · cases he
+      · split at he
+        · cases he
+        · cases he
+          rfl)
+  | call _ _ _ | syscall _ _ _ => simp [evalIRStmt] at he
+  | _ =>
+    cases he
+    rfl
+
+private theorem evalIRStmt_mem_nonstore {s : Stmt} {st st' : IRState}
+    (he : evalIRStmt s st = some st')
+    (hns : match s with
+      | .store .. | .storeImm .. | .storeStack .. | .storeStackImm .. => False
+      | _ => True) : st'.mem = st.mem := by
+  cases s with
+  | binOp op _ _ _ | binImm op _ _ _ =>
+    cases op
+    all_goals simp only [evalIRStmt] at he
+    all_goals try
+      (cases he
+       rfl)
+    all_goals (
+      split at he
+      · cases he
+      · split at he
+        · cases he
+        · cases he
+          rfl)
+  | store _ _ _ _ | storeImm _ _ _ _ | storeStack _ _ _ | storeStackImm _ _ _ =>
+    exact False.elim hns
+  | call _ _ _ | syscall _ _ _ => simp [evalIRStmt] at he
+  | _ =>
+    cases he
+    rfl
+
 theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
     (h : FactsHold fs st) (he : evalIRStmt s st = some st') :
     FactsHold (transferStmt fs s) st' := by
-  have hk := kill_sound h (fun r hn => evalIRStmt_vreg_of_defReg_ne s st st' r hn he)
+  have hsp : st'.stackPtr = st.stackPtr := evalIRStmt_stackPtr he
+  have hvreg : ∀ r, s.defReg? ≠ some r → st'.vregs r = st.vregs r :=
+    fun r hn => evalIRStmt_vreg_of_defReg_ne s st st' r hn he
   cases s with
   | constImm d w =>
     cases he
-    exact append_sound hk (known_sound (IRState.setVReg_same ..))
+    exact append_sound (kill_sound h hvreg rfl rfl) (known_sound (IRState.setVReg_same ..))
   | mov d r =>
     cases he
-    exact append_sound hk (copy_sound h (IRState.setVReg_same ..))
+    exact append_sound (kill_sound h hvreg rfl rfl) (copy_sound h (IRState.setVReg_same ..) rfl rfl)
   | cmp op d l r =>
     cases he
-    apply append_sound hk
+    apply append_sound (kill_sound h hvreg rfl rfl)
     intro f hf
     have hf : f = .isBit d := List.mem_singleton.mp hf
     subst f
@@ -242,14 +427,74 @@ theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
     split
     · exact Or.inr rfl
     · exact Or.inl rfl
-  | load sz d base off | loadStack sz d off =>
+  | stackAddr d off =>
     cases he
-    apply append_sound hk
+    apply append_sound (kill_sound h hvreg rfl rfl)
+    intro f hf
+    have hf : f = .stackPtrOff d off := List.mem_singleton.mp hf
+    subst f
+    simp [RegFact.Holds, IRState.setVReg_same]
+  | load sz d ptr off =>
+    cases he
+    cases sz with
+    | b8 =>
+      apply append_sound (kill_sound h hvreg rfl rfl)
+      intro f hf
+      obtain ⟨g, hg, hfg⟩ := List.mem_filterMap.mp hf
+      cases g with
+      | packMask p o m =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hfg
+        split at hfg
+        · next heq =>
+          obtain ⟨rfl, rfl⟩ := heq
+          cases hfg
+          simpa only [RegFact.Holds, IRState.setVReg_same] using h (.packMask p o m) hg
+        · cases hfg
+      | _ => simp at hfg
+    | b1 | b2 | b4 =>
+      apply append_sound (kill_sound h hvreg rfl rfl)
+      intro f hf
+      obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
+      simpa only [RegFact.Holds, IRState.setVReg_same] using
+        load_mask (Option.mem_toList.mp hm) _ _
+  | loadStack sz d off =>
+    cases he
+    apply append_sound (kill_sound h hvreg rfl rfl)
     intro f hf
     obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
     simpa only [RegFact.Holds, IRState.setVReg_same] using
       load_mask (Option.mem_toList.mp hm) _ _
+  | storeStack sz off src =>
+    cases he
+    cases sz with
+    | b8 =>
+      apply append_sound
+      · intro f hf
+        obtain ⟨hfm, hcond⟩ := List.mem_filter.mp hf
+        have hv := h f hfm
+        cases f with
+        | stackSlotMask o m =>
+          have hdisj : Int.natAbs (o.toInt - off.toInt) ≥ 8 := of_decide_eq_true hcond
+          have hld := loadBytes_storeBytes_b8_nonOverlapping_stack st.mem st.stackPtr o off
+            (st.vregs src) hdisj
+          simpa [RegFact.Holds, IRState.setMem, hld] using hv
+        | packMask _ _ _ => simp at hcond
+        | eqImm _ _ | isBit _ | masked _ _ | stackPtrOff _ _ =>
+          simpa [RegFact.Holds, IRState.setMem] using hv
+      · intro f hf
+        obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
+        have hms : hasMask fs src m = true := List.find?_some (Option.mem_toList.mp hm)
+        have hld := loadBytes_storeBytes_b8_same st.mem (st.stackPtr + signExt16 off) (st.vregs src)
+        simpa [RegFact.Holds, IRState.setMem, hld] using hasMask_sound h hms
+    | b1 | b2 | b4 =>
+      exact killHost_sound h hvreg rfl
+  | store _ _ _ _ | storeImm _ _ _ _ | storeStackImm _ _ _ =>
+    cases he
+    exact killHost_sound h hvreg rfl
+  | call _ _ _ | syscall _ _ _ => simp [evalIRStmt] at he
   | binImm op d a imm =>
+    have hmem := evalIRStmt_mem_nonstore he trivial
+    have hk := kill_sound h hvreg hmem hsp
     cases op
     all_goals first
       | (cases he
@@ -280,6 +525,8 @@ theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
                evalAlu32_masked _ _ _)
       | exact hk
   | binOp op d l r =>
+    have hmem := evalIRStmt_mem_nonstore he trivial
+    have hk := kill_sound h hvreg hmem hsp
     cases op
     all_goals first
       | (cases he
@@ -327,17 +574,21 @@ theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
              simpa only [RegFact.Holds, IRState.setVReg_same, evalBinOp, BinOp.is32, ↓reduceIte] using
                evalAlu32_masked _ _ _)
       | exact hk
-  | _ => exact hk
+  | neg64 _ _ | constRodata _ _ | rodataLoad _ _ _ =>
+    exact kill_sound h hvreg (evalIRStmt_mem_nonstore he trivial) hsp
 
 theorem host_sound {fs : List RegFact} {st : IRState} {d rv mem}
-    (h : FactsHold fs st) : FactsHold (kill d fs) (hostResult st d rv mem) := by
-  apply kill_sound h
-  intro r hn
-  cases d with
-  | none => rfl
-  | some d =>
-    have hd : r ≠ d := by simpa [eq_comm] using hn
-    simp [hostResult, IRState.setVReg, hd, IRState.setMem]
+    (h : FactsHold fs st) : FactsHold (killHost d fs) (hostResult st d rv mem) := by
+  apply killHost_sound h
+  · intro r hn
+    cases d with
+    | none => rfl
+    | some d =>
+      have hd : r ≠ d := by simpa [eq_comm] using hn
+      simp [hostResult, IRState.setVReg, hd, IRState.setMem]
+  · cases d with
+    | none => rfl
+    | some _ => rfl
 
 /-- Read all source facts before applying any destination write. Repeated destinations
 are handled in the same order as `bindParallelVals`. -/
@@ -346,10 +597,13 @@ def bindFacts (original : List RegFact) (fs : List RegFact) : List (VReg × VReg
   | (d, s) :: rest => bindFacts original (kill (some d) fs ++ copyFacts original d s) rest
 
 def paramFacts (fs : List RegFact) (ps args : Array VReg) : List RegFact :=
-  bindFacts fs fs (ps.toList.zip args.toList)
+  let base := fs.filter (!·.isBlockLocal)
+  bindFacts base base (ps.toList.zip args.toList)
 
 theorem bindFacts_sound {original fs : List RegFact} {st a : IRState}
-    (ho : FactsHold original st) (h : FactsHold fs a) (bs : List (VReg × VReg)) :
+    (ho : FactsHold original st) (h : FactsHold fs a)
+    (hmem : a.mem = st.mem) (hsp : a.stackPtr = st.stackPtr)
+    (bs : List (VReg × VReg)) :
     FactsHold (bindFacts original fs bs)
       (bindParallelVals a (bs.map (fun (d, s) => (d, st.vregs s)))) := by
   induction bs generalizing fs a with
@@ -357,15 +611,21 @@ theorem bindFacts_sound {original fs : List RegFact} {st a : IRState}
   | cons b bs ih =>
     obtain ⟨d, s⟩ := b
     apply ih
-    apply append_sound
-    · apply kill_sound h
-      intro r hn
-      have hd : r ≠ d := by simpa [eq_comm] using hn
-      simp [IRState.setVReg, hd]
-    · exact copy_sound ho (IRState.setVReg_same ..)
+    · apply append_sound
+      · apply kill_sound h
+        · intro r hn
+          have hd : r ≠ d := by simpa [eq_comm] using hn
+          simp [IRState.setVReg, hd]
+        · rfl
+        · rfl
+      · exact copy_sound ho (IRState.setVReg_same ..) hmem hsp
+    · exact hmem
+    · exact hsp
 
 theorem param_sound {fs : List RegFact} {st : IRState} (h : FactsHold fs st) (ps args : Array VReg) :
     FactsHold (paramFacts fs ps args) (bindBlockParams ps args st) := by
+  have hbase : FactsHold (fs.filter (!·.isBlockLocal)) st :=
+    fun f hf => h f (List.mem_filter.mp hf).1
   have he : (ps.toList.zip args.toList).map (fun (d, s) => (d, st.vregs s)) =
       ps.toList.zip (args.toList.map st.vregs) := by
     induction ps.toList generalizing args with
@@ -377,7 +637,8 @@ theorem param_sound {fs : List RegFact} {st : IRState} (h : FactsHold fs st) (ps
         simp only [List.zip_cons_cons, List.map_cons]
         congr 1
         exact ih rest.toArray
-  simpa [paramFacts, LowerProofs.bindBlockParams, he] using bindFacts_sound h h (ps.toList.zip args.toList)
+  simpa [paramFacts, LowerProofs.bindBlockParams, he] using
+    bindFacts_sound hbase hbase rfl rfl (ps.toList.zip args.toList)
 
 structure Edge where
   target : BlockId
@@ -469,22 +730,53 @@ def callsTo (S : List CallSite) (f : Func) : List CallSite :=
 def argOK (i : Nat) (m : UInt64) (a : Array VReg) (fs : List RegFact) : Bool :=
   a.toList[i]?.any fun r => hasMask fs r m
 
+def packArgOK (i : Nat) (off : Int16) (m : UInt64) (a : Array VReg) (fs : List RegFact) : Bool :=
+  a.toList[i]?.any fun ptr =>
+    fs.any fun
+      | .packMask p o m' => p == ptr && o == off && (m' &&& m == m')
+      | .stackPtrOff p base =>
+        p == ptr &&
+          fs.any fun
+            | .stackSlotMask so m' =>
+              decide (so.toInt = base.toInt + off.toInt) && (m' &&& m == m')
+            | _ => false
+      | _ => false
+
 def supportsMask (ss : List CallSite) (f : Func) (r : VReg) (m : UInt64) : Bool :=
   !ss.isEmpty && listNoDup f.params.toList && decide (r ∈ f.params.toList) &&
     ss.all fun (_, a, fs) =>
       a.size == f.params.size && argOK (f.params.toList.idxOf r) m a fs
 
+def supportsPackMask (ss : List CallSite) (f : Func) (r : VReg) (off : Int16) (m : UInt64) : Bool :=
+  !ss.isEmpty && listNoDup f.params.toList && decide (r ∈ f.params.toList) &&
+    ss.all fun (_, a, fs) =>
+      a.size == f.params.size && packArgOK (f.params.toList.idxOf r) off m a fs
+
 def checkHelperEntry (S : List CallSite) (C : RegFactsCert) (f : Func) : Bool :=
   (entryFacts C f 0).all fun
     | .masked r m => supportsMask (callsTo S f) f r m
+    | .packMask r off m => supportsPackMask (callsTo S f) f r off m
     | _ => false
+
+private def unpackLoadPairs (f : Func) : List (VReg × Int16) :=
+  match findBlock? f.blocks.toList 0 with
+  | none => []
+  | some b0 =>
+    (b0.stmts.toList.filterMap fun
+      | .load .b8 _ ptr off => if f.params.toList.contains ptr then some (ptr, off) else none
+      | _ => none).eraseDups
 
 def computeHelperEntryFacts (p : Program) (S : List CallSite) (f : Func)
     (ins : List (List RegFact)) : List RegFact :=
   if f.name == p.entry.name then [] else
     let ss := callsTo S f
-    f.params.toList.flatMap fun r => andFacts r fun m =>
-      supportsMask ss f r m && ins.all fun xs => decide (.masked r m ∈ xs)
+    let regFs := f.params.toList.flatMap fun r => andFacts r fun m =>
+      supportsMask ss f r m && ins.all fun xs => factImplied xs (.masked r m)
+    let packFs := (unpackLoadPairs f).flatMap fun (ptr, off) =>
+      (([0xff, 0xffff, 0xffffffff] : List UInt64).find? fun m =>
+        supportsPackMask ss f ptr off m && ins.all fun xs => factImplied xs (.packMask ptr off m))
+        |>.toList.map (.packMask ptr off)
+    regFs ++ packFs
 
 def checkFunc (cert : RegFactsCert) (f : Func) : Bool :=
   f.blocks.toList.all (fun b =>
@@ -494,7 +786,7 @@ def checkFunc (cert : RegFactsCert) (f : Func) : Bool :=
       | some tb =>
         let out := paramFacts (transferBlock (entryFacts cert f b.id) b.stmts.toList ++ e.extra)
           tb.params e.args
-        (entryFacts cert f e.target).all (fun fact => decide (fact ∈ out))))
+        (entryFacts cert f e.target).all (factImplied out)))
 
 def checkRegFacts (p : Program) (cert : RegFactsCert) : Bool :=
   let S := sites p cert
@@ -645,10 +937,9 @@ private def candidateAllocSizes (f : Func) : List Nat :=
   else
     let rec scanStmts (acc : List Nat) : List Stmt → List Nat
       | [] => acc
-      | .stackAddr _ off :: rest =>
+      | .stackAddr dst off :: rest =>
         let isAbi := match rest with
-          | .call .. :: _ => true
-          | .storeStack .. :: _ => true
+          | .call _ _ args :: _ => args.toList.contains dst
           | _ => false
         let acc' :=
           if !isAbi && off.toInt < 0 then
@@ -706,16 +997,29 @@ private def intersectFactsFast (first : List RegFact) (rest : List (List RegFact
   match rest with
   | [] => first
   | _ =>
-    if first.length ≤ 8 then
-      first.filter (fun fact => rest.all (fun xs => fact ∈ xs))
-    else
-      let maxReg := first.foldl (fun sz fact => max sz (fact.reg + 1)) 0
-      let buckets := rest.map fun xs =>
-        xs.foldl (fun arr fact =>
-          if fact.reg < maxReg then arr.set! fact.reg (fact :: arr[fact.reg]!) else arr)
-          (Array.replicate maxReg [])
-      first.filter fun fact =>
-        buckets.all fun arr => (arr[fact.reg]?.getD []).contains fact
+    let maxReg := first.foldl (fun sz fact => max sz (fact.reg + 1)) 0
+    let firstBuckets := first.foldl (fun arr fact =>
+      if fact.reg < maxReg then arr.set! fact.reg (fact :: arr[fact.reg]!) else arr)
+      (Array.replicate maxReg [])
+    let buckets := rest.map fun xs =>
+      xs.foldl (fun arr fact =>
+        if fact.reg < maxReg then arr.set! fact.reg (fact :: arr[fact.reg]!) else arr)
+        (Array.replicate maxReg [])
+    let exact := first.filter fun fact =>
+      buckets.all fun arr => factImplied (arr[fact.reg]?.getD []) fact
+    let exactHas := exact.foldl (fun arr fact =>
+      if fact.reg < maxReg then arr.set! fact.reg true else arr) (Array.replicate maxReg false)
+    let widened := first.filterMap fun fact =>
+      match fact with
+      | .eqImm r _ | .isBit r | .masked r _ =>
+        if exactHas[r]?.getD false then none
+        else
+          let cur := firstBuckets[r]?.getD []
+          (([1, 0xff, 0xffff, 0xffffffff] : List UInt64).find? fun m =>
+            hasMask cur r m && buckets.all fun arr => hasMask (arr[r]?.getD []) r m)
+            |>.map (.masked r)
+      | _ => none
+    exact ++ widened
 
 private def indexBlocks (f : Func) : Array (Option Block) :=
   let size := f.blocks.toList.foldl (fun sz b => max sz (b.id + 1)) 0
@@ -756,9 +1060,15 @@ private def computeBlockEntry (optimistic : Bool) (fi : Nat) (f : Func)
   let fs :=
     if bid == 0 then
       if fi == 0 then [] else
-        f.params.toList.flatMap fun r => andFacts r fun m =>
+        let regFs := f.params.toList.flatMap fun r => andFacts r fun m =>
           supportsMask incomingSites f r m &&
-            ins.all fun xs => decide (.masked r m ∈ xs)
+            ins.all fun xs => factImplied xs (.masked r m)
+        let packFs := (unpackLoadPairs f).flatMap fun (ptr, off) =>
+          (([0xff, 0xffff, 0xffffffff] : List UInt64).find? fun m =>
+            supportsPackMask incomingSites f ptr off m &&
+              ins.all fun xs => factImplied xs (.packMask ptr off m))
+            |>.toList.map (.packMask ptr off)
+        regFs ++ packFs
     else if optimistic then ins.flatten
     else match ins with
       | [] => []
@@ -997,6 +1307,80 @@ theorem calleeInit_param_mask {c : IRCursor} {f : Func} {b : Block} {a : Array V
   rw [← List.getElem_idxOf hi, bindParallelVals_vregs_mem_nodup _ _ _ he hn _ hi]
   exact hv
 
+private theorem int16_bounds_local (o : Int16) : -32768 ≤ o.toInt ∧ o.toInt ≤ 32767 := by
+  have hlo := Int16.le_toInt o
+  have hhi := Int16.toInt_lt o
+  have hmin : (Int16.minValue.toInt : Int) = -32768 := by decide
+  have hsz : (Int16.size : Int) = 65536 := by decide
+  omega
+
+private theorem signExt16_toInt64_local (o : Int16) :
+    (signExt16 o).toInt64.toInt = o.toInt := by
+  have ⟨hlo, hhi⟩ := int16_bounds_local o
+  unfold signExt16
+  rw [Int64.toInt64_toUInt64, Int64.toInt_ofInt]
+  have hsz : (Int64.size : Int) = 18446744073709551616 := by decide
+  rw [Int.bmod_eq_of_le (by omega) (by omega)]
+
+private theorem signExt16_add_eq {base off so : Int16}
+    (h : so.toInt = base.toInt + off.toInt) :
+    signExt16 base + signExt16 off = signExt16 so := by
+  have ⟨hblo, hbhi⟩ := int16_bounds_local base
+  have ⟨holo, hohi⟩ := int16_bounds_local off
+  have hsz : (Int64.size : Int) = 18446744073709551616 := by decide
+  have hsum : (signExt16 base + signExt16 off).toInt64.toInt = (signExt16 so).toInt64.toInt := by
+    have h1 : (signExt16 base + signExt16 off).toInt64 =
+        (signExt16 base).toInt64 + (signExt16 off).toInt64 := rfl
+    rw [h1, Int64.toInt_add, signExt16_toInt64_local, signExt16_toInt64_local,
+      signExt16_toInt64_local, Int.bmod_eq_of_le (by omega) (by omega), h]
+  have hi64 : (signExt16 base + signExt16 off).toInt64 = (signExt16 so).toInt64 :=
+    Int64.toInt_inj.mp hsum
+  have hbv : (signExt16 base + signExt16 off).toBitVec = (signExt16 so).toBitVec :=
+    congrArg Int64.toBitVec hi64
+  exact UInt64.eq_of_toBitVec_eq hbv
+
+theorem callArg_pack_mask_sound {c : IRCursor} {fs : List RegFact} {a : Array VReg} {i off m}
+    (hh : FactsHold fs c.st) (ha : packArgOK i off m a fs = true) (hi : i < a.toList.length) :
+    let v := (a.toList.map c.st.vregs)[i]'(by simpa using hi)
+    loadBytes c.st.mem (v + signExt16 off) .b8 &&& m =
+      loadBytes c.st.mem (v + signExt16 off) .b8 := by
+  simp only [packArgOK, List.getElem?_eq_getElem hi, Option.any_some, List.any_eq_true] at ha
+  obtain ⟨g, hg, hok⟩ := ha
+  have hgv := hh g hg
+  cases g with
+  | packMask p o m' =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at hok
+    obtain ⟨⟨rfl, rfl⟩, hm⟩ := hok
+    simpa only [List.getElem_map] using mask_widen hgv hm
+  | stackPtrOff p base =>
+    simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hok
+    obtain ⟨hp, g2, hg2, hok2⟩ := hok
+    have hgv2 := hh g2 hg2
+    cases g2 with
+    | stackSlotMask so m' =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok2
+      obtain ⟨hsum, hm⟩ := hok2
+      have hptr : c.st.vregs a.toList[i] + signExt16 off = c.st.stackPtr + signExt16 so := by
+        rw [← hp, hgv, UInt64.add_assoc, signExt16_add_eq hsum]
+      simpa only [List.getElem_map, hptr] using mask_widen hgv2 hm
+    | _ => simp at hok2
+  | _ => simp at hok
+
+theorem calleeInit_pack_mask {c : IRCursor} {f : Func} {b : Block} {a : Array VReg} {r off m fs}
+    (hh : FactsHold fs c.st) (hn : listNoDup f.params.toList = true)
+    (hr : r ∈ f.params.toList) (hz : (a.size == f.params.size) = true)
+    (ha : packArgOK (f.params.toList.idxOf r) off m a fs = true) :
+    (RegFact.packMask r off m).Holds (calleeInit c f b a).st := by
+  have hi := List.idxOf_lt_length_iff.mpr hr
+  have he : f.params.toList.length = (a.toList.map c.st.vregs).length := by
+    simp [eq_of_beq hz]
+  have hj := hi
+  rw [he, List.length_map] at hj
+  have hv := callArg_pack_mask_sound (c := c) hh ha hj
+  simp only [RegFact.Holds, calleeInit, ProgramRefinement.initFuncIRState]
+  rw [← List.getElem_idxOf hi, bindParallelVals_vregs_mem_nodup _ _ _ he hn _ hi]
+  simpa [bindParallelVals_mem] using hv
+
 /-- Cursor facts include program membership, a checked function, and the exact statement prefix. -/
 def CursorFactsOk (p : Program) (cert : RegFactsCert) (c : IRCursor) : Prop :=
   (c.func ∈ p.entry :: p.helpers.toList ∧ checkFunc cert c.func = true) ∧ ∃ b i,
@@ -1059,9 +1443,8 @@ theorem cursor_jump {p cert c blk tb tgt args} (h : CursorFactsOk p cert c)
   have hout := param_sound (append_sound hh hextra) tb.params args
   refine ⟨hc, tb, 0, ht, rfl, Nat.zero_le _, ?_⟩
   intro fact hfact
-  apply hout fact
   have hsub := List.all_eq_true.mp hv fact hfact
-  simpa [hid] using of_decide_eq_true hsub
+  exact factImplied_sound hout (by simpa [hid] using hsub)
 
 theorem IRStep_preserves_facts {p cert c c'} (step : IRStep p c c')
     (h : CursorFactsOk p cert c) : CursorFactsOk p cert c' := by
@@ -1096,6 +1479,10 @@ theorem checkHelperEntry_sound {p C c d l a rest f} (b : Block)
     change supportsMask _ _ r m = true at ok
     simp only [supportsMask, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
     exact calleeInit_param_mask (c := c) hh ok.1.1.2 ok.1.2 hz (ok.2 _ ht).2
+  | packMask r off m =>
+    change supportsPackMask _ _ r off m = true at ok
+    simp only [supportsPackMask, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+    exact calleeInit_pack_mask (c := c) hh ok.1.1.2 ok.1.2 hz (ok.2 _ ht).2
   | _ => contradiction
 
 theorem cursor_entry {p cert f blk st env} (hm : f ∈ p.entry :: p.helpers.toList)

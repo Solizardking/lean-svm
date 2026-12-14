@@ -502,6 +502,468 @@ def savedTo (ctx : LowerCtx) (n t : LowerNode) (rep : VarRep) : Bool :=
             t.irLoc.blockId t.irLoc.stmtIdx blocks) rep
       | _, _ => false
 
+/-- Check that `f.blocks` is densely indexed (`f.blocks[i].id = i` for all `i < f.blocks.size`),
+    enabling O(1) block lookup equivalent to `findBlock? f.blocks.toList`. -/
+def blocksDense (f : Func) : Bool :=
+  (List.range f.blocks.size).all fun i =>
+    match f.blocks[i]? with
+    | some b => b.id == i
+    | none => false
+
+private theorem findBlock?_dense_aux (xs : List Block) (k : Nat)
+    (hd : ∀ i, i < xs.length → ∀ b, xs[i]? = some b → b.id = k + i) :
+    ∀ (bid : Nat), findBlock? xs bid = if bid < k then none else xs[bid - k]? := by
+  induction xs generalizing k with
+  | nil =>
+    intro bid
+    simp [findBlock?]
+  | cons b bs ih =>
+    intro bid
+    have hb : b.id = k := by
+      simpa using hd 0 (Nat.zero_lt_succ _) b rfl
+    have hd' : ∀ i, i < bs.length → ∀ b', bs[i]? = some b' → b'.id = (k + 1) + i := by
+      intro i hi b' hb'
+      have h1 := hd (i + 1) (Nat.succ_lt_succ hi) b' (by simpa using hb')
+      rw [h1, ← Nat.add_assoc, Nat.add_right_comm]
+    by_cases he : bid = k
+    · subst he
+      simp [findBlock?, hb]
+    · have hne : (b.id == bid) = false := by
+        rw [hb]
+        exact beq_false_of_ne (fun h => he h.symm)
+      simp only [findBlock?, List.find?_cons, hne]
+      change findBlock? bs bid = _
+      rw [ih (k + 1) hd' bid]
+      by_cases hlt : bid < k
+      · have hlt' : bid < k + 1 := by omega
+        simp [hlt, hlt']
+      · have hgt : ¬ (bid < k + 1) := by omega
+        have hsub : bid - k = (bid - (k + 1)) + 1 := by omega
+        simp [hlt, hgt, hsub]
+
+theorem blocksDense_findBlock {f : Func} (hd : blocksDense f = true) (bid : BlockId) :
+    findBlock? f.blocks.toList bid = f.blocks[bid]? := by
+  have hall : ∀ i, i < f.blocks.toList.length → ∀ b, f.blocks.toList[i]? = some b → b.id = 0 + i := by
+    intro i hi b hb
+    have hmem : i ∈ List.range f.blocks.size := List.mem_range.mpr (by simpa using hi)
+    have hok := List.all_eq_true.mp hd i hmem
+    have hget : f.blocks[i]? = some b := by simpa using hb
+    rw [hget] at hok
+    simpa using hok
+  have h := findBlock?_dense_aux f.blocks.toList 0 hall bid
+  simpa using h
+
+private def markNatTrue (xs : List Nat) (arr : Array Bool) : Array Bool :=
+  xs.foldl (fun a x => if x < a.size then a.set! x true else a) arr
+
+private theorem markNatTrue_size (xs : List Nat) (arr : Array Bool) :
+    (markNatTrue xs arr).size = arr.size := by
+  unfold markNatTrue
+  induction xs generalizing arr with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    rw [ih]
+    split
+    · simp
+    · rfl
+
+private theorem markNatTrue_mem_of_true (xs acc : List Nat) (arr : Array Bool)
+    (h0 : ∀ k, arr[k]?.getD false = true → k ∈ acc) :
+    ∀ k, (markNatTrue xs arr)[k]?.getD false = true → k ∈ xs ∨ k ∈ acc := by
+  unfold markNatTrue
+  induction xs generalizing arr acc with
+  | nil =>
+    intro k hk
+    exact Or.inr (h0 k hk)
+  | cons x xs ih =>
+    intro k hk
+    simp only [List.foldl_cons] at hk
+    have hstep : ∀ m, (if x < arr.size then arr.set! x true else arr)[m]?.getD false = true →
+        m ∈ x :: acc := by
+      intro m hm
+      split at hm
+      · next hlt =>
+        by_cases hmx : m = x
+        · exact hmx ▸ List.mem_cons_self
+        · have hne : x ≠ m := fun h => hmx h.symm
+          have hget : (arr.set! x true)[m]? = arr[m]? := by
+            rw [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds]
+            simp [hne]
+          rw [hget] at hm
+          exact List.mem_cons_of_mem _ (h0 m hm)
+      · exact List.mem_cons_of_mem _ (h0 m hm)
+    rcases ih (x :: acc) (if x < arr.size then arr.set! x true else arr) hstep k hk with h1 | h2
+    · exact Or.inl (List.mem_cons_of_mem _ h1)
+    · rcases List.mem_cons.mp h2 with rfl | h3
+      · exact Or.inl List.mem_cons_self
+      · exact Or.inr h3
+
+private theorem markNatTrue_of_mem (xs : List Nat) (arr : Array Bool)
+    (hb : ∀ x ∈ xs, x < arr.size) :
+    ∀ x ∈ xs, (markNatTrue xs arr)[x]?.getD false = true := by
+  have hpres : ∀ (ys : List Nat) (a : Array Bool) (k : Nat),
+      a[k]?.getD false = true → (markNatTrue ys a)[k]?.getD false = true := by
+    intro ys
+    induction ys with
+    | nil =>
+      intro a k hk
+      exact hk
+    | cons y ys ih =>
+      intro a k hk
+      simp only [markNatTrue, List.foldl_cons]
+      apply ih
+      split
+      · next hlt =>
+        by_cases hky : k = y
+        · subst hky
+          rw [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds]
+          simp [hlt]
+        · have hne : y ≠ k := fun h => hky h.symm
+          rw [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds]
+          simp [hne, hk]
+      · exact hk
+  induction xs generalizing arr with
+  | nil =>
+    intro x hx
+    cases hx
+  | cons y ys ih =>
+    intro x hx
+    simp only [markNatTrue, List.foldl_cons]
+    have hylt : y < arr.size := hb y List.mem_cons_self
+    have hstep : (if y < arr.size then arr.set! y true else arr)[y]?.getD false = true := by
+      simp only [hylt, ↓reduceIte, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds,
+        Option.getD_some]
+    rcases List.mem_cons.mp hx with rfl | hys
+    · exact hpres ys _ x hstep
+    · apply ih (if y < arr.size then arr.set! y true else arr)
+      · intro z hz
+        have hlt := hb z (List.mem_cons_of_mem _ hz)
+        simp [hylt, hlt]
+      · exact hys
+
+/-- Fast O(|blocks|) check of `checkScopeClosed` for dense block tables. -/
+def checkScopeClosedFast (f : Func) (startBid : BlockId) (startIdx : Nat)
+    (stopBid : BlockId) (stopIdx : Nat) (blocks : List BlockId) : Bool :=
+  let inBlk := markNatTrue blocks (Array.replicate f.blocks.size false)
+  let checkExits (bid : BlockId) : Bool :=
+    match f.blocks[bid]? with
+    | none => false
+    | some b => b.term.succs.toList.all fun tgt =>
+        (f.blocks[tgt]?).isSome && inBlk[tgt]?.getD false
+  let startClosed :=
+    if startBid == stopBid && startIdx ≤ stopIdx then true
+    else checkExits startBid
+  startClosed && blocks.all fun bid =>
+    if bid == stopBid then true else checkExits bid
+
+private theorem checkScopeClosedFast_sound {f : Func} (hd : blocksDense f = true)
+    {startBid stopBid : BlockId} {startIdx stopIdx : Nat} {blocks : List BlockId}
+    (h : checkScopeClosedFast f startBid startIdx stopBid stopIdx blocks = true) :
+    checkScopeClosed f startBid startIdx stopBid stopIdx blocks = true := by
+  let inBlk := markNatTrue blocks (Array.replicate f.blocks.size false)
+  have hinMem : ∀ k, inBlk[k]?.getD false = true → k ∈ blocks := by
+    intro k hk
+    rcases markNatTrue_mem_of_true blocks [] (Array.replicate f.blocks.size false)
+      (by
+        intro m hm
+        by_cases hlt : m < f.blocks.size
+        · simp [hlt] at hm
+        · have hge : (Array.replicate f.blocks.size false).size ≤ m := by
+            simp
+            omega
+          simp [Array.getElem?_eq_none hge] at hm) k hk with h1 | h2
+    · exact h1
+    · cases h2
+  have hexits : ∀ bid,
+      (match f.blocks[bid]? with
+        | none => false
+        | some b => b.term.succs.toList.all fun tgt =>
+            (f.blocks[tgt]?).isSome && inBlk[tgt]?.getD false) = true →
+      checkBlockExits f blocks bid = true := by
+    intro bid hok
+    unfold checkBlockExits
+    rw [blocksDense_findBlock hd bid]
+    cases hb : f.blocks[bid]? with
+    | none => simp [hb] at hok
+    | some b =>
+      simp only [hb, List.all_eq_true, Bool.and_eq_true] at hok ⊢
+      intro tgt htgt
+      obtain ⟨hsome, hin⟩ := hok tgt htgt
+      rw [blocksDense_findBlock hd tgt]
+      exact ⟨hsome, by simpa using hinMem tgt hin⟩
+  unfold checkScopeClosedFast at h
+  unfold checkScopeClosed
+  obtain ⟨hs, hb⟩ := Bool.and_eq_true_iff.mp h
+  refine Bool.and_eq_true_iff.mpr ⟨?_, ?_⟩
+  · split at hs
+    · next hc => simp [hc]
+    · next hc =>
+      simp only [hc, Bool.false_eq_true, ↓reduceIte]
+      exact hexits startBid hs
+  · simp only [List.all_eq_true] at hb ⊢
+    intro bid hbid
+    have h1 := hb bid hbid
+    split at h1
+    · next hc => simp [hc]
+    · next hc =>
+      simp only [hc, Bool.false_eq_true, ↓reduceIte]
+      exact hexits bid h1
+
+private def sliceDefRegs (b : Block) (lo : Nat) (hi? : Option Nat) : List VReg :=
+  let slice := match hi? with
+    | none => b.stmts.toList.drop lo
+    | some hi => (b.stmts.toList.drop lo).take (hi - lo)
+  slice.filterMap Stmt.defReg?
+
+private def scopeDefRegsRec (f : Func) (stopBid : BlockId) (stopIdx : Nat) :
+    List BlockId → Option (List VReg)
+  | [] => some []
+  | bid :: rest => do
+    let b ← f.blocks[bid]?
+    let tail ← scopeDefRegsRec f stopBid stopIdx rest
+    return b.params.toList ++
+      sliceDefRegs b 0 (if bid == stopBid then some stopIdx else none) ++ tail
+
+private def scopeAllDefRegs (f : Func) (startBid : BlockId) (startIdx : Nat)
+    (stopBid : BlockId) (stopIdx : Nat) (blocks : List BlockId) : Option (List VReg) := do
+  let sb ← f.blocks[startBid]?
+  let hi? := if startBid == stopBid && startIdx ≤ stopIdx then some stopIdx else none
+  let tail ← scopeDefRegsRec f stopBid stopIdx blocks
+  return sliceDefRegs sb startIdx hi? ++ tail
+
+private theorem sliceDefRegs_check {b : Block} {lo : Nat} {hi? : Option Nat} {r : VReg}
+    (h : r ∉ sliceDefRegs b lo hi?) : checkBlockStmtsReg b lo hi? r = true := by
+  unfold checkBlockStmtsReg
+  simp only [List.all_eq_true, decide_eq_true_eq]
+  intro s hs heq
+  apply h
+  exact List.mem_filterMap.mpr ⟨s, hs, heq⟩
+
+private theorem scopeDefRegsRec_check {f : Func} (hd : blocksDense f = true)
+    {stopBid : BlockId} {stopIdx : Nat} {blocks : List BlockId} {regs : List VReg}
+    (hdef : scopeDefRegsRec f stopBid stopIdx blocks = some regs) {r : VReg} (hr : r ∉ regs) :
+    blocks.all (fun bid =>
+      match findBlock? f.blocks.toList bid with
+      | none => false
+      | some b =>
+        decide (r ∉ b.params.toList) &&
+          checkBlockStmtsReg b 0 (if bid == stopBid then some stopIdx else none) r) = true := by
+  induction blocks generalizing regs with
+  | nil => simp
+  | cons bid rest ih =>
+    unfold scopeDefRegsRec at hdef
+    simp only [bind, Option.bind, pure] at hdef
+    cases hb : f.blocks[bid]? with
+    | none => simp [hb] at hdef
+    | some b =>
+      simp only [hb] at hdef
+      cases ht : scopeDefRegsRec f stopBid stopIdx rest with
+      | none => simp [ht] at hdef
+      | some tail =>
+        simp only [ht, Option.some.injEq] at hdef
+        subst regs
+        have hrp : r ∉ b.params.toList := fun hm =>
+          hr (List.mem_append_left _ (List.mem_append_left _ hm))
+        have hrs : r ∉ sliceDefRegs b 0 (if bid == stopBid then some stopIdx else none) := fun hm =>
+          hr (List.mem_append_left _ (List.mem_append_right _ hm))
+        have hrt : r ∉ tail := fun hm => hr (List.mem_append_right _ hm)
+        simp only [List.all_cons, blocksDense_findBlock hd bid, hb, decide_eq_true_eq,
+          Bool.and_eq_true]
+        exact ⟨⟨hrp, sliceDefRegs_check hrs⟩, ih ht hrt⟩
+
+private theorem scopeAllDefRegs_check {f : Func} (hd : blocksDense f = true)
+    {startBid stopBid : BlockId} {startIdx stopIdx : Nat} {blocks : List BlockId}
+    {regs : List VReg}
+    (hdef : scopeAllDefRegs f startBid startIdx stopBid stopIdx blocks = some regs)
+    {r : VReg} (hr : r ∉ regs) :
+    checkScopeReg f startBid startIdx stopBid stopIdx blocks r = true := by
+  unfold scopeAllDefRegs at hdef
+  simp only [bind, Option.bind, pure] at hdef
+  cases hsb : f.blocks[startBid]? with
+  | none => simp [hsb] at hdef
+  | some sb =>
+    simp only [hsb] at hdef
+    cases ht : scopeDefRegsRec f stopBid stopIdx blocks with
+    | none => simp [ht] at hdef
+    | some tail =>
+      simp only [ht, Option.some.injEq] at hdef
+      subst regs
+      have hrs : r ∉ sliceDefRegs sb startIdx
+          (if startBid == stopBid && startIdx ≤ stopIdx then some stopIdx else none) :=
+        fun hm => hr (List.mem_append_left _ hm)
+      have hrt : r ∉ tail := fun hm => hr (List.mem_append_right _ hm)
+      unfold checkScopeReg
+      rw [blocksDense_findBlock hd startBid, hsb]
+      exact Bool.and_eq_true_iff.mpr ⟨sliceDefRegs_check hrs, scopeDefRegsRec_check hd ht hrt⟩
+
+private theorem foldl_max_ge (xs : List Nat) (init : Nat) :
+    ∀ x ∈ xs, x ≤ xs.foldl max init := by
+  have hge : ∀ (ys : List Nat) (a : Nat), a ≤ ys.foldl max a := by
+    intro ys
+    induction ys with
+    | nil =>
+      intro a
+      exact Nat.le_refl a
+    | cons y ys ih =>
+      intro a
+      exact Nat.le_trans (Nat.le_max_left a y) (ih (max a y))
+  induction xs generalizing init with
+  | nil =>
+    intro x hx
+    cases hx
+  | cons y ys ih =>
+    intro x hx
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp hx with rfl | hys
+    · exact Nat.le_trans (Nat.le_max_right init x) (hge ys (max init x))
+    · exact ih (max init y) x hys
+
+private theorem savedRegs_mono {p q : VReg → Bool} (hpq : ∀ r, p r = true → q r = true) :
+    ∀ rep, savedRegs p rep = true → savedRegs q rep = true := by
+  intro rep
+  induction rep using VarRep.rec
+    (motive_2 := fun fs => savedFields p fs = true → savedFields q fs = true) with
+  | reg r => exact hpq r
+  | boolReg r => exact hpq r
+  | joinedStep t d =>
+    intro h
+    obtain ⟨ht, hd⟩ := Bool.and_eq_true_iff.mp h
+    exact Bool.and_eq_true_iff.mpr ⟨hpq t ht, hpq d hd⟩
+  | joinedPair t x y =>
+    intro h
+    obtain ⟨h1, hy⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨ht, hx⟩ := Bool.and_eq_true_iff.mp h1
+    exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨hpq t ht, hpq x hx⟩, hpq y hy⟩
+  | joinedStruct t ok e ih =>
+    intro h
+    obtain ⟨h1, hok⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨ht, he⟩ := Bool.and_eq_true_iff.mp h1
+    exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨hpq t ht, hpq e he⟩, ih hok⟩
+  | ctorTag tag fs ih => exact ih
+  | constScalar _ | constNat _ | erased | unitAny => exact id
+  | nil => rfl
+  | cons f fs ihf ihfs =>
+    rename_i h
+    obtain ⟨hf, hfs⟩ := Bool.and_eq_true_iff.mp h
+    exact Bool.and_eq_true_iff.mpr ⟨ihf hf, ihfs hfs⟩
+
+/-- Precomputed data representation for per-`(n, t)` capture-preservation checks so callers
+    materialize block discovery, CFG closure, and the written-register bitset once per `(n, t)`
+    without compiler eta-expansion recomputing the array per `VarRep`. -/
+inductive SavedToCache where
+  | constOnly
+  | bitset (written : Array Bool)
+  | fallback
+
+def mkSavedToCache (ctx : LowerCtx) (n t : LowerNode) : SavedToCache :=
+  if decide (n.irLoc.helperLabel? = t.irLoc.helperLabel?) then
+    match n.irLoc.func? ctx.target with
+    | none => .constOnly
+    | some f =>
+      if blocksDense f then
+        match f.blocks[n.irLoc.blockId]?, f.blocks[t.irLoc.blockId]? with
+        | some nb, some tb =>
+          if decide (n.irLoc.stmtIdx ≤ nb.stmts.size ∧ t.irLoc.stmtIdx ≤ tb.stmts.size) then
+            let blocks := scopeBlocks f n.irLoc.blockId n.irLoc.stmtIdx
+              t.irLoc.blockId t.irLoc.stmtIdx
+            if checkScopeClosedFast f n.irLoc.blockId n.irLoc.stmtIdx
+                t.irLoc.blockId t.irLoc.stmtIdx blocks then
+              match scopeAllDefRegs f n.irLoc.blockId n.irLoc.stmtIdx
+                  t.irLoc.blockId t.irLoc.stmtIdx blocks with
+              | some regs =>
+                let sz := regs.foldl max 0 + 1
+                .bitset (markNatTrue regs (Array.replicate sz false))
+              | none => .constOnly
+            else .constOnly
+          else .constOnly
+        | _, _ => .constOnly
+      else .fallback
+  else .constOnly
+
+def SavedToCache.check (cache : SavedToCache) (ctx : LowerCtx) (n t : LowerNode)
+    (rep : VarRep) : Bool :=
+  match cache with
+  | .constOnly => savedRegs (fun _ => false) rep
+  | .bitset written =>
+    if savedRegs (fun _ => false) rep then true
+    else savedRegs (fun r => !(written[r]?.getD false)) rep
+  | .fallback => savedTo ctx n t rep
+
+/-- Precomputed per-`(n, t)` capture-preservation filter. -/
+def savedToFilter (ctx : LowerCtx) (n t : LowerNode) (rep : VarRep) : Bool :=
+  (mkSavedToCache ctx n t).check ctx n t rep
+
+/-- Every representation accepted by `mkSavedToCache` satisfies `savedTo`. -/
+theorem savedToCache_sound {ctx : LowerCtx} {n t : LowerNode} {rep : VarRep}
+    (h : (mkSavedToCache ctx n t).check ctx n t rep = true) : savedTo ctx n t rep = true := by
+  unfold mkSavedToCache at h
+  by_cases hno : savedRegs (fun _ => false) rep = true
+  · simp [savedTo, hno]
+  · split at h
+    · next hlab =>
+      cases hf : n.irLoc.func? ctx.target with
+      | none =>
+        simp only [hf, SavedToCache.check] at h
+        exact False.elim (hno h)
+      | some f =>
+        simp only [hf] at h
+        split at h
+        · next hdense =>
+          cases hnb : f.blocks[n.irLoc.blockId]? with
+          | none =>
+            simp only [hnb, SavedToCache.check] at h
+            exact False.elim (hno h)
+          | some nb =>
+            cases htb : f.blocks[t.irLoc.blockId]? with
+            | none =>
+              simp only [hnb, htb, SavedToCache.check] at h
+              exact False.elim (hno h)
+            | some tb =>
+              simp only [hnb, htb] at h
+              split at h
+              · next hbounds =>
+                split at h
+                · next hclosed =>
+                  cases hregs : scopeAllDefRegs f n.irLoc.blockId n.irLoc.stmtIdx
+                      t.irLoc.blockId t.irLoc.stmtIdx
+                      (scopeBlocks f n.irLoc.blockId n.irLoc.stmtIdx
+                        t.irLoc.blockId t.irLoc.stmtIdx) with
+                  | none =>
+                    simp only [hregs, SavedToCache.check] at h
+                    exact False.elim (hno h)
+                  | some regs =>
+                    simp only [hregs, SavedToCache.check, hno, Bool.false_eq_true, ↓reduceIte] at h
+                    unfold savedTo
+                    simp only [hno, Bool.false_eq_true, ↓reduceIte, hlab, hf,
+                      blocksDense_findBlock hdense, hnb, htb, hbounds,
+                      checkScopeClosedFast_sound hdense hclosed, Bool.true_and]
+                    apply savedRegs_mono _ rep h
+                    intro r hr
+                    have hnotmem : r ∉ regs := by
+                      intro hmem
+                      have hsz : ∀ x ∈ regs,
+                          x < (Array.replicate (regs.foldl max 0 + 1) false).size := by
+                        intro x hx
+                        simp only [Array.size_replicate]
+                        exact Nat.lt_succ_of_le (foldl_max_ge regs 0 x hx)
+                      have htr := markNatTrue_of_mem regs
+                        (Array.replicate (regs.foldl max 0 + 1) false) hsz r hmem
+                      simp [htr] at hr
+                    exact scopeAllDefRegs_check hdense hregs hnotmem
+                · simp only [SavedToCache.check] at h
+                  exact False.elim (hno h)
+              · simp only [SavedToCache.check] at h
+                exact False.elim (hno h)
+        · exact h
+    · simp only [SavedToCache.check] at h
+      exact False.elim (hno h)
+
+/-- Every representation accepted by the batched `savedToFilter` satisfies `savedTo`. -/
+theorem savedToFilter_sound {ctx : LowerCtx} {n t : LowerNode} {rep : VarRep}
+    (h : savedToFilter ctx n t rep = true) : savedTo ctx n t rep = true :=
+  savedToCache_sound h
+
 /-- A pending capture transports across one step before its own resume cursor. -/
 theorem savedTo_step {ctx : LowerCtx} {target : IRLoc} {a b : IRCursor} {rep v}
     (hsaved : InlineSavedTo ctx target a rep v)

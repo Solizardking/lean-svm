@@ -405,8 +405,8 @@ private theorem nonZeroError_run {p : Program} {ic : IRCursor} {blk : Block}
       have hz : (ic.st.vregs r == 0) = false := by simpa [hhold] using hw
       refine ⟨ic, .refl _, hs, blk, hb, ?_, rfl, rfl⟩
       simp [ht, evalIRTerm, ExitValue.eval, hz]
-    | isBit _ => simp at hfok
-    | masked _ _ => simp at hfok
+    | isBit _ | masked _ _ | stackPtrOff _ _ | stackSlotMask _ _ | packMask _ _ _ =>
+      simp at hfok
   next => contradiction
 
 /-- Fact-aware entry return check for error registers known non-zero by `RegFacts`. -/

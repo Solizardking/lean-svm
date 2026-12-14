@@ -96,11 +96,24 @@ def diagnoseStrictReplay (entry : Name) (p : Program)
 Global root, helper, source, CFG, rodata, or link failures may reject with no rejected local nodes. -/
 def strictFailedLowerNodes (p : Program) (ev : LowerEvidence) :
     List (Nat × LowerCertificate.LowerRule) :=
+  let rf := LowerRegFacts.computeRegFacts p
+  let nf := LowerNarrowMask.computeNarrowFacts p
   let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
   ev.lowerCert.nodes.toList.filterMap fun n =>
     if LowerEndToEnd.validateLowerNode ctx n ||
-        (LowerABIEndToEnd.validateLowerNodeABI ctx n && LowerABIEndToEnd.checkABICoreFacts ctx n) then
+        (LowerABIEndToEnd.validateLowerNodeABICert rf nf ctx n &&
+          LowerABIEndToEnd.checkABICoreFactsCert rf nf ctx n) then
       none else some (n.id, n.rule)
+
+/-- Diagnostic helper listing certificate nodes rejected by `checkCursorScratchNodeCertWith`. -/
+def strictFailedCursorScratchNodes (p : Program) (ev : LowerEvidence) :
+    List (Nat × LowerCertificate.LowerRule) :=
+  let rf := LowerRegFacts.computeRegFacts p
+  let nf := LowerNarrowMask.computeNarrowFacts p
+  let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
+  ev.lowerCert.nodes.toList.filterMap fun n =>
+    if LowerABIEndToEnd.checkCursorScratchNodeCertWith rf nf ctx n then none
+    else some (n.id, n.rule)
 
 /-- Read-only independent validators, also usable on deliberately mutated diagnostic fixtures. -/
 def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
@@ -123,7 +136,21 @@ def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
         else .error .imageCheckFailed
       else .error .machineValidateFailed
     else .error (.compileFailed "optimizer validation failed")
-  else .error (.lowerValidateFailed (strictFailedLowerNodes r.rawProg ev))
+  else
+    let rf := LowerRegFacts.computeRegFacts r.rawProg
+    let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩
+    let usesCursor := ev.cursorScratch ||
+      ev.lowerCert.nodes.toList.any fun n =>
+        LowerCursorDisplaced.checkDisplacedClockCert rf ctx n ||
+          LowerCursorDisplacedBranched.checkBranchedClockCert rf ctx n ||
+          LowerABIEndToEnd.checkAllocABICert rf ctx n ||
+          LowerCursorHeader.checkRecursiveScalarHeaderCert rf ctx n ||
+          LowerCursorHeader.checkLoopScalarJoinReturn ctx n ||
+          LowerCursorDisplaced.checkSha256ABI ctx n
+    let failed :=
+      if usesCursor then strictFailedCursorScratchNodes r.rawProg ev
+      else strictFailedLowerNodes r.rawProg ev
+    .error (.lowerValidateFailed failed)
 
 /-- Read-only strict compilation diagnostics. No production lowering, replay, or validator is changed.
 Core compilation errors retain their original message. Later checks report the first rejected stage. -/
@@ -253,15 +280,6 @@ def CertifiedCompileResult.formatCertStats (r : CertifiedCompileResult) : String
   s!"\n  opt cert     : CERTIFIED (validateOptProgram = {r.optValid}, {r.optStepsCount} verified pass steps)" ++
   s!"\n  refinement   : CERTIFIED (validateProgramRefinement = {r.refinementValid}," ++
     s!" shipped ELF = certified pre-peephole ELF = {r.elfBytes.size} B, 0 unverified peephole rewrites)"
-
-/-- Diagnostic helper listing certificate nodes rejected by `checkCursorScratchNodeCert`. -/
-def strictFailedCursorScratchNodes (p : Program) (ev : LowerEvidence) :
-    List (Nat × LowerCertificate.LowerRule) :=
-  let rf := LowerRegFacts.computeRegFacts p
-  let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
-  ev.lowerCert.nodes.toList.filterMap fun n =>
-    if LowerABIEndToEnd.checkCursorScratchNodeCert rf ctx n then none
-    else some (n.id, n.rule)
 
 end LeanSVM.Compiler
 

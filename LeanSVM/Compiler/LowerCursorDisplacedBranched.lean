@@ -840,12 +840,16 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
             allocArgs_evalAtoms hsize40 herasedSt hhere hv
           have hoffDisp : displacedClockOff? ctx n = some ir.off := by
             unfold displacedClockOff?
+            rw [hsucc]
+            dsimp only
+            rw [hnode]
+            dsimp only
             cases hst : displacedClockSite? ctx n with
             | some tup =>
               have hstM := (displacedClockSite?_spec hst).1
               exact False.elim (matchBranchedClock_disjoint_straight hstM hmatch)
             | none =>
-              simp [hsite]
+              simp [hsite, hsBody, hsLoc, hdispOff]
           have hcr := hclockReady code env k mc rfl n hn hc.symm ir.off d hoffDisp hd'
           dsimp only at hcr
           obtain ⟨ha1, ha2, ha3, ha4, hb1, hb2, hb3, hb4, hPa, hPb⟩ := hcr

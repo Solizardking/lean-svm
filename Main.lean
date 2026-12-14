@@ -36,6 +36,26 @@ def main (args : List String) : IO UInt32 := do
   | [] | ["-h"] | ["--help"] =>
     IO.println usage
     return 0
+  | "certify" :: modStr :: declStr :: ["--certify-strict"] =>
+    initSearchPath (← findSysroot)
+    let lakeLib : System.FilePath := ".lake/build/lib/lean"
+    let sp ← searchPathRef.get
+    searchPathRef.set (lakeLib :: sp)
+    let modName := parseName modStr
+    let declName := parseName declStr
+    let env ← try
+      importModules #[{ module := modName }] {}
+    catch e =>
+      IO.eprintln s!"error: failed to import Lean module '{modStr}': {e}"
+      IO.eprintln "hint: run `lake build` first so the module .olean is up to date"
+      return 1
+    match diagnoseStrict env declName {} with
+    | .error err =>
+      IO.eprintln s!"strict certify error ({declStr}): {repr err}"
+      return 1
+    | .ok res =>
+      IO.println res.formatCertStats
+      return 0
   | "certify" :: modStr :: declStr :: [] =>
     initSearchPath (← findSysroot)
     let lakeLib : System.FilePath := ".lake/build/lib/lean"

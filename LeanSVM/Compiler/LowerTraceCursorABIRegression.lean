@@ -369,14 +369,27 @@ private theorem displaced_boundary_no_load_nodes :
 private theorem displaced_boundaryLoads (x : Input) (ms : MonoState) :
     LowerCursorDisplaced.BoundaryLoadsOutsidePrivate displacedCtx
       { x with privateRegion := displacedPriv x } ms := by
-  rintro ⟨n, hn, env0, k0, mc0, hms⟩ dst fn args body env k mc w addr hms2 hlook
-  have h1 := hms.symm.trans hms2
-  have heq : n.srcCode = .letBind dst (.app fn args) body := by
-    injection h1
-  have hnone := displaced_boundary_no_load_nodes n hn
-  rw [heq] at hnone
-  rw [hnone] at hlook
-  cases hlook
+  have hnoSha : displacedCtx.cert.nodes.toList.all (fun n =>
+      match n.srcCode with
+      | .letBind _ (.externCall sym _) _ => sym != "sol_sha256"
+      | _ => true) = true := by
+    decide +kernel
+  rintro ⟨n, hn, env0, k0, mc0, hms⟩
+  constructor
+  · intro dst fn args body env k mc w addr hms2 hlook
+    have h1 := hms.symm.trans hms2
+    have heq : n.srcCode = .letBind dst (.app fn args) body := by
+      injection h1
+    have hnone := displaced_boundary_no_load_nodes n hn
+    rw [heq] at hnone
+    rw [hnone] at hlook
+    cases hlook
+  · intro dst args body env k mc p len out hms2 _
+    have h1 := hms.symm.trans hms2
+    have heq : n.srcCode = .letBind dst (.externCall "sol_sha256" args) body := by
+      injection h1
+    have h2 := List.all_eq_true.mp hnoSha n hn
+    simp [heq] at h2
 
 private theorem displaced_abiScratch_always (x : Input) (hxsp : x.initStackSp = 0x200001000)
     (ms : MonoState) :
@@ -887,12 +900,12 @@ theorem branchedEscapingPtr_node_rejected :
 /-! ## Fixture 5: Recursive loop preheader with scalar first binding (`LowerCursorHeader`) -/
 
 def recScalarLoopBody : MonoCode :=
-  .letBind 20 (.app `UInt64.decLt [.var 10, .var 11])
+  .letBind 20 (.app `UInt8.decLt [.var 10, .var 11])
     (.cases 20
       [(0, [], .ret 10),
        (1, [],
-         .letBind 21 (.atom (.lit (.uint64 1)))
-           (.letBind 22 (.app `UInt64.add [.var 10, .var 21])
+         .letBind 21 (.atom (.lit (.uint8 1)))
+           (.letBind 22 (.app `UInt8.add [.var 10, .var 21])
              (.letBind 23 (.app `recScalarLoop [.var 22, .var 11]) (.ret 23))))]
       none)
 
@@ -901,8 +914,9 @@ def recScalarSource : MonoProgram :=
     decls := [
       ⟨`recScalarLoop, [10, 11], recScalarLoopBody⟩,
       ⟨`recScalarEntry, [0],
-        .letBind 1 (.atom (.lit (.uint64 4)))
-          (.letBind 2 (.app `recScalarLoop [.var 0, .var 1]) (.ret 2))⟩] }
+        .letBind 1 (.atom (.lit (.uint8 4)))
+          (.letBind 3 (.app `UInt64.toUInt8 [.var 0])
+            (.letBind 2 (.app `recScalarLoop [.var 3, .var 1]) (.ret 2)))⟩] }
 
 def recScalarLoopFunc : Func :=
   { name := "recScalarLoop"
@@ -914,7 +928,8 @@ def recScalarLoopFunc : Func :=
       ⟨0, #[], #[], .jmp 1 #[0, 1]⟩,
       ⟨1, #[2, 3], #[.cmp .ult 4 2 3], .brCmpImm .eq 4 0 2 #[] 3 #[]⟩,
       ⟨2, #[], #[], .ret 2⟩,
-      ⟨3, #[], #[.constImm 5 1, .binOp .add64 6 2 5], .jmp 1 #[6, 3]⟩] }
+      ⟨3, #[], #[.constImm 5 1, .binOp .add64 6 2 5, .constImm 7 255, .binOp .and64 8 6 7],
+        .jmp 1 #[8, 3]⟩] }
 
 def recScalarTarget : Program :=
   { entry := {
@@ -923,7 +938,8 @@ def recScalarTarget : Program :=
       isEntry := true
       stackAllocBytes := 0
       blocks := #[
-        ⟨0, #[], #[.constImm 1 4, .call (some 2) "recScalarLoop" #[0, 1]], .ret 2⟩] }
+        ⟨0, #[], #[.constImm 1 4, .constImm 3 255, .binOp .and64 4 0 3,
+          .call (some 2) "recScalarLoop" #[4, 1]], .ret 2⟩] }
     helpers := #[recScalarLoopFunc]
     rodata := ByteArray.empty }
 
@@ -947,6 +963,17 @@ theorem recScalar_header_checked :
       | .error _ => false) = true := by
   decide +kernel
 
+/-- P2 #3 regression: `recScalarEmit` is rejected by legacy `LowerInline.checkRecursiveHeader`
+    (and `.allocationCursor`), and accepted specifically via `checkRecursiveScalarHeaderCert`. -/
+theorem recScalar_legacyHeader_rejected :
+    (match recScalarEmit with
+      | .ok ev =>
+        let ctx : LowerCtx := ⟨recScalarSource, [], recScalarTarget, ev.lowerCert⟩
+        !(ev.lowerCert.nodes.toList.any (LowerInline.checkRecursiveHeader ctx)) &&
+          !(validateLowerProgramABI recScalarSource [] recScalarTarget ev.lowerCert .allocationCursor)
+      | .error _ => false) = true := by
+  decide +kernel
+
 theorem recScalar_badHeaderParam_rejected :
     (match recScalarEmit with
       | .ok ev =>
@@ -956,12 +983,441 @@ theorem recScalar_badHeaderParam_rejected :
               ⟨0, #[], #[], .jmp 1 #[1, 0]⟩,
               ⟨1, #[2, 3], #[.cmp .ult 4 2 3], .brCmpImm .eq 4 0 2 #[] 3 #[]⟩,
               ⟨2, #[], #[], .ret 2⟩,
-              ⟨3, #[], #[.constImm 5 1, .binOp .add64 6 2 5], .jmp 1 #[6, 3]⟩] }
+              ⟨3, #[], #[.constImm 5 1, .binOp .add64 6 2 5, .constImm 7 255, .binOp .and64 8 6 7],
+                .jmp 1 #[8, 3]⟩] }
         let badTgt : Program := { recScalarTarget with helpers := #[badLoop] }
         let ctx : LowerCtx := ⟨recScalarSource, [], badTgt, ev.lowerCert⟩
         ev.lowerCert.nodes.toList.any (LowerCursorHeader.checkRecursiveScalarHeader ctx)
       | .error _ => true) = false := by
   decide +kernel
+
+/-! ## P1 regression: exact-frontier `abiClockEmit` and `abiClock56Emit` non-vacuity
+    under `validateLowerProgramABICursorScratch_sound_at` with `EmptyPrivate` -/
+
+def abiClockCert : LowerCert :=
+  match abiClockEmit with
+  | .ok ev => ev.lowerCert
+  | .error _ => ⟨#[], 0, #[]⟩
+
+def abiClock56Cert : LowerCert :=
+  match abiClock56Emit with
+  | .ok ev => ev.lowerCert
+  | .error _ => ⟨#[], 0, #[]⟩
+
+theorem abiClock_no_displacedClockOff :
+    let ctx : LowerCtx := ⟨abiClockSource, [], abiClockTarget, abiClockCert⟩
+    ctx.cert.nodes.toList.all (fun n => (LowerCursorDisplaced.displacedClockOff? ctx n).isNone) = true ∧
+      validateLowerProgramABICursorScratch abiClockSource [] abiClockTarget abiClockCert = true ∧
+      checkNoScratch ctx = true ∧
+      ctx.cert.nodes.toList.all (fun n =>
+        if (LowerStackAlloc.nodeSite? ctx n).isSome then
+          (n.callDepth? == some 0) &&
+            match n.srcCode with
+            | .letBind 3 (.app fn [.lit (.uint64 40), .erased]) _ => fn == `LeanSVM.rawStackAlloc
+            | _ => false
+        else true) = true := by
+  decide +kernel
+
+theorem abiClock56_no_displacedClockOff :
+    let ctx : LowerCtx := ⟨abiClock56Source, [], abiClock56Target, abiClock56Cert⟩
+    ctx.cert.nodes.toList.all (fun n => (LowerCursorDisplaced.displacedClockOff? ctx n).isNone) = true ∧
+      validateLowerProgramABICursorScratch abiClock56Source [] abiClock56Target abiClock56Cert = true ∧
+      checkNoScratch ctx = true ∧
+      ctx.cert.nodes.toList.all (fun n =>
+        if (LowerStackAlloc.nodeSite? ctx n).isSome then
+          (n.callDepth? == some 0) &&
+            match n.srcCode with
+            | .letBind 3 (.app fn [.lit (.uint64 56), .erased]) _ => fn == `LeanSVM.rawStackAlloc
+            | _ => false
+        else true) = true := by
+  decide +kernel
+
+private def emptyPriv : Input → Ptr → Prop := fun _ _ => False
+
+private theorem emptyPrivate_boundaryLoads (ctx : LowerCtx) (x : Input) (ms : MonoState) :
+    LowerCursorDisplaced.BoundaryLoadsOutsidePrivate ctx
+      { x with privateRegion := emptyPriv x } ms := by
+  intro _
+  refine ⟨LowerMemory.loadsOutsidePrivate_no_private _ (fun _ h => h) ms, ?_⟩
+  intro _ _ _ _ _ mc p len _ _ _
+  have hbv : ∀ k q, LowerSyscallFraming.BytesVisible (fun _ => False) q k := by
+    intro k
+    induction k with
+    | zero =>
+      intro _
+      trivial
+    | succ k ih =>
+      intro q
+      exact ⟨fun hf => hf, ih (q + 1)⟩
+  have hall : ∀ n q, LowerSyscallFraming.SlicesVisible (fun _ => False)
+      (SvmState.ofMemMeta mc.mem mc.host) q n := by
+    intro n
+    induction n with
+    | zero =>
+      intro _
+      trivial
+    | succ n ih =>
+      intro q
+      exact ⟨fun _ _ hf => hf, fun _ _ hf => hf, hbv _ _, ih _⟩
+  exact hall len.toNat p
+
+private theorem exactFrontier_step_chain (sz a : UInt64)
+    (hgz : (a == 0) = false)
+    (hgb : (decide (a.toNat ≥ ACC_MEM_LO.toNat) || a.toNat % 8 != 0) = false)
+    (hne : a ≠ 0) (hlo : a.toNat < ACC_MEM_LO.toNat) (hmod : a.toNat % 8 = 0)
+    (hal : (0x200001000 : UInt64) - (sz + 7 &&& 18446744073709551608) = a)
+    (x : Input) (hxsp : x.initStackSp = 0x200001000) :
+    let entryCode : MonoCode :=
+      .letBind 1 (.app `okHelper [.var 0])
+        (.letBind 2 (.proj 0 1)
+          (.letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 sz), .erased])
+            (.letBind 4 (.proj 0 3)
+              (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+                (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+                  (.letBind 7 (.proj 0 6)
+                    (.letBind 8 (.app `UInt64.add [.var 2, .var 7])
+                      (.ret 8))))))))
+    let m : MonoProgram := ⟨`entry, [⟨`entry, [0], entryCode⟩, ⟨`okHelper, [10], okHelperBody⟩]⟩
+    let mc0 : MonoMach := ⟨x.initMem, x.hostState, 0x200001000⟩
+    let env0 : MonoEnv := MonoEnv.empty.bind 0 (.scalar x.ptr)
+    let env1 : MonoEnv := MonoEnv.empty.bind 10 (.scalar x.ptr)
+    let env1b : MonoEnv := env1.bind 11 (okVal (.scalar x.ptr))
+    let kCall : MonoKont := [.call 1 (.letBind 2 (.proj 0 1)
+      (.letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 sz), .erased])
+        (.letBind 4 (.proj 0 3)
+          (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+            (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+              (.letBind 7 (.proj 0 6)
+                (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8)))))))) env0]
+    let env3 : MonoEnv := env0.bind 1 (okVal (.scalar x.ptr))
+    let env4 : MonoEnv := env3.bind 2 (.scalar x.ptr)
+    let mc1 : MonoMach := { mc0 with sp := a, host := { mc0.host with stackSp := a } }
+    let env5 : MonoEnv := env4.bind 3 (okVal (.scalar a))
+    let env6 : MonoEnv := env5.bind 4 (.scalar a)
+    let t1 := clockWrite a (SvmState.ofMemMeta mc1.mem mc1.host)
+    let mc2 : MonoMach := ⟨t1.mem, t1.toMeta, a⟩
+    let env7 : MonoEnv := env6.bind 5 (.scalar 0)
+    let env8 : MonoEnv := env7.bind 6 (okVal (.scalar x.hostState.slot))
+    let env9 : MonoEnv := env8.bind 7 (.scalar x.hostState.slot)
+    let env10 : MonoEnv := env9.bind 8 (.scalar (x.ptr + x.hostState.slot))
+    let s0 : MonoState := .running entryCode env0 [] mc0
+    let s1 : MonoState := .running okHelperBody env1 kCall mc0
+    let s2 : MonoState := .running (.ret 11) env1b kCall mc0
+    let s3 : MonoState := .running (.letBind 2 (.proj 0 1)
+      (.letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 sz), .erased])
+        (.letBind 4 (.proj 0 3)
+          (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+            (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+              (.letBind 7 (.proj 0 6)
+                (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8)))))))) env3 [] mc0
+    let s4 : MonoState := .running (.letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 sz), .erased])
+      (.letBind 4 (.proj 0 3)
+        (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+          (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+            (.letBind 7 (.proj 0 6)
+              (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8))))))) env4 [] mc0
+    let s5 : MonoState := .running (.letBind 4 (.proj 0 3)
+      (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+        (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+          (.letBind 7 (.proj 0 6)
+            (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8)))))) env5 [] mc1
+    let s6 : MonoState := .running (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+      (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+        (.letBind 7 (.proj 0 6)
+          (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8))))) env6 [] mc1
+    let s7 : MonoState := .running (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+      (.letBind 7 (.proj 0 6)
+        (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8)))) env7 [] mc2
+    let s8 : MonoState := .running (.letBind 7 (.proj 0 6)
+      (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8))) env8 [] mc2
+    let s9 : MonoState := .running (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8)) env9 [] mc2
+    let s10 : MonoState := .running (.ret 8) env10 [] mc2
+    let s11 : MonoState := .halted ⟨x.ptr + x.hostState.slot, mc2.mem, mc2.host⟩
+    MonoState.init m x = s0 ∧
+    MonoStep m [] s0 s1 ∧ MonoStep m [] s1 s2 ∧ MonoStep m [] s2 s3 ∧
+    MonoStep m [] s3 s4 ∧ MonoStep m [] s4 s5 ∧ MonoStep m [] s5 s6 ∧
+    MonoStep m [] s6 s7 ∧ MonoStep m [] s7 s8 ∧ MonoStep m [] s8 s9 ∧
+    MonoStep m [] s9 s10 ∧ MonoStep m [] s10 s11 := by
+  dsimp only
+  have hclockCall :
+      CompileProofs.solanaSyscallSem.call "sol_get_clock_sysvar"
+        (a, 0, 0, 0, 0) x.initMem
+        { x.hostState with stackSp := a } =
+      some (0, (clockWrite a
+        (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := a })).mem,
+        (clockWrite a
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := a })).toMeta) := by
+    rw [LowerStackAlloc.Cursor.clock_call]
+    simp only [hgz, hgb, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  have hslotLoad :
+      loadBytes (clockWrite a
+        (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := a })).mem
+        a .b8 = x.hostState.slot := by
+    have hld := (LowerStackAlloc.clock_reads a
+      (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := a })
+      hne hlo hmod).1
+    have h1 : (clockWrite a
+        (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := a })).readU64
+        a = x.hostState.slot := by
+      change SvmStep.ok _ _ = _ at hld
+      injection hld
+    rw [← svmState_readU64_eq_loadBytes, h1]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [MonoState.init, findDecl, bindAll, hxsp]
+  · exact .letCall (by simp [evalRhs, evalAtoms, evalAtom, MonoEnv.bind, findDecl, bindAll])
+  · exact .letVal (by simp [evalRhs, evalAtoms, evalAtom, MonoEnv.bind, okVal])
+  · exact .retFrame (by simp [MonoEnv.bind])
+  · exact .letVal (by simp [evalRhs, MonoEnv.bind, okVal])
+  · exact .letVal (by
+      simp only [evalRhs, evalAtoms, evalAtom, litVal, findDecl]
+      change RhsOut.val (okVal (.scalar (0x200001000 - (sz + 7 &&& 18446744073709551608))))
+        ⟨x.initMem,
+          { x.hostState with stackSp := 0x200001000 - (sz + 7 &&& 18446744073709551608) },
+          0x200001000 - (sz + 7 &&& 18446744073709551608)⟩ = _
+      rw [hal])
+  · exact .letVal (by simp [evalRhs, MonoEnv.bind, okVal])
+  · exact .letVal (by
+      simp only [evalRhs, evalAtoms, evalAtom, MonoEnv.bind, ↓reduceIte, sysArgs]
+      change (match CompileProofs.solanaSyscallSem.call "sol_get_clock_sysvar"
+          (a, 0, 0, 0, 0) x.initMem { x.hostState with stackSp := a } with
+        | some (r, mem, host) => RhsOut.val (.scalar r) ⟨mem, host, a⟩
+        | none => RhsOut.trap) = _
+      rw [hclockCall])
+  · exact .letVal (by
+      simp only [evalRhs, evalAtoms, evalAtom, MonoEnv.bind, findDecl, ↓reduceIte]
+      change RhsOut.val (okVal (.scalar (loadBytes _ a .b8))) _ = _
+      rw [hslotLoad])
+  · exact .letVal (by simp [evalRhs, MonoEnv.bind, okVal])
+  · exact .letVal (by
+      simp only [evalRhs, evalAtoms, evalAtom, MonoEnv.bind, findDecl, ↓reduceIte]
+      change RhsOut.val (.scalar ((x.ptr + x.hostState.slot) &&& 18446744073709551615)) _ = _
+      rw [LowerScalar.and_ones])
+  · exact .retTop (by simp [MonoEnv.bind, entryCode])
+
+private theorem exactFrontier_reachable_sp (sz a : UInt64)
+    (hgz : (a == 0) = false)
+    (hgb : (decide (a.toNat ≥ ACC_MEM_LO.toNat) || a.toNat % 8 != 0) = false)
+    (hne : a ≠ 0) (hlo : a.toNat < ACC_MEM_LO.toNat) (hmod : a.toNat % 8 = 0)
+    (hal : (0x200001000 : UInt64) - (sz + 7 &&& 18446744073709551608) = a)
+    (hsz : sz = 40 ∨ sz = 56) (x : Input) (hxsp : x.initStackSp = 0x200001000) :
+    let m : MonoProgram := if sz == 40 then abiClockSource else abiClock56Source
+    ∀ s, MonoStepStar m [] (MonoState.init m x) s →
+      ∀ code env k mc, s = .running code env k mc →
+        (∃ body, code = .letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 sz), .erased]) body) →
+        mc.sp = x.initStackSp := by
+  have hm : (if sz == 40 then abiClockSource else abiClock56Source) =
+      ⟨`entry, [⟨`entry, [0],
+        .letBind 1 (.app `okHelper [.var 0])
+          (.letBind 2 (.proj 0 1)
+            (.letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 sz), .erased])
+              (.letBind 4 (.proj 0 3)
+                (.letBind 5 (.externCall "sol_get_clock_sysvar" [.var 4])
+                  (.letBind 6 (.app `LeanSVM.rawLoadU64 [.var 4, .erased])
+                    (.letBind 7 (.proj 0 6)
+                      (.letBind 8 (.app `UInt64.add [.var 2, .var 7]) (.ret 8))))))))⟩,
+        ⟨`okHelper, [10], okHelperBody⟩]⟩ := by
+    rcases hsz with rfl | rfl
+    · rfl
+    · rfl
+  dsimp only
+  rw [hm]
+  obtain ⟨hinit, h01, h12, h23, h34, h45, h56, h67, h78, h89, h9a, hab⟩ :=
+    exactFrontier_step_chain sz a hgz hgb hne hlo hmod hal x hxsp
+  intro s hr code env k mc hs ⟨body, hcode⟩
+  rw [hinit] at hr
+  rcases stepStar_det_cons h01 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h12 hr with rfl | hr
+  · cases hs
+    simp [okHelperBody] at hcode
+  rcases stepStar_det_cons h23 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h34 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h45 hr with rfl | hr
+  · cases hs
+    exact hxsp.symm
+  rcases stepStar_det_cons h56 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h67 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h78 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h89 hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons h9a hr with rfl | hr
+  · cases hs
+    cases hcode
+  rcases stepStar_det_cons hab hr with rfl | hr
+  · cases hs
+    cases hcode
+  cases hr with
+  | refl => cases hs
+  | step h _ => cases h
+
+/-- Non-vacuity witness for exact-frontier 40B `abiClockEmit` under
+    `validateLowerProgramABICursorScratch_sound_at` with `emptyPriv` (Astra P1 regression). -/
+theorem abiClock_cursorScratch_nonvacuous (x : Input) (hxsp : x.initStackSp = 0x200001000) :
+    ∃ z, LowerObservation.IRHalts abiClockTarget x z ∧
+      z.retCode = x.ptr + x.hostState.slot ∧
+      observeHost z.finalHost = observeHost x.hostState ∧
+      (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = x.initMem addr) := by
+  let ctx : LowerCtx := ⟨abiClockSource, [], abiClockTarget, abiClockCert⟩
+  have hcheck := abiClock_no_displacedClockOff
+  have hfrontier : Cursor.ReachableFrontierAt ctx x := by
+    intro s hr code env k mc hs n hn hc site hsite d hd
+    have h1 := List.all_eq_true.mp hcheck.2.2.2 n hn
+    dsimp only [ctx] at hsite
+    rw [hsite] at h1
+    simp only [Option.isSome_some, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at h1
+    have hd0 : d = 0 := Option.some.inj (hd.symm.trans h1.1)
+    subst d
+    have hcode : ∃ body, code = .letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 40), .erased]) body := by
+      have h2 := h1.2
+      rw [hc] at h2
+      split at h2
+      · next _ fn body =>
+        have hfn : fn = `LeanSVM.rawStackAlloc := beq_iff_eq.mp h2
+        exact ⟨body, by rw [hfn]⟩
+      · cases h2
+    have hsp := exactFrontier_reachable_sp 40 0x200000fd8
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (Or.inl rfl) x hxsp s hr code env k mc hs hcode
+    rw [hsp, hxsp]
+    rfl
+  have hclock : ReachableDisplacedClockAt emptyPriv ctx x := by
+    intro s _ code env k mc _ n hn _ off d hsite _
+    have hnone := List.all_eq_true.mp hcheck.1 n hn
+    rw [hsite] at hnone
+    cases hnone
+  have href := validateLowerProgramABICursorScratch_sound_at
+    abiClockSource [] abiClockTarget abiClockCert emptyPriv x
+    hcheck.2.1
+    (fun s _ => checkNoScratch_sound hcheck.2.2.1 _ s)
+    (fun s _ => emptyPrivate_boundaryLoads ctx x s)
+    hfrontier hclock
+  obtain ⟨hinit, h01, h12, h23, h34, h45, h56, h67, h78, h89, h9a, hab⟩ :=
+    exactFrontier_step_chain 40 0x200000fd8
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) x hxsp
+  have hhalts : MonoHalts abiClockSource [] x
+      ⟨x.ptr + x.hostState.slot,
+        (clockWrite 0x200000fd8
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fd8 })).mem,
+        (clockWrite 0x200000fd8
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fd8 })).toMeta⟩ := by
+    unfold MonoHalts
+    dsimp only [abiClockSource, abiClockEntry]
+    rw [hinit]
+    exact .step h01 (.step h12 (.step h23 (.step h34 (.step h45 (.step h56
+      (.step h67 (.step h78 (.step h89 (.step h9a (.step hab (.refl _)))))))))))
+  obtain ⟨z, hz, hrc, hhost, hmem⟩ := href _ hhalts
+  refine ⟨z, hz, hrc.symm, ?_, ?_⟩
+  · have hcw := LowerStackAlloc.Cursor.clock_meta 0x200000fd8
+      (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fd8 })
+    have hobs : observeHost
+        (clockWrite 0x200000fd8
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fd8 })).toMeta =
+        observeHost x.hostState := by
+      rw [hcw]
+      rfl
+    exact hhost.symm.trans hobs
+  · intro addr hacc
+    have heq := (hmem addr (fun h => h)).symm
+    have houtside : ¬ inSpan 0x200000fd8 40 addr := by
+      intro hp
+      change 0x200000fd8 ≤ addr.toNat ∧ addr.toNat < 0x200000fd8 + 40 at hp
+      have hlo : ACC_MEM_LO.toNat = 0x400000000 := by decide
+      omega
+    have hcwMem := (LowerStackAlloc.clock_frame 0x200000fd8
+      (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fd8 })
+      (by decide)).1 addr houtside
+    exact heq.trans hcwMem
+
+/-- Non-vacuity witness for exact-frontier 56B `abiClock56Emit` under
+    `validateLowerProgramABICursorScratch_sound_at` with `emptyPriv` (Astra P1 regression). -/
+theorem abiClock56_cursorScratch_nonvacuous (x : Input) (hxsp : x.initStackSp = 0x200001000) :
+    ∃ z, LowerObservation.IRHalts abiClock56Target x z ∧
+      z.retCode = x.ptr + x.hostState.slot ∧
+      observeHost z.finalHost = observeHost x.hostState ∧
+      (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = x.initMem addr) := by
+  let ctx : LowerCtx := ⟨abiClock56Source, [], abiClock56Target, abiClock56Cert⟩
+  have hcheck := abiClock56_no_displacedClockOff
+  have hfrontier : Cursor.ReachableFrontierAt ctx x := by
+    intro s hr code env k mc hs n hn hc site hsite d hd
+    have h1 := List.all_eq_true.mp hcheck.2.2.2 n hn
+    dsimp only [ctx] at hsite
+    rw [hsite] at h1
+    simp only [Option.isSome_some, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at h1
+    have hd0 : d = 0 := Option.some.inj (hd.symm.trans h1.1)
+    subst d
+    have hcode : ∃ body, code = .letBind 3 (.app `LeanSVM.rawStackAlloc [.lit (.uint64 56), .erased]) body := by
+      have h2 := h1.2
+      rw [hc] at h2
+      split at h2
+      · next _ fn body =>
+        have hfn : fn = `LeanSVM.rawStackAlloc := beq_iff_eq.mp h2
+        exact ⟨body, by rw [hfn]⟩
+      · cases h2
+    have hsp := exactFrontier_reachable_sp 56 0x200000fc8
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (Or.inr rfl) x hxsp s hr code env k mc hs hcode
+    rw [hsp, hxsp]
+    rfl
+  have hclock : ReachableDisplacedClockAt emptyPriv ctx x := by
+    intro s _ code env k mc _ n hn _ off d hsite _
+    have hnone := List.all_eq_true.mp hcheck.1 n hn
+    rw [hsite] at hnone
+    cases hnone
+  have href := validateLowerProgramABICursorScratch_sound_at
+    abiClock56Source [] abiClock56Target abiClock56Cert emptyPriv x
+    hcheck.2.1
+    (fun s _ => checkNoScratch_sound hcheck.2.2.1 _ s)
+    (fun s _ => emptyPrivate_boundaryLoads ctx x s)
+    hfrontier hclock
+  obtain ⟨hinit, h01, h12, h23, h34, h45, h56, h67, h78, h89, h9a, hab⟩ :=
+    exactFrontier_step_chain 56 0x200000fc8
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) x hxsp
+  have hhalts : MonoHalts abiClock56Source [] x
+      ⟨x.ptr + x.hostState.slot,
+        (clockWrite 0x200000fc8
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fc8 })).mem,
+        (clockWrite 0x200000fc8
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fc8 })).toMeta⟩ := by
+    unfold MonoHalts
+    dsimp only [abiClock56Source, abiClock56Entry]
+    rw [hinit]
+    exact .step h01 (.step h12 (.step h23 (.step h34 (.step h45 (.step h56
+      (.step h67 (.step h78 (.step h89 (.step h9a (.step hab (.refl _)))))))))))
+  obtain ⟨z, hz, hrc, hhost, hmem⟩ := href _ hhalts
+  refine ⟨z, hz, hrc.symm, ?_, ?_⟩
+  · have hcw := LowerStackAlloc.Cursor.clock_meta 0x200000fc8
+      (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fc8 })
+    have hobs : observeHost
+        (clockWrite 0x200000fc8
+          (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fc8 })).toMeta =
+        observeHost x.hostState := by
+      rw [hcw]
+      rfl
+    exact hhost.symm.trans hobs
+  · intro addr hacc
+    have heq := (hmem addr (fun h => h)).symm
+    have houtside : ¬ inSpan 0x200000fc8 40 addr := by
+      intro hp
+      change 0x200000fc8 ≤ addr.toNat ∧ addr.toNat < 0x200000fc8 + 40 at hp
+      have hlo : ACC_MEM_LO.toNat = 0x400000000 := by decide
+      omega
+    have hcwMem := (LowerStackAlloc.clock_frame 0x200000fc8
+      (SvmState.ofMemMeta x.initMem { x.hostState with stackSp := 0x200000fc8 })
+      (by decide)).1 addr houtside
+    exact heq.trans hcwMem
 
 end LeanSVM.Compiler.LowerTraceCursorABIRegression
 
@@ -969,6 +1425,9 @@ end LeanSVM.Compiler.LowerTraceCursorABIRegression
 
 #print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.abiClock_cursor_accepted
 #print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.abiClock56_cursor_accepted
+#print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.abiClock_cursorScratch_nonvacuous
+#print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.abiClock56_cursorScratch_nonvacuous
+#print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.recScalar_legacyHeader_rejected
 #print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.displacedClock_accepted
 #print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.displacedClock_node6_accepted
 #print axioms LeanSVM.Compiler.LowerTraceCursorABIRegression.overlapOutSlot_node6_rejected

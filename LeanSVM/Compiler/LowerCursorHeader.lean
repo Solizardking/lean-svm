@@ -1,5 +1,6 @@
 import LeanSVM.Compiler.LowerCursorDisplaced
 import LeanSVM.Compiler.LowerABIInline
+import LeanSVM.Compiler.LowerScalarJoin
 
 /-!
 Additive cursor-scratch rule for recursive loop preheaders whose first header binding
@@ -165,8 +166,40 @@ theorem recursiveScalarHeader_sim {priv : Input → Ptr → Prop} {ctx n}
     exact h.1.1.2
   exact scratch_ordinary (checkRecursiveScalarHeader_sim_abi h) hn hsafe
 
+/-- Loop-exit single-register scalar return join: unwinds tail-recursive loop frames and then
+    dispatches through `LowerScalarJoin.checkScalarJoinReturn`. -/
+def checkLoopScalarJoinReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  decide (SafeCode n.srcCode) && (n.rule == .inline) &&
+    match n.kont with
+    | .loop (some (j, dst)) ds =>
+      LowerInline.checkUnwind ctx n ds &&
+        LowerScalarJoin.checkScalarJoinReturn ctx { n with kont := .direct (some (j, dst)) }
+    | _ => false
+
+/-- Soundness lift of `checkLoopScalarJoinReturn` into `ScratchNodeSim`. -/
+theorem loopScalarJoinReturn_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkLoopScalarJoinReturn ctx n = true) :
+    ScratchNodeSim priv ctx n := by
+  simp only [checkLoopScalarJoinReturn, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hsafe, _⟩, hbody⟩ := h
+  cases hkont : n.kont with
+  | direct _ => simp [hkont] at hbody
+  | loop site ds =>
+    cases site with
+    | none => simp [hkont] at hbody
+    | some p =>
+      obtain ⟨j, dst⟩ := p
+      simp only [hkont, Bool.and_eq_true] at hbody
+      obtain ⟨hu, hbase⟩ := hbody
+      have hsimAbi : NodeSimulationABI ctx n :=
+        InlineLift.unwind_sound hkont hu
+          (LowerScalarJoin.checkScalarJoinReturn_sound ctx
+            { n with kont := .direct (some (j, dst)) } hbase)
+      exact scratch_ordinary (lift_simulation (compute_checked ctx.target) hsimAbi) hn hsafe
+
 end LeanSVM.Compiler.LowerCursorHeader
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerCursorHeader."
 
 #print axioms LeanSVM.Compiler.LowerCursorHeader.recursiveScalarHeader_sim
+#print axioms LeanSVM.Compiler.LowerCursorHeader.loopScalarJoinReturn_sim

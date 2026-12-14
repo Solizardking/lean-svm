@@ -278,10 +278,22 @@ def jpProtected (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) : Pr
   (∀ q ∈ roots, q.2 ∈ ids) ∧ ∀ i ∈ ids, ∃ n, ctx.cert.nodes[i]? = some n ∧
     (∀ p ∈ n.varMap, avoids r p.2 = true) ∧ ∀ q ∈ n.jpMap, q.2 ∈ ids
 
-instance (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) :
-    Decidable (jpProtected ctx r roots) := by
-  unfold jpProtected
+/-- Helper predicate parameterized by precomputed `ids` so `Decidable` does not recompute
+    `jpClosure ctx roots` inside nested quantifiers. -/
+private def jpProtectedFor (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat))
+    (ids : List Nat) : Prop :=
+  (∀ q ∈ roots, q.2 ∈ ids) ∧ ∀ i ∈ ids, ∃ n, ctx.cert.nodes[i]? = some n ∧
+    (∀ p ∈ n.varMap, avoids r p.2 = true) ∧ ∀ q ∈ n.jpMap, q.2 ∈ ids
+
+private instance (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) (ids : List Nat) :
+    Decidable (jpProtectedFor ctx r roots ids) := by
+  unfold jpProtectedFor
   infer_instance
+
+instance (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) :
+    Decidable (jpProtected ctx r roots) :=
+  let ids := jpClosure ctx roots
+  show Decidable (jpProtectedFor ctx r roots ids) from inferInstance
 
 /-- Local execution with opaque hardware calls. Callee registers have a separate scope. -/
 inductive InlineFuture (p : Program) : IRCursor → IRCursor → Prop

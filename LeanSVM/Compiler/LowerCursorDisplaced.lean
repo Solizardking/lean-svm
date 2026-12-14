@@ -3,6 +3,7 @@ import LeanSVM.Compiler.LowerCursorScratch
 import LeanSVM.Compiler.LowerCursorScratchCompose
 import LeanSVM.Compiler.LowerClockRegionSim
 import LeanSVM.Compiler.LowerABIOrdinary
+import LeanSVM.Compiler.LowerSyscallFraming
 import LeanSVM.Verify.Hygiene
 
 /-!
@@ -158,6 +159,76 @@ theorem checkSafeSyscallABI_sound (ctx : LowerCtx) (n : LowerNode)
   rcases hs with rfl | rfl
   · exact respects_clock x.privateRegion
   · exact LowerEffects.respects_log64 x.privateRegion
+
+/-- Every `sol_sha256` syscall at this source state reads its slice descriptors and slice bytes
+    exclusively outside `x.privateRegion`. -/
+def Sha256ReadsOutsidePrivate (x : Input) (ms : MonoState) : Prop :=
+  ∀ dst args body env k mc p n out,
+    ms = .running (.letBind dst (.externCall "sol_sha256" args) body) env k mc →
+    evalAtoms env args = some [.scalar p, .scalar n, .scalar out] →
+    LowerSyscallFraming.SlicesVisible x.privateRegion (SvmState.ofMemMeta mc.mem mc.host) p n.toNat
+
+/-- Under `SlicesVisible`, `sol_sha256` preserves `MemAgreeOutside` on both memory views. -/
+theorem sha256_respects_of_slices {region : UInt64 → Prop} {p n out a4 a5 : UInt64}
+    {m₁ m₂ : UInt64 → UInt8} {h : SvmMeta} {rv : UInt64} {m₁' : UInt64 → UInt8} {h' : SvmMeta}
+    (hm : MemAgreeOutside region m₁ m₂)
+    (hs : LowerSyscallFraming.SlicesVisible region (SvmState.ofMemMeta m₁ h) p n.toNat)
+    (hc : solanaSyscallSem.call "sol_sha256" (p, n, out, a4, a5) m₁ h = some (rv, m₁', h')) :
+    ∃ m₂', solanaSyscallSem.call "sol_sha256" (p, n, out, a4, a5) m₂ h = some (rv, m₂', h') ∧
+      MemAgreeOutside region m₁' m₂' := by
+  simp only [solanaSyscallSem, sysSha256] at hc ⊢
+  by_cases hg : (out == 0 || (n != 0 && (p == 0 || p.toNat % 8 != 0)) || n > 20000) = true
+  · simp [hg] at hc
+  · simp only [hg, Bool.false_eq_true, ite_false] at hc ⊢
+    cases hc
+    rw [← LowerSyscallFraming.readSlices_agree region (SvmState.ofMemMeta m₁ h)
+      (SvmState.ofMemMeta m₂ h) p n.toNat hm hs]
+    refine ⟨((SvmState.ofMemMeta m₂ h).writeBytes out
+        (Sha256.hash ((SvmState.ofMemMeta m₁ h).readSliceVec p n.toNat))).mem, ?_,
+      LowerSyscallFraming.writeBytes_agree region (SvmState.ofMemMeta m₁ h)
+        (SvmState.ofMemMeta m₂ h) out _ hm⟩
+    rw [LowerSyscallFraming.writeBytes_meta, LowerSyscallFraming.writeBytes_meta,
+      SvmState.toMeta_ofMemMeta, SvmState.toMeta_ofMemMeta]
+
+/-- Check a standalone 3-argument `sol_sha256` syscall node under cursor-scratch ABI frames. -/
+def checkSha256ABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  OrdinaryLift.Effects.checkSyscall ctx n && match n.srcCode with
+  | .letBind _ (.externCall sym args) _ => sym == "sol_sha256" && args.length == 3
+  | _ => false
+
+theorem checkSha256ABI_sound (ctx : LowerCtx) (n : LowerNode)
+    (h : checkSha256ABI ctx n = true) :
+    NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) Sha256ReadsOutsidePrivate ctx n := by
+  obtain ⟨hc, hs⟩ := Bool.and_eq_true_iff.mp h
+  apply lift_simulation (compute_checked ctx.target)
+  intro ks x ms ic cs hr hsha
+  apply OrdinaryLift.Effects.checkSyscall_sound_at hc x ks ms ic cs hr
+  intro dst sym args body env k mc rv mem host hcode hms rs heval hlen hcall
+  simp only [hcode, Bool.and_eq_true, beq_iff_eq] at hs
+  obtain ⟨rfl, hlen3⟩ := hs
+  have hrlen : rs.length = 3 := hlen.symm.trans hlen3
+  cases rs with
+  | nil => simp at hrlen
+  | cons r0 rs1 =>
+    cases rs1 with
+    | nil => simp at hrlen
+    | cons r1 rs2 =>
+      cases rs2 with
+      | nil => simp at hrlen
+      | cons r2 rs3 =>
+        cases rs3 with
+        | cons _ _ => simp at hrlen
+        | nil =>
+          obtain ⟨_, _, _, _, hms', _, _, _, _, _, _, hm, _⟩ := hr
+          rw [hms'] at hms
+          cases hms
+          have hvis := hsha dst args body env k mc (ic.st.vregs r0) (ic.st.vregs r1) (ic.st.vregs r2)
+            (hcode ▸ hms') heval
+          have hargs : evalCallArgs ic.st [r0, r1, r2].toArray =
+              (ic.st.vregs r0, ic.st.vregs r1, ic.st.vregs r2, 0, 0) := by
+            simp [evalCallArgs]
+          rw [hargs] at hcall ⊢
+          exact sha256_respects_of_slices hm hvis hcall
 
 /-- Matched source shape for a displaced 40-byte clock-slot region, supporting both
     direct `externCall` and `LowerExtract.syscallBinding`'s wrapped `ctor 0` form. -/
@@ -361,11 +432,32 @@ def branchedClockSite? (ctx : LowerCtx) (n : LowerNode) :
     else none
   | _ => none
 
-/-- Unified displaced-clock stack offset extractor for both straight-line and branched sites. -/
+/-- Unified displaced-clock stack offset extractor for both straight-line and branched sites.
+    Only fires on genuinely combined displaced-clock certificate nodes whose single successor
+    advances past the clock load (disjoint from single-step exact-frontier allocation nodes). -/
 def displacedClockOff? (ctx : LowerCtx) (n : LowerNode) : Option Int16 :=
-  match displacedClockSite? ctx n with
-  | some (_, _, _, off, _, _) => some off
-  | none => (branchedClockSite? ctx n).map (fun t => t.2.off)
+  match n.succs with
+  | [j] =>
+    match ctx.cert.nodes[j]? with
+    | none => none
+    | some s =>
+      match displacedClockSite? ctx n with
+      | some (shape, _, _, off, _, _) =>
+        if s.srcCode == shape.body &&
+            s.irLoc == { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 3 } &&
+            decide (off.toInt + (align8 40 : Int) ≤ -16) then
+          some off
+        else none
+      | none =>
+        match branchedClockSite? ctx n with
+        | some (shape, ir) =>
+          if s.srcCode == shape.body &&
+              s.irLoc == ⟨n.irLoc.helperLabel?, ir.okBid, 1⟩ &&
+              decide (ir.off.toInt + (align8 40 : Int) ≤ -16) then
+            some ir.off
+          else none
+        | none => none
+  | _ => none
 
 /-- Check that `atom` does not reference a variable shadowed inside the clock region. -/
 def loadStateUnshadowed (shape : DisplacedClockShape) : MonoAtom → Bool
@@ -508,13 +600,13 @@ theorem displaced_ir_buffer_ready {f : Func} {site : Site} {r10 : Ptr} {priv : I
     exact displaced_buffer_avoids_abi16 site.off site.bytes hdisp hl.2.1 i j
       (by omega) hj
 
-/-- Node-boundary load separation: every raw load at a certificate-node boundary
-    reads outside `x.privateRegion`. Internal loads executed inside a multi-step
-    displaced clock region (which have no separate certificate node) are verified
+/-- Node-boundary load and SHA-256 slice separation: every raw load and `sol_sha256` read at a
+    certificate-node boundary reads outside `x.privateRegion`. Internal loads executed inside a
+    multi-step displaced clock region (which have no separate certificate node) are verified
     directly by `displacedClock_sim`. -/
 def BoundaryLoadsOutsidePrivate (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
   (∃ n ∈ ctx.cert.nodes.toList, ∃ env k mc, ms = .running n.srcCode env k mc) →
-    LowerMemory.LoadsOutsidePrivate x ms
+    LowerMemory.LoadsOutsidePrivate x ms ∧ Sha256ReadsOutsidePrivate x ms
 
 /-- Combined ABI invariant scoped to certificate-node boundaries. -/
 def BoundaryABIInvariant (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
@@ -554,7 +646,7 @@ theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
     exact hc
   subst ms
   have habiFull : ABIInvariant ctx { x with privateRegion := priv x } (.running code env k mc) :=
-    ⟨habi.1, habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩⟩
+    ⟨habi.1, (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).1⟩
   have habi' : ABIInvariant ctx { x with privateRegion := priv x }
       (.running code env k (rebaseMach ic.env.stackSp mc)) :=
     (cursor_abiInvariant_rebase ctx { x with privateRegion := priv x }
@@ -574,6 +666,167 @@ theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
       cases he
       have hs := congrArg SvmMeta.stackSp hh
       exact hs
+    refine ⟨j, hj, n', ks', ic', cs', hnode, hseg, ?_⟩
+    apply scratchRel_of_rebased
+    rw [hsp]
+    exact hr'
+
+private theorem slicesVisible_of_mem_eq {R : UInt64 → Prop} {s t : SvmState} {p : UInt64} {n : Nat}
+    (hm : s.mem = t.mem) (h : LowerSyscallFraming.SlicesVisible R s p n) :
+    LowerSyscallFraming.SlicesVisible R t p n := by
+  induction n generalizing p with
+  | zero => trivial
+  | succ n ih =>
+    obtain ⟨h1, h2, h3, h4⟩ := h
+    have hread : ∀ a, s.readU64 a = t.readU64 a := fun a => by
+      simp [SvmState.readU64, SvmState.readU32, hm]
+    refine ⟨h1, h2, ?_, ih h4⟩
+    simpa only [← hread p, ← hread (p + 8)] using h3
+
+private theorem sha256_call_rebase (sp : Ptr)
+    (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (mem : UInt64 → UInt8) (host : SvmMeta) {rv mem' host'}
+    (h : solanaSyscallSem.call "sol_sha256" args mem host = some (rv, mem', host')) :
+    solanaSyscallSem.call "sol_sha256" args mem { host with stackSp := sp } =
+      some (rv, mem', { host' with stackSp := sp }) := by
+  simp only [solanaSyscallSem, sysSha256] at h ⊢
+  by_cases hg : (args.2.2.1 == 0 ||
+      (args.2.1 != 0 && (args.1 == 0 || args.1.toNat % 8 != 0)) || args.2.1 > 20000) = true
+  · simp [hg] at h
+  · simp only [hg, Bool.false_eq_true, ite_false] at h ⊢
+    cases h
+    have hread : (SvmState.ofMemMeta mem { host with stackSp := sp }).readSliceVec
+        args.1 args.2.1.toNat =
+        (SvmState.ofMemMeta mem host).readSliceVec args.1 args.2.1.toNat := by
+      have hbv : ∀ k q, LowerSyscallFraming.BytesVisible (fun _ => False) q k := by
+        intro k
+        induction k with
+        | zero =>
+          intro _
+          trivial
+        | succ k ih =>
+          intro q
+          exact ⟨fun hf => hf, ih (q + 1)⟩
+      have hall : ∀ n p, LowerSyscallFraming.SlicesVisible (fun _ => False)
+          (SvmState.ofMemMeta mem { host with stackSp := sp }) p n := by
+        intro n
+        induction n with
+        | zero =>
+          intro _
+          trivial
+        | succ n ih =>
+          intro p
+          exact ⟨fun _ _ hf => hf, fun _ _ hf => hf, hbv _ _, ih _⟩
+      exact LowerSyscallFraming.readSlices_agree (fun _ => False)
+        (SvmState.ofMemMeta mem { host with stackSp := sp })
+        (SvmState.ofMemMeta mem host) args.1 args.2.1.toNat (fun _ _ => rfl) (hall _ _)
+    have hmem : ∀ (s1 s2 : SvmState), s1.mem = s2.mem → ∀ out bs,
+        (s1.writeBytes out bs).mem = (s2.writeBytes out bs).mem := by
+      intro s1 s2 hm out bs
+      induction bs generalizing s1 s2 out with
+      | nil => exact hm
+      | cons b bs ih =>
+        exact ih _ _ (by
+          funext a
+          simp [SvmState.writeU8, hm]) (out + 1)
+    rw [hread, LowerSyscallFraming.writeBytes_meta, LowerSyscallFraming.writeBytes_meta,
+      SvmState.toMeta_ofMemMeta, SvmState.toMeta_ofMemMeta,
+      hmem (SvmState.ofMemMeta mem { host with stackSp := sp }) (SvmState.ofMemMeta mem host) rfl]
+
+private theorem sha256_step_rebase {m : MonoProgram} {ro : MonoRodata} (sp : Ptr)
+    {dst : MonoVar} {args : List MonoAtom} {body : MonoCode}
+    {env : MonoEnv} {k : MonoKont} {mc : MonoMach}
+    {code' : MonoCode} {env' : MonoEnv} {k' : MonoKont} {mc' : MonoMach}
+    (hstep : MonoStep m ro
+      (.running (.letBind dst (.externCall "sol_sha256" args) body) env k mc)
+      (.running code' env' k' mc')) :
+    MonoStep m ro
+      (.running (.letBind dst (.externCall "sol_sha256" args) body) env k (rebaseMach sp mc))
+      (.running code' env' k' (rebaseMach sp mc')) := by
+  cases hstep with
+  | letVal he =>
+    simp only [evalRhs] at he
+    cases ha : evalAtoms env args with
+    | none => simp [ha] at he
+    | some vs =>
+      simp only [ha] at he
+      cases hp : sysArgs vs with
+      | none => simp [hp] at he
+      | some packed =>
+        simp only [hp] at he
+        cases hc : solanaSyscallSem.call "sol_sha256" packed mc.mem mc.host with
+        | none => simp [hc] at he
+        | some res =>
+          rcases res with ⟨rv, mem', host'⟩
+          simp only [hc, RhsOut.val.injEq] at he
+          obtain ⟨rfl, rfl⟩ := he
+          have hc' := sha256_call_rebase sp packed mc.mem mc.host hc
+          exact .letVal (by simp [evalRhs, ha, hp, rebaseMach, hc'])
+  | letCall he =>
+    simp only [evalRhs] at he
+    cases ha : evalAtoms env args with
+    | none => simp [ha] at he
+    | some vs =>
+      simp only [ha] at he
+      cases hp : sysArgs vs with
+      | none => simp [hp] at he
+      | some packed =>
+        simp only [hp] at he
+        cases hc : solanaSyscallSem.call "sol_sha256" packed mc.mem mc.host with
+        | none => simp [hc] at he
+        | some res => simp [hc] at he
+
+/-- Lift `checkSha256ABI` into `ScratchNodeSim` using `BoundaryLoadsOutsidePrivate`. -/
+theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkSha256ABI ctx n = true) :
+    ScratchNodeSim priv ctx n := by
+  have hshape : ∃ dst args body, n.srcCode = .letBind dst (.externCall "sol_sha256" args) body := by
+    obtain ⟨_, hs⟩ := Bool.and_eq_true_iff.mp h
+    cases hc : n.srcCode with
+    | letBind dst rhs body =>
+      cases rhs with
+      | externCall sym args =>
+        simp only [hc, Bool.and_eq_true, beq_iff_eq] at hs
+        exact ⟨dst, args, body, hs.1 ▸ rfl⟩
+      | _ => simp [hc] at hs
+    | _ => simp [hc] at hs
+  obtain ⟨dst, args, body, hsrc⟩ := hshape
+  intro ks x ms ic cs hr habi _ _
+  obtain ⟨code, env, k, mc, hms, _, hr⟩ := hr
+  have hcode : code = n.srcCode := by
+    obtain ⟨c, e, kont, mach, he, hc, _⟩ := hr
+    cases he
+    exact hc
+  subst ms
+  have hsha : Sha256ReadsOutsidePrivate { x with privateRegion := priv x }
+      (.running code env k (rebaseMach ic.env.stackSp mc)) := by
+    intro d0 a0 b0 env' k' mc' p len out heq hev
+    cases heq
+    have h0 := (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).2 d0 a0 b0 env k mc p len out rfl hev
+    exact slicesVisible_of_mem_eq
+      (s := SvmState.ofMemMeta mc.mem mc.host)
+      (t := SvmState.ofMemMeta (rebaseMach ic.env.stackSp mc).mem
+        (rebaseMach ic.env.stackSp mc).host) rfl h0
+  obtain ⟨hh, hstep⟩ :=
+    checkSha256ABI_sound ctx n h ks { x with privateRegion := priv x } _ ic cs hr hsha
+  constructor
+  · intro y hs
+    rw [hcode, hsrc] at hs
+    cases hs
+  · left
+    intro code' env' k' mc' hs
+    have hs' : MonoStep ctx.source ctx.rodata
+        (.running code env k (rebaseMach ic.env.stackSp mc))
+        (.running code' env' k' (rebaseMach ic.env.stackSp mc')) := by
+      rw [hcode, hsrc] at hs ⊢
+      exact sha256_step_rebase ic.env.stackSp hs
+    obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ :=
+      hstep code' env' k' (rebaseMach ic.env.stackSp mc') hs'
+    have hsp : ic'.env.stackSp = ic.env.stackSp := by
+      obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh, _⟩ := hr'
+      cases he
+      simpa [rebaseMach] using congrArg SvmMeta.stackSp hh
     refine ⟨j, hj, n', ks', ic', cs', hnode, hseg, ?_⟩
     apply scratchRel_of_rebased
     rw [hsp]
@@ -820,7 +1073,7 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
           have hldErased : evalAtom env shape.loadStateAtom = some .erased :=
             allocErased_sound herasedLd hv
           have hoffDisp : displacedClockOff? ctx n = some off := by
-            simp [displacedClockOff?, hsite]
+            simp [displacedClockOff?, hsucc, hnode, hsite, hsBody, hsLoc, hdispOff]
           have hcr := hclockReady code env k mc rfl n hn hc.symm
             off d hoffDisp hd'
           dsimp only at hcr

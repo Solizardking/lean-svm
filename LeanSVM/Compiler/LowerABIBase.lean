@@ -1643,7 +1643,8 @@ def checkScalarizedOkPrefix (ctx : LowerCtx) (n : LowerNode) : Bool :=
       scalarizedOkResumeSafe ctx n s dst rd
         (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?)
         (scalarizedOkErasedLabel ctx c.irLoc.helperLabel?)
-        (scalarizedOkUnitLabel ctx c.irLoc.helperLabel?) ∧
+        (scalarizedOkUnitLabel ctx c.irLoc.helperLabel?)
+        (scalarizedOkUnitAnyLabel ctx c.irLoc.helperLabel?) ∧
       (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∧
       (∀ p ∈ n.varMap, p.1 ≠ dst → p ∈ s.varMap) ∧ n.jpMap = s.jpMap) &&
       c.varMap.all (fun p => match sm.lookup? p.1 with
@@ -1764,7 +1765,8 @@ theorem checkScalarizedOkResume_sound (ctx : LowerCtx) (n : LowerNode)
     have hwait : ScalarizedOkWait ctx x dst body env ⟨jr, rd⟩ ic ks.length
         (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?)
         (scalarizedOkErasedLabel ctx c.irLoc.helperLabel?)
-        (scalarizedOkUnitLabel ctx c.irLoc.helperLabel?) := by
+        (scalarizedOkUnitLabel ctx c.irLoc.helperLabel?)
+        (scalarizedOkUnitAnyLabel ctx c.irLoc.helperLabel?) := by
       refine ⟨lbl, regs, rest, s, hcall', hs, ?_, ?_, ?_, ⟨blk, hblock, hrest⟩,
         hsp, hro, ?_, ?_, hresumeDepth, ?_, ?_⟩
       · simpa [scalarizedOkResumeSafe, hcode] using hresume.1

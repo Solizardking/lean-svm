@@ -143,7 +143,8 @@ private theorem off_add_ofNat_eq {off : UInt64} {k : Nat} (h : off.toNat + k < 2
     off + UInt64.ofNat k = UInt64.ofNat (off.toNat + k) :=
   UInt64.toNat_inj.mp (by simp [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
     Nat.mod_eq_of_lt h])
-private abbrev rawCalSlot (origMem : UInt64 → UInt8) (inv : CpiInvocation) (i : Nat) : Ptr :=
+/-- Callee account-data pointer for resolved slot `i` in `marshalCpiCalleeState`. -/
+abbrev rawCalSlot (origMem : UInt64 → UInt8) (inv : CpiInvocation) (i : Nat) : Ptr :=
   AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i)
 section RawWriteback
 variable {origMem : UInt64 → UInt8} {inv : CpiInvocation} {cs' sPre sPost : SvmState}
@@ -170,6 +171,25 @@ theorem wb_writable_data_byte (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat
       cs'.mem (rawCalSlot origMem inv i + off) := by
   simpa only [UInt64.ofNat_toNat] using
     (commitCpiCalleeWritable_slot_readback (cs' := cs') hRes hNd geom hi hW).2.2.2.2 off.toNat hFit
+theorem wb_writable_data_memReadU32 (hFit : off.toNat + 4 ≤ (resolved[i]'hi).dataLen.toNat) :
+    memReadU32 (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + off) =
+      cs'.readU32 (rawCalSlot origMem inv i + off) := by
+  rw [← memReadU32_eq_readU32]
+  exact memReadU32_eq_of_4bytes_ptrs fun _ hk => wb_writable_step hRes hNd geom hi hW (by omega)
+theorem wb_writable_data_memReadPubkey (hFit : off.toNat + 32 ≤ (resolved[i]'hi).dataLen.toNat) :
+    memReadPubkey (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + off) =
+      readPubkey cs' (rawCalSlot origMem inv i + off) := by
+  have hW8 (d : UInt64) (hd : d.toNat + 8 ≤ 32) :
+      memReadU64 (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + off + d) =
+        cs'.readU64 (rawCalSlot origMem inv i + off + d) := by
+    have hD := u64_add_toNat_noWrap (a := off) (b := d) (by have := (resolved[i]'hi).dataLen.toNat_lt
+                                                            omega)
+    rw [u64_add_assoc, u64_add_assoc]
+    exact commitCpiCalleeWritable_slot_data_u64 hRes hNd geom hi hW (by omega)
+  unfold memReadPubkey readPubkey
+  have h0 := hW8 0 (by decide)
+  rw [u64_add_0, u64_add_0] at h0
+  rw [h0, hW8 8 (by decide), hW8 16 (by decide), hW8 24 (by decide)]
 variable (hPost : sPost.mem = commitCpiCalleeWritable origMem inv cs')
 include hPost
 theorem wb_writable_data_readU8 (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat) :
@@ -177,24 +197,16 @@ theorem wb_writable_data_readU8 (hFit : off.toNat < (resolved[i]'hi).dataLen.toN
   show sPost.mem _ = cs'.mem _ from hPost ▸ wb_writable_data_byte hRes hNd geom hi hW hFit
 theorem wb_writable_data_readU32 (hFit : off.toNat + 4 ≤ (resolved[i]'hi).dataLen.toNat) :
     sPost.readU32 ((resolved[i]'hi).dataPtr + off) = cs'.readU32 (rawCalSlot origMem inv i + off) := by
-  rw [← memReadU32_eq_readU32, ← memReadU32_eq_readU32, hPost]
-  exact memReadU32_eq_of_4bytes_ptrs fun _ hk => wb_writable_step hRes hNd geom hi hW (by omega)
+  rw [← memReadU32_eq_readU32, hPost]
+  exact wb_writable_data_memReadU32 hRes hNd geom hi hW hFit
 theorem wb_writable_data_readU64 (hFit : off.toNat + 8 ≤ (resolved[i]'hi).dataLen.toNat) :
     sPost.readU64 ((resolved[i]'hi).dataPtr + off) = cs'.readU64 (rawCalSlot origMem inv i + off) := by
   rw [← memReadU64_eq_readU64, hPost]
   exact commitCpiCalleeWritable_slot_data_u64 hRes hNd geom hi hW hFit
 theorem wb_writable_data_readPubkey (hFit : off.toNat + 32 ≤ (resolved[i]'hi).dataLen.toNat) :
     readPubkey sPost ((resolved[i]'hi).dataPtr + off) = readPubkey cs' (rawCalSlot origMem inv i + off) := by
-  have hW8 (d : UInt64) (hd : d.toNat + 8 ≤ 32) : sPost.readU64 ((resolved[i]'hi).dataPtr + off + d) =
-      cs'.readU64 (rawCalSlot origMem inv i + off + d) := by
-    have hD := u64_add_toNat_noWrap (a := off) (b := d) (by have := (resolved[i]'hi).dataLen.toNat_lt
-                                                            omega)
-    rw [u64_add_assoc, u64_add_assoc]
-    exact wb_writable_data_readU64 hRes hNd geom hi hW hPost (by omega)
-  unfold readPubkey
-  have h0 := hW8 0 (by decide)
-  rw [u64_add_0, u64_add_0] at h0
-  rw [h0, hW8 8 (by decide), hW8 16 (by decide), hW8 24 (by decide)]
+  rw [← memReadPubkey_eq_readPubkey, hPost]
+  exact wb_writable_data_memReadPubkey hRes hNd geom hi hW hFit
 theorem wb_writable_data_readByteArray (hFit : off.toNat + n ≤ (resolved[i]'hi).dataLen.toNat) :
     readByteArray sPost ((resolved[i]'hi).dataPtr + off) n = readByteArray cs' (rawCalSlot origMem inv i + off) n := by
   refine byteArray_ext_of_read_eq (by rw [readByteArray_size, readByteArray_size]) fun k hk => ?_
@@ -223,10 +235,29 @@ private theorem wb_ro_step {k : Nat} (hFit : off.toNat + k < (resolved[i]'hi).da
         exact hFit)
 variable (hPost : sPost.mem = commitCpiCalleeWritable origMem inv cs') (hPre : sPre.mem = origMem)
 include hPost hPre
+theorem wb_ro_data_readU8 (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat) :
+    sPost.readU8 ((resolved[i]'hi).dataPtr + off) = sPre.readU8 ((resolved[i]'hi).dataPtr + off) :=
+  show sPost.mem _ = sPre.mem _ from hPost ▸ hPre ▸ wb_ro_data_byte hRes hNd geom hi hRO hFit
+theorem wb_ro_data_readU32 (hFit : off.toNat + 4 ≤ (resolved[i]'hi).dataLen.toNat) :
+    sPost.readU32 ((resolved[i]'hi).dataPtr + off) = sPre.readU32 ((resolved[i]'hi).dataPtr + off) := by
+  rw [← memReadU32_eq_readU32, ← memReadU32_eq_readU32, hPost, hPre]
+  exact memReadU32_eq_of_4bytes_ptrs fun _ hk => wb_ro_step hRes hNd geom hi hRO (by omega)
 theorem wb_ro_data_readU64 (hFit : off.toNat + 8 ≤ (resolved[i]'hi).dataLen.toNat) :
     sPost.readU64 ((resolved[i]'hi).dataPtr + off) = sPre.readU64 ((resolved[i]'hi).dataPtr + off) := by
   rw [← memReadU64_eq_readU64, ← memReadU64_eq_readU64, hPost, hPre]
   exact memReadU64_eq_of_8bytes fun _ hk => wb_ro_step hRes hNd geom hi hRO (by omega)
+theorem wb_ro_data_readPubkey (hFit : off.toNat + 32 ≤ (resolved[i]'hi).dataLen.toNat) :
+    readPubkey sPost ((resolved[i]'hi).dataPtr + off) = readPubkey sPre ((resolved[i]'hi).dataPtr + off) := by
+  have hR8 (d : UInt64) (hd : d.toNat + 8 ≤ 32) :
+      sPost.readU64 ((resolved[i]'hi).dataPtr + off + d) = sPre.readU64 ((resolved[i]'hi).dataPtr + off + d) := by
+    have hD := u64_add_toNat_noWrap (a := off) (b := d) (by have := (resolved[i]'hi).dataLen.toNat_lt
+                                                            omega)
+    rw [u64_add_assoc]
+    exact wb_ro_data_readU64 hRes hNd geom hi hRO hPost hPre (by omega)
+  unfold readPubkey
+  have h0 := hR8 0 (by decide)
+  rw [u64_add_0] at h0
+  rw [h0, hR8 8 (by decide), hR8 16 (by decide), hR8 24 (by decide)]
 theorem wb_ro_data_readByteArray (hFit : off.toNat + n ≤ (resolved[i]'hi).dataLen.toNat) :
     readByteArray sPost ((resolved[i]'hi).dataPtr + off) n = readByteArray sPre ((resolved[i]'hi).dataPtr + off) n :=
   readByteArray_congr_mem fun _ hk => hPost ▸ hPre ▸ wb_ro_step hRes hNd geom hi hRO (by omega)
@@ -245,19 +276,64 @@ variable (wb : CpiWritebackBundle calleeProgId origMem inv resolved views cs0 cs
 include wb
 theorem valid_input : ValidSerializedInput cs0 ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) inv.dataLen :=
   marshalCpiCalleeState_valid_input wb.marshaled
-theorem ro_slot_unchanged (hi : i < resolved.length) (hRO : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = false)
-    (hx : x.toNat < (views[i]'(wb.geom.lenEq ▸ hi)).toNat + 88 + (resolved[i]'hi).dataLen.toNat ∧
-      (views[i]'(wb.geom.lenEq ▸ hi)).toNat ≤ x.toNat) : commitCpiCalleeWritable origMem inv cs' x = origMem x :=
+section RoBundle
+variable (hi : i < resolved.length) (hRO : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = false)
+include hi hRO
+theorem ro_slot_unchanged (hx : x.toNat < (views[i]'(wb.geom.lenEq ▸ hi)).toNat + 88 + (resolved[i]'hi).dataLen.toNat ∧
+    (views[i]'(wb.geom.lenEq ▸ hi)).toNat ≤ x.toNat) : commitCpiCalleeWritable origMem inv cs' x = origMem x :=
   commitCpiCalleeWritable_ro_slot wb.resolved_eq wb.nodup_keys wb.geom hi hRO x hx
-theorem ro_slot_data_readU64 (hPost : sPost.mem = commitCpiCalleeWritable origMem inv cs') (hPre : sPre.mem = origMem)
-    (hi : i < resolved.length) (hRO : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = false)
-    (hFit : off.toNat + 8 ≤ (resolved[i]'hi).dataLen.toNat) :
+theorem ro_slot_data_byte (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat) :
+    commitCpiCalleeWritable origMem inv cs' ((resolved[i]'hi).dataPtr + off) =
+      origMem ((resolved[i]'hi).dataPtr + off) :=
+  wb_ro_data_byte wb.resolved_eq wb.nodup_keys wb.geom hi hRO hFit
+variable (hPost : sPost.mem = commitCpiCalleeWritable origMem inv cs') (hPre : sPre.mem = origMem)
+include hPost hPre
+theorem ro_slot_data_readU8 (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat) :
+    sPost.readU8 ((resolved[i]'hi).dataPtr + off) = sPre.readU8 ((resolved[i]'hi).dataPtr + off) :=
+  wb_ro_data_readU8 wb.resolved_eq wb.nodup_keys wb.geom hi hRO hPost hPre hFit
+theorem ro_slot_data_readU32 (hFit : off.toNat + 4 ≤ (resolved[i]'hi).dataLen.toNat) :
+    sPost.readU32 ((resolved[i]'hi).dataPtr + off) = sPre.readU32 ((resolved[i]'hi).dataPtr + off) :=
+  wb_ro_data_readU32 wb.resolved_eq wb.nodup_keys wb.geom hi hRO hPost hPre hFit
+theorem ro_slot_data_readU64 (hFit : off.toNat + 8 ≤ (resolved[i]'hi).dataLen.toNat) :
     sPost.readU64 ((resolved[i]'hi).dataPtr + off) = sPre.readU64 ((resolved[i]'hi).dataPtr + off) :=
   wb_ro_data_readU64 wb.resolved_eq wb.nodup_keys wb.geom hi hRO hPost hPre hFit
+theorem ro_slot_data_readPubkey (hFit : off.toNat + 32 ≤ (resolved[i]'hi).dataLen.toNat) :
+    readPubkey sPost ((resolved[i]'hi).dataPtr + off) = readPubkey sPre ((resolved[i]'hi).dataPtr + off) :=
+  wb_ro_data_readPubkey wb.resolved_eq wb.nodup_keys wb.geom hi hRO hPost hPre hFit
+theorem ro_slot_data_readByteArray (hFit : off.toNat + n ≤ (resolved[i]'hi).dataLen.toNat) :
+    readByteArray sPost ((resolved[i]'hi).dataPtr + off) n = readByteArray sPre ((resolved[i]'hi).dataPtr + off) n :=
+  wb_ro_data_readByteArray wb.resolved_eq wb.nodup_keys wb.geom hi hRO hPost hPre hFit
+end RoBundle
 section WritableBundle
-variable (hPost : sPost.mem = commitCpiCalleeWritable origMem inv cs') (hi : i < resolved.length)
-  (hW : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = true)
-include hPost hi hW
+variable (hi : i < resolved.length) (hW : cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = true)
+include hi hW
+theorem writable_slot_data_byte (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat) :
+    commitCpiCalleeWritable origMem inv cs' ((resolved[i]'hi).dataPtr + off) =
+      cs'.mem (rawCalSlot origMem inv i + off) :=
+  wb_writable_data_byte wb.resolved_eq wb.nodup_keys wb.geom hi hW hFit
+theorem writable_slot_data_memReadU32 (hFit : off.toNat + 4 ≤ (resolved[i]'hi).dataLen.toNat) :
+    memReadU32 (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + off) =
+      cs'.readU32 (rawCalSlot origMem inv i + off) :=
+  wb_writable_data_memReadU32 wb.resolved_eq wb.nodup_keys wb.geom hi hW hFit
+theorem writable_slot_data_memReadU64 (hFit : off.toNat + 8 ≤ (resolved[i]'hi).dataLen.toNat) :
+    memReadU64 (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + off) =
+      cs'.readU64 (rawCalSlot origMem inv i + off) :=
+  commitCpiCalleeWritable_slot_data_u64 wb.resolved_eq wb.nodup_keys wb.geom hi hW hFit
+theorem writable_slot_data_memReadPubkey (hFit : off.toNat + 32 ≤ (resolved[i]'hi).dataLen.toNat) :
+    memReadPubkey (commitCpiCalleeWritable origMem inv cs') ((resolved[i]'hi).dataPtr + off) =
+      readPubkey cs' (rawCalSlot origMem inv i + off) :=
+  wb_writable_data_memReadPubkey wb.resolved_eq wb.nodup_keys wb.geom hi hW hFit
+theorem writable_slot_lamports :
+    memReadU64 (commitCpiCalleeWritable origMem inv cs') (resolved[i]'hi).lamportsPtr =
+      cs'.readU64 (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i + ABI.accLamportsOffset) :=
+  (commitCpiCalleeWritable_slot_readback wb.resolved_eq wb.nodup_keys wb.geom hi hW).1
+variable (hPost : sPost.mem = commitCpiCalleeWritable origMem inv cs')
+include hPost
+theorem writable_slot_lamports_state :
+    sPost.readU64 (resolved[i]'hi).lamportsPtr =
+      cs'.readU64 (accPtr ACC_MEM_LO (cpiCalleeAccSpecs origMem inv) i + ABI.accLamportsOffset) := by
+  rw [← memReadU64_eq_readU64, hPost]
+  exact wb.writable_slot_lamports hi hW
 theorem writable_slot_data_readU8 (hFit : off.toNat < (resolved[i]'hi).dataLen.toNat) :
     sPost.readU8 ((resolved[i]'hi).dataPtr + off) = cs'.readU8 (rawCalSlot origMem inv i + off) :=
   wb_writable_data_readU8 wb.resolved_eq wb.nodup_keys wb.geom hi hW hPost hFit
@@ -293,23 +369,69 @@ end WritebackBundle
 /-! ### 3. Pure `TacticM` Exported Tactics `svm_cpi_decode` and `svm_cpi_writeback` -/
 section Tactics
 open Lean Elab Tactic Meta
-private partial def stripMetaLets : Expr → Expr
-  | .mdata _ e => stripMetaLets e | .letE _ _ v b _ => stripMetaLets (b.instantiate1 v) | e => e
-private partial def isConjOf (p : Expr → Bool) (e : Expr) : Bool :=
-  let e := stripMetaLets e
-  if e.isAppOfArity ``And 2 then isConjOf p e.appFn!.appArg! && isConjOf p e.appArg! else p e
 private def eqRed (a b : Expr) : MetaM Bool :=
   if a == b then pure true else withTransparency .reducible (isDefEq a b)
-private def isValidAtom (ns : Array Name) (e : Expr) : Bool :=
-  let e := stripMetaLets e
-  (match e.eq? with | some (ty, _, _) => !ty.consumeMData.isConstOf ``String | none => !e.isConstOf ``True) &&
-  (e.find? fun t => (t.getAppFn.constName?).any ns.contains).isSome
+private partial def hasConstEnv (ns : Array Name) (env : Array Expr) (e : Expr) :
+    StateM (Std.HashSet Expr) Bool := do
+  let e := e.consumeMData
+  if (← get).contains e then return false
+  modify (·.insert e)
+  match e with
+  | .const n _ => return ns.contains n
+  | .bvar i =>
+    if i < env.size then hasConstEnv ns (env.extract 0 (env.size - 1 - i)) env[env.size - 1 - i]! else return false
+  | .app f a => if ← hasConstEnv ns env f then return true else hasConstEnv ns env a
+  | .lam _ t b _ | .forallE _ t b _ =>
+    if ← hasConstEnv ns env t then return true else hasConstEnv ns (env.push (mkConst `_bound)) b
+  | .letE _ _ v b _ =>
+    if ← hasConstEnv ns env v then return true else hasConstEnv ns (env.push v) b
+  | .proj n _ s => if ns.contains n then return true else hasConstEnv ns env s
+  | _ => return false
+private partial def resolveEnv (env : Array Expr) : Expr → Expr
+  | .mdata _ e => resolveEnv env e
+  | .bvar i => if i < env.size then resolveEnv (env.extract 0 (env.size - 1 - i)) env[env.size - 1 - i]! else .bvar i
+  | e => e
+private partial def checkTargetM (ns : Array Name) (env : Array Expr) (e : Expr) :
+    StateM (Array (Option Bool) × Std.HashSet Expr) Bool := do
+  let e := e.consumeMData
+  match e with
+  | .letE _ _ v b _ =>
+    let (cache, vis) ← get
+    set (cache.push none, vis)
+    let res ← checkTargetM ns (env.push v) b
+    let (cache', vis') ← get
+    set (cache'.pop, vis')
+    return res
+  | .bvar i =>
+    if i < env.size then
+      let idx := env.size - 1 - i
+      let (cache, _) ← get
+      if let some b := cache[idx]?.join then return b
+      let res ← checkTargetM ns (env.extract 0 idx) env[idx]!
+      modify fun (c, v) => (if idx < c.size then c.set! idx (some res) else c, v)
+      return res
+    else return false
+  | _ =>
+    if (← get).2.contains e then return true
+    if e.isAppOfArity ``And 2 then
+      if ← checkTargetM ns env e.appFn!.appArg! then
+        if ← checkTargetM ns env e.appArg! then
+          modify fun (c, v) => (c, v.insert e)
+          return true
+      return false
+    let ok := (match e.eq? with
+      | some (ty, _, _) => !(resolveEnv env ty).consumeMData.isConstOf ``String
+      | none => !e.isConstOf ``True) && (hasConstEnv ns env e).run' {}
+    if ok then modify fun (c, v) => (c, v.insert e)
+    return ok
+private def isTargetOf (ns : Array Name) (e : Expr) : Bool := (checkTargetM ns #[] e).run' (#[], {})
 private def decodeConsts : Array Name := #[
   ``decodeCpiInvocation, ``decodeCpiMetas, ``decodeCpiInfos, ``resolveCpiInfos, ``resolveCpiInfo,
   ``cpiMetaAllowsWrite, ``cpiCalleeAccSpecs, ``cpiCalleeAccSpecsOf, ``cpiCalleeAccSpec, ``CpiInvocation,
   ``CpiAccountInfo, ``CpiAccountMeta, ``CpiInvocation.progKeyPtr, ``CpiInvocation.metasPtr, ``CpiInvocation.metasLen,
   ``CpiInvocation.dataPtr, ``CpiInvocation.dataLen, ``CpiInvocation.infos, ``CpiInvocation.seedsPtr,
-  ``CpiInvocation.seedsLen, ``CpiCallArgs.inv, ``cpiMetaInfo, ``cpiInfoKey, ``cpiMetaKey, ``CpiDecodedInv,
+  ``CpiInvocation.seedsLen, ``CpiCallArgs.inv, ``CpiCallArgs.infosPtr, ``CpiCallArgs.ixPtr, ``CpiCallArgs.infosLen,
+  ``CpiCallArgs.seedsPtr, ``CpiCallArgs.seedsLen, ``cpiMetaInfo, ``cpiInfoKey, ``cpiMetaKey, ``CpiDecodedInv,
   ``CpiInvokeSpec]
 private def writebackConsts : Array Name := #[
   ``commitCpiCalleeWritable, ``cpiLamportsSumDedup, ``cpiTotalDataIncrease, ``cpiDataLensValid,
@@ -371,18 +493,75 @@ private def closeGoalWithProof (pf : Expr) : TacticM Bool := do
   catch _ => pure ()
   restoreState saved
   return false
+private partial def solveSubgoals : List MVarId → TacticM Bool
+  | [] => return true
+  | g :: rest => do
+    if ← g.isAssigned then return ← solveSubgoals rest
+    let (ty, isP) ← g.withContext do
+      let t ← instantiateMVars (← g.getType)
+      return (t, ← isProp t)
+    if isP then
+      let lctx ← g.withContext getLCtx
+      for d in lctx do if !d.isImplementationDetail then
+        let s0 ← saveState
+        try
+          if ← g.withContext (withTransparency .reducible (isDefEq (← instantiateMVars d.type) ty)) then
+            g.assign d.toExpr
+            if ← solveSubgoals rest then return true
+        catch _ => pure ()
+        restoreState s0
+    let s1 ← saveState
+    if ← closeSideGoal g then if ← solveSubgoals rest then return true
+    restoreState s1
+    return false
 private def tryApplyTheorem (nm : Name) : TacticM Bool := do
   let saved ← saveState
   try
     let gs ← withTransparency .reducible ((← getMainGoal).apply (← mkConstWithFreshMVarLevels nm))
-    for g in gs do if !(← g.isAssigned) then
-      try if ← g.withContext (isProp (← g.getType)) then
-        let _ ← withTransparency .reducible g.assumptionCore catch _ => pure ()
-    let mut ok := true
-    for g in gs do if ok && !(← g.isAssigned) then ok := ← closeSideGoal g
-    if ok then
+    let mut (bundleGs, propGs, otherGs) := (#[], #[], #[])
+    for g in gs do
+      let (t, isP) ← g.withContext do
+        let ty := (← instantiateMVars (← g.getType)).consumeMData
+        return (ty, ← isProp ty)
+      if isP && #[``CpiWritebackBundle, ``CpiDecodedInv, ``CpiInvokeSpec, ``CpiSlotsGeom].any t.isAppOf then
+        bundleGs := bundleGs.push g
+      else if isP then propGs := propGs.push g
+      else otherGs := otherGs.push g
+    if ← solveSubgoals (bundleGs ++ propGs ++ otherGs).toList then
       replaceMainGoal []
       return true
+  catch _ => pure ()
+  restoreState saved
+  return false
+private def bareReadPtr? (e : Expr) : MetaM (Option Expr) := do
+  let e := e.consumeMData
+  let p? := match e.getAppFn.constName?, e.getAppArgs with
+    | some ``commitCpiCalleeWritable, a => a[3]?
+    | some n, a =>
+      if #[``SvmState.readU8, ``SvmState.readU32, ``SvmState.readU64, ``readPubkey, ``SvmState.mem,
+        ``memReadU32, ``memReadU64, ``memReadPubkey, ``readByteArray, ``SvmState.readBytes, ``memReadBytes].contains n
+      then a[1]? else none
+    | none, _ => if e.isApp then some e.appArg! else none
+  if let some p := p? then
+    let p := p.consumeMData
+    if !p.isAppOfArity ``HAdd.hAdd 6 && (← eqRed (← inferType p) (mkConst ``UInt64)) then return some p
+  return none
+private def tryWithZeroOff (act : TacticM Bool) : TacticM Bool := do
+  let saved ← saveState
+  try
+    let tgt := (← instantiateMVars (← getMainTarget)).consumeMData
+    if let some (_, l, r) := tgt.eq? then
+      let mut ptrs : Array Expr := #[]
+      for side in #[l, r] do
+        if let some p ← bareReadPtr? side then if !(← ptrs.anyM (eqRed · p)) then ptrs := ptrs.push p
+      if !ptrs.isEmpty then
+        let mut g ← getMainGoal
+        for p in ptrs do
+          let eqPf ← mkEqSymm (mkApp (mkConst ``u64_add_0) p)
+          let r ← g.rewrite (← instantiateMVars (← g.getType)) eqPf
+          g ← g.replaceTargetEq r.eNew r.eqProof
+        replaceMainGoal [g]
+        if ← act then return true
   catch _ => pure ()
   restoreState saved
   return false
@@ -431,12 +610,22 @@ private def decodeCands : Array Name := #[
   ``CpiInvokeSpec.metaInfo, ``CpiInvokeSpec.lookup]
 private def writebackCands : Array Name := #[
   ``CpiWritebackBundle.valid_input, ``CpiWritebackBundle.writable_slot_data_readByteArray,
-  ``wb_writable_data_readByteArray, ``wb_ro_data_readByteArray, ``CpiWritebackBundle.writable_slot_data_readPubkey,
-  ``wb_writable_data_readPubkey, ``CpiWritebackBundle.writable_slot_data_readU64, ``wb_writable_data_readU64,
-  ``commitCpiCalleeWritable_slot_data_u64, ``CpiWritebackBundle.ro_slot_data_readU64, ``wb_ro_data_readU64,
+  ``wb_writable_data_readByteArray, ``CpiWritebackBundle.ro_slot_data_readByteArray, ``wb_ro_data_readByteArray,
+  ``CpiWritebackBundle.writable_slot_data_readPubkey, ``wb_writable_data_readPubkey,
+  ``CpiWritebackBundle.writable_slot_data_memReadPubkey, ``wb_writable_data_memReadPubkey,
+  ``CpiWritebackBundle.ro_slot_data_readPubkey, ``wb_ro_data_readPubkey,
+  ``CpiWritebackBundle.writable_slot_data_readU64, ``wb_writable_data_readU64,
+  ``CpiWritebackBundle.writable_slot_data_memReadU64, ``commitCpiCalleeWritable_slot_data_u64,
+  ``CpiWritebackBundle.writable_slot_lamports, ``CpiWritebackBundle.writable_slot_lamports_state,
+  ``CpiWritebackBundle.ro_slot_data_readU64, ``wb_ro_data_readU64,
   ``CpiWritebackBundle.writable_slot_data_readU32, ``wb_writable_data_readU32,
-  ``CpiWritebackBundle.writable_slot_data_readU8, ``wb_writable_data_readU8, ``wb_writable_data_byte,
-  ``CpiWritebackBundle.ro_slot_unchanged, ``commitCpiCalleeWritable_ro_slot, ``wb_ro_data_byte,
+  ``CpiWritebackBundle.writable_slot_data_memReadU32, ``wb_writable_data_memReadU32,
+  ``CpiWritebackBundle.ro_slot_data_readU32, ``wb_ro_data_readU32,
+  ``CpiWritebackBundle.writable_slot_data_readU8, ``wb_writable_data_readU8,
+  ``CpiWritebackBundle.ro_slot_data_readU8, ``wb_ro_data_readU8,
+  ``CpiWritebackBundle.writable_slot_data_byte, ``wb_writable_data_byte,
+  ``CpiWritebackBundle.ro_slot_data_byte, ``wb_ro_data_byte,
+  ``CpiWritebackBundle.ro_slot_unchanged, ``commitCpiCalleeWritable_ro_slot,
   ``CpiWritebackBundle.outside_slots_unchanged, ``commitCpiCalleeWritable_outside_views,
   ``CpiWritebackBundle.lamports_conserved, ``cpiLamportsSumDedup_eq_of_pointwise,
   ``cpiLamportsSumDedup_eq_of_transfer, ``CpiWritebackBundle.of_decoded]
@@ -450,6 +639,7 @@ private def decodeAtom (_tgt : Expr) : TacticM Bool := do
       return true
   catch _ => restoreState saved
   if ← decodeCands.anyM tryApplyTheorem then return true
+  if ← tryWithZeroOff (decodeCands.anyM tryApplyTheorem) then return true
   for d in ← getLCtx do if !d.isImplementationDetail then
     let ty := (← instantiateMVars d.type).consumeMData
     let ps := if ty.isAppOf ``CpiDecodedInv then #[``CpiDecodedInv.resolved_length, ``CpiDecodedInv.specs_length]
@@ -457,17 +647,19 @@ private def decodeAtom (_tgt : Expr) : TacticM Bool := do
         ``CpiInvokeSpec.dataLen] else #[]
     for p in ps do try if ← closeGoalWithProof (← mkAppM p #[d.toExpr]) then return true catch _ => pure ()
   return false
+private def writebackAtom (_tgt : Expr) : TacticM Bool := do
+  if ← writebackCands.anyM tryApplyTheorem then return true
+  tryWithZeroOff (writebackCands.anyM tryApplyTheorem)
 private def runExported (nm : String) (ns : Array Name) (atom : Expr → TacticM Bool) : TacticM Unit := focus do
   if (← getGoals).isEmpty then return
-  let (saved, pred) := (← saveState, isConjOf (isValidAtom ns))
+  let (saved, pred) := (← saveState, isTargetOf ns)
   if pred (← instantiateMVars (← getMainTarget)) then if ← runConj pred atom then return
   restoreState saved
   throwError "{nm}: could not close CPI goal"
 /-- Close single or conjunctive CPI-invocation decode / `resolveCpiInfos` / `cpiMetaAllowsWrite` / `ixData` goals. -/
 elab "svm_cpi_decode" : tactic => runExported "svm_cpi_decode" decodeConsts decodeAtom
 /-- Close single or conjunctive post-`commitCpiCalleeWritable` readback, RO, frame, and lamport-conservation goals. -/
-elab "svm_cpi_writeback" : tactic =>
-  runExported "svm_cpi_writeback" writebackConsts fun _ => writebackCands.anyM tryApplyTheorem
+elab "svm_cpi_writeback" : tactic => runExported "svm_cpi_writeback" writebackConsts writebackAtom
 end Tactics
 /-! ### 4. Self-Contained Synthetic Benchmarks (`< 20k` Heartbeats) & Negative Regression -/
 namespace SelfTest

@@ -657,9 +657,9 @@ def blockReachesAvoidingAux (f : Func) (target avoid : BlockId) :
           f.blocks.any (fun b => b.id == s)
       blockReachesAvoidingAux f target avoid fuel (fresh ++ rest) visited'
 
-/-- True iff every path from `f`'s entry block to `target` must pass through `dom`. -/
+/-- True iff every path from `f`'s entry block (block ID `0`) to `target` must pass through `dom`. -/
 def blockDominates (f : Func) (dom target : BlockId) : Bool :=
-  match f.blocks[0]? with
+  match f.blocks.find? (fun b => b.id == 0) with
   | some entry => !blockReachesAvoidingAux f target dom (f.blocks.size + 1) [entry.id] []
   | none => false
 

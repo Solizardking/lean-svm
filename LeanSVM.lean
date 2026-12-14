@@ -39,3 +39,4 @@ import LeanSVM.Compiler.CertificateArtifact
 import LeanSVM.Compiler.CheckedArtifact
 import LeanSVM.Compiler.CertificateSHA256Replay
 import LeanSVM.Compiler.OptimizeReplay
+import LeanSVM.Compiler.LowerFactsReplay

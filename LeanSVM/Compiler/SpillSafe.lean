@@ -166,7 +166,14 @@ private structure SpillState where
 private def SpillState.get (s : SpillState) (r : VReg) : SpillVal := s.regs.getD r .unknown
 private def SpillState.put (s : SpillState) (r : VReg) (v : SpillVal) : SpillState :=
   let v := match v with | .range l h => if l == h && 0 ≤ l then .const l.toNat.toUInt64 else v | _ => v
-  { s with regs := s.regs.insert r v }
+  let regs := if v == .unknown then s.regs.erase r else s.regs.insert r v
+  { s with regs }
+private def SpillState.pruneRegs (s : SpillState) (live : Std.HashMap VReg Bool) : SpillState :=
+  let regs := s.regs.fold (fun acc r v =>
+    if live.contains r || (match v with | .header _ false _ _ => true | _ => false) then
+      acc.insert r v
+    else acc) ({} : Std.HashMap VReg SpillVal)
+  { s with regs }
 private def spillRefine (s : SpillState) (r : VReg) (op : CmpOp) (v : SpillVal) := Id.run do
   match spillAddr (s.get r) with | .inputPtr .. | .stackPtr .. => return s | _ => pure ()
   let ((l, h), (x, y)) := (spillRange v, spillRange (s.get r))
@@ -195,7 +202,7 @@ private def spillMerge [BEq κ] [Hashable κ] [BEq α] (a b : Std.HashMap κ α)
   for (k, v) in a do
     let w := join v (b.getD k d)
     if w != v then
-      out := out.insert k w
+      out := if w == d then out.erase k else out.insert k w
       changed := true
   return (out, changed)
 private def spillJoin (a b : SpillState) (widen : Bool := false) : SpillState × Bool :=
@@ -231,11 +238,12 @@ private def spillWrite (s : SpillState) (p : SpillVal) (n : Nat) (v : SpillVal) 
   let layout := clean || (match p with
     | .accOffset ks l h => (ks.all fun k => s.spans.getD k 0 > 0) && 72 ≤ l && h + n ≤ 80
     | _ => false)
-  let mut mem := if let .purePtrBox _ := p then s.mem.map (fun _ _ => .unknown) else s.mem
+  let mut mem := if let .purePtrBox _ := p then ({} : Std.HashMap Int SpillVal) else s.mem
   if let .stackPtr _ _ l h := p then
     for (k, _) in s.mem do
-      if k < h + n && l < k + 8 then mem := mem.insert k .unknown
-    if l == h && n == 8 then mem := mem.insert l v
+      if k < h + n && l < k + 8 then mem := mem.erase k
+    if l == h && n == 8 then
+      mem := if v == .unknown then mem.erase l else mem.insert l v
   return { s with mem := mem, layoutClean := s.layoutClean && layout }
 private def spillEval (s : SpillState) (op : BinOp) (a b : SpillVal) : SpillVal :=
   let valid (k : Nat) := s.layoutClean && k < s.minAccounts
@@ -255,8 +263,8 @@ private def spillEval (s : SpillState) (op : BinOp) (a b : SpillVal) : SpillVal 
     else .unknown
   | .accCursor k, .const 8 =>
     if op == .add64 && valid k && !s.cpiTouched.contains k &&
-        s.regs.toArray.any (fun (_, v) => match v with
-          | .header j false _ h => j == k && h < 255 | _ => false) then .accCursor (k + 1)
+        s.regs.fold (fun acc _ v => acc || match v with
+          | .header j false _ h => j == k && h < 255 | _ => false) false then .accCursor (k + 1)
     else spillBin op a b
   | _, _ => spillBin op (spillScalar a) (spillScalar b)
 private def spillCanonical (s : SpillState) (args : Array SpillVal) : Bool := Id.run do
@@ -321,96 +329,198 @@ private def spillEdges : Term → Array (BlockId × Array VReg)
 private abbrev SpillMemo := Std.HashMap
   (Nat × String × Int × Array (VReg × SpillVal) × Array (Int × SpillVal) ×
     (Bool × Array Nat) × Nat × Array (Nat × Nat)) (Array (SpillState × SpillVal))
+private structure FuncCache where
+  blocks : Std.HashMap BlockId Block
+  first : Block
+  sizes : Array VReg
+  counts : Array (VReg × VReg)
+  scc : Std.HashMap BlockId Nat
+  sccCounters : Array (Array VReg)
+  rpo : Std.HashMap BlockId Nat
+  rpoSize : Nat
+  liveIn : Std.HashMap BlockId (Std.HashMap VReg Bool)
+  deriving Inhabited
+private structure SpillCache where
+  memo : SpillMemo := {}
+  funcs : Std.HashMap String FuncCache := {}
+  helpers : Std.HashMap String Func := {}
+private def buildFuncCache (f : Func) : Except String FuncCache := do
+  unless f.stackAllocBytes ≤ 4096 && f.params.size ≤ 5 do throw "invalid function frame or arity"
+  let blocks := f.blocks.foldr (fun b m => m.insert b.id b) ({} : Std.HashMap BlockId Block)
+  let mut constants : Std.HashMap VReg UInt64 := {}
+  let mut loadB8Defs : Std.HashMap VReg Bool := {}
+  let mut defBase : Std.HashMap VReg VReg := {}
+  let mut steps : Std.HashMap VReg (Array VReg) := {}
+  let mut revAdj : Std.HashMap BlockId (Array BlockId) := {}
+  for b in f.blocks do
+    for t in b.term.succs do
+      let _ ← spillRequire (blocks.get? t) "missing block"
+      revAdj := revAdj.insert t ((revAdj.getD t #[]).push b.id)
+    for st in b.stmts do
+      if let some d := st.defReg? then
+        if !defBase.contains d then
+          defBase := defBase.insert d (match st with | .load _ _ p _ => p | _ => d)
+      match st with
+      | .constImm r v => constants := constants.insert r v
+      | .load .b8 d .. => loadB8Defs := loadB8Defs.insert d true
+      | .binOp op d a c => if op == .add64 || op == .sub64 then steps := steps.insert d #[a, c]
+      | .binImm op d a _ => if op == .add64 || op == .sub64 then steps := steps.insert d #[a]
+      | _ => pure ()
+  let mut sizes : Array VReg := #[]
+  for b in f.blocks do
+    for st in b.stmts do
+      if let .cmp .ule _ r c := st then
+        if constants.get? c == some 8 || (constants.get? c == some 16 && loadB8Defs.contains r) then
+          sizes := sizes.push r
+  let counts := sizes.map fun r => (r, defBase.getD r r)
+  let mut order : Array BlockId := #[]
+  let mut vis : Std.HashMap BlockId Bool := {}
+  for b in f.blocks do
+    if !vis.contains b.id then
+      let mut stk : Array (BlockId × Bool) := #[(b.id, false)]
+      while !stk.isEmpty do
+        let (u, expanded) := stk.back!
+        stk := stk.pop
+        if expanded then
+          order := order.push u
+        else if !vis.contains u then
+          vis := vis.insert u true
+          stk := stk.push (u, true)
+          if let some nb := blocks.get? u then
+            for t in nb.term.succs do
+              if !vis.contains t then stk := stk.push (t, false)
+  let mut scc : Std.HashMap BlockId Nat := {}
+  let mut nextScc : Nat := 0
+  for i in [:order.size] do
+    let root := order[order.size - 1 - i]!
+    if !scc.contains root then
+      let cid := nextScc
+      nextScc := nextScc + 1
+      let mut stk : Array BlockId := #[root]
+      scc := scc.insert root cid
+      while !stk.isEmpty do
+        let u := stk.back!
+        stk := stk.pop
+        for p in revAdj.getD u #[] do
+          if !scc.contains p then
+            scc := scc.insert p cid
+            stk := stk.push p
+  let counters := f.blocks.foldl (fun m b => (spillEdges b.term).foldl (fun m (t, args) =>
+    let ps := (blocks.get? t).map (·.params) |>.getD #[]
+    (ps.zip args).foldl (fun m (r, a) =>
+      if (steps.getD a #[]).contains r then m.insert r true else m) m) m) ({} : Std.HashMap VReg Bool)
+  let mut sccCounters : Array (Array VReg) := Array.replicate nextScc #[]
+  for h in f.blocks do
+    let cid := scc.getD h.id 0
+    let cs := h.params.filter counters.contains
+    if !cs.isEmpty then
+      sccCounters := sccCounters.modify cid (· ++ cs)
+  let first ← spillRequire (blocks.get? 0) "missing entry block"
+  let mut rpo : Std.HashMap BlockId Nat := {}
+  let mut post : Array BlockId := #[]
+  let mut dfsVis : Std.HashMap BlockId Bool := {}
+  let mut dfsStk : Array (BlockId × Bool) := #[(0, false)]
+  while !dfsStk.isEmpty do
+    let (nid, expanded) := dfsStk.back!
+    dfsStk := dfsStk.pop
+    if expanded then
+      post := post.push nid
+    else if !dfsVis.contains nid then
+      dfsVis := dfsVis.insert nid true
+      dfsStk := dfsStk.push (nid, true)
+      if let some nb := blocks.get? nid then
+        for t in nb.term.succs do
+          if !dfsVis.contains t then dfsStk := dfsStk.push (t, false)
+  for i in [:post.size] do
+    rpo := rpo.insert post[post.size - 1 - i]! i
+  let mut liveIn : Std.HashMap BlockId (Std.HashMap VReg Bool) := {}
+  let mut blockDef : Std.HashMap BlockId (Std.HashMap VReg Bool) := {}
+  for bid in post do
+    if let some b := blocks.get? bid then
+      let mut u : Std.HashMap VReg Bool := {}
+      let mut defs : Std.HashMap VReg Bool := {}
+      for r in b.term.usedRegs do u := u.insert r true
+      for (r, p) in counts do
+        u := u.insert r true
+        u := u.insert p true
+      for idx in [:b.stmts.size] do
+        let st := b.stmts[b.stmts.size - 1 - idx]!
+        if let some d := st.defReg? then
+          u := u.erase d
+          defs := defs.insert d true
+        for r in st.usedRegs do u := u.insert r true
+      for r in sizes do u := u.insert r true
+      for r in sccCounters[scc.getD bid 0]?.getD #[] do u := u.insert r true
+      for r in b.params do u := u.insert r true
+      liveIn := liveIn.insert bid u
+      blockDef := blockDef.insert bid defs
+  let mut livenessChanged := true
+  while livenessChanged do
+    livenessChanged := false
+    for bid in post do
+      if let some b := blocks.get? bid then
+        let mut cur := liveIn.getD bid {}
+        let defs := blockDef.getD bid {}
+        let mut grew := false
+        for t in b.term.succs do
+          let tParams := (blocks.get? t).map (·.params) |>.getD #[]
+          for (r, _) in liveIn.getD t {} do
+            if !tParams.contains r && !defs.contains r && !cur.contains r then
+              cur := cur.insert r true
+              grew := true
+        if grew then
+          liveIn := liveIn.insert bid cur
+          livenessChanged := true
+  return { blocks, first, sizes, counts, scc, sccCounters, rpo, rpoSize := post.size, liveIn }
 private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
-    StateT SpillMemo (Except String) (Array (SpillState × SpillVal))
+    StateT SpillCache (Except String) (Array (SpillState × SpillVal))
   | 0, _, _, _ => throw "analysis call-depth exhausted"
   | fuel + 1, f, sp, initial => do
-    let ck := (fuel, f.labelPrefix, sp, (initial.regs.toArray.filter fun p => p.2 != .unknown).qsort (·.1 < ·.1),
-      (initial.mem.toArray.filter fun p => p.2 != .unknown).qsort (·.1 < ·.1),
+    let ck := (fuel, f.labelPrefix, sp, initial.regs.toArray.qsort (·.1 < ·.1),
+      initial.mem.toArray.qsort (·.1 < ·.1),
       (initial.layoutClean, initial.cpiTouched), initial.minAccounts,
       initial.spans.toArray.qsort (·.1 < ·.1))
-    if let some out := (← get).get? ck then return out
-    unless f.stackAllocBytes ≤ 4096 && f.params.size ≤ 5 do throw "invalid function frame or arity"
-    let stmts := f.blocks.flatMap (·.stmts)
-    let constants := stmts.foldl (fun m st => match st with
-      | .constImm r v => m.insert r v | _ => m) ({} : Std.HashMap VReg UInt64)
-    let sizes := stmts.filterMap fun st => match st with
-      | .cmp .ule _ r c => if constants.get? c == some 8 || (constants.get? c == some 16 &&
-          stmts.any (fun st => match st with | .load .b8 d .. => d == r | _ => false)) then some r else none
-      | _ => none
-    let counts := sizes.map fun r => (r, (stmts.find? fun st => st.defReg? == some r).map
-      (fun st => match st with | .load _ _ p _ => p | _ => r) |>.getD r)
-    let blocks := f.blocks.foldr (fun b m => m.insert b.id b) ({} : Std.HashMap BlockId Block)
-    let mut reach : Std.HashMap BlockId (Std.HashMap BlockId Bool) := {}
-    for b in f.blocks do
-      let mut todo := #[b.id]
-      let mut seen := ({} : Std.HashMap BlockId Bool).insert b.id true
-      let mut i := 0
-      while i < todo.size do
-        let node ← spillRequire (blocks.get? todo[i]!) "missing block"
-        i := i + 1
-        for t in node.term.succs do
-          if !seen.contains t then
-            seen := seen.insert t true
-            todo := todo.push t
-      reach := reach.insert b.id seen
-    let loops : Std.HashMap BlockId (Array Block) := f.blocks.foldl (fun m b =>
-      m.insert b.id (f.blocks.filter fun h =>
-        (reach.getD b.id {}).contains h.id && (reach.getD h.id {}).contains b.id)) {}
-    let steps := f.blocks.foldl (fun m b => b.stmts.foldl (fun m st => match st with
-      | .binOp op d a c => if op == .add64 || op == .sub64 then m.insert d #[a, c] else m
-      | .binImm op d a _ => if op == .add64 || op == .sub64 then m.insert d #[a] else m
-      | _ => m) m) ({} : Std.HashMap VReg (Array VReg))
-    let counters := f.blocks.foldl (fun m b => (spillEdges b.term).foldl (fun m (t, args) =>
-      let ps := (blocks.get? t).map (·.params) |>.getD #[]
-      (ps.zip args).foldl (fun m (r, a) =>
-        if (steps.getD a #[]).contains r then m.insert r true else m) m) m) ({} : Std.HashMap VReg Bool)
+    if let some out := (← get).memo.get? ck then return out
+    let fc ← match (← get).funcs.get? f.labelPrefix with
+      | some fc => pure fc
+      | none =>
+        let fc ← buildFuncCache f
+        modify fun st => { st with funcs := st.funcs.insert f.labelPrefix fc }
+        pure fc
+    let blocks := fc.blocks
+    let sizes := fc.sizes
+    let counts := fc.counts
+    let first := fc.first
+    let helpers := (← get).helpers
     let key (b : Block) (s : SpillState) := (b.id, #[(f.nextVReg, s.minAccounts.toUInt64)] ++
       (sizes.filterMap fun r => match s.get r with | .const n => some (r, n) | _ => none) ++
       (b.params.filterMap fun r => match s.get r with
         | .accCursor k => some (r, (k + 256).toUInt64)
         | .numAccsSub k .. => some (r, (k + 512).toUInt64) | _ => none) ++
       (b.params.filterMap fun r =>
-      match s.get r with | .const n => if n ≤ 1 then some (r, n) else none | _ => none) ++
-      (loops.getD b.id #[]).flatMap fun h =>
-      h.params.filterMap fun r => if !counters.contains r then none else match s.get r with
+        match s.get r with | .const n => if n ≤ 1 then some (r, n) else none | _ => none) ++
+      (fc.sccCounters[fc.scc.getD b.id 0]?.getD #[]).filterMap fun r => match s.get r with
         | .const n => if n.toNat ≤ 65536 then some (r, n) else none
         | _ => none)
-    let first ← spillRequire (blocks.get? 0) "missing entry block"
-    let mut rpo : Std.HashMap BlockId Nat := {}
-    let mut post : Array BlockId := #[]
-    let mut dfsVis : Std.HashMap BlockId Bool := {}
-    let mut dfsStk : Array (BlockId × Bool) := #[(0, false)]
-    while !dfsStk.isEmpty do
-      let (nid, expanded) := dfsStk.back!
-      dfsStk := dfsStk.pop
-      if expanded then
-        post := post.push nid
-      else if !dfsVis.contains nid then
-        dfsVis := dfsVis.insert nid true
-        dfsStk := dfsStk.push (nid, true)
-        if let some nb := blocks.get? nid then
-          for t in nb.term.succs do
-            if !dfsVis.contains t then dfsStk := dfsStk.push (t, false)
-    for i in [:post.size] do
-      rpo := rpo.insert post[post.size - 1 - i]! i
+    let k0 := key first initial
     let mut states := ({} : Std.HashMap (BlockId × Array (VReg × UInt64)) SpillState)
-      |>.insert (key first initial) initial
-    let mut pending := #[key first initial]
+      |>.insert k0 initial
+    let numBuckets := max fc.rpoSize 1
+    let ord0 := min (fc.rpo.getD first.id 0) (numBuckets - 1)
+    let mut buckets : Array (Array (BlockId × Array (VReg × UInt64))) :=
+      (Array.replicate numBuckets #[]).set! ord0 #[k0]
+    let mut pendingCount : Nat := 1
+    let mut minOrd : Nat := ord0
     let mut queued := states.map fun _ _ => true
     let mut results : Array (SpillState × SpillVal) := #[]
     let mut visited := 0
-    while !pending.isEmpty do
+    while pendingCount > 0 do
       if visited > 65538 * (f.blocks.size + 1) then throw "analysis partition budget exhausted"
-      let mut bestIdx := 0
-      let mut bestOrd := rpo.getD pending[0]!.1 0
-      for idx in [1:pending.size] do
-        let ord := rpo.getD pending[idx]!.1 0
-        if ord < bestOrd then
-          bestOrd := ord
-          bestIdx := idx
-      let k := pending[bestIdx]!
-      pending := pending.set! bestIdx pending.back! |>.pop
+      while minOrd < numBuckets && buckets[minOrd]!.isEmpty do
+        minOrd := minOrd + 1
+      let k := buckets[minOrd]!.back!
+      buckets := buckets.modify minOrd Array.pop
+      pendingCount := pendingCount - 1
       visited := visited + 1
       queued := queued.erase k
       let b ← spillRequire (blocks.get? k.1) "missing block"
@@ -469,7 +579,7 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
                               regs := s.regs.map (fun _ v => spillScalar v),
                               mem := s.mem.map (fun _ v => spillScalar v) }
             | .call _ label args =>
-              let callee ← spillRequire (prog.helpers.find? (·.labelPrefix == label)) "unknown callee"
+              let callee ← spillRequire (helpers.get? label) "unknown callee"
               unless args.size == callee.params.size do throw "call arity"
               let hasStackArg := args.any fun a => match get a with
                 | .stackPtr .. | .purePtrBox _ => true | _ => false
@@ -478,7 +588,7 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
                   minAccounts := s.minAccounts, spans := s.spans, cpiTouched := s.cpiTouched }
               for i in [:callee.params.size] do
                 cs := cs.put callee.params[i]! (args[i]?.map get |>.getD .unknown)
-              let outs ← fun memo => (spillFunc prog fuel callee (sp + 4096) cs memo).mapError
+              let outs ← fun cache => (spillFunc prog fuel callee (sp + 4096) cs cache).mapError
                 (fun e => s!"{callee.name}: {e}")
               let live (v : SpillVal) := match v with
                 | .stackPtr bl _ _ _ => if bl < sp then v else .unknown
@@ -486,7 +596,12 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
                 | _ => v
               for (out, rv) in outs do
                 let mem' :=
-                  if hasStackArg then (out.mem.filter fun k _ => k < sp).map fun _ v => live v
+                  if hasStackArg then
+                    out.mem.fold (fun acc k v =>
+                      if k < sp then
+                        let lv := live v
+                        if lv == .unknown then acc else acc.insert k lv
+                      else acc) ({} : Std.HashMap Int SpillVal)
                   else if out.cpiTouched.size != s.cpiTouched.size || !out.layoutClean then
                     s.mem.map fun _ v => spillScalar v
                   else s.mem
@@ -555,31 +670,39 @@ private def spillFunc (prog : Program) : Nat → Func → Int → SpillState →
               if !count || l < 0 || (h != 8 && h != 16) || l == h then #[t] else
                 (List.range (h.toNat + 1 - l.toNat)).toArray.map fun i =>
                   spillRefine t r .eq (.const (l.toNat + i).toUInt64)) #[ns]
+            let destLive := fc.liveIn.getD dest.id {}
+            let backEdge := target ≤ b.id && fc.scc.getD target 0 == fc.scc.getD b.id 1
             for state in forks do
               if !state.reachable then continue
               let mut fork := state
               let vals := args.map fork.get
               for i in [:args.size] do fork := fork.put dest.params[i]! vals[i]!
+              fork := fork.pruneRegs destLive
               let k := key dest fork
               let (joined, diff) := (states.get? k).map (fun old =>
-                spillJoin old fork (target ≤ b.id && (reach.getD target {}).contains b.id)) |>.getD (fork, true)
+                spillJoin old fork backEdge) |>.getD (fork, true)
               states := states.insert k joined
               if diff && !queued.contains k then
                 queued := queued.insert k true
-                pending := pending.push k
+                let ord := min (fc.rpo.getD k.1 0) (numBuckets - 1)
+                buckets := buckets.modify ord (·.push k)
+                pendingCount := pendingCount + 1
+                if ord < minOrd then minOrd := ord
           if let .ret r := b.term then
             let rv := s.get r
+            let retState := { s with regs := {} }
             let cls (v : SpillVal) := if v == .const 0 then 0 else if (spillRange v).1 > 0 then 1 else 2
             match results.findIdx? (fun p => cls p.2 == cls rv) with
-            | none => results := results.push (s, rv)
-            | some i => results := results.set! i ((spillJoin results[i]!.1 s).1, results[i]!.2.join rv)
-    modify (fun memo => memo.insert ck results)
+            | none => results := results.push (retState, rv)
+            | some i => results := results.set! i ((spillJoin results[i]!.1 retState).1, results[i]!.2.join rv)
+    modify (fun st => { st with memo := st.memo.insert ck results })
     return results
 def checkSpillSafety (prog : Program) : Option String := Id.run do
   if let some e := checkCallGraph prog then return some e
   let initial := prog.entry.params.foldl (fun s r => s.put r .unknown) ({} : SpillState)
   let initial := prog.entry.params[0]?.map (fun r => initial.put r (.inputPtr 0 0)) |>.getD initial
-  return match spillFunc prog 64 prog.entry 0 initial {} with
+  let helpers := prog.helpers.foldl (fun m h => m.insert h.labelPrefix h) ({} : Std.HashMap String Func)
+  return match spillFunc prog 64 prog.entry 0 initial { helpers } with
   | .ok _ => none
   | .error e => some s!"TraceSpillSafe violation in '{prog.entry.name}': {e}"
 def validateTraceSpillSafe (prog : Program) : Option String :=

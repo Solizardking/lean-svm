@@ -94,3 +94,5 @@ import LeanSVM.Verify.CpiResolveRuntimeTest
 import LeanSVM.Verify.CpiAgaveParity
 import LeanSVM.Verify.AutoCong
 import LeanSVM.Verify.SepHeap
+import LeanSVM.Verify.DepthRgCpi
+import LeanSVM.Verify.CostedLiveness

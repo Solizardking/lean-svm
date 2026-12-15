@@ -455,15 +455,315 @@ def checkProgramHelpers (p : Program) (whole : Array Insn) :
     checkFunctionLayout whole fc offset &&
     checkProgramHelpers p whole rest (offset + code.size)
 
+/-- Insert the first occurrence of a label name at index `i`, keeping earlier entries. -/
+def insertLabelFirst (insns : Array Insn) (m : Std.HashMap String Nat) (i : Nat) :
+    Std.HashMap String Nat :=
+  match insns[i]? with
+  | some (.label name) => if m.contains name then m else m.insert name i
+  | _ => m
+
+/-- HashMap-backed label index recording the first index of each label name. -/
+def buildLabelMap (insns : Array Insn) : Std.HashMap String Nat :=
+  (List.range insns.size).foldl (fun m i => insertLabelFirst insns m i) {}
+
+/-- Inserting a key preserves membership of every already-present key. -/
+theorem contains_insert (m : Std.HashMap String Nat) (k a : String) (v : Nat) :
+    (m.insert k v).contains a = (k == a || m.contains a) := by
+  rw [Std.HashMap.contains_eq_isSome_getElem?, Std.HashMap.getElem?_insert]
+  cases h : (k == a)
+  · simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_or]
+    exact (Std.HashMap.contains_eq_isSome_getElem?).symm
+  · simp only [↓reduceIte, Bool.true_or]
+    rfl
+
+/-- A map that already holds the first index of `lbl` below `n` is never changed. -/
+theorem insertLabelFirst_contains (insns : Array Insn) (m : Std.HashMap String Nat)
+    (i : Nat) (name : String) (h : m.contains name = true) :
+    (insertLabelFirst insns m i).contains name = true := by
+  simp only [insertLabelFirst]
+  cases insns[i]? with
+  | none => exact h
+  | some x =>
+    cases x with
+    | label nm =>
+      by_cases hc : m.contains nm = true
+      · simp only [hc, ↓reduceIte]
+        exact h
+      · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+        rw [contains_insert]
+        simp only [h, Bool.or_true]
+    | _ => exact h
+
+/-- Inserting a label name at a fresh key records exactly that index. -/
+theorem insertLabelFirst_get?_self (insns : Array Insn) (m : Std.HashMap String Nat)
+    (i : Nat) (name : String) (h : insns[i]? = some (.label name))
+    (hc : m.contains name = false) :
+    (insertLabelFirst insns m i)[name]? = some i := by
+  simp only [insertLabelFirst, h, hc, Bool.false_eq_true, ↓reduceIte]
+  exact Std.HashMap.getElem?_insert_self ..
+
+/-- Inserting at an index that does not define `other` leaves `other` untouched. -/
+theorem insertLabelFirst_get?_other (insns : Array Insn) (m : Std.HashMap String Nat)
+    (i : Nat) (other : String) (hne : insns[i]? ≠ some (.label other)) :
+    (insertLabelFirst insns m i)[other]? = m[other]? := by
+  simp only [insertLabelFirst]
+  cases hk : insns[i]? with
+  | none => rfl
+  | some x =>
+    cases x with
+    | label nm =>
+      by_cases hc : m.contains nm = true
+      · simp only [hc, ↓reduceIte]
+      · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+        rw [Std.HashMap.getElem?_insert]
+        by_cases hbe : (nm == other) = true
+        · simp only [hbe, ↓reduceIte]
+          have hnm : nm = other := beq_iff_eq.mp hbe
+          subst hnm
+          exact absurd hk hne
+        · simp only [hbe, Bool.false_eq_true, ↓reduceIte]
+    | _ => rfl
+
+/-- A label already recorded in the map keeps its index through any insertion. -/
+theorem insertLabelFirst_get?_pres (insns : Array Insn) (m : Std.HashMap String Nat)
+    (i : Nat) (lbl : String) (j : Nat) (h : m[lbl]? = some j) :
+    (insertLabelFirst insns m i)[lbl]? = some j := by
+  have hc : m.contains lbl = true := by
+    rw [Std.HashMap.contains_eq_isSome_getElem?, h]
+    rfl
+  simp only [insertLabelFirst]
+  cases insns[i]? with
+  | none => exact h
+  | some x =>
+    cases x with
+    | label nm =>
+      by_cases hnm : nm = lbl
+      · subst hnm
+        simp only [hc, ↓reduceIte]
+        exact h
+      · by_cases hc2 : m.contains nm = true
+        · simp only [hc2, ↓reduceIte]
+          exact h
+        · simp only [hc2, Bool.false_eq_true, ↓reduceIte]
+          rw [Std.HashMap.getElem?_insert]
+          simp only [beq_eq_false_iff_ne.mpr hnm, Bool.false_eq_true, ↓reduceIte]
+          exact h
+    | _ => exact h
+
+/-- An absent label is recorded exactly when the current instruction defines it. -/
+theorem insertLabelFirst_get?_none (insns : Array Insn) (m : Std.HashMap String Nat)
+    (i : Nat) (lbl : String) (h : m[lbl]? = none) :
+    (insertLabelFirst insns m i)[lbl]? =
+      if insns[i]? = some (.label lbl) then some i else none := by
+  have hc : m.contains lbl = false := by
+    rw [Std.HashMap.contains_eq_isSome_getElem?, h]
+    rfl
+  simp only [insertLabelFirst]
+  cases hk : insns[i]? with
+  | none => exact h
+  | some x =>
+    cases x with
+    | label nm =>
+      by_cases hnm : nm = lbl
+      · subst hnm
+        simp only [hc, Bool.false_eq_true, ↓reduceIte]
+        exact Std.HashMap.getElem?_insert_self ..
+      · simp only [Option.some.injEq, Insn.label.injEq, hnm, ↓reduceIte]
+        by_cases hc2 : m.contains nm = true
+        · simp only [hc2, ↓reduceIte]
+          exact h
+        · simp only [hc2, Bool.false_eq_true, ↓reduceIte]
+          rw [Std.HashMap.getElem?_insert]
+          simp only [beq_eq_false_iff_ne.mpr hnm, Bool.false_eq_true, ↓reduceIte]
+          exact h
+    | _ => exact h
+
+/-- Folding the label insertions over `List.range n` yields the first index below `n`. -/
+theorem foldl_insertLabelFirst_get? (insns : Array Insn) (lbl : String) (n : Nat)
+    (m : Std.HashMap String Nat) (hfresh : m.contains lbl = false) :
+    ((List.range n).foldl (fun m i => insertLabelFirst insns m i) m)[lbl]? =
+      (List.range n).find? (fun i => decide (insns[i]? = some (.label lbl))) := by
+  induction n generalizing m with
+  | zero =>
+    simp only [List.range_zero, List.foldl_nil, List.find?_nil]
+    rw [Std.HashMap.contains_eq_isSome_getElem?] at hfresh
+    cases hget : m[lbl]? with
+    | none => rfl
+    | some _ =>
+      rw [hget] at hfresh
+      cases hfresh
+  | succ k ih =>
+    have hrange : List.range (k + 1) = List.range k ++ [k] := List.range_succ
+    rw [hrange, List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil]
+    have hfind : (List.range k ++ [k]).find? (fun i => decide (insns[i]? = some (.label lbl))) =
+        match (List.range k).find? (fun i => decide (insns[i]? = some (.label lbl))) with
+        | some j => some j
+        | none => if insns[k]? = some (.label lbl) then some k else none := by
+      rw [List.find?_append]
+      cases (List.range k).find? (fun i => decide (insns[i]? = some (.label lbl))) with
+      | some j => rfl
+      | none =>
+        simp only [List.find?_cons, List.find?_nil]
+        by_cases hk : insns[k]? = some (.label lbl)
+        · simp [hk]
+        · simp [hk]
+    rw [hfind]
+    cases hprev : (List.range k).find? (fun i => decide (insns[i]? = some (.label lbl))) with
+    | some j =>
+      have hres := ih m hfresh
+      rw [hprev] at hres
+      exact insertLabelFirst_get?_pres insns _ k lbl j hres
+    | none =>
+      have hres := ih m hfresh
+      rw [hprev] at hres
+      exact insertLabelFirst_get?_none insns _ k lbl hres
+
+/-- A lookup in the label map agrees with the first-index label search. -/
+theorem buildLabelMap_get?_eq_findLabelIdx (insns : Array Insn) (lbl : String) :
+    (buildLabelMap insns)[lbl]? = findLabelIdx insns lbl := by
+  have hfresh : (∅ : Std.HashMap String Nat).contains lbl = false := by
+    simp only [Std.HashMap.contains_eq_isSome_getElem?, Std.HashMap.getElem?_empty]
+    rfl
+  have h := foldl_insertLabelFirst_get? insns lbl insns.size ∅ hfresh
+  have hfind : (List.range insns.size).find? (fun i => decide (insns[i]? = some (.label lbl))) =
+      findLabelIdx insns lbl := by
+    have hgen : ∀ (l : List Insn),
+        (List.range l.length).find? (fun i => decide (l[i]? = some (.label lbl))) =
+          findLabelList lbl l := by
+      intro l
+      induction l with
+      | nil => simp [findLabelList]
+      | cons x xs ih =>
+        have hlen : xs.length + 1 = (x :: xs).length := rfl
+        rw [← hlen, List.range_succ_eq_map]
+        simp only [List.find?_cons]
+        have hmap : ((List.range xs.length).map (· + 1)).find?
+            (fun i => decide ((x :: xs)[i]? = some (.label lbl))) =
+            ((List.range xs.length).find?
+              (fun i => decide (xs[i]? = some (.label lbl)))).map (· + 1) := by
+          rw [List.find?_map]
+          rfl
+        cases x with
+        | label n =>
+          by_cases hnl : n = lbl
+          · subst hnl
+            simp [findLabelList]
+          · simp only [List.getElem?_cons_zero, Option.some.injEq, Insn.label.injEq,
+              decide_eq_false hnl]
+            rw [hmap, ih]
+            simp [findLabelList, hnl]
+        | _ =>
+          rw [hmap, ih]
+          simp [findLabelList]
+    unfold findLabelIdx
+    simpa only [Array.length_toList, Array.getElem?_toList] using hgen insns.toList
+  unfold buildLabelMap
+  exact h.trans hfind
+
+/-- HashMap-backed label check agreeing with `checkLabels` when given `buildLabelMap whole`. -/
+def checkLabelsWithMap (lmap : Std.HashMap String Nat) (localCode : Array Insn) (offset : Nat) :
+    Bool :=
+  (List.range localCode.size).all fun i =>
+    match localCode[i]? with
+    | some (.label name) => decide (lmap[name]? = some (offset + i))
+    | _ => true
+
+/-- Looking up labels via `buildLabelMap` matches linear-scan `checkLabels` byte-for-byte. -/
+theorem checkLabelsWithMap_eq_checkLabels (whole localCode : Array Insn) (offset : Nat) :
+    checkLabelsWithMap (buildLabelMap whole) localCode offset =
+      checkLabels whole localCode offset := by
+  simp only [checkLabelsWithMap, checkLabels, buildLabelMap_get?_eq_findLabelIdx]
+
+/-- HashMap-backed first statement PC, agreeing with `bodyPc` when given `buildLabelMap W`. -/
+def bodyPcWithMap (W : Array Insn) (lmap : Std.HashMap String Nat) (fc : FuncCert) (o : Nat)
+    (b : Block) : Nat :=
+  if b.id == 0 then o + (1 + (prologueCode fc).length)
+  else (lmap[blockLabel fc.func b.id]?).getD W.size + 1
+
+/-- `bodyPcWithMap` with `buildLabelMap W` agrees with `bodyPc`. -/
+theorem bodyPcWithMap_eq_bodyPc (W : Array Insn) (fc : FuncCert) (o : Nat) (b : Block) :
+    bodyPcWithMap W (buildLabelMap W) fc o b = bodyPc W fc o b := by
+  simp only [bodyPcWithMap, bodyPc, buildLabelMap_get?_eq_findLabelIdx]
+
+/-- HashMap-backed statement slice check, agreeing with `checkLayout`. -/
+def checkLayoutWithMap (W : Array Insn) (lmap : Std.HashMap String Nat) (fc : FuncCert) (o : Nat)
+    (b : Block) : Bool :=
+  (List.range ((generateFuncCodeWithAlloc fc.func fc.alloc).size + 1)).any fun c =>
+    let L := blockCode fc b c
+    let a := bodyPcWithMap W lmap fc o b
+    decide (a + L.length = o + termPc fc b) &&
+      checkPlaced W L.toArray a && checkLabelsWithMap lmap L.toArray a
+
+/-- `checkLayoutWithMap` with `buildLabelMap W` agrees with `checkLayout`. -/
+theorem checkLayoutWithMap_eq_checkLayout (W : Array Insn) (fc : FuncCert) (o : Nat) (b : Block) :
+    checkLayoutWithMap W (buildLabelMap W) fc o b = checkLayout W fc o b := by
+  simp only [checkLayoutWithMap, checkLayout, bodyPcWithMap_eq_bodyPc,
+    checkLabelsWithMap_eq_checkLabels]
+
+/-- HashMap-backed function layout check, agreeing with `checkFunctionLayout`. -/
+def checkFunctionLayoutWithMap (W : Array Insn) (lmap : Std.HashMap String Nat) (fc : FuncCert)
+    (o : Nat) : Bool :=
+  (fc.func.blocks.toList ++ fc.alloc.orderedBlocks.toList).all (checkLayoutWithMap W lmap fc o)
+
+/-- `checkFunctionLayoutWithMap` with `buildLabelMap W` agrees with `checkFunctionLayout`. -/
+theorem checkFunctionLayoutWithMap_eq_checkFunctionLayout (W : Array Insn) (fc : FuncCert)
+    (o : Nat) :
+    checkFunctionLayoutWithMap W (buildLabelMap W) fc o = checkFunctionLayout W fc o := by
+  unfold checkFunctionLayoutWithMap checkFunctionLayout
+  congr 1
+  funext b
+  exact checkLayoutWithMap_eq_checkLayout W fc o b
+
+/-- HashMap-backed helper placement walk, agreeing with `checkProgramHelpers`. -/
+def checkProgramHelpersWithMap (p : Program) (whole : Array Insn) (lmap : Std.HashMap String Nat) :
+    List (FuncCert × Func) → Nat → Bool
+  | [], _ => true
+  | (fc, f) :: rest, offset =>
+    let code := generateFuncCodeWithAlloc fc.func fc.alloc
+    checkEmission f fc && checkHelperPrologue fc && checkFunction p fc &&
+    checkPlaced whole code offset && checkLabelsWithMap lmap code offset &&
+    decide (lmap[f.labelPrefix]? = some offset) &&
+    checkFunctionLayoutWithMap whole lmap fc offset &&
+    checkProgramHelpersWithMap p whole lmap rest (offset + code.size)
+
+/-- `checkProgramHelpersWithMap` with `buildLabelMap whole` agrees with `checkProgramHelpers`. -/
+theorem checkProgramHelpersWithMap_eq_checkProgramHelpers (p : Program) (whole : Array Insn)
+    (pairs : List (FuncCert × Func)) (offset : Nat) :
+    checkProgramHelpersWithMap p whole (buildLabelMap whole) pairs offset =
+      checkProgramHelpers p whole pairs offset := by
+  induction pairs generalizing offset with
+  | nil => rfl
+  | cons hd rest ih =>
+    rcases hd with ⟨fc, f⟩
+    simp only [checkProgramHelpersWithMap, checkProgramHelpers,
+      checkLabelsWithMap_eq_checkLabels, buildLabelMap_get?_eq_findLabelIdx,
+      checkFunctionLayoutWithMap_eq_checkFunctionLayout, ih]
+
 /-- Whole-program static validation, including exact certified emission and label resolution. -/
 def validateMachineProgram (p : Program) (ec : FuncCert) (hs : List FuncCert) : Bool :=
   let whole := certifiedInsns p ec hs
+  let lmap := buildLabelMap whole
   let entryCode := generateFuncCodeWithAlloc ec.func ec.alloc
   validateProgramRefinement p ec hs && checkEmission p.entry ec &&
   checkEntryPrologue ec && checkFunction p ec &&
-  checkPlaced whole entryCode 0 && checkLabels whole entryCode 0 &&
-  (checkFunctionLayout whole ec 0 &&
-    checkProgramHelpers p whole (List.zip hs p.helpers.toList) entryCode.size)
+  checkPlaced whole entryCode 0 && checkLabelsWithMap lmap entryCode 0 &&
+  (checkFunctionLayoutWithMap whole lmap ec 0 &&
+    checkProgramHelpersWithMap p whole lmap (List.zip hs p.helpers.toList) entryCode.size)
+
+/-- `validateMachineProgram` is extensionally equal to the linear-scan specification. -/
+theorem validateMachineProgram_eq (p : Program) (ec : FuncCert) (hs : List FuncCert) :
+    validateMachineProgram p ec hs =
+      (let whole := certifiedInsns p ec hs
+       let entryCode := generateFuncCodeWithAlloc ec.func ec.alloc
+       validateProgramRefinement p ec hs && checkEmission p.entry ec &&
+       checkEntryPrologue ec && checkFunction p ec &&
+       checkPlaced whole entryCode 0 && checkLabels whole entryCode 0 &&
+       (checkFunctionLayout whole ec 0 &&
+         checkProgramHelpers p whole (List.zip hs p.helpers.toList) entryCode.size)) := by
+  simp only [validateMachineProgram, checkLabelsWithMap_eq_checkLabels,
+    checkFunctionLayoutWithMap_eq_checkFunctionLayout,
+    checkProgramHelpersWithMap_eq_checkProgramHelpers]
 
 /-- Validator acceptance retains all previously established program checks. -/
 theorem validateMachineProgram_refinement (p : Program) (ec : FuncCert) (hs : List FuncCert)
@@ -481,7 +781,7 @@ theorem validateMachineProgram_entry (p : Program) (ec : FuncCert) (hs : List Fu
 theorem validateMachineProgram_placed (p : Program) (ec : FuncCert) (hs : List FuncCert)
     (h : validateMachineProgram p ec hs = true) :
     Placed (certifiedInsns p ec hs) 0 (generateFuncCodeWithAlloc ec.func ec.alloc).toList := by
-  simp only [validateMachineProgram, Bool.and_eq_true] at h
+  simp only [validateMachineProgram_eq, Bool.and_eq_true] at h
   exact checkPlaced_sound _ _ _ h.1.1.2 h.1.2
 
 /-- Every source or emitted entry block has both statement and terminator checks. -/
@@ -527,7 +827,7 @@ theorem entryPrologue_refines_whole (p : Program) (ec : FuncCert) (hs : List Fun
       z.frames = s.frames ∧ z.host = s.host ∧ Refines ec outer live ir (dataState z) := by
   have hc := validateMachineProgram_entry p ec hs h
   have hh := h
-  simp only [validateMachineProgram, Bool.and_eq_true] at hh
+  simp only [validateMachineProgram_eq, Bool.and_eq_true] at hh
   have hparams := (Bool.and_eq_true_iff.mp hh.1.1.1.2).1
   obtain ⟨hLen, hND, hDisj, hValid⟩ := checkParameters_sound ec hparams
   have hpath := (Bool.and_eq_true_iff.mp hc).2
@@ -737,7 +1037,7 @@ theorem ready_entry (p : Program) (ec : FuncCert) (hs : List FuncCert)
   simp only [beq_iff_eq] at he
   have hi := hr.1.1.1.1.1.1.1
   have hp := validateMachineProgram_entry p ec hs hv
-  simp only [validateMachineProgram, Bool.and_eq_true] at hv
+  simp only [validateMachineProgram_eq, Bool.and_eq_true] at hv
   apply ready_of_checks p _ p.entry ec 0 he.1.1.2 he.2 he.1.2 hr.1.2
     hv.1.1.2 hv.1.2 _ hv.1.1.1.2 hv.2.1
   simpa only [hi, ↓reduceIte] using hp
@@ -787,7 +1087,7 @@ theorem ready_helper (p : Program) (ec : FuncCert) (hs : List FuncCert) (name : 
   have hi := List.all_eq_true.mp hr.1.1.1.1.1.1.2 hf (List.mem_of_find?_eq_some hh)
   have hi' : hf.isEntry = false := by simpa only [Bool.not_eq_true'] using hi
   have hp := hv
-  simp only [validateMachineProgram, Bool.and_eq_true] at hp
+  simp only [validateMachineProgram_eq, Bool.and_eq_true] at hp
   obtain ⟨o, hplaced, hlabels, hpro, hfun, hlayout, hlabel⟩ :=
     helper_offset p _ _ _ hc hf hp.2.2 hpair
   refine ⟨hc, hhc, o, he.1.1.1.1, hname ▸ hlabel, ?_⟩

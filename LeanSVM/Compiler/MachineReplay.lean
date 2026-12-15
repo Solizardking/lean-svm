@@ -255,7 +255,7 @@ theorem MachineReplay.validateProgramRefinement (r : MachineReplay) :
 theorem MachineReplay.validateMachineProgram (r : MachineReplay) :
     ProgramEndToEnd.validateMachineProgram r.prog r.entryReplay.fc
       (r.helperReplays.map (·.fc)) = true := by
-  unfold ProgramEndToEnd.validateMachineProgram
+  rw [ProgramEndToEnd.validateMachineProgram_eq]
   simp only [Bool.and_eq_true]
   have hEntryPro : checkEntryPrologue r.entryReplay.fc = true := by
     have hp := r.entryReplay.hPrologue

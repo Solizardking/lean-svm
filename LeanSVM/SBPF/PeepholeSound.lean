@@ -1,7 +1,7 @@
 /-
   LeanSVM.SBPF.PeepholeSound — Verified straight-line peephole pass (`straightPairPass_sound`),
   composed multi-round optimizer `verifiedPeepholeOptimize`, universal soundness theorem
-  `peepholeOptimize_sound`, and `decide +kernel` concrete execution witnesses.
+  `verifiedPeepholeOptimize_sound`, and `decide +kernel` concrete execution witnesses.
 -/
 import LeanSVM.SBPF.PeepholeShrink
 import LeanSVM.SBPF.PeepholeBranchInv
@@ -265,7 +265,7 @@ theorem straightPairPass_sound (insns : Array Insn) (hU : uniqueLabels (labelNam
     simp only [machineRun, machineStep?, hRun, hRunT, hLt, hTge, ↓reduceDIte]
     exact ⟨hReg, hMem, hHost, hRo, rfl, hFrM, hFr, fun h => by cases h⟩
 
-/-! ### 3. Verified Multi-Round Peephole Optimizer & Universal `peepholeOptimize_sound` -/
+/-! ### 3. Verified Multi-Round Peephole Optimizer & Universal `verifiedPeepholeOptimize_sound` -/
 
 def verifiedPeepholeOptimizeRound (insns : Array Insn) : Array Insn :=
   straightPairPass (branchInvPass (fallthroughPass (shrinkPass insns)))
@@ -287,10 +287,11 @@ theorem verifiedPeepholeOptimize_labelNames (insns : Array Insn) :
     simp only [verifiedPeepholeOptimize]
     rw [verifiedPeepholeOptimize_labelNames _ n, verifiedPeepholeOptimizeRound_labelNames]
 
-/-- **THEOREM (`peepholeOptimize_sound`)**: Universal halting equivalence for multi-round
-    verified peephole optimization (`shrinkPass` + `fallthroughPass` + `branchInvPass` +
-    `straightPairPass`) under unique labels. -/
-theorem peepholeOptimize_sound (insns : Array Insn) :
+/-- **THEOREM (`verifiedPeepholeOptimize_sound`)**: Universal halting equivalence for multi-round
+    verified peephole optimization (`verifiedPeepholeOptimize`, composing `shrinkPass` +
+    `fallthroughPass` + `branchInvPass` + `straightPairPass`) under unique labels. Note that
+    default non-`--certify` compilation uses `SBPF.peepholeOptimize` in `Peephole.lean`. -/
+theorem verifiedPeepholeOptimize_sound (insns : Array Insn) :
     ∀ (rounds : Nat), uniqueLabels (labelNames insns.toList) = true →
       ∀ (rodata : ByteArray) (x : Input) (y : Output),
         MachineHalts (verifiedPeepholeOptimize insns rounds) rodata x y ↔
@@ -305,7 +306,7 @@ theorem peepholeOptimize_sound (insns : Array Insn) :
       simpa [branchInvPass, branchInvPassList_labelNames] using hU2
     have hUr : uniqueLabels (labelNames (verifiedPeepholeOptimizeRound insns).toList) = true := by
       simpa [verifiedPeepholeOptimizeRound_labelNames] using hU
-    have hIH := peepholeOptimize_sound (verifiedPeepholeOptimizeRound insns) n hUr rodata x y
+    have hIH := verifiedPeepholeOptimize_sound (verifiedPeepholeOptimizeRound insns) n hUr rodata x y
     have h4 := straightPairPass_sound (branchInvPass (fallthroughPass (shrinkPass insns))) hU3 rodata x y
     have h3 := branchInvPass_sound (fallthroughPass (shrinkPass insns)) hU2 rodata x y
     have h2 := fallthroughPass_sound (shrinkPass insns) hU1 rodata x y
@@ -348,6 +349,33 @@ theorem witness_peephole_exec_agrees :
     let s1 := machineRun samplePeepholeProg ByteArray.empty 30 st0
     let s2 := machineRun opt ByteArray.empty 30 st0
     s1.status = .halted ∧ s2.status = .halted ∧ s1.regs .r0 = 18 ∧ s2.regs .r0 = 18 := by
+  decide +kernel
+
+private def callLocalExitFusionProg : Array Insn :=
+  #[ .label "entrypoint"
+   , .alu64Imm .mov .r2 0
+   , .callLocal "callee"
+   , .alu64Reg .mov .r0 .r2
+   , .exit
+   , .label "callee"
+   , .alu64Imm .mov .r2 7
+   , .alu64Reg .mov .r0 .r2
+   , .exit ]
+
+/-- Regression witness for `callLocal` + non-`r0` write before `.exit`: original,
+    production `SBPF.peepholeOptimize`, and `verifiedPeepholeOptimize` all halt with `r0 = 7`. -/
+theorem witness_callLocal_exit_fusion_fixed :
+    let optProd := SBPF.peepholeOptimize callLocalExitFusionProg
+    let optVer := verifiedPeepholeOptimize callLocalExitFusionProg 2
+    let inp : Input := { ptr := 0x100, initMem := fun _ => 0, initStackSp := 0x2000, hostState := {} }
+    let st0 := initState inp
+    let sOrig := machineRun callLocalExitFusionProg ByteArray.empty 20 st0
+    let sProd := machineRun optProd ByteArray.empty 20 st0
+    let sVer := machineRun optVer ByteArray.empty 20 st0
+    uniqueLabels (labelNames callLocalExitFusionProg.toList) = true ∧
+    sOrig.status = .halted ∧ sOrig.regs .r0 = 7 ∧
+    sProd.status = .halted ∧ sProd.regs .r0 = 7 ∧
+    sVer.status = .halted ∧ sVer.regs .r0 = 7 := by
   decide +kernel
 
 end LeanSVM.SBPF.PeepholeSound

@@ -64,6 +64,9 @@ def overwritesRegWithoutReading (r : Reg) : Insn → Bool
 private def peepholePass (insns : Array Insn) : Array Insn × Bool := Id.run do
   -- Pre-scan labels that immediately point to `.exit` (for jump-to-exit forwarding!)
   -- and labels whose body is `mov64 r0, rK; exit` (for zero-overhead fallible call checks!).
+  let hasCallLocal : Bool := insns.any fun
+    | .callLocal _ => true
+    | _ => false
   let mut exitLabels : List String := []
   let mut movExitLabels : List (String × Reg) := []
   let n := insns.size
@@ -91,7 +94,8 @@ private def peepholePass (insns : Array Insn) : Array Insn × Bool := Id.run do
   let mut i := 0
   let mut dead := false
   let mut needR0ExitLabels : List String := []
-  while i < n do
+  for _ in [0:n] do
+    if i >= n then break
     let cur := insns[i]!
     -- Drop unreachable instructions after `exit` or `ja` until next label
     if dead then
@@ -123,7 +127,7 @@ private def peepholePass (insns : Array Insn) : Array Insn × Bool := Id.run do
         -- `mov64 rK, r0; jne rK, 0, L; <overwrites rK>` (where `L: mov64 r0, rK; exit`)
         -- -> `jne r0, 0, L__r0; <overwrites rK>` (eliminates hot-path `mov64 r1, r0`!)
         | .alu64Reg .mov k r0, .jccImm .ne k2 0 tgt, _ =>
-          if r0 == Reg.r0 && k == k2 && k != Reg.r0 && overwritesRegWithoutReading k nxt2 then
+          if !hasCallLocal && r0 == Reg.r0 && k == k2 && k != Reg.r0 && overwritesRegWithoutReading k nxt2 then
             if lookupMovExit tgt == some k then
               let r0Lbl := tgt ++ "__r0"
               if !needR0ExitLabels.contains tgt then
@@ -133,28 +137,28 @@ private def peepholePass (insns : Array Insn) : Array Insn × Bool := Id.run do
               i := i + 2
               continue
         | .alu64Imm .mov x imm, .alu64Reg .mov d x2, .exit =>
-          if d == Reg.r0 && x == x2 then
+          if (!hasCallLocal || x == Reg.r0) && d == Reg.r0 && x == x2 then
             out := out.push (.alu64Imm .mov Reg.r0 imm) |>.push .exit
             dead := true
             changed := true
             i := i + 3
             continue
         | .alu32Imm .mov x imm, .alu64Reg .mov d x2, .exit =>
-          if d == Reg.r0 && x == x2 then
+          if (!hasCallLocal || x == Reg.r0) && d == Reg.r0 && x == x2 then
             out := out.push (.alu32Imm .mov Reg.r0 imm) |>.push .exit
             dead := true
             changed := true
             i := i + 3
             continue
         | .lddw x imm, .alu64Reg .mov d x2, .exit =>
-          if d == Reg.r0 && x == x2 then
+          if (!hasCallLocal || x == Reg.r0) && d == Reg.r0 && x == x2 then
             out := out.push (.lddw Reg.r0 imm) |>.push .exit
             dead := true
             changed := true
             i := i + 3
             continue
         | .alu64Reg .mov x y, .alu64Reg .mov d x2, .exit =>
-          if d == Reg.r0 && x == x2 then
+          if (!hasCallLocal || x == Reg.r0) && d == Reg.r0 && x == x2 then
             out := out.push (.alu64Reg .mov Reg.r0 y) |>.push .exit
             dead := true
             changed := true
@@ -162,7 +166,7 @@ private def peepholePass (insns : Array Insn) : Array Insn × Bool := Id.run do
             continue
         -- Zero-extending copy narrowing on exit: `mov32 x, x; mov64 r0, x; exit` -> `mov32 r0, x; exit`!
         | .alu32Reg .mov x x1, .alu64Reg .mov d x2, .exit =>
-          if d == Reg.r0 && x == x1 && x == x2 then
+          if (!hasCallLocal || x == Reg.r0) && d == Reg.r0 && x == x1 && x == x2 then
             out := out.push (.alu32Reg .mov Reg.r0 x) |>.push .exit
             dead := true
             changed := true
@@ -307,7 +311,8 @@ private def peepholePass (insns : Array Insn) : Array Insn × Bool := Id.run do
     else Id.run do
       let mut res : Array Insn := Array.emptyWithCapacity (out.size + needR0ExitLabels.length)
       let mut j := 0
-      while j < out.size do
+      for _ in [0:out.size] do
+        if j >= out.size then break
         match out[j]! with
         | .label lbl =>
           if needR0ExitLabels.contains lbl && j + 2 < out.size then

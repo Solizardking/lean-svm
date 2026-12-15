@@ -390,6 +390,43 @@ private def w2Check : Bool :=
 theorem witness2_reentrant_depth2 : w2Check = true := by
   decide +kernel
 
+/-- Non-breaking variant of `marshalCpiCalleeStateWith` that propagates the caller's
+    `linkedCalleeProgs` (plus optional `extraLinked` program IDs) into the callee `SvmState`. -/
+def marshalCpiCalleeStateWithLinked (calleeProgId : Pubkey) (caller : SvmState)
+    (inv : CpiInvocation) (innerCpi : VerifyCpiHandler)
+    (extraLinked : List (List UInt8) := []) : Option SvmState :=
+  (marshalCpiCalleeStateWith calleeProgId caller.mem inv innerCpi).map fun cs =>
+    { cs with linkedCalleeProgs := extraLinked ++ caller.linkedCalleeProgs }
+
+theorem marshalCpiCalleeStateWithLinked_linked (calleeProgId : Pubkey) (caller : SvmState)
+    (inv : CpiInvocation) (innerCpi : VerifyCpiHandler)
+    (extraLinked : List (List UInt8)) (cs : SvmState)
+    (h : marshalCpiCalleeStateWithLinked calleeProgId caller inv innerCpi extraLinked = some cs) :
+    cs.linkedCalleeProgs = extraLinked ++ caller.linkedCalleeProgs := by
+  unfold marshalCpiCalleeStateWithLinked at h
+  cases hM : marshalCpiCalleeStateWith calleeProgId caller.mem inv innerCpi with
+  | none => simp [hM] at h
+  | some cs0 =>
+    simp only [hM, Option.map_some, Option.some.injEq] at h
+    subst h
+    rfl
+
+theorem marshalCpiCalleeStateWithLinked_sysvars (calleeProgId : Pubkey) (caller : SvmState)
+    (inv : CpiInvocation) (innerCpi : VerifyCpiHandler)
+    (extraLinked : List (List UInt8)) (cs : SvmState)
+    (h : marshalCpiCalleeStateWithLinked calleeProgId caller inv innerCpi extraLinked = some cs) :
+    ∃ cs0, marshalCpiCalleeStateWith calleeProgId caller.mem inv innerCpi = some cs0 ∧
+      cs.mem = cs0.mem ∧ cs.cpiHandler = cs0.cpiHandler ∧
+      cs.slot = inv.slot ∧ cs.unixTimestamp = inv.unixTimestamp ∧ cs.rent = inv.rent := by
+  unfold marshalCpiCalleeStateWithLinked at h
+  cases hM : marshalCpiCalleeStateWith calleeProgId caller.mem inv innerCpi with
+  | none => simp [hM] at h
+  | some cs0 =>
+    simp only [hM, Option.map_some, Option.some.injEq] at h
+    subst h
+    obtain ⟨hSlot, _, _, _, hUTs, hRent⟩ := marshalCpiCalleeStateWith_sysvars hM
+    exact ⟨cs0, rfl, rfl, rfl, hSlot, hUTs, hRent⟩
+
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM
   (Hygiene.auditNamespace "LeanSVM.Verify.CalleeLinkDepth.")

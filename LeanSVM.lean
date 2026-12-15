@@ -60,3 +60,14 @@ import LeanSVM.Compiler.SourceSimulationControl
 import LeanSVM.Compiler.SourceSimulationGen
 import LeanSVM.Compiler.StrictElfDischarge
 import LeanSVM.Compiler.StrictElfDischargeCursor
+import LeanSVM.SBPF.RawBytes
+import LeanSVM.SBPF.RawDecoder
+import LeanSVM.SBPF.AssembleBridge
+import LeanSVM.SBPF.AssembleSound
+import LeanSVM.SBPF.PeepholeBisim
+import LeanSVM.SBPF.PeepholeShrink
+import LeanSVM.SBPF.PeepholeControl
+import LeanSVM.SBPF.PeepholeBranchInv
+import LeanSVM.SBPF.PeepholePair
+import LeanSVM.SBPF.PeepholePairPass
+import LeanSVM.SBPF.PeepholeSound

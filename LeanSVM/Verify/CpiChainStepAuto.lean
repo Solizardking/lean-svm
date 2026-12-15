@@ -440,7 +440,7 @@ private structure MarketLayout (mem : Memory) (inv : CpiInvocation) (info : CpiA
   fit : 0 < info.dataLen.toNat
   endPtr : info.dataPtr.toNat + info.dataLen.toNat ≤ 2 ^ 64
   separate : ¬ inSpan info.lamportsPtr 8 info.dataPtr
-  canonical : ∀ other ∈ inv.infos, cpiMetaAllowsWrite mem inv other = true → other = info
+  canonical : ∀ other ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv other = true → other = info
   spans : ∀ p, STACK_MEM_HI.toNat ≤ p.toNat →
     (inSpanNat info.ownerPtr 32 p ∨ inSpanNat (info.infoPtr + 16) 8 p ∨
       inSpanNat (info.lamportsPtr + 8) 8 p ∨ inSpanNat info.dataPtr info.dataLen.toNat p ∨
@@ -507,7 +507,7 @@ private theorem marketFaithful (core authority caller : Pubkey) :
     exact ((by simpa using byte : commitCpiCalleeWritable mem inv t info.dataPtr = _).trans
       (marketPublished marshal layout.payload ((calleeEntryOfProgram_ok0_iff ..).mp run))).symm
   · intro p _mode high _ clean
-    have outside (j : CpiAccountInfo) (hj : j ∈ inv.infos) (hw : cpiMetaAllowsWrite mem inv j = true) :
+    have outside (j : CpiAccountInfo) (hj : j ∈ cpiInfoPool inv) (hw : cpiMetaAllowsWrite mem inv j = true) :
         ¬ (inSpanNat j.ownerPtr 32 p ∨ inSpanNat (j.infoPtr + 16) 8 p ∨
           inSpanNat (j.lamportsPtr + 8) 8 p ∨ inSpanNat j.dataPtr j.dataLen.toNat p ∨
           inSpan j.lamportsPtr 8 p) := by

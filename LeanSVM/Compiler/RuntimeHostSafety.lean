@@ -430,8 +430,8 @@ theorem hostWitness_hostSafe : HostSafe hostWitnessProg hostWitnessCert [] hostW
   rw [hMem0] at hAg ⊢
   have hAcc0 : memReadU64 machMem ACC_MEM_LO = 0 :=
     (eqU64 hAg (vsh0 8 hAccVis)).symm.trans rfl
-  have hSlots0 : decodeCpiCallerSlots (fun _ => 0) = [] := rfl
-  have hSlotsM : decodeCpiCallerSlots machMem = [] := by
+  have hSlots0 : decodeCpiCallerSlots (fun _ => 0) env.callerSlotOrigDataLens = [] := rfl
+  have hSlotsM : decodeCpiCallerSlots machMem env.callerSlotOrigDataLens = [] := by
     simp [decodeCpiCallerSlots, hAcc0]
   exact
     { handler := hEnv, baselineNone := (reach_host_handlers hr).2.2 rfl,

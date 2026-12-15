@@ -76,7 +76,7 @@ theorem specs_getElem {k : Nat} (hk : k < resolved.length) :
   rw [hEq, List.getElem_map]
 theorem resolved_keys_eq : resolved.map (cpiInfoKey origMem) = metas.map (cpiMetaKey origMem) := by
   rw [resolveCpiInfos_keys_eq h.resolved_eq, h.metas_eq]
-theorem resolved_mem_subset : ∀ info ∈ resolved, info ∈ inv.infos := resolveCpiInfos_mem_subset h.resolved_eq
+theorem resolved_mem_subset : ∀ info ∈ resolved, info ∈ cpiInfoPool inv := resolveCpiInfos_mem_subset h.resolved_eq
 theorem metaAllowsWrite_true (hPriv : cpiPrivilegesValid origMem inv = true) {i : Nat} (hi : i < resolved.length)
     (hW : (metas[i]'(h.resolved_length ▸ hi)).isWritable = true)
     (hCallerW : (cpiCallerPrivileges inv.callerSlotPrivileges origMem (resolved[i]'hi)).2 = true) :

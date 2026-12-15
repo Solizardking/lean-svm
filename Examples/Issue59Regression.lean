@@ -134,7 +134,9 @@ private theorem sysInvokeSignedC_rejects_dirty_baseline
     (hBad : (ixPtr == 0 || (infosLen != 0 && infosPtr == 0) || infosLen > 255) = false)
     (hPriv : cpiPrivilegesValid s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = true)
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent s.callerSlotOrigDataLens) = true)
     (hBase : s.cpiBaselineMem = some base)
     (hDirty : cpiDirectDiffValid base s.mem s.callerProgramId s.cpiBaselineSlots = false) :
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s := by
@@ -144,7 +146,7 @@ private theorem sysInvokeSignedC_rejects_dirty_baseline
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
         s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
         s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
-        s.unixTimestamp s.rent) = true := hPriv
+        s.unixTimestamp s.rent s.callerSlotOrigDataLens) = true := hPriv
   rw [hPriv']
   simp only [Bool.not_true, Bool.false_or]
   split
@@ -158,7 +160,7 @@ private theorem committed_writeback_rejection_preserves_caller
       (let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
-         s.unixTimestamp s.rent
+         s.unixTimestamp s.rent s.callerSlotOrigDataLens
        !(ixPtr == 0 || (infosLen != 0 && infosPtr == 0) || infosLen > 255) &&
        cpiPrivilegesValid s.mem inv &&
        s.cpiBaselineMem.isNone &&
@@ -181,15 +183,15 @@ private theorem committed_writeback_rejection_preserves_caller
       have h1 : (s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
           s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
           s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
-          s.unixTimestamp s.rent)).1 = 0 := hRc0
+          s.unixTimestamp s.rent s.callerSlotOrigDataLens)).1 = 0 := hRc0
       have h2 : cpiCommittedWritebackOk s.mem (s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr
           infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
           s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
-          s.unixTimestamp s.rent)).2
+          s.unixTimestamp s.rent s.callerSlotOrigDataLens)).2
           (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
             s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
             s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
-            s.unixTimestamp s.rent) = false := hComF
+            s.unixTimestamp s.rent s.callerSlotOrigDataLens) = false := hComF
       rw [h1, h2, hMode]
       rfl
 

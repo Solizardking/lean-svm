@@ -101,6 +101,7 @@ theorem writePda3Sbuf_spec
       stSbuf.callerSlotPrivileges = s.callerSlotPrivileges ∧
       stSbuf.cpiBaselineMem = s.cpiBaselineMem ∧ stSbuf.cpiBaselineSlots = s.cpiBaselineSlots ∧
       stSbuf.linkedCalleeProgs = s.linkedCalleeProgs ∧
+      stSbuf.callerSlotOrigDataLens = s.callerSlotOrigDataLens ∧
       stSbuf.readU64 (sbuf + 0) = src ∧ stSbuf.readU64 (sbuf + 8) = mint ∧
       stSbuf.readU64 (sbuf + 16) = dst ∧ stSbuf.readU64 (sbuf + 24) = auth ∧
       stSbuf.readU32 seedBuf = tagU32 ∧ stSbuf.readU8 (seedBuf + 4) = bump ∧
@@ -117,11 +118,12 @@ theorem writePda3Sbuf_spec
       t.callerProgramId = s.callerProgramId ∧ t.txDataAllocated = s.txDataAllocated ∧
       t.callerSlotPrivileges = s.callerSlotPrivileges ∧
       t.cpiBaselineMem = s.cpiBaselineMem ∧ t.cpiBaselineSlots = s.cpiBaselineSlots ∧
-      t.linkedCalleeProgs = s.linkedCalleeProgs := by
+      t.linkedCalleeProgs = s.linkedCalleeProgs ∧
+      t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by
     unfold pda3Buffer CPI.writePdaSigner3 at run
     cases run
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨slot, stamp, epoch, sp, cpi, cid, alloc, priv, hBase, hSlots, hLinked⟩ := metadata
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  obtain ⟨slot, stamp, epoch, sp, cpi, cid, alloc, priv, hBase, hSlots, hLinked, hOrig⟩ := metadata
   have extend {α : Type} (k : Ptr → Ptr → SolanaM α) (r : α) (u : SvmState) (hk : k sbuf signersArr t = .ok r u) :
       pda3Buffer src mint dst auth tagU32 keySeedPtr bump k s = .ok r u := by
     unfold pda3Buffer CPI.writePdaSigner3 at run ⊢
@@ -135,7 +137,7 @@ theorem writePda3Sbuf_spec
     rw [hs₁]
     rfl
   simp only [seedBuf, seedsArr, signersArr, u64_add_assoc, UInt64.reduceAdd, u64_add_0] at *
-  refine ⟨t, extend, slot, stamp, epoch, sp, cpi, cid, alloc, priv, hBase, hSlots, hLinked,
+  refine ⟨t, extend, slot, stamp, epoch, sp, cpi, cid, alloc, priv, hBase, hSlots, hLinked, hOrig,
     ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals
     try rw [baseEq]
@@ -211,11 +213,12 @@ private theorem SameClockStack.trans {s t u : SvmState} (h : SameClockStack s t)
 
 private def SameCpiCfg (s t : SvmState) : Prop :=
   t.cpiBaselineMem = s.cpiBaselineMem ∧ t.cpiBaselineSlots = s.cpiBaselineSlots ∧
-    t.linkedCalleeProgs = s.linkedCalleeProgs
+    t.linkedCalleeProgs = s.linkedCalleeProgs ∧
+    t.callerSlotOrigDataLens = s.callerSlotOrigDataLens
 
 private theorem SameCpiCfg.trans {s t u : SvmState} (h : SameCpiCfg s t) (k : SameCpiCfg t u) :
     SameCpiCfg s u :=
-  ⟨k.1.trans h.1, k.2.1.trans h.2.1, k.2.2.trans h.2.2⟩
+  ⟨k.1.trans h.1, k.2.1.trans h.2.1, k.2.2.1.trans h.2.2.1, k.2.2.2.trans h.2.2.2⟩
 
 private theorem metaListClock (entries : List (AccountView × UInt8 × UInt8)) (p : Ptr)
     {s t : SvmState} (run : writeMetasList p entries s = .ok () t) : SameClockStack s t := by
@@ -264,12 +267,12 @@ private theorem metaListCpiCfg (entries : List (AccountView × UInt8 × UInt8)) 
   induction entries generalizing p s t with
   | nil =>
     cases run
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl⟩
   | cons e rest ih =>
     obtain ⟨_, u, head, tail⟩ := (bind_ok_iff ..).mp run
     have same : SameCpiCfg s u := by
       cases head
-      exact ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl⟩
     exact same.trans (ih (p + 16) tail)
 
 private theorem infoListCpiCfg (accounts : List AccountView) (p : Ptr)
@@ -277,12 +280,12 @@ private theorem infoListCpiCfg (accounts : List AccountView) (p : Ptr)
   induction accounts generalizing p s t with
   | nil =>
     cases run
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl⟩
   | cons acc rest ih =>
     obtain ⟨_, u, head, tail⟩ := (bind_ok_iff ..).mp run
     have same : SameCpiCfg s u := by
       cases head
-      exact ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl⟩
     exact same.trans (ih (p + 56) tail)
 
 private theorem cpiMetaFlagsValid_congr {m1 m2 : Ptr → UInt8} :
@@ -409,6 +412,7 @@ theorem writeTransferCheckedBuf_spec
       sPre.callerSlotPrivileges = st.callerSlotPrivileges ∧
       sPre.cpiBaselineMem = st.cpiBaselineMem ∧
       sPre.cpiBaselineSlots = st.cpiBaselineSlots ∧ sPre.linkedCalleeProgs = st.linkedCalleeProgs ∧
+      sPre.callerSlotOrigDataLens = st.callerSlotOrigDataLens ∧
       memReadU64 sPre.mem buf = AccountView.keyPtr tokProg ∧ memReadU64 sPre.mem (buf + 8) = metas ∧
       memReadU64 sPre.mem (buf + 16) = 4 ∧ memReadU64 sPre.mem (buf + 24) = data ∧ memReadU64 sPre.mem (buf + 32)
         = 10 ∧ sPre.mem data = 12 ∧ memReadU64 sPre.mem (data + 1) = amount ∧ sPre.mem (data + 9) = dec ∧
@@ -482,10 +486,10 @@ theorem writeTransferCheckedBuf_spec
     exact ⟨rfl, rfl, rfl, rfl⟩
   have afterDCfg : SameCpiCfg alloc sd := by
     rw [halloc₃, halloc₂, halloc₁]
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl⟩
   have afterIxCfg : SameCpiCfg si t := by
     cases instr
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl⟩
   have bufMeta := afterD.trans ((metaListClock _ _ ms).trans ((infoListClock _ _ is).trans afterIx))
   have bufPriv : t.callerSlotPrivileges = st.callerSlotPrivileges := by
     have hD : sd.callerSlotPrivileges = st.callerSlotPrivileges := by
@@ -498,7 +502,7 @@ theorem writeTransferCheckedBuf_spec
   refine ⟨t, ?_, bufMeta.1, bufMeta.2.1, bufMeta.2.2.1, bufMeta.2.2.2,
     tc.trans (ic.trans (mc.trans sdMeta.1)), ti.trans (ii.trans (mi.trans sdMeta.2.1)),
     ta.trans (ia.trans (ma.trans sdMeta.2.2)), bufPriv,
-    bufCfg.1, bufCfg.2.1, bufCfg.2.2,
+    bufCfg.1, bufCfg.2.1, bufCfg.2.2.1, bufCfg.2.2.2,
     pk, mp, nm, dp, dl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro α k r u hk
     unfold transferCheckedBuffer
@@ -1100,7 +1104,7 @@ private theorem transfer_priv_ok {s pre : SvmState} {inv : CpiInvocation}
       [⟨src.keyPtr, true, false⟩, ⟨mint.keyPtr, false, false⟩,
         ⟨dst.keyPtr, true, false⟩, ⟨auth.keyPtr, false, true⟩])
     (_hInfos : inv.infos = [si, mi, di, ai])
-    (hSlots : inv.callerSlots = decodeCpiCallerSlots pre.mem)
+    (hSlots : inv.callerSlots = decodeCpiCallerSlots pre.mem s.callerSlotOrigDataLens)
     (hAgree : ∀ x, STACK_MEM_HI.toNat ≤ x.toNat → pre.mem x = s.mem x)
     (hSrcFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si)
     (hMintFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr) = some mi)
@@ -1184,6 +1188,7 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     (hBase : st.cpiBaselineMem = s.cpiBaselineMem)
     (hSlots : st.cpiBaselineSlots = s.cpiBaselineSlots)
     (hLinked : st.linkedCalleeProgs = s.linkedCalleeProgs)
+    (hOrig : st.callerSlotOrigDataLens = s.callerSlotOrigDataLens)
     (sign : ∀ (pre : SvmState),
       (∀ x, ¬ inSpanNat (st.stackSp - 344) 344 x → pre.mem x = st.mem x) →
       (∀ x, STACK_MEM_HI.toNat ≤ x.toNat → pre.mem x = s.mem x) →
@@ -1222,7 +1227,7 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     · exact destH.mono (by decide)
     · exact authH
   obtain ⟨pre, runBuf, stackPre, slotPre, timePre, epochPre, handPre, pidPre, usagePre, privPre,
-      preBase, preSlots, preLinked,
+      preBase, preSlots, preLinked, preOrig,
       ixKey, ixMetas, ixCount, ixData, ixLen, opcode, amt, decimals, metaList, infoList,
       metaFlags, bufFrame⟩ :=
     writeTransferCheckedBuf_spec st token src mint dst auth amount dec (by omega) hi
@@ -1248,6 +1253,7 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
   let inv := decodeCpiInvocation pre.mem buf infos 4 signers count
     pre.callerProgramId pre.txDataAllocated pre.callerSlotPrivileges
     pre.slot pre.epochStartTimestamp pre.epoch pre.leaderScheduleEpoch pre.unixTimestamp pre.rent
+    pre.callerSlotOrigDataLens
   have invKey : inv.progKeyPtr = token.keyPtr := ixKey
   have invData : inv.dataPtr = data := ixData
   have invLen : inv.dataLen = 10 := ixLen
@@ -1461,7 +1467,8 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     have hInvFlags : cpiMetaFlagsValid pre.mem inv.metasPtr inv.metasLen.toNat = true := by
       rw [invMetas, invCount]
       exact metaFlags
-    refine transfer_priv_ok hSeedsValid guard hMLenNz hInvFlags actualMetas actualInfos rfl above
+    refine transfer_priv_ok hSeedsValid guard hMLenNz hInvFlags actualMetas actualInfos
+      (by simp [inv, decodeCpiInvocation, preOrig, hOrig]) above
       hSrcFind hMintFind hDstFind hAuthFind0 sw dw hAi0Priv
       input.sourceSlotOk input.mintSlotOk input.destSlotOk input.authSlotOk
       rfl rfl rfl rfl rfl rfl hAi0Key (fun cs hLookupCs hCsKey => ?_)
@@ -1471,14 +1478,20 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
       rcases input.authSlotOk with ⟨_, hEmpFn⟩ | ⟨csA, _, _, hCsAKey, hCsALam, hFindA⟩
       · have hEmp := hEmpFn pre.mem above
         unfold cpiCallerSlotLookup at hLookupCs
-        change (decodeCpiCallerSlots pre.mem).find? _ = some cs at hLookupCs
-        rw [hEmp] at hLookupCs
-        cases hLookupCs
+        have hLookupCs' :
+            (decodeCpiCallerSlots pre.mem s.callerSlotOrigDataLens).find?
+              (fun cs' => memEq32 pre.mem cs'.info.keyPtr auth.keyPtr) = some cs := by
+          simpa [inv, decodeCpiInvocation, preOrig, hOrig] using hLookupCs
+        rw [hEmp] at hLookupCs'
+        cases hLookupCs'
       · have hEqCs : csA = cs := by
           unfold cpiCallerSlotLookup at hLookupCs
-          change (decodeCpiCallerSlots pre.mem).find? _ = some cs at hLookupCs
-          rw [hFindA pre.mem above] at hLookupCs
-          exact Option.some.inj hLookupCs
+          have hLookupCs' :
+              (decodeCpiCallerSlots pre.mem s.callerSlotOrigDataLens).find?
+                (fun cs' => memEq32 pre.mem cs'.info.keyPtr auth.keyPtr) = some cs := by
+            simpa [inv, decodeCpiInvocation, preOrig, hOrig] using hLookupCs
+          rw [hFindA pre.mem above] at hLookupCs'
+          exact Option.some.inj hLookupCs'
         subst hEqCs
         unfold cpiCallerPrivileges
         rw [hCsAKey, hCsALam]
@@ -1856,7 +1869,7 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
             ((inAccMem_data (len := 165) destH).add_toNat (by decide)) hd
       rw [show decodeCpiInvocation pre.mem buf infos 4 signers count pre.callerProgramId
         pre.txDataAllocated pre.callerSlotPrivileges pre.slot pre.epochStartTimestamp pre.epoch
-        pre.leaderScheduleEpoch pre.unixTimestamp pre.rent = inv from rfl]
+        pre.leaderScheduleEpoch pre.unixTimestamp pre.rent pre.callerSlotOrigDataLens = inv from rfl]
       rw [cpiAddrWritable_mono_mode _ _ _ _ _ allow]
       rfl
     · rw [outside x h]
@@ -1889,6 +1902,7 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     (hBase : st.cpiBaselineMem = s.cpiBaselineMem)
     (hSlots : st.cpiBaselineSlots = s.cpiBaselineSlots)
     (hLinked : st.linkedCalleeProgs = s.linkedCalleeProgs)
+    (hOrig : st.callerSlotOrigDataLens = s.callerSlotOrigDataLens)
     (sign : ∀ (pre : SvmState),
       (∀ x, ¬ inSpanNat (st.stackSp - 344) 344 x → pre.mem x = st.mem x) →
       (∀ x, STACK_MEM_HI.toNat ≤ x.toNat → pre.mem x = s.mem x) →
@@ -1927,7 +1941,7 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     · exact destH.mono (by decide)
     · exact authH
   obtain ⟨pre, runBuf, stackPre, slotPre, timePre, epochPre, handPre, pidPre, usagePre, privPre,
-      preBase, preSlots, preLinked,
+      preBase, preSlots, preLinked, preOrig,
       ixKey, ixMetas, ixCount, ixData, ixLen, opcode, amt, decimals, metaList, infoList,
       metaFlags, bufFrame⟩ :=
     writeTransferCheckedBuf_spec st token src mint dst auth amount dec (by omega) hi
@@ -1953,6 +1967,7 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
   let inv := decodeCpiInvocation pre.mem buf infos 4 signers count
     pre.callerProgramId pre.txDataAllocated pre.callerSlotPrivileges
     pre.slot pre.epochStartTimestamp pre.epoch pre.leaderScheduleEpoch pre.unixTimestamp pre.rent
+    pre.callerSlotOrigDataLens
   have invKey : inv.progKeyPtr = token.keyPtr := ixKey
   have invData : inv.dataPtr = data := ixData
   have invLen : inv.dataLen = 10 := ixLen
@@ -2114,7 +2129,8 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     have hInvFlags : cpiMetaFlagsValid pre.mem inv.metasPtr inv.metasLen.toNat = true := by
       rw [invMetas, invCount]
       exact metaFlags
-    refine transfer_priv_ok hSeedsValid guard hMLenNz hInvFlags actualMetas actualInfos rfl above
+    refine transfer_priv_ok hSeedsValid guard hMLenNz hInvFlags actualMetas actualInfos
+      (by simp [inv, decodeCpiInvocation, preOrig, hOrig]) above
       hSrcFind hMintFind hDstFind hAuthFind0 sw dw hAi0Priv
       input.sourceSlotOk input.mintSlotOk input.destSlotOk input.authSlotOk
       rfl rfl rfl rfl rfl rfl hAi0Key (fun cs _ hCsKey => ?_)
@@ -2471,7 +2487,7 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
             ((inAccMem_data (len := 165) destH).add_toNat (by decide)) hd
       rw [show decodeCpiInvocation pre.mem buf infos 4 signers count pre.callerProgramId
         pre.txDataAllocated pre.callerSlotPrivileges pre.slot pre.epochStartTimestamp pre.epoch
-        pre.leaderScheduleEpoch pre.unixTimestamp pre.rent = inv from rfl]
+        pre.leaderScheduleEpoch pre.unixTimestamp pre.rent pre.callerSlotOrigDataLens = inv from rfl]
       rw [cpiAddrWritable_mono_mode _ _ _ _ _ allow]
       rfl
     · rw [outside x h]
@@ -2526,7 +2542,7 @@ theorem tokenTransferCheckedSigned_succeeds {s : SvmState} {token src mint dst a
   have maxSp : STACK_MEM_HI.toNat = 0x300000000 := rfl
   have authH := input.authoritySpan
   obtain ⟨st, extend, slot, stamp, epoch, sp, handler, caller, alloc, privSt,
-    hBase, hSlots, hLinked, h0, h1, h2, h3, tTag, tBump,
+    hBase, hSlots, hLinked, hOrig, h0, h1, h2, h3, tTag, tBump,
     se0, se1, se2, se3, se4, se5, sg0, sg1, mem⟩ :=
     writePda3Sbuf_spec s src mint dst auth tag seed bump (by omega)
   let p := s.stackSp - 104
@@ -2564,7 +2580,7 @@ theorem tokenTransferCheckedSigned_succeeds {s : SvmState} {token src mint dst a
   have count : (if (p + 88) == 0 then (0 : UInt64) else 1) = 1 := by
     simp [nonzeroPtr (p := p + 88) (by omega)]
   obtain ⟨⟨⟩, post, exec, balances⟩ := transferInvoke (st := st) (signers := p + 88)
-    input stRoom frame handler alloc privSt caller hBase hSlots hLinked fun pre out above pid => by
+    input stRoom frame handler alloc privSt caller hBase hSlots hLinked hOrig fun pre out above pid => by
       have hNz : (p + 88 == 0) = false := beq_false_of_ne (nonzeroPtr (p := p + 88) (by omega))
       simp only [hNz, Bool.false_eq_true, ↓reduceIte]
       exact signed pre out above pid
@@ -2596,7 +2612,7 @@ theorem tokenTransferCheckedSigned_succeeds_general
   have maxSp : STACK_MEM_HI.toNat = 0x300000000 := rfl
   have authH := input.authoritySpan
   obtain ⟨st, extend, slot, stamp, epoch, sp, handler, caller, alloc, privSt,
-    hBase, hSlots, hLinked, h0, h1, h2, h3, tTag, tBump,
+    hBase, hSlots, hLinked, hOrig, h0, h1, h2, h3, tTag, tBump,
     se0, se1, se2, se3, se4, se5, sg0, sg1, mem⟩ :=
     writePda3Sbuf_spec s src mint dst auth tag seed bump (by omega)
   let p := s.stackSp - 104
@@ -2639,7 +2655,7 @@ theorem tokenTransferCheckedSigned_succeeds_general
     simp [beq_eq_false_iff_ne.mpr hNe]
   obtain ⟨⟨⟩, post, exec, balances⟩ :=
     transferInvokeSignedGeneral (st := st) (signers := p + 88) input stRoom frame handler alloc privSt
-      caller hBase hSlots hLinked
+      caller hBase hSlots hLinked hOrig
       (fun pre out above pid => by
         have hNe : p + 88 ≠ 0 := by
           apply nonzeroPtr
@@ -2664,6 +2680,7 @@ private theorem accountBufferRun (s : SvmState) (src mint dst auth : AccountView
       st.callerSlotPrivileges = s.callerSlotPrivileges ∧
       st.callerProgramId = s.callerProgramId ∧ st.cpiBaselineMem = s.cpiBaselineMem ∧
       st.cpiBaselineSlots = s.cpiBaselineSlots ∧ st.linkedCalleeProgs = s.linkedCalleeProgs ∧
+      st.callerSlotOrigDataLens = s.callerSlotOrigDataLens ∧
       st.slot = s.slot ∧ st.unixTimestamp = s.unixTimestamp ∧ st.epoch = s.epoch ∧
       st.readU64 (p + 0) = src ∧ st.readU64 (p + 8) = mint ∧
       st.readU64 (p + 16) = dst ∧ st.readU64 (p + 24) = auth ∧
@@ -2677,10 +2694,11 @@ private theorem accountBufferRun (s : SvmState) (src mint dst auth : AccountView
       st.callerSlotPrivileges = s.callerSlotPrivileges ∧
       st.callerProgramId = s.callerProgramId ∧ st.cpiBaselineMem = s.cpiBaselineMem ∧
       st.cpiBaselineSlots = s.cpiBaselineSlots ∧ st.linkedCalleeProgs = s.linkedCalleeProgs ∧
+      st.callerSlotOrigDataLens = s.callerSlotOrigDataLens ∧
       st.slot = s.slot ∧ st.unixTimestamp = s.unixTimestamp ∧ st.epoch = s.epoch := by
     unfold accountBuffer at run
     cases run
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   have extend {α : Type} (k : Ptr → SolanaM α) (r : α) (t : SvmState) (h : k buf st = .ok r t) :
       accountBuffer src mint dst auth k s = .ok r t := by
     unfold accountBuffer at run ⊢
@@ -2701,7 +2719,8 @@ private theorem accountBufferRun (s : SvmState) (src mint dst auth : AccountView
   refine ⟨st, extend, metadata.1, metadata.2.1, metadata.2.2.1, metadata.2.2.2.1,
     metadata.2.2.2.2.1, metadata.2.2.2.2.2.1, metadata.2.2.2.2.2.2.1,
     metadata.2.2.2.2.2.2.2.1, metadata.2.2.2.2.2.2.2.2.1,
-    metadata.2.2.2.2.2.2.2.2.2.1, metadata.2.2.2.2.2.2.2.2.2.2,
+    metadata.2.2.2.2.2.2.2.2.2.1, metadata.2.2.2.2.2.2.2.2.2.2.1,
+    metadata.2.2.2.2.2.2.2.2.2.2.2,
     ?_, ?_, ?_, ?_, ?_⟩
   · rw [base]
     change st.readU64 (p + 0) = src
@@ -2727,7 +2746,7 @@ theorem tokenTransferChecked_succeeds {s : SvmState} {token src mint dst auth : 
       splBalance t src = splBalance s src - amount ∧ splBalance t dst = splBalance s dst + amount) := by
   have lo := room.1
   have hi := room.2
-  obtain ⟨st, extend, sp, hand, budget, privSt, caller, hBase, hSlots, hLinked,
+  obtain ⟨st, extend, sp, hand, budget, privSt, caller, hBase, hSlots, hLinked, hOrig,
       slot, stamp, epoch, h0, h1, h2, h3, frame⟩ :=
     accountBufferRun s src mint dst auth room
   have sn : st.stackSp.toNat = s.stackSp.toNat - 32 := by
@@ -2735,7 +2754,7 @@ theorem tokenTransferChecked_succeeds {s : SvmState} {token src mint dst auth : 
     rfl
   have stRoom : StackRoom st 345 := ⟨by omega, by omega⟩
   obtain ⟨⟨⟩, post, exec, balances⟩ := transferInvoke (signers := 0) input stRoom frame hand budget
-    privSt caller hBase hSlots hLinked (fun _ _ _ _ => by simp [signer])
+    privSt caller hBase hSlots hLinked hOrig (fun _ _ _ _ => by simp [signer])
   refine ⟨(), post, ⟨?_, ?_, Nat.le_trans exec.spGe (by omega),
     exec.slotEq.trans slot, exec.clockUnixTs.trans stamp, exec.clockEpoch.trans epoch⟩, balances⟩
   · rw [tokenTransferChecked_eq_body]

@@ -541,7 +541,9 @@ private theorem systemAllocateSigned_prep_and_frame
   have hPrepSlot : sPrep.slot = s0.slot := by
     rw [hPSl, writeInstruction_slot hIx, writeAccountInfo_slot hI, writeMeta_slot hM, hsA]; rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + 128 + 56) 1
-    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges sPrep.slot
+    sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch sPrep.unixTimestamp
+    sPrep.rent sPrep.callerSlotOrigDataLens
   have hIxEq : ∀ c : UInt64, c.toNat + 8 ≤ 40 → memReadU64 sPrep.mem (b + c) = sIx.readU64 (b + c) := fun c hc => by
     have hbc := u64_add_toNat_noWrap (a := b) (b := c) (by omega); rw [memReadU64_eq_readU64]
     exact readU64_eq_of_memEqRange (by omega) fun x hx =>
@@ -591,12 +593,7 @@ private theorem systemAllocateSigned_prep_and_frame
     exact hSysId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
     rw [hPrepHand] at hHandCall
-    let invSys := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + 128 + 56) 1
-      sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
-      sPrep.slot sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch
-      sPrep.unixTimestamp sPrep.rent
-    have hProgSysS : isSystemProgInv sPrep.mem invSys := hProgSys
-    exact (hPol.1 sPrep.mem invSys (Or.inr hProgSysS)).symm.trans hHandCall
+    exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
   have hSpaceLe : space.toNat ≤ 10240 := by
     have hDefCopy := hDefOk
     have hSysB : ((memReadU64 sPrep.mem inv.progKeyPtr ||| memReadU64 sPrep.mem (inv.progKeyPtr + 8) |||
@@ -803,7 +800,9 @@ private theorem systemAssignSigned_slot_and_memStackOr
     rw [hPSl, writeInstruction_slot hIx, writeAccountInfo_slot hI, writeMeta_slot hM]
     change sD1.slot = s0.slot; rw [hsD1, hsD0, hsA]; rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + 152 + 56) 1
-    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges sPrep.slot
+    sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch sPrep.unixTimestamp
+    sPrep.rent sPrep.callerSlotOrigDataLens
   have hIxEq : ∀ c : UInt64, c.toNat + 8 ≤ 40 → memReadU64 sPrep.mem (b + c) = sIx.readU64 (b + c) := fun c hc => by
     have hbc := u64_add_toNat_noWrap (a := b) (b := c) (by omega); rw [memReadU64_eq_readU64]
     exact readU64_eq_of_memEqRange (by omega) fun x hx =>
@@ -853,12 +852,7 @@ private theorem systemAssignSigned_slot_and_memStackOr
     exact hSysId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
     rw [hPrepHand] at hHandCall
-    let invSys := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + 152 + 56) 1
-      sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
-      sPrep.slot sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch
-      sPrep.unixTimestamp sPrep.rent
-    have hProgSysS : isSystemProgInv sPrep.mem invSys := hProgSys
-    exact (hPol.1 sPrep.mem invSys (Or.inr hProgSysS)).symm.trans hHandCall
+    exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
   have hOwnN := ownerPtr_toNat_of_lt (a := pdaAcc) (by omega)
   refine ⟨hSl1.trans hPrepSlot, ?_⟩
   rcases defaultCpiHandler_systemAssign_exact_ok sPrep.mem proposedMem inv _ [] hProgSys
@@ -1042,7 +1036,9 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
         writeMeta_slot hM1, writeMeta_slot hM0]
     change sD1.slot = s0.slot; rw [hsD1, hsD0, hsA]; rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 72) 2 0 0
-    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges sPrep.slot
+    sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch sPrep.unixTimestamp
+    sPrep.rent sPrep.callerSlotOrigDataLens
   have hInvProg : inv.progKeyPtr = AccountView.keyPtr tokProg := hS_Ix.2.2.2.2.1
   have hInvDP : inv.dataPtr = b + 184 := hS_Ix.2.2.2.2.2.2.2.1
   have hInvDL : inv.dataLen = 33 := hS_Ix.2.2.2.2.2.2.2.2.1
@@ -1061,12 +1057,7 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
     exact hTokId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
     rw [hPrepHand] at hHandCall
-    let invSys := decodeCpiInvocation sPrep.mem b (b + 72) 2 0 0
-      sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
-      sPrep.slot sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch
-      sPrep.unixTimestamp sPrep.rent
-    have hProgSplSys : isSplTokenV1Inv sPrep.mem invSys := hProgSpl
-    exact (hPol.1 sPrep.mem invSys (Or.inl hProgSplSys)).symm.trans hHandCall
+    exact (hPol.1 sPrep.mem inv (Or.inl hProgSpl)).symm.trans hHandCall
   have hInvMPtr : inv.metasPtr = b + 40 := hS_Ix.2.2.2.2.2.1
   have hInvMLen : inv.metasLen = 2 := hS_Ix.2.2.2.2.2.2.1
   have hMPtrNe0 : inv.metasPtr ≠ 0 := by

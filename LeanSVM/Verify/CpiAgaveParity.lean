@@ -18,6 +18,7 @@
 -/
 import LeanSVM.Verify.Harness
 import LeanSVM.Verify.CryptoPda
+import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.Hygiene
 
 namespace LeanSVM.Verify.CpiAgaveParity
@@ -300,6 +301,7 @@ private def invOf (s : SvmState) : CpiInvocation :=
   decodeCpiInvocation s.mem ixPtr infosPtr 2 signerSeedsPtr 1
     s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
     s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+    s.callerSlotOrigDataLens
 
 private theorem parityProg_eval (cfg : ParityCfg) (s0 : SvmState) :
     parityProg cfg ACC_MEM_LO s0 =
@@ -406,7 +408,8 @@ theorem case4a_onCurve_seed_rejected_and_offCurve_succeeds :
           (prepState .onCurve).callerSlotPrivileges (prepState .onCurve).slot
           (prepState .onCurve).epochStartTimestamp (prepState .onCurve).epoch
           (prepState .onCurve).leaderScheduleEpoch (prepState .onCurve).unixTimestamp
-          (prepState .onCurve).rent = invOf (prepState .onCurve) := rfl
+          (prepState .onCurve).rent (prepState .onCurve).callerSlotOrigDataLens =
+          invOf (prepState .onCurve) := rfl
       rw [hInv, hPrivOn]
       rfl
     rw [hSys]
@@ -421,7 +424,8 @@ theorem case4a_onCurve_seed_rejected_and_offCurve_succeeds :
         (prepState .offCurve).callerSlotPrivileges (prepState .offCurve).slot
         (prepState .offCurve).epochStartTimestamp (prepState .offCurve).epoch
         (prepState .offCurve).leaderScheduleEpoch (prepState .offCurve).unixTimestamp
-        (prepState .offCurve).rent = invOf (prepState .offCurve) := rfl
+        (prepState .offCurve).rent (prepState .offCurve).callerSlotOrigDataLens =
+        invOf (prepState .offCurve) := rfl
     unfold sysInvokeSignedC
     dsimp only
     rw [hInv, hPrivOff]
@@ -433,6 +437,217 @@ theorem case4b_meta_flag_gt_one_rejected :
     (mkParityTx).errCode? (parityProg { metas := .badFlagW }) = some 1 ∧
     (mkParityTx).errCode? (parityProg { metas := .badFlagS }) = some 1 := by
   decide
+
+private def linkedNoopCallee : SvmProgram := fun _ s => .ok () s
+
+private def linkedParityCpi : VerifyCpiHandler :=
+  calleeLinkedProgramCpiHandler Pubkey.zero linkedNoopCallee defaultCpiHandler
+
+/-- P1.1 linked-marshaler regression: `calleeLinkedProgramCpiHandler` resolves executable
+    `SystemProgram` metas from `inv.callerSlots` (`execHead` and `execTail`) while still
+    rejecting writable/signer escalations on executable metas and missing non-exec metas. -/
+theorem case6_linked_marshaler_exec_meta_resolution :
+    (mkParityTx linkedParityCpi).succeeds (parityProg { metas := .execHead }) = true ∧
+    (mkParityTx linkedParityCpi).succeeds (parityProg { metas := .execTail }) = true ∧
+    (mkParityTx linkedParityCpi).errCode? (parityProg { metas := .execEscalateW }) = some 1 ∧
+    (mkParityTx linkedParityCpi).errCode? (parityProg { metas := .execEscalateS }) = some 1 ∧
+    (mkParityTx linkedParityCpi).errCode? (parityProg { infos := .missingPayee }) = some 1 := by
+  decide +kernel
+
+private def reallocParityProg (input : Ptr) : SolanaM Unit := do
+  let (iLen, sPtr, sLen) ← parityPrep { metas := .execTail } input
+  let sysAcc := Input.firstAccount input
+  putU64 (sysAcc + ABI.accDataLenOffset) 16
+  let rc ← sysInvokeSignedC ixPtr infosPtr iLen sPtr sLen
+  SolanaM.require (rc == 0) Err.customBase
+
+/-- P1.2 `realloc`-stride regression: mutating account 0's `dataLen` byte length (`0 -> 16`) in
+    memory after staging does not break serialized slot stride alignment (`callerSlotOrigDataLens`
+    keeps subsequent `payer`/`payee` slots pinned and executable CPI succeeds with `2_001_000`). -/
+theorem case7_realloc_preserves_caller_slot_stride :
+    (match (mkParityTx).run reallocParityProg with
+     | .ok () s =>
+       let slots := decodeCpiCallerSlots s.mem s.callerSlotOrigDataLens
+       readAccLamports s (accPtrAt mkParityTx 2) == 2001000 &&
+       slots.length == 3 &&
+       (match slots with
+        | [s0, s1, s2] =>
+          s0.info.dataLen == 16 &&
+          memReadPubkey s.mem s1.info.keyPtr == payerKey &&
+          memReadPubkey s.mem s2.info.keyPtr == payeeKey
+        | _ => false)
+     | .err _ _ => false) = true := by
+  decide +kernel
+
+private def prepMetaState (shape : MetaShape) : SvmState :=
+  match parityPrep { metas := shape } ACC_MEM_LO mkParityTx.build.1 with
+  | .ok _ s => s
+  | .err _ s => s
+
+private def invOf3 (s : SvmState) : CpiInvocation :=
+  decodeCpiInvocation s.mem ixPtr infosPtr 2 0 0
+    s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+    s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+    s.callerSlotOrigDataLens
+
+private def dummyMeta : CpiAccountMeta := ⟨0, false, false⟩
+private def sEscW : SvmState := prepMetaState .execEscalateW
+private def invEscW : CpiInvocation := invOf3 sEscW
+private def mEscW : CpiAccountMeta :=
+  ((decodeCpiMetas sEscW.mem invEscW.metasPtr invEscW.metasLen.toNat)[2]?).getD dummyMeta
+private def sEscS : SvmState := prepMetaState .execEscalateS
+private def invEscS : CpiInvocation := invOf3 sEscS
+private def mEscS : CpiAccountMeta :=
+  ((decodeCpiMetas sEscS.mem invEscS.metasPtr invEscS.metasLen.toNat)[2]?).getD dummyMeta
+
+/-- P1.3 non-vacuity regression: concrete serialized `HarnessTx` states with nonempty
+    `inv.callerSlots` (`length = 3`) directly inhabit the hypotheses of both
+    `calleeLinkedProgramCpiHandler_rejects_of_writable_escalation` and
+    `calleeLinkedProgramCpiHandler_rejects_of_signer_escalation`. -/
+theorem case8_nonempty_callerSlots_escalation_rejection_inhabited :
+    invEscW.callerSlots ≠ [] ∧
+    invEscS.callerSlots ≠ [] ∧
+    linkedParityCpi sEscW.mem invEscW = (1, sEscW.mem) ∧
+    linkedParityCpi sEscS.mem invEscS = (1, sEscS.mem) := by
+  have hNonEmpW : invEscW.callerSlots ≠ [] := by
+    intro h
+    have hLen : invEscW.callerSlots.length = 3 := by decide +kernel
+    rw [h] at hLen
+    cases hLen
+  have hNonEmpS : invEscS.callerSlots ≠ [] := by
+    intro h
+    have hLen : invEscS.callerSlots.length = 3 := by decide +kernel
+    rw [h] at hLen
+    cases hLen
+  have hRejW : linkedParityCpi sEscW.mem invEscW = (1, sEscW.mem) := by
+    have hProgW : isProgInv Pubkey.zero sEscW.mem invEscW := by
+      unfold isProgInv
+      decide +kernel
+    have hmW : mEscW ∈ decodeCpiMetas sEscW.mem invEscW.metasPtr invEscW.metasLen.toNat := by
+      have hSome : ((decodeCpiMetas sEscW.mem invEscW.metasPtr invEscW.metasLen.toNat)[2]?).isSome =
+          true := by
+        decide +kernel
+      cases hG : (decodeCpiMetas sEscW.mem invEscW.metasPtr invEscW.metasLen.toNat)[2]? with
+      | none =>
+        rw [hG] at hSome
+        cases hSome
+      | some x =>
+        have hEq : mEscW = x := by
+          unfold mEscW
+          rw [hG]
+          rfl
+        rw [hEq]
+        exact List.mem_of_getElem? hG
+    have hmWW : mEscW.isWritable = true := by decide +kernel
+    obtain ⟨infoW, hResW⟩ : ∃ info, resolveCpiInfo sEscW.mem invEscW mEscW.pubkeyPtr = some info := by
+      cases hR : resolveCpiInfo sEscW.mem invEscW mEscW.pubkeyPtr with
+      | none =>
+        exfalso
+        exact absurd (congrArg Option.isSome hR) (by decide +kernel)
+      | some info => exact ⟨info, rfl⟩
+    have hInfoRo : (cpiCallerPrivileges invEscW.callerSlotPrivileges sEscW.mem infoW).2 = false := by
+      have hAll : (resolveCpiInfo sEscW.mem invEscW mEscW.pubkeyPtr).all
+          (fun info => !(cpiCallerPrivileges invEscW.callerSlotPrivileges sEscW.mem info).2) = true := by
+        decide +kernel
+      rw [hResW] at hAll
+      simp only [Option.all_some] at hAll
+      cases hB : (cpiCallerPrivileges invEscW.callerSlotPrivileges sEscW.mem infoW).2
+      · rfl
+      · rw [hB] at hAll
+        cases hAll
+    have hSlotsW : invEscW.callerSlots = [] ∨
+        ∀ cs, cpiCallerSlotLookup sEscW.mem invEscW mEscW.pubkeyPtr = some cs →
+          ((cpiCallerPrivileges invEscW.callerSlotPrivileges sEscW.mem cs.info).2 &&
+            !cs.isExecutable) = false := by
+      right
+      intro cs hLk
+      have hAll : (cpiCallerSlotLookup sEscW.mem invEscW mEscW.pubkeyPtr).all
+          (fun c => !((cpiCallerPrivileges invEscW.callerSlotPrivileges sEscW.mem c.info).2 &&
+            !c.isExecutable)) = true := by
+        decide +kernel
+      rw [hLk] at hAll
+      simp only [Option.all_some] at hAll
+      cases hB : ((cpiCallerPrivileges invEscW.callerSlotPrivileges sEscW.mem cs.info).2 &&
+          !cs.isExecutable)
+      · rfl
+      · rw [hB] at hAll
+        cases hAll
+    exact calleeLinkedProgramCpiHandler_rejects_of_writable_escalation Pubkey.zero
+      linkedNoopCallee defaultCpiHandler sEscW.mem invEscW hProgW mEscW infoW hmW hResW
+      hmWW hInfoRo hSlotsW
+  have hRejS : linkedParityCpi sEscS.mem invEscS = (1, sEscS.mem) := by
+    have hProgS : isProgInv Pubkey.zero sEscS.mem invEscS := by
+      unfold isProgInv
+      decide +kernel
+    have hmS : mEscS ∈ decodeCpiMetas sEscS.mem invEscS.metasPtr invEscS.metasLen.toNat := by
+      have hSome : ((decodeCpiMetas sEscS.mem invEscS.metasPtr invEscS.metasLen.toNat)[2]?).isSome =
+          true := by
+        decide +kernel
+      cases hG : (decodeCpiMetas sEscS.mem invEscS.metasPtr invEscS.metasLen.toNat)[2]? with
+      | none =>
+        rw [hG] at hSome
+        cases hSome
+      | some x =>
+        have hEq : mEscS = x := by
+          unfold mEscS
+          rw [hG]
+          rfl
+        rw [hEq]
+        exact List.mem_of_getElem? hG
+    have hmSS : mEscS.isSigner = true := by decide +kernel
+    obtain ⟨infoS, hResS⟩ : ∃ info, resolveCpiInfo sEscS.mem invEscS mEscS.pubkeyPtr = some info := by
+      cases hR : resolveCpiInfo sEscS.mem invEscS mEscS.pubkeyPtr with
+      | none =>
+        exfalso
+        exact absurd (congrArg Option.isSome hR) (by decide +kernel)
+      | some info => exact ⟨info, rfl⟩
+    have hInfoNonS : (cpiCallerPrivileges invEscS.callerSlotPrivileges sEscS.mem infoS).1 = false := by
+      have hAll : (resolveCpiInfo sEscS.mem invEscS mEscS.pubkeyPtr).all
+          (fun info => !(cpiCallerPrivileges invEscS.callerSlotPrivileges sEscS.mem info).1) = true := by
+        decide +kernel
+      rw [hResS] at hAll
+      simp only [Option.all_some] at hAll
+      cases hB : (cpiCallerPrivileges invEscS.callerSlotPrivileges sEscS.mem infoS).1
+      · rfl
+      · rw [hB] at hAll
+        cases hAll
+    have hNoPda : cpiSignedBySeeds sEscS.mem invEscS.callerProgramId infoS.keyPtr
+        invEscS.seedsPtr invEscS.seedsLen = false := by
+      have hAll : (resolveCpiInfo sEscS.mem invEscS mEscS.pubkeyPtr).all
+          (fun info => !cpiSignedBySeeds sEscS.mem invEscS.callerProgramId info.keyPtr
+            invEscS.seedsPtr invEscS.seedsLen) = true := by
+        decide +kernel
+      rw [hResS] at hAll
+      simp only [Option.all_some] at hAll
+      cases hB : cpiSignedBySeeds sEscS.mem invEscS.callerProgramId infoS.keyPtr
+          invEscS.seedsPtr invEscS.seedsLen
+      · rfl
+      · rw [hB] at hAll
+        cases hAll
+    have hSlotsS : invEscS.callerSlots = [] ∨
+        ∀ cs, cpiCallerSlotLookup sEscS.mem invEscS mEscS.pubkeyPtr = some cs →
+          ((cpiCallerPrivileges invEscS.callerSlotPrivileges sEscS.mem cs.info).1 ||
+            cpiSignedBySeeds sEscS.mem invEscS.callerProgramId cs.info.keyPtr
+              invEscS.seedsPtr invEscS.seedsLen) = false := by
+      right
+      intro cs hLk
+      have hAll : (cpiCallerSlotLookup sEscS.mem invEscS mEscS.pubkeyPtr).all
+          (fun c => !((cpiCallerPrivileges invEscS.callerSlotPrivileges sEscS.mem c.info).1 ||
+            cpiSignedBySeeds sEscS.mem invEscS.callerProgramId c.info.keyPtr
+              invEscS.seedsPtr invEscS.seedsLen)) = true := by
+        decide +kernel
+      rw [hLk] at hAll
+      simp only [Option.all_some] at hAll
+      cases hB : ((cpiCallerPrivileges invEscS.callerSlotPrivileges sEscS.mem cs.info).1 ||
+          cpiSignedBySeeds sEscS.mem invEscS.callerProgramId cs.info.keyPtr
+            invEscS.seedsPtr invEscS.seedsLen)
+      · rfl
+      · rw [hB] at hAll
+        cases hAll
+    exact calleeLinkedProgramCpiHandler_rejects_of_signer_escalation Pubkey.zero
+      linkedNoopCallee defaultCpiHandler sEscS.mem invEscS hProgS mEscS infoS hmS hResS
+      hmSS hInfoNonS hNoPda hSlotsS
+  exact ⟨hNonEmpW, hNonEmpS, hRejW, hRejS⟩
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM

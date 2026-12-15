@@ -317,7 +317,8 @@ def serializeTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
       (idxs.find? fun i => p == accPtr ACC_MEM_LO specs i + ABI.accLamportsOffset).bind fun i =>
         match specs[i]? with
         | some spec => if spec.isDup then none else some (spec.isSigner != 0, spec.isWritable != 0)
-        | none => none }
+        | none => none
+    callerSlotOrigDataLens := origDataLensOfSpecs ACC_MEM_LO (txAccSpecs c metas signers) }
 
 /-! #### Soundness Theorems for `serializeTx`: `ValidSerializedInput` & Signer Unforgeability -/
 

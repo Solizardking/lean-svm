@@ -20,7 +20,7 @@ def cpiMetaInfo (mem : Ptr → UInt8) (inv : CpiInvocation) (i : Nat) : Option C
 structure CpiMetaSpec (mem : Ptr → UInt8) (inv : CpiInvocation) (i : Nat)
     (m : CpiAccountMeta) (info : CpiAccountInfo) : Prop where
   resolved : cpiMetaInfo mem inv i = some info
-  member : info ∈ inv.infos
+  member : info ∈ cpiInfoPool inv
   key : memReadPubkey mem info.keyPtr = memReadPubkey mem m.pubkeyPtr
   writable : m.isWritable = true → (cpiCallerPrivileges inv.callerSlotPrivileges mem info).2 = true
   signer : m.isSigner = true → (cpiCallerPrivileges inv.callerSlotPrivileges mem info).1 = true ∨
@@ -206,6 +206,7 @@ private theorem sysInvokeSignedC_ok0_dataLens
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
       s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
     cpiDataLensValid s.mem (s.cpiHandler s.mem inv).2 inv (cpiActiveInfos s.mem inv) = true := by
   unfold sysInvokeSignedC at h
   by_cases hBad : (ixPtr == 0 || (infosLen != 0 && infosPtr == 0) || infosLen > 255) = true
@@ -215,6 +216,7 @@ private theorem sysInvokeSignedC_ok0_dataLens
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
       s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
     by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h
       cases h
@@ -356,6 +358,7 @@ structure CpiInvokeSpec (s u : SvmState) (call : CpiCallArgs) (program : Account
   caller : u.callerProgramId = s.callerProgramId
   trace : u.cpiTrace = s.cpiTrace
   privileges : u.callerSlotPrivileges = s.callerSlotPrivileges
+  origDataLens : u.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by rfl
 
 private theorem metas_trace (p : Ptr) (es : List MetaEntry) : PreservesCpiTrace (writeMetasList p es) := by
   induction es generalizing p with
@@ -381,6 +384,32 @@ private theorem metas_priv (p : Ptr) (es : List MetaEntry) {s t : SvmState}
       cases head
       rfl
     exact (ih (p + 16) tail).trans hu
+
+private theorem metas_origDataLens (p : Ptr) (es : List MetaEntry) {s t : SvmState}
+    (run : writeMetasList p es s = .ok () t) : t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by
+  induction es generalizing p s with
+  | nil =>
+    cases run
+    rfl
+  | cons e es ih =>
+    obtain ⟨_, u, head, tail⟩ := (bind_ok_iff ..).mp run
+    have hu : u.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by
+      cases head
+      rfl
+    exact (ih (p + 16) tail).trans hu
+
+private theorem infos_origDataLens (p : Ptr) (as : List AccountView) {s t : SvmState}
+    (run : writeInfosList p as s = .ok () t) : t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by
+  induction as generalizing p s with
+  | nil =>
+    cases run
+    rfl
+  | cons a as ih =>
+    obtain ⟨_, u, head, tail⟩ := (bind_ok_iff ..).mp run
+    have hu : u.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by
+      cases head
+      rfl
+    exact (ih (p + 56) tail).trans hu
 
 private theorem infos_priv (p : Ptr) (as : List AccountView) {s t : SvmState}
     (run : writeInfosList p as s = .ok () t) : t.callerSlotPrivileges = s.callerSlotPrivileges := by
@@ -430,6 +459,9 @@ private theorem marshal_spec {s u : SvmState} {buf groups count : Ptr}
   have up : u.callerSlotPrivileges = w.callerSlotPrivileges := by
     cases instr
     rfl
+  have uo : u.callerSlotOrigDataLens = w.callerSlotOrigDataLens := by
+    cases instr
+    rfl
   have vu := infos_trace ap views _ _ _ infos
   have preserve (p : Ptr) (h : s.stackSp.toNat ≤ p.toNat) : u.mem p = s.mem p :=
     (uf p fun hx => by unfold inSpanNat at hx; omega).trans
@@ -437,7 +469,9 @@ private theorem marshal_spec {s u : SvmState} {buf groups count : Ptr}
   refine ⟨⟨pk, dp, dl, ?_, ?_, (by change ap.toNat + 56 * views.length ≤ _; omega), preserve,
     uh.trans (wh.trans vh), uc.trans (wc.trans vc), tr.trans ((metas_trace mp entries _ _ _ metas).trans vu),
     up.trans ((metas_priv mp entries metas).trans
-      (infos_priv _ views (s := { s with stackSp := buf }) infos))⟩,
+      (infos_priv _ views (s := { s with stackSp := buf }) infos)),
+    uo.trans ((metas_origDataLens mp entries metas).trans
+      (infos_origDataLens _ views (s := { s with stackSp := buf }) infos))⟩,
     us.trans (ws.trans vs), slot.trans (wt.trans vt)⟩
   · change decodeCpiMetas u.mem (u.readU64 (buf + 8)) (u.readU64 (buf + 16)).toNat = _
     rw [mptr, num, en]
@@ -545,8 +579,10 @@ end CpiInvokeSpec
 theorem CpiInvokeSpec.metaInfo {s u call program ix entries views}
     (wire : CpiInvokeSpec s u call program ix entries views) (i : Nat) :
     cpiMetaInfo u.mem (call.inv u) i = (expectedCpiMetasList entries)[i]?.bind fun m =>
-      resolveKey (cpiInfoKey u.mem) (expectedCpiInfosList s call.infosPtr views) (memReadPubkey u.mem m.pubkeyPtr) := by
-  simp only [cpiMetaInfo, wire.metas, resolveCpiInfo, wire.infos]
+      resolveKey (cpiInfoKey u.mem)
+        (expectedCpiInfosList s call.infosPtr views ++ cpiExecSlotInfos (call.inv u))
+        (memReadPubkey u.mem m.pubkeyPtr) := by
+  simp only [cpiMetaInfo, wire.metas, resolveCpiInfo, cpiInfoPool, wire.infos]
 
 /-- Caller-owned seed descriptors and their backing bytes survive a fresh stack allocation. -/
 inductive SeedTable (s : SvmState) : Ptr → List ByteSlice → Prop where
@@ -668,6 +704,7 @@ private structure CreateData (s v : SvmState) (p owner : Ptr) (lamports space : 
   handler : v.cpiHandler = s.cpiHandler
   trace : v.cpiTrace = s.cpiTrace
   priv : v.callerSlotPrivileges = s.callerSlotPrivileges
+  origDataLens : v.callerSlotOrigDataLens = s.callerSlotOrigDataLens
 
 private theorem createData_of_run {s v : SvmState} {p owner lamports space : UInt64}
     (sep : p.toNat + 52 ≤ owner.toNat) (nw : owner.toNat + 32 ≤ 2 ^ 64)
@@ -701,7 +738,7 @@ private theorem createData_of_run {s v : SvmState} {p owner lamports space : UIn
   have small : (4 : UInt64).toNat = 4 := rfl
   have word : (8 : UInt64).toNat = 8 := rfl
   have key : (32 : UInt64).toNat = 32 := rfl
-  refine ⟨?_, ?_, hv ▸ SvmState.readU64_writeU64_same _ _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, hv ▸ SvmState.readU64_writeU64_same _ _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rw [words fv (before (Or.inr (by omega))) (by omega),
       words fc (before (Or.inr (by omega))) (by omega), hb, readU32_writeU32_same]
   · exact (readU64_eq_of_memEqRange (by omega)
@@ -751,16 +788,40 @@ private theorem resolveViews {s u : SvmState} (hi : s.stackSp.toNat ≤ STACK_ME
     rw [eq]
     rfl
 
+private theorem resolveKey_expectedCpiInfos_isSome (s : SvmState) (ip : Ptr)
+    (views : List AccountView) (a : AccountView) (ha : a ∈ views) :
+    ∃ info, resolveKey (cpiInfoKey s.mem) (expectedCpiInfosList s ip views) (accKey s a) =
+      some info := by
+  induction views generalizing ip with
+  | nil => cases ha
+  | cons hd rest ih =>
+    unfold resolveKey
+    simp only [expectedCpiInfosList, List.find?_cons]
+    have hK : cpiInfoKey s.mem (expectedCpiInfo s ip hd) = accKey s hd := rfl
+    cases hEq : @BEq.beq Pubkey instBEqOfDecidableEq
+        (cpiInfoKey s.mem (expectedCpiInfo s ip hd)) (accKey s a) with
+    | true => exact ⟨expectedCpiInfo s ip hd, rfl⟩
+    | false =>
+      rcases List.mem_cons.mp ha with rfl | hRest
+      · rw [hK, @beq_self_eq_true Pubkey instBEqOfDecidableEq _] at hEq
+        cases hEq
+      · exact ih (ip + 56) hRest
+
 /-- Resolve an expected meta entirely in caller memory, including duplicate and reordered infos. -/
 theorem CpiInvokeSpec.lookup {s u call program ix entries views i a w sg}
     (wire : CpiInvokeSpec s u call program ix entries views) (hi : s.stackSp.toNat ≤ STACK_MEM_HI.toNat)
-    (ha : AccountHeader a) (headers : ∀ v ∈ views, AccountHeader v)
+    (ha : AccountHeader a) (headers : ∀ v ∈ views, AccountHeader v) (inViews : a ∈ views)
     (idx : (expectedCpiMetasList entries)[i]? = some (expectedCpiMeta a w sg)) :
     cpiMetaInfo u.mem (call.inv u) i =
       resolveKey (cpiInfoKey s.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s a) := by
   rw [wire.metaInfo, idx]
-  change resolveKey _ _ (accKey u a) = _
-  rw [keyAbove ha hi wire.above, resolveViews hi wire.above _ _ _ headers]
+  change resolveKey _ (_ ++ _) (accKey u a) = _
+  rw [keyAbove ha hi wire.above, resolveKey, List.find?_append]
+  change (resolveKey (cpiInfoKey u.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s a)).or _ = _
+  rw [resolveViews hi wire.above _ _ _ headers]
+  obtain ⟨info, hSome⟩ := resolveKey_expectedCpiInfos_isSome s call.infosPtr views a inViews
+  rw [hSome]
+  rfl
 
 private theorem infoAbove {s u : SvmState} {a : AccountView} (p : Ptr) (header : AccountHeader a)
     (hi : s.stackSp.toNat ≤ STACK_MEM_HI.toNat)
@@ -860,11 +921,14 @@ theorem createAccount_pda_spec {s t : SvmState} {system payer target : AccountVi
   refine ⟨u, base ▸ invoked.success, ?_⟩
   have lookup := wire.metaInfo 1
   change cpiMetaInfo u.mem (call.inv u) 1 =
-    resolveKey (cpiInfoKey u.mem) [expectedCpiInfo v call.infosPtr payer, expectedCpiInfo v (call.infosPtr + 56) target]
+    resolveKey (cpiInfoKey u.mem)
+      ([expectedCpiInfo v call.infosPtr payer, expectedCpiInfo v (call.infosPtr + 56) target] ++
+        cpiExecSlotInfos (call.inv u))
       (memReadPubkey u.mem target.keyPtr) at lookup
   have different : @BEq.beq Pubkey instBEqOfDecidableEq (accKey s payer) (accKey s target) = false :=
     @beq_false_of_ne Pubkey instBEqOfDecidableEq _ _ _ env.distinctKeys
-  simp only [resolveKey, List.find?_cons, cpiInfoKey, expectedCpiInfo, pk, tk, different, beq_self_eq_true] at lookup
+  simp only [resolveKey, List.find?_append, List.find?_cons, cpiInfoKey, expectedCpiInfo, pk, tk,
+    different, beq_self_eq_true, Option.some_or] at lookup
   let info := expectedCpiInfo s (call.infosPtr + 56) target
   have resolved : cpiMetaInfo u.mem (call.inv u) 1 = some info :=
     lookup.trans (congrArg some (infoAbove _ env.targetHeader env.room.2 safe))
@@ -877,7 +941,9 @@ theorem createAccount_pda_spec {s t : SvmState} {system payer target : AccountVi
       rw [resolved] at hInfo'
       obtain rfl := Option.some.inj hInfo'
       rcases env.targetSlotOk.to_match (u := u) (inv := call.inv u) (info := info)
-          (fun x hx => agree x (Nat.le_trans env.room.2 hx)) rfl rfl rfl with h | ⟨cs, hl, _, hp⟩
+          (fun x hx => agree x (Nat.le_trans env.room.2 hx))
+          (by simp [CpiCallArgs.inv, decodeCpiInvocation, wire.origDataLens, data.origDataLens]) rfl rfl with
+          h | ⟨cs, hl, _, hp⟩
       · exact Or.inl h
       · exact Or.inr ⟨cs, hl, rfl, hp⟩)
   obtain rfl := Option.some.inj (resolved.symm.trans found)
@@ -902,7 +968,8 @@ theorem createAccount_pda_spec {s t : SvmState} {system payer target : AccountVi
   have caller : u.callerProgramId = s.callerProgramId := wire.caller.trans data.caller
   have originalWire : CpiInvokeSpec s u call system req [(payer, 1, 1), (target, 1, 1)] [payer, target] := by
     refine { wire with infos := ?_, above := agree, handler := base.symm, caller := caller,
-                       trace := wire.trace.trans data.trace, privileges := uPriv }
+                       trace := wire.trace.trans data.trace, privileges := uPriv,
+                       origDataLens := wire.origDataLens.trans data.origDataLens }
     rw [wire.infos]
     change expectedCpiInfo v _ payer :: [expectedCpiInfo v _ target] = _
     rw [infoAbove _ env.payerHeader env.room.2 safe, infoAbove _ env.targetHeader env.room.2 safe]
@@ -1106,7 +1173,7 @@ theorem typedExternal_spec {s t : SvmState} {program a b c : AccountView} {ix : 
     have wire : CpiInvokeSpec s cpi_pre cpi_call program ix (typedEntries cpi_call.infosLen a b c wa wb wc)
         ((typedEntries cpi_call.infosLen a b c wa wb wc).map Prod.fst) := by
       refine ⟨header.program, header.data, header.length, ?_, ?_, ?_,
-        fun x hx => kept x fun h => h.elim (Nat.not_lt_of_le hx) id, hp.2, ?_, ?_, ?_⟩
+        fun x hx => kept x fun h => h.elim (Nat.not_lt_of_le hx) id, hp.2, ?_, ?_, ?_, ?_⟩
       · change decodeCpiMetas cpi_pre.mem (cpi_pre.readU64 (buf_1 + 8))
             (cpi_pre.readU64 (buf_1 + 16)).toNat = _
         rw [header.metas, header.count]
@@ -1142,6 +1209,9 @@ theorem typedExternal_spec {s t : SvmState} {program a b c : AccountView} {ix : 
       · unfold SameFields at fields
         rw [fields, hs₁]
         rfl
+      · unfold SameFields at fields
+        rw [fields, hs₁]
+        rfl
     have ok := signedCall_of_guard h_cpi run
     subst buf_1
     exact ⟨cpi_pre, hp.2 ▸ ok.success, ok, wire, (prep.weaken fun _ => False.elim).trans_same ok.frame⟩
@@ -1171,8 +1241,9 @@ theorem allocateWithSeeds_pda_spec {s t : SvmState} {system target : AccountView
   have traceEq := congrArg SvmState.cpiTrace fields
   have caller := congrArg SvmState.callerProgramId fields
   have privEq := congrArg SvmState.callerSlotPrivileges fields
-  dsimp only at traceEq caller privEq
-  rw [hs₅, hs₄, hs₃, hs₂, hs₁] at traceEq caller privEq
+  have origEq := congrArg SvmState.callerSlotOrigDataLens fields
+  dsimp only at traceEq caller privEq origEq
+  rw [hs₅, hs₄, hs₃, hs₂, hs₁] at traceEq caller privEq origEq
   have op : s₈.readU32 (buf_1 + 112) = 8 := by svm_frame_close
   have amount : s₈.readU64 (buf_1 + 112 + 4) = space := by svm_frame_close
   have groupPtr : s₈.readU64 (buf_1 + 128) = seeds := by svm_frame_close
@@ -1194,27 +1265,27 @@ theorem allocateWithSeeds_pda_spec {s t : SvmState} {system target : AccountView
     change (decodeCpiMetas _ (s₈.readU64 (buf_1 + 8)) (s₈.readU64 (buf_1 + 16)).toNat)[0]? = _
     rw [instr.metas, instr.count, show (1 : UInt64).toNat = 0 + 1 from rfl, metas]
     rfl
+  have origEq' : s₈.callerSlotOrigDataLens = s.callerSlotOrigDataLens := origEq
   have hMeta0 : cpiMetaInfo s₈.mem (cpi_call.inv s₈) 0 = some (expectedCpiInfo s (buf_1 + 56) target) := by
-    unfold cpiMetaInfo resolveCpiInfo resolveKey
+    unfold cpiMetaInfo resolveCpiInfo resolveKey cpiInfoPool
     rw [idx]
-    dsimp only [Option.bind]
-    change List.find? _ (decodeCpiInfos s₈.mem (buf_1 + 56) 1) = _
-    rw [infos]
+    dsimp only [Option.bind, cpi_call, CpiCallArgs.inv, decodeCpiInvocation]
+    rw [List.find?_append, show (1 : UInt64).toNat = 0 + 1 from rfl, infos]
     simp [cpiInfoKey, expectedCpiMeta, expectedCpiInfo]
-  obtain ⟨info, _, rights⟩ := resolveMeta signed.privileges idx
+  obtain ⟨info, hMeta0', rights⟩ := resolveMeta signed.privileges idx
     (Or.inr ⟨expectedCpiInfo s (buf_1 + 56) target, hMeta0⟩)
     (fun info' hInfo' => by
       rw [hMeta0] at hInfo'
       obtain rfl := Option.some.inj hInfo'
       rcases targetSlotOk.to_match (u := s₈) (inv := cpi_call.inv s₈)
           (info := expectedCpiInfo s (buf_1 + 56) target)
-          (fun x hx => agree x (Nat.le_trans hi hx)) rfl rfl rfl with h | ⟨cs, hl, _, hp⟩
+          (fun x hx => agree x (Nat.le_trans hi hx))
+          (by simp [CpiCallArgs.inv, decodeCpiInvocation, origEq']) rfl rfl with
+          h | ⟨cs, hl, _, hp⟩
       · exact Or.inl h
       · exact Or.inr ⟨cs, hl, rfl, hp⟩)
-  have member := rights.member
-  change info ∈ decodeCpiInfos s₈.mem (buf_1 + 56) 1 at member
-  rw [infos] at member
-  obtain rfl := List.mem_singleton.mp member
+  rw [hMeta0] at hMeta0'
+  obtain rfl := Option.some.inj hMeta0'
   have sepHi : STACK_MEM_HI.toNat ≤ ACC_MEM_LO.toNat := by decide
   have hTNW := header.2
   have hPriv := SplTokenSpecs.cpiCallerPrivileges_eq_accCaller (s0 := s) (sPrep := s₈)
@@ -1334,25 +1405,55 @@ theorem CpiInvokeSpec.programKey_inAccMem {s u call program ix entries views}
 theorem CpiInvokeSpec.lookup_window {s u call program ix entries views i a w sg}
     (wire : CpiInvokeSpec s u call program ix entries views)
     (hi : s.stackSp.toNat ≤ STACK_MEM_HI.toNat) (wa : AccWindow a)
-    (windows : ∀ v ∈ views, AccWindow v)
+    (windows : ∀ v ∈ views, AccWindow v) (inViews : a ∈ views)
     (idx : (expectedCpiMetasList entries)[i]? = some (expectedCpiMeta a w sg)) :
     cpiMetaInfo u.mem (call.inv u) i =
       resolveKey (cpiInfoKey s.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s a) := by
   have agree : ∀ x, STACK_MEM_HI.toNat ≤ x.toNat → u.mem x = s.mem x :=
     fun x hx => wire.above x (Nat.le_trans hi hx)
   rw [wire.metaInfo, idx]
-  change resolveKey _ _ (accKey u a) = _
-  rw [keyAbove_window wa agree, resolveViews_window agree _ _ _ windows]
+  change resolveKey _ (_ ++ _) (accKey u a) = _
+  rw [keyAbove_window wa agree, resolveKey, List.find?_append]
+  change (resolveKey (cpiInfoKey u.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s a)).or _ = _
+  rw [resolveViews_window agree _ _ _ windows]
+  obtain ⟨info, hSome⟩ := resolveKey_expectedCpiInfos_isSome s call.infosPtr views a inViews
+  rw [hSome]
+  rfl
 
 /-- `inAccMem` specialization of `CpiInvokeSpec.lookup_window`. -/
 theorem CpiInvokeSpec.lookup_inAccMem {s u call program ix entries views i a w sg}
     (wire : CpiInvokeSpec s u call program ix entries views)
     (hi : s.stackSp.toNat ≤ STACK_MEM_HI.toNat) (ma : inAccMem a 88)
-    (mems : ∀ v ∈ views, inAccMem v 88)
+    (mems : ∀ v ∈ views, inAccMem v 88) (inViews : a ∈ views)
     (idx : (expectedCpiMetasList entries)[i]? = some (expectedCpiMeta a w sg)) :
     cpiMetaInfo u.mem (call.inv u) i =
       resolveKey (cpiInfoKey s.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s a) :=
-  wire.lookup_window hi (AccWindow.of_inAccMem ma) (fun v hv => AccWindow.of_inAccMem (mems v hv)) idx
+  wire.lookup_window hi (AccWindow.of_inAccMem ma) (fun v hv => AccWindow.of_inAccMem (mems v hv))
+    inViews idx
+
+/-- When `resolveKey` finds `info` in caller-side `expectedCpiInfosList`, `(call.inv u).infos.find?`
+    resolves the same `info` by `memEq32`. -/
+theorem CpiInvokeSpec.find_infos_of_resolve {s u call program ix entries views b infoPtr info}
+    (wire : CpiInvokeSpec s u call program ix entries views)
+    (hi : s.stackSp.toNat ≤ STACK_MEM_HI.toNat) (wb : AccWindow b)
+    (windows : ∀ v ∈ views, AccWindow v)
+    (found : resolveKey (cpiInfoKey s.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s b) =
+      some info) :
+    ((call.inv u).infos.find? fun j =>
+      memEq32 u.mem j.keyPtr (expectedCpiInfo s infoPtr b).keyPtr) = some info := by
+  have hFn : (fun a : CpiAccountInfo => @BEq.beq Pubkey instBEqOfDecidableEq
+        (cpiInfoKey u.mem a) (accKey s b)) =
+      (fun j => memEq32 u.mem j.keyPtr b.keyPtr) := by
+    funext j
+    have hk := keyAbove_window wb (fun x hx => wire.above x (Nat.le_trans hi hx))
+    change memReadPubkey u.mem b.keyPtr = accKey s b at hk
+    exact Bool.eq_iff_iff.mpr
+      (by rw [@beq_iff_eq Pubkey instBEqOfDecidableEq, cpiInfoKey, ← hk, ← memEq32_iff_memReadPubkey])
+  have hRes := (resolveViews_window (fun x hx => wire.above x (Nat.le_trans hi hx))
+    (accKey s b) call.infosPtr views windows).trans found
+  unfold resolveKey at hRes
+  rw [← wire.infos, hFn] at hRes
+  exact hRes
 
 /-- Exact backward spec & footprint for `writeInfosList` below `STACK_MEM_HI` with `AccWindow` accounts. -/
 theorem writeInfosList_accMem_spec {views : List AccountView} {p : Ptr} {s₀ s t : SvmState}
@@ -1558,6 +1659,7 @@ structure CpiScratchFrame (lo hi : Ptr) (s₀ s : SvmState) : Prop where
   slot : s.slot = s₀.slot
   trace : s.cpiTrace = s₀.cpiTrace
   privileges : s.callerSlotPrivileges = s₀.callerSlotPrivileges
+  origDataLens : s.callerSlotOrigDataLens = s₀.callerSlotOrigDataLens := by rfl
   outside : ∀ x : Ptr, (x.toNat < lo.toNat ∨ hi.toNat ≤ x.toNat) → s.mem x = s₀.mem x
 
 namespace CpiScratchFrame
@@ -1578,7 +1680,7 @@ theorem of_alloc {reserve : UInt64} {s₀ s : SvmState} {lo : Ptr}
   obtain ⟨hl, rfl⟩ := (stackAlloc_ok_iff ..).mp run
   rw [aligned] at hl
   subst hl
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
 
 theorem step {lo hi : Ptr} {s₀ s t : SvmState} {W : Ptr → Prop}
     (prev : CpiScratchFrame lo hi s₀ s)
@@ -1587,10 +1689,12 @@ theorem step {lo hi : Ptr} {s₀ s t : SvmState} {W : Ptr → Prop}
     (slot : t.slot = s.slot) (trace : t.cpiTrace = s.cpiTrace)
     (priv : t.callerSlotPrivileges = s.callerSlotPrivileges)
     (frame : memEqOutside t.mem s.mem W)
-    (confined : ∀ x, W x → lo.toNat ≤ x.toNat ∧ x.toNat < hi.toNat) :
+    (confined : ∀ x, W x → lo.toNat ≤ x.toNat ∧ x.toNat < hi.toNat)
+    (orig : t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by rfl) :
     CpiScratchFrame lo hi s₀ t :=
   ⟨sp.trans prev.sp, handler.trans prev.handler, caller.trans prev.caller,
-    txAlloc.trans prev.txAlloc, slot.trans prev.slot, trace.trans prev.trace, priv.trans prev.privileges, fun x hx =>
+    txAlloc.trans prev.txAlloc, slot.trans prev.slot, trace.trans prev.trace, priv.trans prev.privileges,
+    orig.trans prev.origDataLens, fun x hx =>
     (frame x fun hw => by
       have ⟨hl, hh⟩ := confined x hw
       exact hx.elim (by omega) (by omega)).trans (prev.outside x hx)⟩
@@ -1601,22 +1705,24 @@ theorem stepSpan {lo hi p : Ptr} {w : Nat} {s₀ s t : SvmState}
     (caller : t.callerProgramId = s.callerProgramId) (txAlloc : t.txDataAllocated = s.txDataAllocated)
     (slot : t.slot = s.slot) (trace : t.cpiTrace = s.cpiTrace)
     (priv : t.callerSlotPrivileges = s.callerSlotPrivileges)
-    (frame : ∀ x, ¬ inSpanNat p w x → t.mem x = s.mem x) :
+    (frame : ∀ x, ¬ inSpanNat p w x → t.mem x = s.mem x)
+    (orig : t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by rfl) :
     CpiScratchFrame lo hi s₀ t :=
-  prev.step sp handler caller txAlloc slot trace priv frame fun _ hx => by
+  prev.step sp handler caller txAlloc slot trace priv frame (fun _ hx => by
     unfold inSpanNat at hx
-    omega
+    omega) orig
 
 theorem stepWithin {lo hi : Ptr} {s₀ s t : SvmState} {W : Ptr → Prop} {act : SolanaM Unit}
     (prev : CpiScratchFrame lo hi s₀ s) (writes : WritesWithin W act)
     (sp : PreservesStackSp act) (metaPres : PreservesMeta act) (tracePres : PreservesCpiTrace act)
     (txPres : ∀ a b, act a = .ok () b → b.txDataAllocated = a.txDataAllocated)
     (privPres : ∀ a b, act a = .ok () b → b.callerSlotPrivileges = a.callerSlotPrivileges)
+    (origPres : ∀ a b, act a = .ok () b → b.callerSlotOrigDataLens = a.callerSlotOrigDataLens)
     (confined : ∀ x, W x → lo.toNat ≤ x.toNat ∧ x.toNat < hi.toNat)
     (run : act s = .ok () t) : CpiScratchFrame lo hi s₀ t :=
   have mp := metaPres s () t run
   prev.step (sp s () t run) mp.2.2.2.2.2.2.2 mp.2.2.2.2.2.2.1 (txPres s t run) mp.1
-    (tracePres s () t run) (privPres s t run) (writes s () t run) confined
+    (tracePres s () t run) (privPres s t run) (writes s () t run) confined (origPres s t run)
 
 theorem stepInSpan {lo hi p w : Ptr} {s₀ s t : SvmState}
     (prev : CpiScratchFrame lo hi s₀ s) (bounds : lo.toNat ≤ p.toNat ∧ p.toNat + w.toNat ≤ hi.toNat)
@@ -1624,11 +1730,12 @@ theorem stepInSpan {lo hi p w : Ptr} {s₀ s t : SvmState}
     (caller : t.callerProgramId = s.callerProgramId) (txAlloc : t.txDataAllocated = s.txDataAllocated)
     (slot : t.slot = s.slot) (trace : t.cpiTrace = s.cpiTrace)
     (priv : t.callerSlotPrivileges = s.callerSlotPrivileges)
-    (frame : memEqOutside t.mem s.mem (inSpan p w)) :
+    (frame : memEqOutside t.mem s.mem (inSpan p w))
+    (orig : t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by rfl) :
     CpiScratchFrame lo hi s₀ t :=
-  prev.step sp handler caller txAlloc slot trace priv frame fun _ hx => by
+  prev.step sp handler caller txAlloc slot trace priv frame (fun _ hx => by
     unfold inSpan at hx
-    omega
+    omega) orig
 
 theorem step_storeU8 {lo hi base off : Ptr} {v : UInt8} {s₀ s t : SvmState}
     (prev : CpiScratchFrame lo hi s₀ s)
@@ -1680,6 +1787,7 @@ theorem step_writeMetasList {lo hi p : Ptr} {entries : List MetaEntry} {s₀ s t
   have sm := writeMetasList_ok_spec entries p s t (by omega) run
   exact prev.stepSpan bounds sm.1 sm.2.1 sm.2.2.1 sm.2.2.2.1 sm.2.2.2.2.1
     (metas_trace p entries s () t run) (metas_priv p entries run) sm.2.2.2.2.2.2
+    (metas_origDataLens p entries run)
 
 theorem step_writeInfosList {lo hi p : Ptr} {views : List AccountView} {s₀ s t : SvmState}
     (prev : CpiScratchFrame lo hi s₀ s)
@@ -1690,7 +1798,7 @@ theorem step_writeInfosList {lo hi p : Ptr} {views : List AccountView} {s₀ s t
     CpiScratchFrame lo hi s₀ t := by
   have si := writeInfosList_accMem_spec (by omega) windows (prev.agreeAccMem hiLim) run
   exact prev.stepSpan bounds si.1 si.2.1 si.2.2.1 si.2.2.2.1 si.2.2.2.2.1 si.2.2.2.2.2.1
-    (infos_priv p views run) si.2.2.2.2.2.2.2
+    (infos_priv p views run) si.2.2.2.2.2.2.2 (infos_origDataLens p views run)
 
 theorem step_writeInstruction {lo hi p pk mp nm dp dl : Ptr} {s₀ s t : SvmState}
     (prev : CpiScratchFrame lo hi s₀ s)
@@ -1708,7 +1816,10 @@ theorem step_writeInstruction {lo hi p pk mp nm dp dl : Ptr} {s₀ s t : SvmStat
   have pr : t.callerSlotPrivileges = s.callerSlotPrivileges := by
     cases run
     rfl
-  exact prev.stepSpan bounds sp.1 sp.2.1 sp.2.2.1 sp.2.2.2.1 slot tr pr sp.2.2.2.2.2.2.2.2.2
+  have orig : t.callerSlotOrigDataLens = s.callerSlotOrigDataLens := by
+    cases run
+    rfl
+  exact prev.stepSpan bounds sp.1 sp.2.1 sp.2.2.1 sp.2.2.2.1 slot tr pr sp.2.2.2.2.2.2.2.2.2 orig
 
 end CpiScratchFrame
 
@@ -1918,7 +2029,7 @@ theorem alloc_frame {s : SvmState} {reserve : UInt64}
       CpiScratchFrame buf s.stackSp s s0 := by
   have ha := stackAlloc_ok reserve s
   rw [aligned] at ha
-  exact ⟨ha, of_room room bufNz, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩⟩
+  exact ⟨ha, of_room room bufNz, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩⟩
 
 theorem alloc_frame_eq {s : SvmState} {reserve buf : UInt64}
     (aligned : ((reserve + 7) &&& 0xfffffffffffffff8) = reserve)
@@ -2195,8 +2306,15 @@ theorem step_op_u64 {s₀ s0 s1 s2 : SvmState} {reserve buf k : Ptr} {v0 : UInt8
   have pr2 : s2.callerSlotPrivileges = s1.callerSlotPrivileges := by
     cases h1
     rfl
+  have or1 : s1.callerSlotOrigDataLens = s0.callerSlotOrigDataLens := by
+    cases h0
+    rfl
+  have or2 : s2.callerSlotOrigDataLens = s1.callerSlotOrigDataLens := by
+    cases h1
+    rfl
   exact ⟨scIn.stepSpan bnds (sp2.trans sp1) (hd2.trans hd1) (cl2.trans cl1)
-    (tx2.trans tx1) (sl2.trans sl1) (tr2.trans tr1) (pr2.trans pr1) wMem, ready, wMem⟩
+    (tx2.trans tx1) (sl2.trans sl1) (tr2.trans tr1) (pr2.trans pr1) wMem (or2.trans or1),
+    ready, wMem⟩
 
 theorem op_u64_seq {s₀ s0 : SvmState} {reserve buf : Ptr}
     (b : CpiScratchBudget s₀ reserve buf) (scIn : CpiScratchFrame buf s₀.stackSp s₀ s0)
@@ -2380,7 +2498,7 @@ theorem CpiInvokeSpec.of_slices {lo : Ptr} {s₀ u : SvmState} {L : CpiBufLayout
     have hb := infos.1
     rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
   refine ⟨hdr.2.1, hdr.2.2.2.2.1, hdr.2.2.2.2.2, ?_, ?_, infos.1, frame.agreeAbove, frame.handler,
-    frame.caller, frame.trace, frame.privileges⟩
+    frame.caller, frame.trace, frame.privileges, frame.origDataLens⟩
   · change decodeCpiMetas u.mem (u.readU64 (L.ixPtr + 8)) (u.readU64 (L.ixPtr + 16)).toNat = _
     rw [hdr.2.2.1, hdr.2.2.2.1, en]
     exact metas.2
@@ -2498,7 +2616,11 @@ theorem marshalLayout_spec {lo hi : Ptr} {s₀ s u : SvmState} {order : CpiMarsh
     have pr : u.callerSlotPrivileges = w.callerSlotPrivileges := by
       cases hIx
       rfl
-    have scU := scW.stepSpan fit.ixBounds sp.1 sp.2.1 sp.2.2.1 sp.2.2.2.1 slot tr pr sp.2.2.2.2.2.2.2.2.2
+    have orig : u.callerSlotOrigDataLens = w.callerSlotOrigDataLens := by
+      cases hIx
+      rfl
+    have scU := scW.stepSpan fit.ixBounds sp.1 sp.2.1 sp.2.2.1 sp.2.2.2.1 slot tr pr
+      sp.2.2.2.2.2.2.2.2.2 orig
     have mU := mW.preserve sp.2.2.2.2.2.2.2.2.2 fun x hm hi' => by
       unfold inSpanNat at hm hi'
       rcases fit.disjIxMetas with h | h
@@ -2511,7 +2633,7 @@ theorem marshalLayout_spec {lo hi : Ptr} {s₀ s u : SvmState} {order : CpiMarsh
       · omega
     have hU := IxHdrReady.of_write (by omega) hIx
     exact ⟨CpiInvokeSpec.of_slices ⟨scU.sp, scU.handler, scU.caller, scU.txAlloc, scU.slot, scU.trace, scU.privileges,
-      fun x hx => scU.outside x (hx.imp id (Nat.le_trans hiBound))⟩ mU iU hU, scU⟩
+      scU.origDataLens, fun x hx => scU.outside x (hx.imp id (Nat.le_trans hiBound))⟩ mU iU hU, scU⟩
   cases order with
   | metasFirst =>
     unfold marshalLayout at run
@@ -2522,13 +2644,17 @@ theorem marshalLayout_spec {lo hi : Ptr} {s₀ s u : SvmState} {order : CpiMarsh
     have sm := writeMetasList_ok_spec L.entries L.metasPtr s v (by omega) hM
     have trV : v.cpiTrace = s.cpiTrace := metas_trace L.metasPtr L.entries s () v hM
     have prV : v.callerSlotPrivileges = s.callerSlotPrivileges := metas_priv L.metasPtr L.entries hM
+    have orV : v.callerSlotOrigDataLens = s.callerSlotOrigDataLens :=
+      metas_origDataLens L.metasPtr L.entries hM
     have scV := scratch.stepSpan fit.metasBounds sm.1 sm.2.1 sm.2.2.1 sm.2.2.2.1 sm.2.2.2.2.1 trV prV
-      sm.2.2.2.2.2.2
+      sm.2.2.2.2.2.2 orV
     have mV := MetasReady.of_write (by omega) hM
     have si := writeInfosList_accMem_spec (by omega) windows (scV.agreeAccMem lim) hI
     have prW : w.callerSlotPrivileges = v.callerSlotPrivileges := infos_priv L.infosPtr L.views hI
+    have orW : w.callerSlotOrigDataLens = v.callerSlotOrigDataLens :=
+      infos_origDataLens L.infosPtr L.views hI
     have scW := scV.stepSpan fit.infosBounds si.1 si.2.1 si.2.2.1 si.2.2.2.1 si.2.2.2.2.1 si.2.2.2.2.2.1 prW
-      si.2.2.2.2.2.2.2
+      si.2.2.2.2.2.2.2 orW
     have mW := mV.preserve si.2.2.2.2.2.2.2 fun x hm hin => by
       unfold inSpanNat at hm hin
       rcases fit.disjMetasInfos with h | h
@@ -2543,14 +2669,18 @@ theorem marshalLayout_spec {lo hi : Ptr} {s₀ s u : SvmState} {order : CpiMarsh
     have infos2 := fit.infosBounds.2
     have si := writeInfosList_accMem_spec (by omega) windows agree hI
     have prV : v.callerSlotPrivileges = s.callerSlotPrivileges := infos_priv L.infosPtr L.views hI
+    have orV : v.callerSlotOrigDataLens = s.callerSlotOrigDataLens :=
+      infos_origDataLens L.infosPtr L.views hI
     have scV := scratch.stepSpan fit.infosBounds si.1 si.2.1 si.2.2.1 si.2.2.2.1 si.2.2.2.2.1 si.2.2.2.2.2.1 prV
-      si.2.2.2.2.2.2.2
+      si.2.2.2.2.2.2.2 orV
     have iV : InfosReady s₀ v L.infosPtr L.views := ⟨by omega, si.2.2.2.2.2.2.1⟩
     have sm := writeMetasList_ok_spec L.entries L.metasPtr v w (by omega) hM
     have trW : w.cpiTrace = v.cpiTrace := metas_trace L.metasPtr L.entries v () w hM
     have prW : w.callerSlotPrivileges = v.callerSlotPrivileges := metas_priv L.metasPtr L.entries hM
+    have orW : w.callerSlotOrigDataLens = v.callerSlotOrigDataLens :=
+      metas_origDataLens L.metasPtr L.entries hM
     have scW := scV.stepSpan fit.metasBounds sm.1 sm.2.1 sm.2.2.1 sm.2.2.2.1 sm.2.2.2.2.1 trW prW
-      sm.2.2.2.2.2.2
+      sm.2.2.2.2.2.2 orW
     have mW := MetasReady.of_write (by omega) hM
     have iW := iV.preserve sm.2.2.2.2.2.2 fun x hin hm => by
       unfold inSpanNat at hin hm
@@ -2615,7 +2745,8 @@ theorem CpiScratchBudget.marshal_metasFirst_within {s₀ sIn sM sI u : SvmState}
     (IxHdrReady.of_write limIxHi hX).2.2.1
   have sm := writeMetasList_ok_spec L.entries L.metasPtr sIn sM limM hM
   have scM := scIn.stepSpan fit.metasBounds sm.1 sm.2.1 sm.2.2.1 sm.2.2.2.1 sm.2.2.2.2.1
-    (metas_trace L.metasPtr L.entries sIn () sM hM) (metas_priv L.metasPtr L.entries hM) sm.2.2.2.2.2.2
+    (metas_trace L.metasPtr L.entries sIn () sM hM) (metas_priv L.metasPtr L.entries hM)
+    sm.2.2.2.2.2.2 (metas_origDataLens L.metasPtr L.entries hM)
   have si := writeInfosList_accMem_spec limI windows (scM.agreeAccMem b.room.2) hI
   have sp := writeInstruction_ok_spec L.ixPtr program.keyPtr L.metasPtr (UInt64.ofNat L.entries.length)
     ix.ptr ix.len sI u limIx hX
@@ -2656,7 +2787,7 @@ theorem invokeLayout_spec {reserve : UInt64} {order : CpiMarshalOrder} {L : Ptr 
   obtain ⟨⟨⟩, u, prep, invoke⟩ := (bind_ok_iff ..).mp run
   have sys : CpiStep call 0 u t := cpi_require_rc0_elim (err := id) invoke
   have scratch : CpiScratchFrame (s.stackSp - reserve) s.stackSp s { s with stackSp := s.stackSp - reserve } :=
-    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
   have ⟨wire, scU⟩ := marshalLayout_spec fit scratch (Nat.le_refl _) windows prep
   have hSub : (s.stackSp - reserve).toNat = s.stackSp.toNat - reserve.toNat := u64_sub_toNat_noWrap room.1
   have hr1 := room.1
@@ -2940,7 +3071,14 @@ theorem Seed1Ready.step {s₀ s0 s1 s2 s3 s4 s5 : SvmState} {reserve buf kAll kS
     cases hG0
     cases hG8
     rfl
-  exact ⟨scIn.stepSpan bnds sp5 hd5 cl5 tx5 sl5 tr5 pr5 wAllMem, ready, wAllMem⟩
+  have or5 : s5.callerSlotOrigDataLens = s0.callerSlotOrigDataLens := by
+    cases hS
+    cases hD0
+    cases hD8
+    cases hG0
+    cases hG8
+    rfl
+  exact ⟨scIn.stepSpan bnds sp5 hd5 cl5 tx5 sl5 tr5 pr5 wAllMem or5, ready, wAllMem⟩
 
 theorem Seed1Ready.seq {s₀ s0 : SvmState} {reserve buf kAll kSeed kDesc kGrp : Ptr}
     {wAll : Nat} {bump : UInt8} (b : CpiScratchBudget s₀ reserve buf)
@@ -3360,7 +3498,8 @@ theorem CpiInvokeSpec.privileges_of_views {s u : SvmState} {call : CpiCallArgs}
           rw [h] at hEmp
           cases hEmp
         rcases chk.1.to_match (u := u) (inv := call.inv u) (info := expectedCpiInfo s ipV v)
-            agree rfl rfl rfl with hNil | ⟨cs, hLookupV, hNonExCs, hPrivCs⟩
+            agree (by simp [CpiCallArgs.inv, decodeCpiInvocation, wire.origDataLens])
+            rfl rfl with hNil | ⟨cs, hLookupV, hNonExCs, hPrivCs⟩
         · exact absurd hNil hNotEmp
         · have hLookupM : cpiCallerSlotLookup u.mem (call.inv u)
               (expectedCpiMeta acc w sg).pubkeyPtr = some cs := by
@@ -4102,8 +4241,6 @@ private theorem SignedCpiCallSpec.resolve_owned_view {call : CpiCallArgs} {s u t
   have idxDec : (decodeCpiMetas u.mem (call.inv u).metasPtr (call.inv u).metasLen.toNat)[i]? =
       some (expectedCpiMeta b w sg) := by
     rw [wire.metas, idx]
-  have lk := wire.lookup_window hi wb windows idx
-  rw [found] at lk
   obtain ⟨_, _, nonnull, _⟩ := (cpiMetasResolveOk_eq_true_iff u.mem (call.inv u)).mp ok.privileges
   have hLenNz : (call.inv u).metasLen ≠ 0 := by
     intro hz
@@ -4131,16 +4268,18 @@ private theorem SignedCpiCallSpec.resolve_owned_view {call : CpiCallArgs} {s u t
       memEq32 u.mem j.keyPtr (expectedCpiInfo s infoPtr b).keyPtr) =
       some (expectedCpiInfo s infoPtr b) := by
     have hFn : (fun a : CpiAccountInfo => @BEq.beq Pubkey instBEqOfDecidableEq
-          (cpiInfoKey u.mem a) (memReadPubkey u.mem b.keyPtr)) =
+          (cpiInfoKey u.mem a) (accKey s b)) =
         (fun j => memEq32 u.mem j.keyPtr b.keyPtr) := by
       funext j
+      have hk := keyAbove_window wb (fun x hx => wire.above x (Nat.le_trans hi hx))
+      change memReadPubkey u.mem b.keyPtr = accKey s b at hk
       exact Bool.eq_iff_iff.mpr
-        (by rw [@beq_iff_eq Pubkey instBEqOfDecidableEq, cpiInfoKey, ← memEq32_iff_memReadPubkey])
-    unfold cpiMetaInfo resolveCpiInfo resolveKey at lk
-    rw [idxDec] at lk
-    dsimp only [Option.bind, expectedCpiMeta] at lk
-    rw [hFn] at lk
-    exact lk
+        (by rw [@beq_iff_eq Pubkey instBEqOfDecidableEq, cpiInfoKey, ← hk, ← memEq32_iff_memReadPubkey])
+    have hRes := (resolveViews_window (fun x hx => wire.above x (Nat.le_trans hi hx))
+      (accKey s b) call.infosPtr views windows).trans found
+    unfold resolveKey at hRes
+    rw [← wire.infos, hFn] at hRes
+    exact hRes
   have hActive := mem_cpiActiveInfos_of_writable_find? u.mem (call.inv u)
     (expectedCpiInfo s infoPtr b) ok.privileges hWrt hFind
   exact ⟨hActive, hWrt, wire.owned_of_accOwner hi wb wp owned⟩
@@ -4446,8 +4585,10 @@ private theorem marshalLayout_metaFlags {lo hi : Ptr} {s₀ s u : SvmState} (ord
     have sm := writeMetasList_ok_spec L.entries L.metasPtr s v (by omega) hM
     have prV : v.callerSlotPrivileges = s.callerSlotPrivileges := metas_priv L.metasPtr L.entries hM
     have trV : v.cpiTrace = s.cpiTrace := metas_trace L.metasPtr L.entries s () v hM
+    have orV : v.callerSlotOrigDataLens = s.callerSlotOrigDataLens :=
+      metas_origDataLens L.metasPtr L.entries hM
     have scV := scratch.stepSpan fit.metasBounds sm.1 sm.2.1 sm.2.2.1 sm.2.2.2.1 sm.2.2.2.2.1 trV prV
-      sm.2.2.2.2.2.2
+      sm.2.2.2.2.2.2 orV
     have si := writeInfosList_accMem_spec (by omega) windows (scV.agreeAccMem lim) hI
     have hmW : cpiMetaFlagsValid w.mem L.metasPtr L.entries.length = true := by
       rw [cpiMetaFlagsValid_congr L.metasPtr L.entries.length (by omega) fun x hm => by
@@ -4978,7 +5119,7 @@ theorem invokeLayout_forward {reserve : UInt64} {order : CpiMarshalOrder} {L : P
   have alloc : stackAlloc reserve s = .ok buf { s with stackSp := buf } := by
     simpa only [buf, aligned] using stackAlloc_ok reserve s
   have scratch : CpiScratchFrame buf s.stackSp s { s with stackSp := buf } :=
-    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
   obtain ⟨u, hMarshal, wire, scU⟩ := marshalLayout_ok order lay program ix fit scratch (Nat.le_refl _) viewWindows
   have mEq : (lay.call.inv u).metasPtr = lay.metasPtr := by
     have ib : lay.ixPtr.toNat + 40 ≤ s.stackSp.toNat := fit.ixBounds.2
@@ -5651,7 +5792,7 @@ private theorem signedMarket {s t : SvmState} {program market extra : AccountVie
   refine ⟨u, invoked.trace.trans (by rw [wire.trace]), wire.lift invoked contract ⟨wire.dataLen, opcode.trans op⟩,
     wire.readU64 live ⟨by change 9 ≤ 9; decide, endPtr⟩, ?_, frame⟩
   exact wire.lookup room.2 (headers market (List.mem_cons_of_mem _ List.mem_cons_self)) headers
-    (w := 1) (sg := 1) rfl
+    (List.mem_cons_of_mem _ List.mem_cons_self) (w := 1) (sg := 1) rfl
 
 measure_cpi_proof
 /-- Recover a caller key plus a one-byte bump, the request fields and the frame together. -/
@@ -5756,7 +5897,7 @@ private theorem metasBeforeInfosAccMem {s t : SvmState} {program market extra : 
     wire.lift invoked contract ⟨wire.dataLen, opcode.trans op⟩,
     wire.readU64 live (off := 1) ⟨Nat.le_refl 9, endPtr⟩, ?_, ?_, frame⟩
   · exact wire.lookup_inAccMem room.2 (mems market (List.mem_cons_of_mem _ List.mem_cons_self))
-      mems (w := 1) (sg := 1) rfl
+      mems (List.mem_cons_of_mem _ List.mem_cons_self) (w := 1) (sg := 1) rfl
   · exact wire.preserve_ro_data_two (len := 32) frame room.2 (mems extra List.mem_cons_self)
       (mems market (List.mem_cons_of_mem _ List.mem_cons_self)) extraRo marketSpan (Or.inl extraBelow)
 

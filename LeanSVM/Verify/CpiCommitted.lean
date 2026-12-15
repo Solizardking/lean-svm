@@ -99,8 +99,6 @@ theorem committed_view_u64 {s u t : SvmState} {call : CpiCallArgs} {program b : 
     t.readU64 (b.dataPtr + off) = memReadU64 (proposal call u) (b.dataPtr + off) := by
   have idxDec : (decodeCpiMetas u.mem (call.inv u).metasPtr (call.inv u).metasLen.toNat)[i]? =
       some (expectedCpiMeta b w sg) := by rw [spec.wire.metas, idx]
-  have lk := spec.wire.lookup_window hi wb windows idx
-  rw [found] at lk
   obtain ⟨_, _, nonnull, _⟩ := (cpiMetasResolveOk_eq_true_iff u.mem (call.inv u)).mp spec.ok.privileges
   have hLenNz : (call.inv u).metasLen ≠ 0 := by
     intro hz
@@ -126,18 +124,8 @@ theorem committed_view_u64 {s u t : SvmState} {call : CpiCallArgs} {program b : 
     simp [expectedCpiMeta, expectedCpiInfo, bne_iff_ne.mpr wnz, memEq32_self]
   have hFind : ((call.inv u).infos.find? fun j =>
       memEq32 u.mem j.keyPtr (expectedCpiInfo s infoPtr b).keyPtr) =
-      some (expectedCpiInfo s infoPtr b) := by
-    have hFn : (fun a : CpiAccountInfo => @BEq.beq Pubkey instBEqOfDecidableEq
-          (cpiInfoKey u.mem a) (memReadPubkey u.mem b.keyPtr)) =
-        (fun j => memEq32 u.mem j.keyPtr b.keyPtr) := by
-      funext j
-      exact Bool.eq_iff_iff.mpr
-        (by rw [@beq_iff_eq Pubkey instBEqOfDecidableEq, cpiInfoKey, ← memEq32_iff_memReadPubkey])
-    unfold cpiMetaInfo resolveCpiInfo resolveKey at lk
-    rw [idxDec] at lk
-    dsimp only [Option.bind, expectedCpiMeta] at lk
-    rw [hFn] at lk
-    exact lk
+      some (expectedCpiInfo s infoPtr b) :=
+    spec.wire.find_infos_of_resolve hi wb windows found
   have hActive := mem_cpiActiveInfos_of_writable_find? u.mem (call.inv u)
     (expectedCpiInfo s infoPtr b) spec.ok.privileges hWrt hFind
   have byteEq : ∀ k : UInt64, k.toNat < 8 →

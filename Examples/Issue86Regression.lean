@@ -278,6 +278,40 @@ run_elab do
   if relaxLongBranches ElfReplay.demoInsns != ElfReplay.demoInsns then
     throwError "relaxLongBranches mutated ElfReplay.demoInsns"
 
+  -- (E) Negative tests: unresolved references to `__lb_skip_0` / `__lb_isl_0` must NOT be captured
+  let progUnresSkip : Array Insn :=
+    (#[.label "entrypoint",
+        .jccImm .eq .r1 0 "far_err1",
+        .jccImm .eq .r1 5 "__lb_skip_0"] : Array Insn) ++
+    filler36k ++
+    #[.alu64Imm .mov .r0 0, .exit,
+      .label "far_err1", .alu64Imm .mov .r0 1000, .exit]
+  let relUnresSkip := SBPF.relaxLongBranches progUnresSkip
+  match SBPF.assemble relUnresSkip 0 0 with
+  | .ok _ => throwError "unresolved __lb_skip_0 was accidentally captured by relaxLongBranches!"
+  | .error msg =>
+    if !containsSubstr msg "undefined sBPF label: __lb_skip_0" then
+      throwError "expected undefined __lb_skip_0 error, got: {msg}"
+
+  let progUnresIsl : Array Insn :=
+    (#[.label "entrypoint",
+        .jccImm .eq .r1 0 "far_join",
+        .callLocal "__lb_isl_0"] : Array Insn) ++
+    filler36k ++
+    #[.alu64Imm .mov .r0 0, .exit,
+      .label "far_join",
+      .alu64Imm .mov .r0 10,
+      .alu64Imm .add .r0 20,
+      .alu64Imm .add .r0 30,
+      .alu64Imm .add .r0 40,
+      .exit]
+  let relUnresIsl := SBPF.relaxLongBranches progUnresIsl
+  match SBPF.assemble relUnresIsl 0 0 with
+  | .ok _ => throwError "unresolved __lb_isl_0 was accidentally captured by relaxLongBranches!"
+  | .error msg =>
+    if !containsSubstr msg "undefined sBPF label: __lb_isl_0" then
+      throwError "expected undefined __lb_isl_0 error, got: {msg}"
+
 end Examples.Issue86Regression
 
 open Lean Elab Command in

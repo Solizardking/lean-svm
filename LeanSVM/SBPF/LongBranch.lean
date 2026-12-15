@@ -85,6 +85,13 @@ private structure ProgIndex where
   lastNonLabelIdx? : Option Nat
   firstSafeIdx : Nat
 
+private def referencedTarget? : Insn → Option String
+  | .ja tgt => some tgt
+  | .jccReg _ _ _ tgt => some tgt
+  | .jccImm _ _ _ tgt => some tgt
+  | .callLocal tgt => some tgt
+  | _ => none
+
 private def indexProgramGo (insns : Array Insn) (i pc : Nat) (lp li : LabelPcMap) (ul : LabelSet)
     (slots : Array Nat) (lastNL? : Option Nat) (firstSafe : Nat) : ProgIndex :=
   if h : i < insns.size then
@@ -96,7 +103,10 @@ private def indexProgramGo (insns : Array Insn) (i pc : Nat) (lp li : LabelPcMap
       indexProgramGo insns (i + 1) pc (lp.insert name pc) (li.insert name i) (ul.insert name)
         slots' lastNL? firstSafe'
     | _ =>
-      indexProgramGo insns (i + 1) (pc + insn.slotCount) lp li ul slots' (some i) firstSafe
+      let ul' := match referencedTarget? insn with
+        | some tgt => ul.insert tgt
+        | none => ul
+      indexProgramGo insns (i + 1) (pc + insn.slotCount) lp li ul' slots' (some i) firstSafe
   else
     { labelPcs := lp
       labelIdxs := li

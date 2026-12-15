@@ -169,20 +169,60 @@ def decodeCpiCallerSlots (mem : UInt64 → UInt8) : List CpiCallerSlot :=
   if numAccs == 0 || numAccs > 255 then []
   else decodeCpiCallerSlotsLoop mem (ACC_MEM_LO + 8) numAccs.toNat
 
+/-- Solana `#[repr(C)]` 24-byte `Rent` sysvar fields (mainnet defaults: `3480`, `2.0`, `50`). -/
+structure RentSysvar where
+  /-- Rental rate in lamports per byte-year (default `3480`). -/
+  lamportsPerByteYear    : UInt64 := 3480
+  /-- Rent-exemption threshold as IEEE-754 `f64` bit pattern (default `2.0` = `0x4000000000000000`). -/
+  exemptionThresholdBits : UInt64 := 0x4000000000000000
+  /-- Percentage of collected rent burned (default `50`). -/
+  burnPercent            : UInt8  := 50
+  deriving Repr, BEq, DecidableEq
+
+/-- Serialize `RentSysvar` to Agave's exact 24-byte `#[repr(C)]` layout (little-endian `u64` +
+    `f64` bits + `u8` + **7 zeroed alignment padding bytes `17..23`** matching Agave `CloneZeroed`). -/
+def RentSysvar.toBytes (r : RentSysvar) : List UInt8 :=
+  [ r.lamportsPerByteYear.toUInt8,
+    (r.lamportsPerByteYear >>> 8).toUInt8,
+    (r.lamportsPerByteYear >>> 16).toUInt8,
+    (r.lamportsPerByteYear >>> 24).toUInt8,
+    (r.lamportsPerByteYear >>> 32).toUInt8,
+    (r.lamportsPerByteYear >>> 40).toUInt8,
+    (r.lamportsPerByteYear >>> 48).toUInt8,
+    (r.lamportsPerByteYear >>> 56).toUInt8,
+    r.exemptionThresholdBits.toUInt8,
+    (r.exemptionThresholdBits >>> 8).toUInt8,
+    (r.exemptionThresholdBits >>> 16).toUInt8,
+    (r.exemptionThresholdBits >>> 24).toUInt8,
+    (r.exemptionThresholdBits >>> 32).toUInt8,
+    (r.exemptionThresholdBits >>> 40).toUInt8,
+    (r.exemptionThresholdBits >>> 48).toUInt8,
+    (r.exemptionThresholdBits >>> 56).toUInt8,
+    r.burnPercent,
+    0, 0, 0, 0, 0, 0, 0 ]
+
+theorem RentSysvar.toBytes_length (r : RentSysvar) : r.toBytes.length = 24 := rfl
+
 /-- Decoded CPI call passed to `sol_invoke_signed_c(ixPtr, infosPtr, infosLen, seedsPtr, seedsLen)`. -/
 structure CpiInvocation where
-  progKeyPtr      : UInt64
-  metasPtr        : UInt64
-  metasLen        : UInt64
-  dataPtr         : UInt64
-  dataLen         : UInt64
-  infos           : List CpiAccountInfo
-  seedsPtr        : UInt64
-  seedsLen        : UInt64
-  callerProgramId : List UInt8 := List.replicate 32 0
-  txDataAllocated : UInt64 := 0
+  progKeyPtr          : UInt64
+  metasPtr            : UInt64
+  metasLen            : UInt64
+  dataPtr             : UInt64
+  dataLen             : UInt64
+  infos               : List CpiAccountInfo
+  seedsPtr            : UInt64
+  seedsLen            : UInt64
+  callerProgramId     : List UInt8 := List.replicate 32 0
+  txDataAllocated     : UInt64 := 0
   callerSlotPrivileges : UInt64 → Option (Bool × Bool) := fun _ => none
-  callerSlots     : List CpiCallerSlot := []
+  callerSlots         : List CpiCallerSlot := []
+  slot                : UInt64 := 0
+  epochStartTimestamp : UInt64 := 0
+  epoch               : UInt64 := 0
+  leaderScheduleEpoch : UInt64 := 0
+  unixTimestamp       : UInt64 := 0
+  rent                : RentSysvar := {}
 
 /-- Mark an authoritative caller slot table at address zero, which is never a pinned account pointer.
     This preserves the function-valued state ABI and distinguishes an absent table from an empty table. -/
@@ -315,19 +355,31 @@ def decodeCpiInvocation (mem : UInt64 → UInt8)
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64)
     (callerProgramId : List UInt8 := List.replicate 32 0)
     (txDataAllocated : UInt64 := 0)
-    (callerSlotPrivileges : UInt64 → Option (Bool × Bool) := fun _ => none) : CpiInvocation :=
-  { progKeyPtr      := memReadU64 mem ixPtr
-    metasPtr        := memReadU64 mem (ixPtr + 8)
-    metasLen        := memReadU64 mem (ixPtr + 16)
-    dataPtr         := memReadU64 mem (ixPtr + 24)
-    dataLen         := memReadU64 mem (ixPtr + 32)
-    infos           := decodeCpiInfos mem infosPtr infosLen.toNat
-    seedsPtr        := seedsPtr
-    seedsLen        := seedsLen
-    callerProgramId := callerProgramId
-    txDataAllocated := txDataAllocated
+    (callerSlotPrivileges : UInt64 → Option (Bool × Bool) := fun _ => none)
+    (slot : UInt64 := 0)
+    (epochStartTimestamp : UInt64 := 0)
+    (epoch : UInt64 := 0)
+    (leaderScheduleEpoch : UInt64 := 0)
+    (unixTimestamp : UInt64 := 0)
+    (rent : RentSysvar := {}) : CpiInvocation :=
+  { progKeyPtr          := memReadU64 mem ixPtr
+    metasPtr            := memReadU64 mem (ixPtr + 8)
+    metasLen            := memReadU64 mem (ixPtr + 16)
+    dataPtr             := memReadU64 mem (ixPtr + 24)
+    dataLen             := memReadU64 mem (ixPtr + 32)
+    infos               := decodeCpiInfos mem infosPtr infosLen.toNat
+    seedsPtr            := seedsPtr
+    seedsLen            := seedsLen
+    callerProgramId     := callerProgramId
+    txDataAllocated     := txDataAllocated
     callerSlotPrivileges := callerSlotPrivileges
-    callerSlots     := decodeCpiCallerSlots mem }
+    callerSlots         := decodeCpiCallerSlots mem
+    slot                := slot
+    epochStartTimestamp := epochStartTimestamp
+    epoch               := epoch
+    leaderScheduleEpoch := leaderScheduleEpoch
+    unixTimestamp       := unixTimestamp
+    rent                := rent }
 
 /-- Decode one PDA signer seed slice array (`numSeeds` × 16-byte `SolSignerSeedC [addr, len]`),
     enforcing Agave's `MAX_SEED_LEN = 32` bound on each seed. -/
@@ -1107,40 +1159,6 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
           | _ => (1, mem)
       else (1, mem)
   else (1, mem)
-
-/-- Solana `#[repr(C)]` 24-byte `Rent` sysvar fields (mainnet defaults: `3480`, `2.0`, `50`). -/
-structure RentSysvar where
-  /-- Rental rate in lamports per byte-year (default `3480`). -/
-  lamportsPerByteYear    : UInt64 := 3480
-  /-- Rent-exemption threshold as IEEE-754 `f64` bit pattern (default `2.0` = `0x4000000000000000`). -/
-  exemptionThresholdBits : UInt64 := 0x4000000000000000
-  /-- Percentage of collected rent burned (default `50`). -/
-  burnPercent            : UInt8  := 50
-  deriving Repr, BEq, DecidableEq
-
-/-- Serialize `RentSysvar` to Agave's exact 24-byte `#[repr(C)]` layout (little-endian `u64` +
-    `f64` bits + `u8` + **7 zeroed alignment padding bytes `17..23`** matching Agave `CloneZeroed`). -/
-def RentSysvar.toBytes (r : RentSysvar) : List UInt8 :=
-  [ r.lamportsPerByteYear.toUInt8,
-    (r.lamportsPerByteYear >>> 8).toUInt8,
-    (r.lamportsPerByteYear >>> 16).toUInt8,
-    (r.lamportsPerByteYear >>> 24).toUInt8,
-    (r.lamportsPerByteYear >>> 32).toUInt8,
-    (r.lamportsPerByteYear >>> 40).toUInt8,
-    (r.lamportsPerByteYear >>> 48).toUInt8,
-    (r.lamportsPerByteYear >>> 56).toUInt8,
-    r.exemptionThresholdBits.toUInt8,
-    (r.exemptionThresholdBits >>> 8).toUInt8,
-    (r.exemptionThresholdBits >>> 16).toUInt8,
-    (r.exemptionThresholdBits >>> 24).toUInt8,
-    (r.exemptionThresholdBits >>> 32).toUInt8,
-    (r.exemptionThresholdBits >>> 40).toUInt8,
-    (r.exemptionThresholdBits >>> 48).toUInt8,
-    (r.exemptionThresholdBits >>> 56).toUInt8,
-    r.burnPercent,
-    0, 0, 0, 0, 0, 0, 0 ]
-
-theorem RentSysvar.toBytes_length (r : RentSysvar) : r.toBytes.length = 24 := rfl
 
 /-- Agave `MAX_RETURN_DATA = 1024` bytes. -/
 def MAX_RETURN_DATA : UInt64 := 1024
@@ -3041,6 +3059,7 @@ theorem cpiModeOf_with_cpiReturnDataHandler (s : SvmState)
   else
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
     if !cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv then
       .err 1 s
     else if s.cpiBaselineMem.isSome &&
@@ -3090,7 +3109,12 @@ theorem sysInvokeSignedC_rejects_invalid_account_infos
   split
   · rfl
   · dsimp only
-    simp only [invalid, Bool.not_false, Bool.or_true, ↓reduceIte]
+    have invalid' : cpiAccountInfosValid s.mem
+        (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) =
+        false := invalid
+    simp only [invalid', Bool.not_false, Bool.or_true, ↓reduceIte]
 
 /-- Every successful CPI has pinned pointers and resolves every authoritative caller slot. -/
 theorem sysInvokeSignedC_account_infos_valid
@@ -3119,6 +3143,7 @@ theorem sysInvokeSignedC_preserves_non_writable
     (∀ a : UInt64,
       let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
         s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
       let proposedMem := (s.cpiHandler s.mem inv).2
       cpiAddrWritable s.mem proposedMem inv a (cpiModeOf s inv) = false →
       s'.mem a = s.mem a) := by
@@ -3169,7 +3194,9 @@ theorem sysInvokeSignedC_readonly_account_preserved
   have hPriv := hro info (cpiActiveInfos_mem hmem)
   have hPriv' : (cpiCallerPrivileges
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).callerSlotPrivileges
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent).callerSlotPrivileges
       s.mem info).2 = false := hPriv
   simp [cpiAccountWritable, cpiWriteWindowOf, cpiMetaAllowsWrite, hPriv']
 
@@ -3193,9 +3220,13 @@ theorem sysInvokeSignedC_callee_readonly_meta_preserved
   intro info _
   have hAllF : (decodeCpiMetas s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).metasPtr
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent).metasPtr
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).metasLen.toNat).any
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent).metasLen.toNat).any
       (fun m => m.isWritable && memEq32 s.mem info.keyPtr m.pubkeyPtr) = false := by
     rw [List.any_eq_false]
     intro m hm
@@ -3276,16 +3307,30 @@ theorem sysInvokeSignedC_preserves_foreign_account_data
     have hLampF : decide (a - info.lamportsPtr < 8) = false := decide_eq_false hNoLamp
     simp only [hLampF, Bool.and_false, Bool.false_or]
     rcases hOwnOrOut with ⟨hNotOwn, hMode⟩ | ⟨hNoWrap, hNoOwn, hNoLen1, hNoLen2, hNoData⟩
-    · simp [hNotOwn, hMode,
+    · change memEq32 s.mem info.ownerPtr
+          (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+            s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+            s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+            s.unixTimestamp s.rent).progKeyPtr = false at hNotOwn
+      change cpiModeOf s
+          (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+            s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+            s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+            s.unixTimestamp s.rent) = .direct at hMode
+      simp [hNotOwn, hMode,
         show (CpiWritebackMode.direct == CpiWritebackMode.committed) = false from rfl]
     · by_cases hOwn : memEq32 s.mem info.ownerPtr
           (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-            s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).progKeyPtr = true
+            s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+            s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+            s.unixTimestamp s.rent).progKeyPtr = true
       · simp only [hOwn, ↓reduceIte, Bool.or_true]
         have hMaxLe : cpiWritebackDataLen info.dataLen
           (memReadU64 (s.cpiHandler s.mem
             (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-              s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)).2 (info.infoPtr + 16))
+              s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+              s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+              s.unixTimestamp s.rent)).2 (info.infoPtr + 16))
           ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE := cpiWritebackDataLen_le hNoWrap
         have hDataF : ¬ (a - info.dataPtr < _) := fun hlt => hNoData (UInt64.lt_of_lt_of_le hlt hMaxLe)
         simp [decide_eq_false hNoOwn, decide_eq_false hNoLen1, decide_eq_false hNoLen2,
@@ -3293,11 +3338,15 @@ theorem sysInvokeSignedC_preserves_foreign_account_data
       · have hOwnF := Bool.eq_false_iff.mpr hOwn
         have hMaxLe :
             (if cpiModeOf s (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) == CpiWritebackMode.committed then
+                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+                s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+                s.unixTimestamp s.rent) == CpiWritebackMode.committed then
               cpiWritebackDataLen info.dataLen
                 (memReadU64 (s.cpiHandler s.mem
                   (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-                    s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)).2 (info.infoPtr + 16))
+                    s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+                    s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+                    s.unixTimestamp s.rent)).2 (info.infoPtr + 16))
             else 0) ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE := by
           split
           · exact cpiWritebackDataLen_le hNoWrap
@@ -3326,6 +3375,7 @@ theorem sysInvokeSignedC_returnData_spec
     (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
     s'.cpiReturnDataHandler = s.cpiReturnDataHandler ∧
     (s.cpiReturnDataHandler s.mem inv = none →
       s'.returnData = [] ∧ s'.returnDataProgramId = []) ∧
@@ -3367,7 +3417,8 @@ theorem sysInvokeSignedC_clears_stale_returnData
     (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s')
     (hNone : s.cpiReturnDataHandler s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = none) :
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) = none) :
     s'.returnData = [] ∧ s'.returnDataProgramId = [] :=
   (sysInvokeSignedC_returnData_spec ixPtr infosPtr infosLen seedsPtr seedsLen s s' hstep).2.1 hNone
 
@@ -3381,12 +3432,14 @@ theorem sysInvokeSignedC_returnData_from_callee
     (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
     s'.returnData = [] ∨ s'.returnDataProgramId = memReadBytes s.mem inv.progKeyPtr 32 := by
   have hSpec := sysInvokeSignedC_returnData_spec ixPtr infosPtr infosLen seedsPtr seedsLen s s' hstep
   dsimp only
   cases hCall : s.cpiReturnDataHandler s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) with
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) with
   | none =>
     exact Or.inl (hSpec.2.1 hCall).1
   | some p =>
@@ -3408,6 +3461,7 @@ theorem sysInvokeSignedC_cpiTrace_spec
     (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
     (rc = 0 → s'.cpiTrace = s.cpiTrace ++ [inv]) ∧
     (rc ≠ 0 → s'.cpiTrace = s.cpiTrace) := by
   unfold sysInvokeSignedC at hstep

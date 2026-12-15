@@ -1247,6 +1247,7 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
   let count : UInt64 := if signers == 0 then 0 else 1
   let inv := decodeCpiInvocation pre.mem buf infos 4 signers count
     pre.callerProgramId pre.txDataAllocated pre.callerSlotPrivileges
+    pre.slot pre.epochStartTimestamp pre.epoch pre.leaderScheduleEpoch pre.unixTimestamp pre.rent
   have invKey : inv.progKeyPtr = token.keyPtr := ixKey
   have invData : inv.dataPtr = data := ixData
   have invLen : inv.dataLen = 10 := ixLen
@@ -1854,7 +1855,8 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
             w2 destOwn diSize
             ((inAccMem_data (len := 165) destH).add_toNat (by decide)) hd
       rw [show decodeCpiInvocation pre.mem buf infos 4 signers count pre.callerProgramId
-        pre.txDataAllocated pre.callerSlotPrivileges = inv from rfl]
+        pre.txDataAllocated pre.callerSlotPrivileges pre.slot pre.epochStartTimestamp pre.epoch
+        pre.leaderScheduleEpoch pre.unixTimestamp pre.rent = inv from rfl]
       rw [cpiAddrWritable_mono_mode _ _ _ _ _ allow]
       rfl
     · rw [outside x h]
@@ -1950,6 +1952,7 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
   let count : UInt64 := if signers == 0 then 0 else 1
   let inv := decodeCpiInvocation pre.mem buf infos 4 signers count
     pre.callerProgramId pre.txDataAllocated pre.callerSlotPrivileges
+    pre.slot pre.epochStartTimestamp pre.epoch pre.leaderScheduleEpoch pre.unixTimestamp pre.rent
   have invKey : inv.progKeyPtr = token.keyPtr := ixKey
   have invData : inv.dataPtr = data := ixData
   have invLen : inv.dataLen = 10 := ixLen
@@ -2467,7 +2470,8 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
             w2 destOwn diSize
             ((inAccMem_data (len := 165) destH).add_toNat (by decide)) hd
       rw [show decodeCpiInvocation pre.mem buf infos 4 signers count pre.callerProgramId
-        pre.txDataAllocated pre.callerSlotPrivileges = inv from rfl]
+        pre.txDataAllocated pre.callerSlotPrivileges pre.slot pre.epochStartTimestamp pre.epoch
+        pre.leaderScheduleEpoch pre.unixTimestamp pre.rent = inv from rfl]
       rw [cpiAddrWritable_mono_mode _ _ _ _ _ allow]
       rfl
     · rw [outside x h]

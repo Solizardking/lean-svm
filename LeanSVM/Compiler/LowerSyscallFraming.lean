@@ -259,6 +259,7 @@ theorem overlapping_write_rejected : ¬ BufferSeparated 16 32 (fun a => a = 47) 
 def invocation (m : Memory) (h : SvmMeta) (a : Args) : CpiInvocation :=
   decodeCpiInvocation m a.1 a.2.1 a.2.2.1 a.2.2.2.1 a.2.2.2.2
     h.callerProgramId h.txDataAllocated h.callerSlotPrivileges
+    h.slot h.epochStartTimestamp h.epoch h.leaderScheduleEpoch h.unixTimestamp h.rent
 
 def cpiWindows (m prop : Memory) (h : SvmMeta) (inv : CpiInvocation) :=
   (cpiActiveInfos m inv).filterMap (cpiWriteWindowOf m prop inv · (cpiModeOf (SvmState.ofMemMeta m h) inv))

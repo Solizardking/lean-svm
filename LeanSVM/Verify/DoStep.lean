@@ -298,11 +298,14 @@ theorem do_sysInvokeSignedC_returnData_ok
     hEmpty | hPid
   · exact Or.inl hEmpty
   · right
+    have hPid' : s'.returnDataProgramId = memReadBytes s.mem
+        (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).progKeyPtr 32 := hPid
     have hBytes : s'.returnDataProgramId =
         pubkeyToBytes (readPubkey s
           (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
             s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).progKeyPtr) := by
-      simpa [memReadBytes_32_eq_pubkeyToBytes] using hPid
+      simpa [memReadBytes_32_eq_pubkeyToBytes] using hPid'
     exact ⟨hBytes, by rw [hBytes]; exact pad32_eq_self rfl⟩
 
 /-- Peel `getClockSlot` with exact slot value, preserved `s'.slot = s.slot`, stack pointer

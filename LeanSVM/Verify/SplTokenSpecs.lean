@@ -1036,7 +1036,13 @@ theorem mirrorExecTransferChecked_base
     have := keyPtr_toNat_of_lt (a := tokProg) (by omega)
     exact (pk_eq_abv _ (by omega) (by omega) hAboveEq).trans hTokId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
-    rw [hPrepHand] at hHandCall; exact (hPol.1 sPrep.mem inv (Or.inl hProgSpl)).symm.trans hHandCall
+    rw [hPrepHand] at hHandCall
+    let invSys := decodeCpiInvocation sPrep.mem b (b + 104) 4 signersPtr
+      (if signersPtr == 0 then 0 else 1) sPrep.callerProgramId sPrep.txDataAllocated
+      sPrep.callerSlotPrivileges sPrep.slot sPrep.epochStartTimestamp sPrep.epoch
+      sPrep.leaderScheduleEpoch sPrep.unixTimestamp sPrep.rent
+    have hProgSplSys : isSplTokenV1Inv sPrep.mem invSys := hProgSpl
+    exact (hPol.1 sPrep.mem invSys (Or.inl hProgSplSys)).symm.trans hHandCall
   subst hBufEq
   exact ⟨sPrep, sI0, sI2, proposedMem, hAbvI0, hAbvI2, hPrepOut, hAboveEq, hPrepSp, hPrepHand, hPrepCaller,
     hPrepPriv, hSpPost.trans hPrepSp, hHandPost.trans (hPrepHand.trans hHand.symm), hCallerPost.trans hPrepCaller,
@@ -2412,7 +2418,13 @@ private theorem sys1SignedTail_ok
   have hProgSys : isSystemProgInv sPrep.mem inv := by
     rw [isSystemProgInv_iff_readPubkey sPrep inv, hInvProg]; exact (key_eq_abv sysProg hSysLo hSysNW hAbv).trans hSysId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
-    rw [hPrepHand] at hHandCall; exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
+    rw [hPrepHand] at hHandCall
+    let invSys := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + pdaOff + 56) 1
+      sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+      sPrep.slot sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch
+      sPrep.unixTimestamp sPrep.rent
+    have hProgSysS : isSystemProgInv sPrep.mem invSys := hProgSys
+    exact (hPol.1 sPrep.mem invSys (Or.inr hProgSysS)).symm.trans hHandCall
   refine ⟨hSp1.trans hPrepSp, hHand1.trans (hPrepHand.trans hHand.symm), hCaller1.trans hPrepCaller, sPrep, proposedMem,
     hDataEq, hAbv, hPrepPriv, hProgSys, hPrivValid, hInvProg, hInvDP, hInvDL, hInvInfos, hInvRes, hDefOk, hMem1,
     fun hNotSig hS0 => ?_⟩
@@ -2853,6 +2865,8 @@ theorem tokenInitializeAccount3_ok
     rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 72) 2 0 0
     sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.slot sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch
+    sPrep.unixTimestamp sPrep.rent
   have hInvProg : inv.progKeyPtr = AccountView.keyPtr tokProg := hS_Ix.2.2.2.2.1
   have hInvDP : inv.dataPtr = b + 184 := hS_Ix.2.2.2.2.2.2.2.1
   have hInvDL : inv.dataLen = 33 := hS_Ix.2.2.2.2.2.2.2.2.1

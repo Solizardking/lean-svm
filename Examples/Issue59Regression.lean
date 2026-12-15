@@ -140,7 +140,12 @@ private theorem sysInvokeSignedC_rejects_dirty_baseline
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s := by
   unfold sysInvokeSignedC
   simp only [hBad, Bool.false_eq_true, ↓reduceIte]
-  rw [hPriv]
+  have hPriv' : cpiPrivilegesValid s.mem
+      (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent) = true := hPriv
+  rw [hPriv']
   simp only [Bool.not_true, Bool.false_or]
   split
   · rfl
@@ -152,6 +157,8 @@ private theorem committed_writeback_rejection_preserves_caller
     (hCheck :
       (let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+         s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+         s.unixTimestamp s.rent
        !(ixPtr == 0 || (infosLen != 0 && infosPtr == 0) || infosLen > 255) &&
        cpiPrivilegesValid s.mem inv &&
        s.cpiBaselineMem.isNone &&
@@ -172,11 +179,17 @@ private theorem committed_writeback_rejection_preserves_caller
     | none =>
       simp only [Option.isSome_none, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
       have h1 : (s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)).1 = 0 := hRc0
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+          s.unixTimestamp s.rent)).1 = 0 := hRc0
       have h2 : cpiCommittedWritebackOk s.mem (s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr
-          infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)).2
+          infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+          s.unixTimestamp s.rent)).2
           (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-            s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = false := hComF
+            s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+            s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+            s.unixTimestamp s.rent) = false := hComF
       rw [h1, h2, hMode]
       rfl
 

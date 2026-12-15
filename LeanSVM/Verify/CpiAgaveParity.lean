@@ -299,6 +299,7 @@ private theorem onCurve_digest1 : Ed25519.isOffCurveBytes pdaDigest1 = false := 
 private def invOf (s : SvmState) : CpiInvocation :=
   decodeCpiInvocation s.mem ixPtr infosPtr 2 signerSeedsPtr 1
     s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+    s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
 
 private theorem parityProg_eval (cfg : ParityCfg) (s0 : SvmState) :
     parityProg cfg ACC_MEM_LO s0 =
@@ -402,7 +403,10 @@ theorem case4a_onCurve_seed_rejected_and_offCurve_succeeds :
       simp only [hG, Bool.false_eq_true, ↓reduceIte]
       have hInv : decodeCpiInvocation (prepState .onCurve).mem ixPtr infosPtr 2 signerSeedsPtr 1
           (prepState .onCurve).callerProgramId (prepState .onCurve).txDataAllocated
-          (prepState .onCurve).callerSlotPrivileges = invOf (prepState .onCurve) := rfl
+          (prepState .onCurve).callerSlotPrivileges (prepState .onCurve).slot
+          (prepState .onCurve).epochStartTimestamp (prepState .onCurve).epoch
+          (prepState .onCurve).leaderScheduleEpoch (prepState .onCurve).unixTimestamp
+          (prepState .onCurve).rent = invOf (prepState .onCurve) := rfl
       rw [hInv, hPrivOn]
       rfl
     rw [hSys]
@@ -414,7 +418,10 @@ theorem case4a_onCurve_seed_rejected_and_offCurve_succeeds :
     dsimp only
     have hInv : decodeCpiInvocation (prepState .offCurve).mem ixPtr infosPtr 2 signerSeedsPtr 1
         (prepState .offCurve).callerProgramId (prepState .offCurve).txDataAllocated
-        (prepState .offCurve).callerSlotPrivileges = invOf (prepState .offCurve) := rfl
+        (prepState .offCurve).callerSlotPrivileges (prepState .offCurve).slot
+        (prepState .offCurve).epochStartTimestamp (prepState .offCurve).epoch
+        (prepState .offCurve).leaderScheduleEpoch (prepState .offCurve).unixTimestamp
+        (prepState .offCurve).rent = invOf (prepState .offCurve) := rfl
     unfold sysInvokeSignedC
     dsimp only
     rw [hInv, hPrivOff]

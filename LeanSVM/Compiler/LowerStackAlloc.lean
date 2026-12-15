@@ -1771,7 +1771,8 @@ private theorem invoke_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
   · simp only [h1, ↓reduceIte]
   · simp only [h1, Bool.false_eq_true, ↓reduceIte]
     generalize decodeCpiInvocation s.mem a b c d e s.callerProgramId
-      s.txDataAllocated s.callerSlotPrivileges = inv
+      s.txDataAllocated s.callerSlotPrivileges s.slot s.epochStartTimestamp
+      s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent = inv
     by_cases h2 : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [h2, ↓reduceIte]
     · simp only [h2, Bool.false_eq_true, ↓reduceIte]

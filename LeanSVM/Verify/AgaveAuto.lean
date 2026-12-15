@@ -298,25 +298,33 @@ theorem cpiPrivileges_of_resolved {mem : Ptr → UInt8} {inv : CpiInvocation}
 theorem invoke_ok {s : SvmState} {ip ap al sp sl : UInt64} {proposed : Ptr → UInt8}
     (ixPtr : ip ≠ 0) (infosPtr : al ≠ 0 → ap ≠ 0) (infosLen : al ≤ 255)
     (priv : cpiPrivilegesValid s.mem (decodeCpiInvocation s.mem ip ap al sp sl
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = true)
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) = true)
     (pinned : cpiAccountInfosValid s.mem (decodeCpiInvocation s.mem ip ap al sp sl
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = true)
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) = true)
     (dataLens : cpiDataLensValid s.mem proposed (decodeCpiInvocation s.mem ip ap al sp sl
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent)
       (cpiActiveInfos s.mem (decodeCpiInvocation s.mem ip ap al sp sl
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)) = true)
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent)) = true)
     (baseOk : s.cpiBaselineMem.isSome = true →
       cpiDirectDiffValid (s.cpiBaselineMem.getD s.mem) s.mem s.callerProgramId
         s.cpiBaselineSlots = true)
     (callee : s.cpiHandler s.mem (decodeCpiInvocation s.mem ip ap al sp sl
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = (0, proposed))
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) = (0, proposed))
     (commitOk : cpiModeOf s (decodeCpiInvocation s.mem ip ap al sp sl
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) == .committed →
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) == .committed →
       cpiCommittedWritebackOk s.mem proposed (decodeCpiInvocation s.mem ip ap al sp sl
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = true)
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent) = true)
     (budget :
       let inv := decodeCpiInvocation s.mem ip ap al sp sl
         s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
       let used := s.txDataAllocated + cpiTotalDataIncrease s.mem proposed inv (cpiActiveInfos s.mem inv)
       s.txDataAllocated ≤ used ∧ used ≤ MAX_TX_DATA_ALLOC) :
     ∃ t, sysInvokeSignedC ip ap al sp sl s = .ok 0 t := by
@@ -331,11 +339,17 @@ theorem invoke_ok {s : SvmState} {ip ap al sp sl : UInt64} {proposed : Ptr → U
     | false => rfl
     | true => simp [baseOk hBase]
   have commitGuard : (cpiModeOf s (decodeCpiInvocation s.mem ip ap al sp sl
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) == CpiWritebackMode.committed &&
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+      s.unixTimestamp s.rent) == CpiWritebackMode.committed &&
       !cpiCommittedWritebackOk s.mem proposed (decodeCpiInvocation s.mem ip ap al sp sl
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)) = false := by
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent)) = false := by
     cases hMode : cpiModeOf s (decodeCpiInvocation s.mem ip ap al sp sl
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) == CpiWritebackMode.committed with
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+        s.unixTimestamp s.rent) == CpiWritebackMode.committed with
     | false => rfl
     | true => simp [commitOk hMode]
   have notTooMany : ¬ al > 255 := UInt64.not_lt.mpr infosLen

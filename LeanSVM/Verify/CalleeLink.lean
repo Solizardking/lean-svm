@@ -168,13 +168,19 @@ def marshalCpiCalleeStateWith (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
     let calMem := marshalCpiCalleeMem calleeProgId mem inv
     let specs := cpiCalleeAccSpecs mem inv
     some {
-      mem              := calMem
-      stackSp          := STACK_MEM_HI
-      callerProgramId  := pubkeyToBytes calleeProgId
-      txDataAllocated  := inv.txDataAllocated
-      cpiHandler       := innerCpi
-      cpiBaselineMem   := some calMem
-      cpiBaselineSlots := cpiBaselineSlotsOf specs
+      mem                 := calMem
+      stackSp             := STACK_MEM_HI
+      slot                := inv.slot
+      epochStartTimestamp := inv.epochStartTimestamp
+      epoch               := inv.epoch
+      leaderScheduleEpoch := inv.leaderScheduleEpoch
+      unixTimestamp       := inv.unixTimestamp
+      rent                := inv.rent
+      callerProgramId     := pubkeyToBytes calleeProgId
+      txDataAllocated     := inv.txDataAllocated
+      cpiHandler          := innerCpi
+      cpiBaselineMem      := some calMem
+      cpiBaselineSlots    := cpiBaselineSlotsOf specs
       callerSlotPrivileges := pinCpiCallerSlots fun p =>
         let idxs := List.range specs.length
         (idxs.find? fun i => p == accPtr ACC_MEM_LO specs i + ABI.accLamportsOffset).bind fun i =>
@@ -345,6 +351,24 @@ theorem marshalCpiCalleeStateWith_baseline {calleeProgId : Pubkey} {mem : UInt64
     simp only [hb, ↓reduceIte, Option.some.injEq] at h
     subst h
     exact ⟨rfl, rfl⟩
+
+/-- Unpack forwarded sysvar fields initialized by `marshalCpiCalleeStateWith`. -/
+theorem marshalCpiCalleeStateWith_sysvars {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
+    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {cs : SvmState}
+    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi = some cs) :
+    cs.slot = inv.slot ∧
+    cs.epochStartTimestamp = inv.epochStartTimestamp ∧
+    cs.epoch = inv.epoch ∧
+    cs.leaderScheduleEpoch = inv.leaderScheduleEpoch ∧
+    cs.unixTimestamp = inv.unixTimestamp ∧
+    cs.rent = inv.rent := by
+  unfold marshalCpiCalleeStateWith at h
+  cases hb : cpiCalleeMarshalBoundsBool mem inv with
+  | false => simp [hb] at h
+  | true =>
+    simp only [hb, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem marshalCpiCalleeMem_slot_byte (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
     (inv : CpiInvocation) {resolved : List CpiAccountInfo}
@@ -1932,6 +1956,8 @@ theorem calleeLinked_syscall_rejection_preserves_caller
     (hReject :
       let inv := decodeCpiInvocation caller.mem ixPtr infosPtr infosLen seedsPtr seedsLen
         caller.callerProgramId caller.txDataAllocated caller.callerSlotPrivileges
+        caller.slot caller.epochStartTimestamp caller.epoch caller.leaderScheduleEpoch
+        caller.unixTimestamp caller.rent
       (calleeLinkedCpiFullHandler calleeProgId calleeEntry caller
         (fun mem i => (caller.cpiHandler mem i, caller.cpiReturnDataHandler mem i))
         caller.mem inv).1.1 = 1) :
@@ -1939,7 +1965,9 @@ theorem calleeLinked_syscall_rejection_preserves_caller
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s := by
   let s := withCalleeLinkedCpi caller calleeProgId calleeEntry
   have hRc : (s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)).1 = 1 := hReject
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+      s.unixTimestamp s.rent)).1 = 1 := hReject
   change sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s
   unfold sysInvokeSignedC
   split
@@ -2372,6 +2400,9 @@ theorem marshalCpiCalleeStateWith_eq_of_subset_unique (calleeProgId : Pubkey)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
+    (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
+    (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
+    (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
     (hRes1 : resolveCpiInfos mem inv₁ = some resolved) :
@@ -2389,7 +2420,7 @@ theorem marshalCpiCalleeStateWith_eq_of_subset_unique (calleeProgId : Pubkey)
     unfold marshalCpiCalleeMem
     rw [hRes1, hRes2, hSpecsEq, hDataLen, hDataPtr]
   unfold marshalCpiCalleeStateWith
-  rw [hB, hM, hTxAlloc, hSpecsEq]
+  rw [hB, hM, hTxAlloc, hSlot, hEpochTs, hEpoch, hLeader, hUnixTs, hRent, hSpecsEq]
 
 theorem commitCpiCalleeWritable_eq_of_subset_unique (origMem : UInt64 → UInt8)
     (inv₁ inv₂ : CpiInvocation) (cs' : SvmState) {resolved : List CpiAccountInfo}
@@ -2455,6 +2486,9 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hCallerSlotsEmpty : inv₁.callerSlots = []) (hCallerSlots : inv₂.callerSlots = [])
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
+    (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
+    (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
+    (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hProg : isProgInv calleeProgId mem inv₁)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup)
     (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
@@ -2478,7 +2512,7 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
       exact ⟨hBody.choose, hBody.choose_spec.1⟩
   have hMar := marshalCpiCalleeStateWith_eq_of_subset_unique calleeProgId mem inv₁ inv₂
     defaultCpiHandler hMetasPtr hMetasLen hDataLen hDataPtr hSeedsPtr hSeedsLen hCaller hCallerPriv
-    hTxAlloc hNd1 hNd2 hSub hRes1
+    hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent hNd1 hNd2 hSub hRes1
   unfold calleeLinkedCpiHandler runCalleeLinkedCpi
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv₁).mpr hProg,
       (isProgInvBool_eq_true_iff calleeProgId mem inv₂).mpr hProg2,
@@ -2519,6 +2553,9 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hCallerSlotsEmpty : inv₁.callerSlots = []) (hCallerSlots : inv₂.callerSlots = [])
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
+    (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
+    (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
+    (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hProg : isProgInv calleeProgId mem inv₁)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup)
     (hPerm : inv₁.infos.Perm inv₂.infos) :
@@ -2533,7 +2570,8 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
   | true =>
     exact calleeLinkedCpiHandler_eq_of_subset_unique calleeProgId calleeEntry fallback mem inv₁ inv₂
       hProgKey hMetasPtr hMetasLen hDataPtr hDataLen hSeedsPtr hSeedsLen hCaller hCallerPriv
-      hCallerSlotsEmpty hCallerSlots hTxAlloc hProg hNd1 hNd2 (fun _ hx => hPerm.mem_iff.mp hx) hOk1
+      hCallerSlotsEmpty hCallerSlots hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent
+      hProg hNd1 hNd2 (fun _ hx => hPerm.mem_iff.mp hx) hOk1
   | false =>
     have hOk2 : cpiMetasResolveOk mem inv₂ = false := by
       cases h2 : cpiMetasResolveOk mem inv₂ with
@@ -2863,12 +2901,15 @@ theorem sysInvokeSignedC_calleeLinked_contract
     (hSys : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s')
     (hProg : isProgInv calleeProgId s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges))
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent))
     (hPre : Pre s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)) :
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent)) :
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
     ∃ proposedMem,
       Post s.mem proposedMem inv ∧
       s'.stackSp = s.stackSp ∧ s'.cpiHandler = s.cpiHandler ∧
@@ -3244,6 +3285,63 @@ private theorem writeInfosList_callerSlotPrivileges :
       rfl
     exact (writeInfosList_callerSlotPrivileges rest (infosPtr + 56) s1 s' h2).trans hPriv1
 
+private def CpiSetupSysvarsEq (a b : SvmState) : Prop :=
+  a.epochStartTimestamp = b.epochStartTimestamp ∧
+  a.epoch = b.epoch ∧
+  a.leaderScheduleEpoch = b.leaderScheduleEpoch ∧
+  a.unixTimestamp = b.unixTimestamp ∧
+  a.rent = b.rent
+
+private theorem writeMetasList_sysvars :
+    ∀ (entries : List (AccountView × UInt8 × UInt8)) (metasPtr : Ptr) (s s' : SvmState),
+      writeMetasList metasPtr entries s = .ok () s' → CpiSetupSysvarsEq s' s
+  | [], _, s, s', h => by
+    unfold writeMetasList at h
+    rw [pure_ok_iff] at h
+    rw [h.2]
+    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  | (acc, w, sg) :: rest, metasPtr, s, s', h => by
+    unfold writeMetasList at h
+    rcases (bind_ok_iff _ _ () s s').mp h with ⟨_, s1, h1, h2⟩
+    have hs1 : CpiSetupSysvarsEq s1 s := by
+      unfold CPI.writeMeta storeU64 rawStoreU64 storeU8 rawStoreU8 at h1
+      simp only [Bind.bind, SolanaM.bind] at h1
+      cases h1
+      exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    have hr := writeMetasList_sysvars rest (metasPtr + 16) s1 s' h2
+    exact ⟨hr.1.trans hs1.1, hr.2.1.trans hs1.2.1, hr.2.2.1.trans hs1.2.2.1,
+      hr.2.2.2.1.trans hs1.2.2.2.1, hr.2.2.2.2.trans hs1.2.2.2.2⟩
+
+private theorem writeInfosList_sysvars :
+    ∀ (accs : List AccountView) (infosPtr : Ptr) (s s' : SvmState),
+      writeInfosList infosPtr accs s = .ok () s' → CpiSetupSysvarsEq s' s
+  | [], _, s, s', h => by
+    unfold writeInfosList at h
+    rw [pure_ok_iff] at h
+    rw [h.2]
+    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  | acc :: rest, infosPtr, s, s', h => by
+    unfold writeInfosList at h
+    rcases (bind_ok_iff _ _ () s s').mp h with ⟨_, s1, h1, h2⟩
+    have hs1 : CpiSetupSysvarsEq s1 s := by
+      unfold CPI.writeAccountInfo AccountView.dataLen rawLoadU64 rawLoadU8 storeU64 rawStoreU64
+        storeU8 rawStoreU8 at h1
+      simp only [Bind.bind, SolanaM.bind] at h1
+      cases h1
+      exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    have hr := writeInfosList_sysvars rest (infosPtr + 56) s1 s' h2
+    exact ⟨hr.1.trans hs1.1, hr.2.1.trans hs1.2.1, hr.2.2.1.trans hs1.2.2.1,
+      hr.2.2.2.1.trans hs1.2.2.2.1, hr.2.2.2.2.trans hs1.2.2.2.2⟩
+
+private theorem writeInstruction_sysvars (ixPtr progKeyPtr metasPtr numMetas dataPtr dataLen : UInt64)
+    (s s' : SvmState)
+    (h : CPI.writeInstruction ixPtr progKeyPtr metasPtr numMetas dataPtr dataLen s = .ok () s') :
+    CpiSetupSysvarsEq s' s := by
+  unfold CPI.writeInstruction storeU64 rawStoreU64 at h
+  simp only [Bind.bind, SolanaM.bind] at h
+  cases h
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 /-- Eliminate `let rc ← m; SolanaM.require (rc == 0) err` cleanly to `m s = .ok 0 s'`. -/
 theorem cpi_require_rc0_elim {m : SolanaM UInt64} {err : UInt64 → UInt64} {s s' : SvmState}
     (h : (do let rc ← m; SolanaM.require (rc == 0) (err rc)) s = .ok () s') :
@@ -3283,6 +3381,7 @@ theorem cpi_setup_and_invoke_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr (UInt64.ofNat entries.length)
         seedsPtr seedsLen s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧
       sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧
@@ -3387,9 +3486,21 @@ theorem cpi_setup_and_invoke_spec
           fun x hx => hm3.2.2.2.2.2.2.2.2.2 x fun hin => by
             unfold inSpanNat at hx hin; rcases hDisjIxInfos with h | h <;> omega,
         ← hMapLen, hm2.2.2.2.2.2.1, hExpInfosEq]
+  have hSys1 := writeMetasList_sysvars entries metasPtr s0 s1 hMetas
+  have hSys2 := writeInfosList_sysvars (entries.map Prod.fst) infosPtr s1 s2 hInfos
+  have hSys3 := writeInstruction_sysvars ixPtr progKeyPtr metasPtr (UInt64.ofNat entries.length)
+    dataPtr dataLen s2 sPre hIx
+  have hETs : sPre.epochStartTimestamp = s0.epochStartTimestamp :=
+    hSys3.1.trans (hSys2.1.trans hSys1.1)
+  have hEp : sPre.epoch = s0.epoch := hSys3.2.1.trans (hSys2.2.1.trans hSys1.2.1)
+  have hLdr : sPre.leaderScheduleEpoch = s0.leaderScheduleEpoch :=
+    hSys3.2.2.1.trans (hSys2.2.2.1.trans hSys1.2.2.1)
+  have hUTs : sPre.unixTimestamp = s0.unixTimestamp :=
+    hSys3.2.2.2.1.trans (hSys2.2.2.2.1.trans hSys1.2.2.2.1)
+  have hRnt : sPre.rent = s0.rent := hSys3.2.2.2.2.trans (hSys2.2.2.2.2.trans hSys1.2.2.2.2)
   obtain ⟨_, _, hPriv, proposedMem, hCall, hSp', hCpi', hPid', hSlot', hMem', _⟩ :=
     sysInvokeSignedC_ok0_elim ixPtr infosPtr (UInt64.ofNat entries.length) seedsPtr seedsLen sPre s' hSys
-  rw [hPidPre, hTxPre, hPrivPre] at hPriv hCall hMem'
+  rw [hPidPre, hTxPre, hPrivPre, hSlotPre, hETs, hEp, hLdr, hUTs, hRnt] at hPriv hCall hMem'
   rw [hCpiPre] at hCall hCpi'
   rw [hSpPre] at hSp'
   rw [hPidPre] at hPid'
@@ -3404,7 +3515,7 @@ theorem cpi_setup_and_invoke_spec
     rw [hLenNat]
     exact hDecInfos
   · intro a
-    simpa [hPidPre, hTxPre, hPrivPre] using hMem' a
+    simpa [hPidPre, hTxPre, hPrivPre, hSlotPre, hETs, hEp, hLdr, hUTs, hRnt] using hMem' a
 
 /-! #### 4.1 Concrete 1-, 2-, 3-, and 4-Account CPI Call-Site Helpers -/
 
@@ -3513,6 +3624,7 @@ theorem cpi_setup_and_invoke1_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 1 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3556,6 +3668,7 @@ theorem cpi_setup_and_invoke1_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 1 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3605,6 +3718,7 @@ theorem cpi_setup_and_invoke2_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 2 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3654,6 +3768,7 @@ theorem cpi_setup_and_invoke2_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 2 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3708,6 +3823,7 @@ theorem cpi_setup_and_invoke3_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 3 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3765,6 +3881,7 @@ theorem cpi_setup_and_invoke3_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 3 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3828,6 +3945,7 @@ theorem cpi_setup_and_invoke4_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 4 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3891,6 +4009,7 @@ theorem cpi_setup_and_invoke4_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 4 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧

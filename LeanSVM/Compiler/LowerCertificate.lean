@@ -291,10 +291,60 @@ private def jpProtectedFor (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar ×
   (∀ q ∈ roots, q.2 ∈ ids) ∧ ∀ i ∈ ids, ∃ n, ctx.cert.nodes[i]? = some n ∧
     (∀ p ∈ n.varMap, avoids r p.2 = true) ∧ ∀ q ∈ n.jpMap, q.2 ∈ ids
 
+/-- Membership in a finite id list: a `Std.HashSet` lookup once the list is long enough
+    to pay for building the set, and a plain linear scan for short lists. -/
+private def jpMem (ids : List Nat) : Nat → Bool :=
+  if ids.length > 16 then
+    let s : Std.HashSet Nat := Std.HashSet.ofList ids
+    fun i => s.contains i
+  else fun i => ids.contains i
+
+private theorem jpMem_eq_true_iff (ids : List Nat) (i : Nat) :
+    jpMem ids i = true ↔ i ∈ ids := by
+  unfold jpMem
+  split
+  · simp only [Std.HashSet.contains_ofList, List.contains_iff_mem]
+  · simp only [List.contains_iff_mem]
+
+/-- Fast Bool checker for `jpProtectedFor`: the same predicate, evaluated with hash-set
+    membership instead of a linear scan per lookup. -/
+def jpProtectedBool (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat))
+    (ids : List Nat) : Bool :=
+  let mem := jpMem ids
+  roots.all (fun q => mem q.2) &&
+    ids.all (fun i => match ctx.cert.nodes[i]? with
+      | none => false
+      | some n => n.varMap.all (fun p => avoids r p.2) && n.jpMap.all (fun q => mem q.2))
+
+theorem jpProtectedBool_iff (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat))
+    (ids : List Nat) :
+    jpProtectedBool ctx r roots ids = true ↔ jpProtectedFor ctx r roots ids := by
+  unfold jpProtectedBool jpProtectedFor
+  simp only [Bool.and_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨hroots, hids⟩
+    refine ⟨fun q hq => (jpMem_eq_true_iff ids q.2).1 (hroots q hq), ?_⟩
+    intro i hi
+    have hi' := hids i hi
+    cases hnode : ctx.cert.nodes[i]? with
+    | none =>
+      rw [hnode] at hi'
+      exact absurd hi' (by simp)
+    | some n =>
+      rw [hnode] at hi'
+      simp only [Bool.and_eq_true, List.all_eq_true] at hi'
+      exact ⟨n, rfl, hi'.1, fun q hq => (jpMem_eq_true_iff ids q.2).1 (hi'.2 q hq)⟩
+  · rintro ⟨hroots, hids⟩
+    refine ⟨fun q hq => (jpMem_eq_true_iff ids q.2).2 (hroots q hq), ?_⟩
+    intro i hi
+    obtain ⟨n, hnode, hvar, hjp⟩ := hids i hi
+    rw [hnode]
+    simp only [Bool.and_eq_true, List.all_eq_true]
+    exact ⟨hvar, fun q hq => (jpMem_eq_true_iff ids q.2).2 (hjp q hq)⟩
+
 private instance (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) (ids : List Nat) :
-    Decidable (jpProtectedFor ctx r roots ids) := by
-  unfold jpProtectedFor
-  infer_instance
+    Decidable (jpProtectedFor ctx r roots ids) :=
+  decidable_of_iff _ (jpProtectedBool_iff ctx r roots ids)
 
 instance (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) :
     Decidable (jpProtected ctx r roots) :=

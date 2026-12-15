@@ -33,3 +33,4 @@ import Examples.CertificateRegression
 import Examples.StrictDiagnostics
 import Examples.StrictFallibleReplay
 import Examples.StrictFallibleRuntime
+import Examples.Issue85Regression

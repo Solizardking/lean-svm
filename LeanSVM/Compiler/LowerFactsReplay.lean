@@ -31,7 +31,13 @@ def checkRegBlock (cert : RegFactsCert) (f : Func) (b : Block) : Bool :=
 theorem checkFunc_of_blocks {cert : RegFactsCert} {f : Func}
     (h : ∀ b ∈ f.blocks.toList, checkRegBlock cert f b = true) :
     checkFunc cert f = true :=
-  List.all_eq_true.mpr h
+  List.all_eq_true.mpr fun b hb => Bool.or_eq_true_iff.mpr (Or.inr (h b hb))
+
+/-- List-level bridge from `all (checkRegBlock cert f)` to `checkFunc cert f`. -/
+theorem checkFunc_of_listAll {cert : RegFactsCert} {f : Func}
+    (h : f.blocks.toList.all (checkRegBlock cert f) = true) :
+    checkFunc cert f = true :=
+  checkFunc_of_blocks (fun b hb => List.all_eq_true.mp h b hb)
 
 /-- List-step helper to assemble a function's block checks one block at a time. -/
 theorem checkRegBlocks_cons {cert : RegFactsCert} {f : Func} {b : Block} {bs : List Block}
@@ -150,7 +156,13 @@ def checkNarrowBlockWith (outs : List OutSlotSummary) (cert : NarrowFactsCert)
 theorem checkNarrowFuncWith_of_blocks {outs : List OutSlotSummary} {cert : NarrowFactsCert}
     {f : Func} (h : ∀ b ∈ f.blocks.toList, checkNarrowBlockWith outs cert f b = true) :
     checkNarrowFuncWith outs cert f = true :=
-  List.all_eq_true.mpr h
+  List.all_eq_true.mpr fun b hb => Bool.or_eq_true_iff.mpr (Or.inr (h b hb))
+
+/-- List-level bridge from `all (checkNarrowBlockWith outs cert f)` to `checkNarrowFuncWith outs cert f`. -/
+theorem checkNarrowFuncWith_of_listAll {outs : List OutSlotSummary} {cert : NarrowFactsCert}
+    {f : Func} (h : f.blocks.toList.all (checkNarrowBlockWith outs cert f) = true) :
+    checkNarrowFuncWith outs cert f = true :=
+  checkNarrowFuncWith_of_blocks (fun b hb => List.all_eq_true.mp h b hb)
 
 /-- List-step helper to assemble a function's narrow-mask block checks one block at a time. -/
 theorem checkNarrowBlocks_cons {outs : List OutSlotSummary} {cert : NarrowFactsCert}
@@ -309,10 +321,13 @@ private theorem witnessHelper_reg_entry :
 /-- Composed `CheckedRegFacts` witness assembled from per-block and per-function checks. -/
 def witnessCheckedRegFacts : CheckedRegFacts witnessProg :=
   CheckedRegFacts.ofParts witnessProg witnessRegCert (by decide)
-    (checkRegBlocks_cons witnessEntry_reg_b0 (checkRegBlocks_cons witnessEntry_reg_b1 rfl))
+    (checkFunc_of_listAll
+      (checkRegBlocks_cons witnessEntry_reg_b0 (checkRegBlocks_cons witnessEntry_reg_b1 rfl)))
     [⟨witnessHelper,
-      checkRegBlocks_cons witnessHelper_reg_b0
-        (checkRegBlocks_cons witnessHelper_reg_b1 (checkRegBlocks_cons witnessHelper_reg_b2 rfl)),
+      checkFunc_of_listAll
+        (checkRegBlocks_cons witnessHelper_reg_b0
+          (checkRegBlocks_cons witnessHelper_reg_b1
+            (checkRegBlocks_cons witnessHelper_reg_b2 rfl))),
       witnessHelper_reg_entry⟩]
     rfl
 
@@ -345,12 +360,14 @@ private theorem witnessHelper_narrow_entry :
 /-- Composed `CheckedNarrowFacts` witness assembled from per-block and per-function checks. -/
 def witnessCheckedNarrowFacts : CheckedNarrowFacts witnessProg :=
   CheckedNarrowFacts.ofParts witnessProg witnessNarrowCert (by decide)
-    (checkNarrowBlocks_cons witnessEntry_narrow_b0
-      (checkNarrowBlocks_cons witnessEntry_narrow_b1 rfl))
+    (checkNarrowFuncWith_of_listAll
+      (checkNarrowBlocks_cons witnessEntry_narrow_b0
+        (checkNarrowBlocks_cons witnessEntry_narrow_b1 rfl)))
     [⟨witnessHelper,
-      checkNarrowBlocks_cons witnessHelper_narrow_b0
-        (checkNarrowBlocks_cons witnessHelper_narrow_b1
-          (checkNarrowBlocks_cons witnessHelper_narrow_b2 rfl)),
+      checkNarrowFuncWith_of_listAll
+        (checkNarrowBlocks_cons witnessHelper_narrow_b0
+          (checkNarrowBlocks_cons witnessHelper_narrow_b1
+            (checkNarrowBlocks_cons witnessHelper_narrow_b2 rfl))),
       witnessHelper_narrow_entry⟩]
     rfl
 

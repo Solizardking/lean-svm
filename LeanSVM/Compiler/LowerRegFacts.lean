@@ -770,10 +770,68 @@ def scanCalls (fs : List RegFact) : List Stmt → List CallSite
     | .call _ l a => (l, a, fs) :: tail
     | _ => tail
 
+private def indexBlocks (f : Func) : Array (Option Block) :=
+  let maxId := f.blocks.toList.foldl (fun sz b => max sz b.id) 0
+  let size := maxId + 1
+  f.blocks.toList.reverse.foldl (fun arr b => arr.set! b.id (some b)) (Array.replicate size none)
+
+private def reachableBFS (blocks : Array (Option Block)) :
+    Nat → List BlockId → Array Bool → Array Bool
+  | 0, _, vis => vis
+  | _, [], vis => vis
+  | fuel + 1, bid :: rest, vis =>
+    let succs := match blocks[bid]?.getD none with
+      | none => []
+      | some b => (edges b.term).map Edge.target
+    let (vis', rest') := succs.foldl (fun (v, q) tgt =>
+      if tgt < v.size && !v[tgt]! then (v.set! tgt true, tgt :: q) else (v, q)) (vis, rest)
+    reachableBFS blocks fuel rest' vis'
+
+def reachableSet (f : Func) : Array Bool :=
+  let blocks := indexBlocks f
+  let vis0 := (Array.replicate blocks.size false).set! 0 true
+  reachableBFS blocks (f.blocks.size + blocks.size + 1) [0] vis0
+
+def useReachFor (nonEmpty : Bool) (f : Func) : Bool :=
+  let reach := reachableSet f
+  nonEmpty && reach[0]?.getD false &&
+    f.blocks.toList.all fun b =>
+      !(reach[b.id]?.getD false) ||
+      (edges b.term).all fun e =>
+        match findBlock? f.blocks.toList e.target with
+        | none => true
+        | some _ => reach[e.target]?.getD false
+
+def useReach (cert : RegFactsCert) (f : Func) : Bool :=
+  useReachFor (!cert.isEmpty) f
+
+theorem useReachFor_zero {nonEmpty : Bool} {f : Func} (h : useReachFor nonEmpty f = true) :
+    (reachableSet f)[0]?.getD false = true := by
+  unfold useReachFor at h
+  simp only [Bool.and_eq_true] at h
+  exact h.1.2
+
+theorem useReachFor_step {nonEmpty : Bool} {f : Func} {b tb : Block} {e : Edge}
+    (h : useReachFor nonEmpty f = true) (hb : b ∈ f.blocks.toList)
+    (hr : (reachableSet f)[b.id]?.getD false = true) (he : e ∈ edges b.term)
+    (htb : findBlock? f.blocks.toList e.target = some tb) :
+    (reachableSet f)[e.target]?.getD false = true := by
+  unfold useReachFor at h
+  simp only [Bool.and_eq_true] at h
+  have h1 := List.all_eq_true.mp h.2 b hb
+  rcases Bool.or_eq_true_iff.mp h1 with hnot | hedges
+  · rw [hr] at hnot
+    cases hnot
+  · have h2 := List.all_eq_true.mp hedges e he
+    simpa [htb] using h2
+
 def sites (p : Program) (C : RegFactsCert) : List CallSite :=
   (p.entry :: p.helpers.toList).flatMap fun f =>
+    let reach := reachableSet f
+    let ur := useReach C f
     f.blocks.toList.flatMap fun b =>
-      scanCalls (entryFacts C f b.id) b.stmts.toList
+      if ur && !(reach[b.id]?.getD false) then []
+      else scanCalls (entryFacts C f b.id) b.stmts.toList
 
 def callsTo (S : List CallSite) (f : Func) : List CallSite :=
   S.filter (·.1 == f.labelPrefix)
@@ -830,14 +888,17 @@ def computeHelperEntryFacts (p : Program) (S : List CallSite) (f : Func)
     regFs ++ packFs
 
 def checkFunc (cert : RegFactsCert) (f : Func) : Bool :=
-  f.blocks.toList.all (fun b =>
-    (edges b.term).all (fun e =>
+  let reach := reachableSet f
+  let ur := useReach cert f
+  f.blocks.toList.all fun b =>
+    (ur && !(reach[b.id]?.getD false)) ||
+    (edges b.term).all fun e =>
       match findBlock? f.blocks.toList e.target with
       | none => true
       | some tb =>
         let out := paramFacts (transferBlock (entryFacts cert f b.id) b.stmts.toList ++ e.extra)
           tb.params e.args
-        (entryFacts cert f e.target).all (factImplied out)))
+        (entryFacts cert f e.target).all (factImplied out)
 
 def checkRegFacts (p : Program) (cert : RegFactsCert) : Bool :=
   let S := sites p cert
@@ -1076,15 +1137,11 @@ private def intersectFactsFast (first : List RegFact) (rest : List (List RegFact
       | _ => none
     exact ++ widened
 
-private def indexBlocks (f : Func) : Array (Option Block) :=
-  let size := f.blocks.toList.foldl (fun sz b => max sz (b.id + 1)) 0
-  f.blocks.toList.reverse.foldl (fun arr b => arr.set! b.id (some b)) (Array.replicate size none)
-
-private def scanFuncFast (labelTbl : Array (String × Nat)) (f : Func)
+private def scanFuncFast (labelTbl : Array (String × Nat)) (rpo : List Block)
     (blocks : Array (Option Block)) (keepRegs : Option (Array Bool)) (ent : Array (List RegFact)) :
     Array (List (List RegFact)) × Array (Nat × List CallSite) :=
   let initInc : Array (List (List RegFact)) := Array.replicate blocks.size []
-  let (inc, callsRev) := f.blocks.toList.foldl (fun (inc, calls) pred =>
+  let (inc, callsRev) := rpo.foldl (fun (inc, calls) pred =>
     let (fs, sites) := scanAndTransfer (ent[pred.id]?.getD []) pred.stmts.toList
     let calls' := sites.foldl (fun acc site =>
       match lookupLabel labelTbl site.1 with
@@ -1145,8 +1202,8 @@ private def rpoOrderAux (blocks : Array (Option Block)) :
         | _ => []
       rpoOrderAux blocks fuel ((nxt, succs) :: (bid, rest) :: stack) (visited.set! nxt true) post
 
-/-- Compute reverse postorder (RPO) of reachable blocks from block 0, followed by any
-    unreachable blocks. Purely structural and untrusted (validated by `checkRegFacts`). -/
+/-- Compute reverse postorder (RPO) of reachable blocks from block 0.
+    Purely structural and untrusted (validated by `checkRegFacts`). -/
 private def rpoBlocks (f : Func) (blocks : Array (Option Block)) : List Block :=
   let n := blocks.size
   if n == 0 then f.blocks.toList
@@ -1156,10 +1213,7 @@ private def rpoBlocks (f : Func) (blocks : Array (Option Block)) : List Block :=
       | _ => []
     let vis0 := (Array.replicate n false).set! 0 true
     let rpoIds := rpoOrderAux blocks (n * 4 + 16) [(0, succs0)] vis0 []
-    let inRpo := rpoIds.foldl (fun arr id => arr.set! id true) (Array.replicate n false)
-    let ordered := rpoIds.filterMap fun id => (blocks[id]?.getD none)
-    let rest := f.blocks.toList.filter fun b => !(inRpo[b.id]?.getD false)
-    ordered ++ rest
+    rpoIds.filterMap fun id => (blocks[id]?.getD none)
 
 private def gaussSeidelPass (optimistic : Bool) (fi : Nat) (f : Func)
     (blocks : Array (Option Block)) (rpo : List Block) (keepRegs : Option (Array Bool))
@@ -1242,7 +1296,7 @@ private def workLoopFast (funcs : Array (Func × Array (Option Block) × List Bl
         let (newEnt, entChanged) :=
           convergeFuncFast optimistic fi f blocks rpo keepRegs oldEnt incomingSites
         let entries1 := if entChanged then entries.set! fi newEnt else entries
-        let finalCalls := (scanFuncFast labelTbl f blocks keepRegs newEnt).2
+        let finalCalls := (scanFuncFast labelTbl rpo blocks keepRegs newEnt).2
         let (emitted1, inQ2, b2) :=
           if finalCalls != (emitted[fi]?.getD #[]) then
             let em1 := emitted.set! fi finalCalls
@@ -1269,8 +1323,8 @@ private def inferRegFactsFast (p : Program) (budget : Option Nat := none) : RegF
   let (calleesOf, callersOf) := (List.range nFuncs).foldl (fun (ce, cr) fi =>
     match funcs[fi]? with
     | none => (ce, cr)
-    | some (f, _, _, _) =>
-      let rawCallees := f.blocks.toList.foldl (fun acc b =>
+    | some (_, _, rpo, _) =>
+      let rawCallees := rpo.foldl (fun acc b =>
         b.stmts.toList.foldl (fun acc2 s =>
           match s with
           | .call _ l _ =>
@@ -1288,8 +1342,8 @@ private def inferRegFactsFast (p : Program) (budget : Option Nat := none) : RegF
       Array (Array (List RegFact)) :=
     let initEmitted := (List.range nFuncs).foldl (fun em fi =>
       match funcs[fi]? with
-      | some (f, blocks, _, keepRegs) =>
-        em.set! fi (scanFuncFast labelTbl f blocks keepRegs (initEntries[fi]?.getD #[])).2
+      | some (_, blocks, rpo, keepRegs) =>
+        em.set! fi (scanFuncFast labelTbl rpo blocks keepRegs (initEntries[fi]?.getD #[])).2
       | none => em) (Array.replicate nFuncs #[])
     workLoopFast funcs labelTbl calleesOf callersOf optimistic maxPops
       (List.range nFuncs) [] (Array.replicate nFuncs true) initEntries initEmitted
@@ -1438,7 +1492,9 @@ theorem calleeInit_pack_mask {c : IRCursor} {f : Func} {b : Block} {a : Array VR
 
 /-- Cursor facts include program membership, a checked function, and the exact statement prefix. -/
 def CursorFactsOk (p : Program) (cert : RegFactsCert) (c : IRCursor) : Prop :=
-  (c.func ∈ p.entry :: p.helpers.toList ∧ checkFunc cert c.func = true) ∧ ∃ b i,
+  (c.func ∈ p.entry :: p.helpers.toList ∧ checkFunc cert c.func = true ∧
+    (useReach cert c.func = true → (reachableSet c.func)[c.bid]?.getD false = true)) ∧
+  ∃ b i,
     findBlock? c.func.blocks.toList c.bid = some b ∧
     c.stmts = b.stmts.toList.drop i ∧ i ≤ b.stmts.size ∧
     FactsHold (transferBlock (entryFacts cert c.func c.bid) (b.stmts.toList.take i)) c.st
@@ -1491,15 +1547,30 @@ theorem cursor_jump {p cert c blk tb tgt args} (h : CursorFactsOk p cert c)
   rw [List.take_of_length_le hlen] at hh
   obtain ⟨edge, hedge, htarget, hargs, hextra⟩ := edge_sound he
   obtain ⟨hmem, hid⟩ := findBlock_mem hb
-  have hv := List.all_eq_true.mp hc.2 blk hmem
+  have hchk := List.all_eq_true.mp hc.2.1 blk hmem
+  have hv : (edges blk.term).all (fun e => match findBlock? c.func.blocks.toList e.target with
+      | none => true
+      | some tb =>
+        let out := paramFacts (transferBlock (entryFacts cert c.func blk.id) blk.stmts.toList ++ e.extra)
+          tb.params e.args
+        (entryFacts cert c.func e.target).all (factImplied out)) = true := by
+    rcases Bool.or_eq_true_iff.mp hchk with hskip | hedges
+    · obtain ⟨hur, hnot⟩ := Bool.and_eq_true_iff.mp hskip
+      have hreach := hc.2.2 hur
+      rw [hid, hreach] at hnot
+      cases hnot
+    · exact hedges
   have hv := List.all_eq_true.mp hv edge hedge
   rw [htarget, hargs, ht] at hv
   dsimp only at hv
   have hout := param_sound (append_sound hh hextra) tb.params args
-  refine ⟨hc, tb, 0, ht, rfl, Nat.zero_le _, ?_⟩
-  intro fact hfact
-  have hsub := List.all_eq_true.mp hv fact hfact
-  exact factImplied_sound hout (by simpa [hid] using hsub)
+  refine ⟨⟨hc.1, hc.2.1, fun hur => ?_⟩, tb, 0, ht, rfl, Nat.zero_le _, ?_⟩
+  · have hr0 : (reachableSet c.func)[blk.id]?.getD false = true := by
+      simpa [hid] using hc.2.2 hur
+    exact htarget ▸ useReachFor_step hur hmem hr0 hedge (htarget ▸ ht)
+  · intro fact hfact
+    have hsub := List.all_eq_true.mp hv fact hfact
+    exact factImplied_sound hout (by simpa [hid] using hsub)
 
 theorem IRStep_preserves_facts {p cert c c'} (step : IRStep p c c')
     (h : CursorFactsOk p cert c) : CursorFactsOk p cert c' := by
@@ -1517,16 +1588,24 @@ theorem checkHelperEntry_sound {p C c d l a rest f} (b : Block)
     (hz : (a.size == f.params.size) = true)
     (hk : checkHelperEntry (sites p C) C f = true) :
     FactsHold (entryFacts C f 0) (calleeInit c f b a).st := by
-  obtain ⟨⟨hmem, _⟩, blk, i, hb, hd, _, hh⟩ := h
+  obtain ⟨⟨hmem, _, hreach⟩, blk, i, hb, hd, _, hh⟩ := h
   obtain ⟨hm, hid⟩ := findBlock_mem hb
   have hl : f.labelPrefix = l := by simpa using List.find?_some hf
   subst l
   let fs := transferBlock (entryFacts C c.func c.bid) (blk.stmts.toList.take i)
   have ht : (f.labelPrefix, a, fs) ∈ callsTo (sites p C) f := by
+    simp only [callsTo, sites]
     refine List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨_, hmem,
       List.mem_flatMap.mpr ⟨_, hm, ?_⟩⟩, by simp⟩
-    rw [hid]
-    exact scan_mem _ (hd.symm.trans hs)
+    split
+    next hskip =>
+      obtain ⟨hur, hnot⟩ := Bool.and_eq_true_iff.mp hskip
+      have hrc := hreach hur
+      rw [hid, hrc] at hnot
+      cases hnot
+    next =>
+      rw [hid]
+      exact scan_mem _ (hd.symm.trans hs)
   intro fact hfact
   have ok := List.all_eq_true.mp hk fact hfact
   cases fact with
@@ -1544,7 +1623,7 @@ theorem cursor_entry {p cert f blk st env} (hm : f ∈ p.entry :: p.helpers.toLi
     (hc : checkFunc cert f = true) (hb : findBlock? f.blocks.toList 0 = some blk)
     (he : FactsHold (entryFacts cert f 0) st) :
     CursorFactsOk p cert ⟨f, 0, blk.stmts.toList, st, env⟩ :=
-  ⟨⟨hm, hc⟩, blk, 0, hb, rfl, Nat.zero_le _, he⟩
+  ⟨⟨hm, hc, fun hu => useReachFor_zero hu⟩, blk, 0, hb, rfl, Nat.zero_le _, he⟩
 
 theorem StackStep_preserves_facts {p cert a b} (hc : checkRegFacts p cert = true)
     (step : StackStep p a b) (h : StackFactsOk p cert a) : StackFactsOk p cert b := by
@@ -1578,7 +1657,8 @@ theorem StackSegs_preserves_facts {p cert a b} (hc : checkRegFacts p cert = true
 theorem empty_checked (p : Program) : checkRegFacts p [] = true := by
   have hf : ∀ f, checkFunc [] f = true := by
     intro f
-    simp only [checkFunc, entryFacts, List.lookup_nil, Option.getD_none, List.all_eq_true]
+    simp only [checkFunc, useReach, useReachFor, List.isEmpty_nil, Bool.not_true, Bool.false_and,
+      entryFacts, List.lookup_nil, Option.getD_none, Bool.false_or, List.all_eq_true]
     intro b _ e _
     split
     · rfl

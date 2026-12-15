@@ -213,24 +213,43 @@ def checkErrorArms (f : Func) (zeroId nonzero : BlockId) (r : VReg) : Bool :=
     checkExit f c.stmts.toList c.term (.reg r)
   | _, _ => false
 
-/-- An error register must be tested against zero before it can be returned. -/
-def checkError (f : Func) (ss : List Stmt) (t : Term) (r : VReg) : Bool :=
-  match ss, t with
-  | [], .brCmpImm op s imm yes ya no na =>
+def checkErrorTerm (f : Func) (t : Term) (r : VReg) : Bool :=
+  match t with
+  | .brCmpImm op s imm yes ya no na =>
     decide (imm = 0 ∧ ya = #[] ∧ na = #[]) && r == s &&
     match op with
     | .eq => checkErrorArms f yes no r
     | .ne => checkErrorArms f no yes r
     | _ => false
+  | _ => false
+
+def checkErrorHops (f : Func) : Nat → BlockId → VReg → Bool
+  | 0, _, _ => false
+  | fuel + 1, bid, r =>
+    match findBlock? f.blocks.toList bid with
+    | none => false
+    | some b =>
+      b.params.isEmpty && b.stmts.isEmpty &&
+      (checkErrorTerm f b.term r ||
+        match b.term with
+        | .jmp join args => args.isEmpty && checkErrorHops f fuel join r
+        | _ => false)
+
+/-- An error register must be tested against zero before it can be returned,
+    directly or after bounded empty jumps. -/
+def checkError (f : Func) (ss : List Stmt) (t : Term) (r : VReg) : Bool :=
+  match ss, t with
+  | [], .jmp join args => args.isEmpty && checkErrorHops f 4 join r
+  | [], _ => checkErrorTerm f t r
   | _, _ => false
 
-private theorem error_run {p : Program} {ic : IRCursor} {blk : Block} {r : VReg}
-    (hb : findBlock? ic.func.blocks.toList ic.bid = some blk)
-    (h : checkError ic.func ic.stmts blk.term r = true) :
+private theorem errorTerm_run {p : Program} {ic : IRCursor} {blk : Block} {r : VReg}
+    (hs : ic.stmts = []) (hb : findBlock? ic.func.blocks.toList ic.bid = some blk)
+    (h : checkErrorTerm ic.func blk.term r = true) :
     ∃ c, IRSegs p ic c ∧ c.Ret ((ExitValue.error r).eval ic.st) ic.st.mem ic.env := by
-  unfold checkError at h
+  unfold checkErrorTerm at h
   split at h
-  next op s imm yes ya no na hs ht =>
+  next op s imm yes ya no na ht =>
     obtain ⟨hgr, h⟩ := Bool.and_eq_true_iff.mp h
     obtain ⟨hg, hr⟩ := Bool.and_eq_true_iff.mp hgr
     obtain ⟨hi, hya, hna⟩ := of_decide_eq_true hg
@@ -295,6 +314,69 @@ private theorem error_run {p : Program} {ic : IRCursor} {blk : Block} {r : VReg}
           exact ⟨z, .step hj hseg, by simpa [ExitValue.eval, hz] using hret⟩
       next => simp at h
     | _ => contradiction
+  next => contradiction
+
+private theorem checkErrorHops_head {f : Func} {fuel : Nat} {bid : BlockId} {r : VReg}
+    (h : checkErrorHops f (fuel + 1) bid r = true) :
+    ∃ jb, findBlock? f.blocks.toList bid = some jb ∧ jb.params = #[] ∧ jb.stmts = #[] := by
+  unfold checkErrorHops at h
+  split at h
+  · contradiction
+  · rename_i jb hjb
+    simp only [Bool.and_eq_true] at h
+    exact ⟨jb, hjb, by simpa [Array.isEmpty] using h.1.1, by simpa [Array.isEmpty] using h.1.2⟩
+
+private theorem errorHops_run {p : Program} {fuel : Nat} {ic : IRCursor} {r : VReg}
+    (h : checkErrorHops ic.func fuel ic.bid r = true) (hstmts : ic.stmts = []) :
+    ∃ c, IRSegs p ic c ∧ c.Ret ((ExitValue.error r).eval ic.st) ic.st.mem ic.env := by
+  induction fuel generalizing ic with
+  | zero => simp [checkErrorHops] at h
+  | succ fuel ih =>
+    unfold checkErrorHops at h
+    split at h
+    · contradiction
+    · rename_i b hb
+      simp only [Bool.and_eq_true] at h
+      obtain ⟨_, hrest⟩ := h
+      rcases Bool.or_eq_true_iff.mp hrest with hterm | hjmp
+      · exact errorTerm_run hstmts hb hterm
+      · split at hjmp
+        next join args ht =>
+          obtain ⟨ha, hnext⟩ := Bool.and_eq_true_iff.mp hjmp
+          have ha' : args = #[] := by simpa [Array.isEmpty] using ha
+          subst ha'
+          cases fuel with
+          | zero => simp [checkErrorHops] at hnext
+          | succ k =>
+            obtain ⟨jb, hjb, hjbp, hjbs⟩ := checkErrorHops_head hnext
+            let jc : IRCursor := { ic with bid := join, stmts := [] }
+            have hj : IRStep p ic jc := by
+              simpa [jc, hjbp, hjbs, LowerProofs.bindBlockParams, bindParallelVals] using
+                (IRStep.jump (p := p) (tgt := join) (tb := jb) (args := #[]) hstmts hb
+                  (by simp [ht, evalIRTerm]) hjb (by simp [hjbp]))
+            obtain ⟨c, hseg, hret⟩ := ih (ic := jc) hnext rfl
+            exact ⟨c, .step hj hseg, hret⟩
+        next => contradiction
+
+private theorem error_run {p : Program} {ic : IRCursor} {blk : Block} {r : VReg}
+    (hb : findBlock? ic.func.blocks.toList ic.bid = some blk)
+    (h : checkError ic.func ic.stmts blk.term r = true) :
+    ∃ c, IRSegs p ic c ∧ c.Ret ((ExitValue.error r).eval ic.st) ic.st.mem ic.env := by
+  unfold checkError at h
+  split at h
+  next join args hs ht =>
+    obtain ⟨ha, hnext⟩ := Bool.and_eq_true_iff.mp h
+    have ha' : args = #[] := by simpa [Array.isEmpty] using ha
+    subst ha'
+    obtain ⟨jb, hjb, hjbp, hjbs⟩ := checkErrorHops_head hnext
+    let jc : IRCursor := { ic with bid := join, stmts := [] }
+    have hj : IRStep p ic jc := by
+      simpa [jc, hjbp, hjbs, LowerProofs.bindBlockParams, bindParallelVals] using
+        (IRStep.jump (p := p) (tgt := join) (tb := jb) (args := #[]) hs hb
+          (by simp [ht, evalIRTerm]) hjb (by simp [hjbp]))
+    obtain ⟨c, hseg, hret⟩ := errorHops_run (ic := jc) hnext rfl
+    exact ⟨c, .step hj hseg, hret⟩
+  next hs _ => exact errorTerm_run hs hb h
   next => contradiction
 
 /-- Validate a top-level return at its exact IR cursor. Both the function identity and zero

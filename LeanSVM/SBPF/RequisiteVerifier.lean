@@ -31,6 +31,14 @@ def decodeAllV3 (bytes : ByteArray) (slot rem : Nat) :
       let rest ← decodeAllV3 bytes (slot + adv) rem'
       pure ((slot, insn, adv) :: rest)
 
+def checkRawRegs (bytes : ByteArray) (slot : Nat) : Except VerifyError Unit :=
+  match decodeWordAt bytes slot with
+  | none => .error (.truncatedInstruction slot)
+  | some w =>
+    if w.dst > 10 then .error (.invalidRegister slot w.dst)
+    else if w.src > 10 then .error (.invalidRegister slot w.src)
+    else .ok ()
+
 def checkRegValid (slot : Nat) (r : Reg) : Except VerifyError Unit :=
   if r.idx ≤ 10 then .ok () else .error (.invalidRegister slot r.idx)
 
@@ -41,7 +49,12 @@ def checkRegWritable (slot : Nat) (r : Reg) : Except VerifyError Unit := do
 def checkDivImm (slot : Nat) (op : AluOp) (imm : Int32) : Except VerifyError Unit :=
   if (op == .div || op == .mod) && imm == 0 then .error (.divisionByZero slot) else .ok ()
 
-/-- Verify register bounds, read-only `r10`, and nonzero div/mod immediate operands. -/
+def checkShiftImm (slot : Nat) (limit : Int) (op : AluOp) (imm : Int32) : Except VerifyError Unit :=
+  if (op == .lsh || op == .rsh || op == .arsh) && (imm.toInt < 0 || imm.toInt ≥ limit) then
+    .error (.invalidShiftImmediate slot imm)
+  else .ok ()
+
+/-- Verify register bounds, read-only `r10`, `CALL_REG` `< r10`, div/mod by 0, and shift bounds. -/
 def checkInsnOperands (slot : Nat) : V3Insn → Except VerifyError Unit
   | .core (.alu64Reg _ d s) => do
     checkRegWritable slot d
@@ -52,9 +65,11 @@ def checkInsnOperands (slot : Nat) : V3Insn → Except VerifyError Unit
   | .core (.alu64Imm op d imm) => do
     checkRegWritable slot d
     checkDivImm slot op imm
+    checkShiftImm slot 64 op imm
   | .core (.alu32Imm op d imm) => do
     checkRegWritable slot d
     checkDivImm slot op imm
+    checkShiftImm slot 32 op imm
   | .core (.neg64 d) | .neg32 d | .endian _ _ d | .core (.lddw d _) | .core (.lddwRodata d _) =>
     checkRegWritable slot d
   | .core (.ldx _ d s _) => do
@@ -70,8 +85,8 @@ def checkInsnOperands (slot : Nat) : V3Insn → Except VerifyError Unit
     checkRegValid slot s
   | .core (.jccImm _ d _ _) | .jmp32Imm _ d _ _ =>
     checkRegValid slot d
-  | .callReg s =>
-    checkRegValid slot s
+  | .callReg d =>
+    checkRegWritable slot d
   | .core (.ja _) | .core (.callLocal _) | .core (.callSyscall _) | .core .exit | .core (.label _) =>
     .ok ()
 
@@ -112,13 +127,14 @@ def isTerminatingInsn : V3Insn → Bool
     sym == "abort" || sym == s!"hash:{hashSyscallName "abort"}"
   | _ => false
 
-def checkAllDecoded (numSlots : Nat) (allDecoded : List (Nat × V3Insn × Nat)) :
+def checkAllDecoded (bytes : ByteArray) (numSlots : Nat) (allDecoded : List (Nat × V3Insn × Nat)) :
     List (Nat × V3Insn × Nat) → Except VerifyError Unit
   | [] => .ok ()
   | (slot, insn, adv) :: rest => do
+    checkRawRegs bytes slot
     checkInsnOperands slot insn
     checkInsnJumpTarget numSlots allDecoded slot adv insn
-    checkAllDecoded numSlots allDecoded rest
+    checkAllDecoded bytes numSlots allDecoded rest
 
 /-- Static sBPF v3 bytecode verifier matching `solana-sbpf`'s `RequisiteVerifier`. -/
 def verifyProgram (bytes : ByteArray) : Except VerifyError Unit := do
@@ -129,7 +145,7 @@ def verifyProgram (bytes : ByteArray) : Except VerifyError Unit := do
   else
     let numSlots := bytes.size / 8
     let decoded ← decodeAllV3 bytes 0 numSlots
-    checkAllDecoded numSlots decoded decoded
+    checkAllDecoded bytes numSlots decoded decoded
     match decoded.getLast? with
     | none => .error .emptyProgram
     | some (_, lastInsn, _) =>
@@ -151,7 +167,7 @@ theorem verifyProgram_size_aligned (bytes : ByteArray) (hOk : verifyProgram byte
 
 theorem verifyProgram_terminates (bytes : ByteArray) (hOk : verifyProgram bytes = .ok ()) :
     ∃ decoded, decodeAllV3 bytes 0 (bytes.size / 8) = .ok decoded ∧
-      checkAllDecoded (bytes.size / 8) decoded decoded = .ok () ∧
+      checkAllDecoded bytes (bytes.size / 8) decoded decoded = .ok () ∧
       ∃ slot lastInsn adv, decoded.getLast? = some (slot, lastInsn, adv) ∧
         isTerminatingInsn lastInsn = true := by
   unfold verifyProgram at hOk
@@ -164,7 +180,7 @@ theorem verifyProgram_terminates (bytes : ByteArray) (hOk : verifyProgram bytes 
       | error e => simp [hD] at hOk
       | ok decoded =>
         simp only [hD] at hOk
-        cases hC : checkAllDecoded (bytes.size / 8) decoded decoded with
+        cases hC : checkAllDecoded bytes (bytes.size / 8) decoded decoded with
         | error e => simp [hC] at hOk
         | ok _ =>
           simp only [hC] at hOk
@@ -242,6 +258,18 @@ theorem witness_verify_invalid_opc_endian_and_falloff :
     verifyProgram bOpc = .error (.unknownOpcode 0 0xFF) ∧
     verifyProgram bEnd = .error (.invalidEndianSize 0 24) ∧
     verifyProgram bFall = .error .cannotFallOffEnd := by
+  decide +kernel
+
+theorem witness_verify_callReg_r10_shifts_and_unused_nibbles :
+    let bCallR10 := rawWordBytes callRegOpc 10 0 0 0 ++ rawWordBytes 0x95 0 0 0 0
+    let bSh32Oob := rawWordBytes (alu32ImmOpc .lsh) 1 0 0 32 ++ rawWordBytes 0x95 0 0 0 0
+    let bSh64Neg := rawWordBytes (alu64ImmOpc .arsh) 1 0 0 (-1 : Int32).toUInt32 ++
+      rawWordBytes 0x95 0 0 0 0
+    let bUnusedNib := rawWordBytes 0x95 12 0 0 0
+    verifyProgram bCallR10 = .error (.cannotWriteR10 0) ∧
+    verifyProgram bSh32Oob = .error (.invalidShiftImmediate 0 32) ∧
+    verifyProgram bSh64Neg = .error (.invalidShiftImmediate 0 (-1)) ∧
+    verifyProgram bUnusedNib = .error (.invalidRegister 0 12) := by
   decide +kernel
 
 end LeanSVM.SBPF.RequisiteVerifier

@@ -1,8 +1,9 @@
 /-
   LeanSVM.SBPF.V3Decode
-  Extended sBPF v3 instruction AST (`V3Insn` = `SBPF.Insn` + JMP32, LE/BE, NEG32, CALL_REG),
-  executable raw-byte decoder `decodeV3InsnAt`, `decodeV3InsnAt_extends_raw`, and kernel-checked
-  roundtrip witnesses across all V3 instruction categories.
+  Extended sBPF v3 instruction AST (`V3Insn` = `SBPF.Insn` + 30 V3 extension forms:
+  22 `JMP32` Imm/Reg ops completing all 44 conditional jumps, 6 `LE`/`BE` endian ops, `NEG32`,
+  and `CALL_REG`), executable decoder `decodeV3InsnAt`, `decodeV3InsnAt_extends_raw`, and
+  kernel-checked roundtrip witnesses across all V3 instruction categories.
 -/
 import LeanSVM.SBPF.RawDecoder
 
@@ -24,6 +25,7 @@ inductive VerifyError where
   | invalidRegister (slot : Nat) (reg : UInt8)
   | cannotWriteR10 (slot : Nat)
   | divisionByZero (slot : Nat)
+  | invalidShiftImmediate (slot : Nat) (imm : Int32)
   | jumpOutOfBounds (slot : Nat) (target : Int)
   | jumpToMiddleOfLddw (slot : Nat) (targetSlot : Nat)
   | cannotFallOffEnd
@@ -46,7 +48,7 @@ inductive V3Insn where
   | jmp32Imm (cond : JmpCond) (dst : Reg) (imm : Int32) (target : String)
   | endian (isBe : Bool) (width : EndianWidth) (dst : Reg)
   | neg32 (dst : Reg)
-  | callReg (src : Reg)
+  | callReg (dst : Reg)
   deriving Repr, BEq
 
 private instance {ε α : Type} [BEq ε] [BEq α] : BEq (Except ε α) where
@@ -75,14 +77,14 @@ def encodeV3Word (lp : List (String × Nat)) (roBase : UInt64) (roSize curPc : N
   | .jmp32Imm c d i tgt => encJmpWord lp curPc tgt (jmp32ImmOpc c) d.idx 0 i.toUInt32
   | .endian isBe w d => .ok (rawWordBytes (if isBe then beOpc else leOpc) d.idx 0 0 w.toImm)
   | .neg32 d => .ok (rawWordBytes neg32Opc d.idx 0 0 0)
-  | .callReg s => .ok (rawWordBytes callRegOpc 0 s.idx 0 0)
+  | .callReg d => .ok (rawWordBytes callRegOpc d.idx 0 0 0)
 
-/-- Decode the sBPF v3 extension opcodes (`JMP32`, `LE`/`BE`, `NEG32`, `CALL_REG`). -/
+/-- Decode the 30 sBPF v3 extension forms (22 `JMP32`, 6 `LE`/`BE`, `NEG32`, `CALL_REG`). -/
 def decodeV3ExtWord (slot : Nat) (w : RawWord) : Except VerifyError (V3Insn × Nat) :=
   if w.opc == neg32Opc then
     .ok (.neg32 ⟨w.dst⟩, 1)
   else if w.opc == callRegOpc then
-    .ok (.callReg ⟨w.src⟩, 1)
+    .ok (.callReg ⟨w.dst⟩, 1)
   else if w.opc == leOpc || w.opc == beOpc then
     let isBe := w.opc == beOpc
     if w.imm == 16 then .ok (.endian isBe .w16 ⟨w.dst⟩, 1)
@@ -161,10 +163,10 @@ theorem decodeV3_neg32 (pre suf : ByteArray) (slot : Nat) (hPre : pre.size = slo
   simp [decodeOneWord, neg64Opc, neg32Opc, aluOpOfBaseOpc, decodeV3ExtWord]
 
 theorem decodeV3_callReg (pre suf : ByteArray) (slot : Nat) (hPre : pre.size = slot * 8)
-    (s : Reg) (hs : s.idx < 16) :
-    decodeV3InsnAt (pre ++ rawWordBytes callRegOpc 0 s.idx 0 0 ++ suf) slot = .ok (.callReg s, 1) := by
+    (d : Reg) (hd : d.idx < 16) :
+    decodeV3InsnAt (pre ++ rawWordBytes callRegOpc d.idx 0 0 0 ++ suf) slot = .ok (.callReg d, 1) := by
   unfold decodeV3InsnAt
-  rw [decodeWordAt_rawWordBytes pre suf slot hPre callRegOpc 0 s.idx (by decide) hs]
+  rw [decodeWordAt_rawWordBytes pre suf slot hPre callRegOpc d.idx 0 hd (by decide)]
   simp [decodeOneWord, neg64Opc, callRegOpc, jmpCondOfBaseOpc, decodeV3ExtWord, neg32Opc]
 
 theorem decodeV3_endian (pre suf : ByteArray) (slot : Nat) (hPre : pre.size = slot * 8)
@@ -244,7 +246,7 @@ theorem witness_v3_endian_neg32_callReg_roundtrip :
       rawWordBytes beOpc 2 0 0 32 ++
       rawWordBytes beOpc 2 0 0 64 ++
       rawWordBytes neg32Opc 3 0 0 0 ++
-      rawWordBytes callRegOpc 0 4 0 0
+      rawWordBytes callRegOpc 4 0 0 0
     decodeV3InsnAt prog 0 == .ok (.endian false .w16 .r1, 1) &&
     decodeV3InsnAt prog 1 == .ok (.endian false .w32 .r1, 1) &&
     decodeV3InsnAt prog 2 == .ok (.endian false .w64 .r1, 1) &&

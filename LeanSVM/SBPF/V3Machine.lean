@@ -34,7 +34,7 @@ def memSizeBytes : MemSize → Nat
   | .b1 => 1 | .b2 => 2 | .b4 => 4 | .b8 => 8
 def MemoryRegion.contains (r : MemoryRegion) (dir : AccessDir) (addr : UInt64) (size : Nat) : Bool :=
   addr.toNat ≥ r.base.toNat && addr.toNat + size ≤ r.base.toNat + r.len &&
-  addr.toNat + size < 18446744073709551616 && (match dir with | .load => true | .store => r.writable)
+  addr.toNat + size ≤ 18446744073709551616 && (match dir with | .load => true | .store => r.writable)
 def checkMemoryAccess (regions : List MemoryRegion) (dir : AccessDir)
     (addr : UInt64) (size : Nat) : Bool :=
   regions.any (fun r => r.contains dir addr size)
@@ -162,15 +162,13 @@ def v3StepAt (bytes : ByteArray) (vs : V3MachineState) (insn : V3Insn) (adv : Na
     else { vs with pc := vs.pc + adv }
   | .endian isBe width dst => v3SetReg vs adv dst (evalEndian isBe width (vs.regs dst))
   | .neg32 dst => v3SetReg vs adv dst (0 - (vs.regs dst).toUInt32).toUInt64
-  | .callReg src =>
+  | .callReg dst =>
     if vs.frames.length + 1 ≥ maxCallDepth then { vs with status := .fault .callDepthExceeded }
     else
-      let va := vs.regs src
-      if va.toNat ≥ vs.textBase.toNat && (va.toNat - vs.textBase.toNat) % 8 == 0 then
-        let tSlot := (va.toNat - vs.textBase.toNat) / 8
-        if tSlot * 8 < bytes.size && hasSlotBoundary bytes 0 (tSlot + 1) tSlot then
-          v3PushFrame vs (vs.pc + adv) tSlot
-        else { vs with status := .fault (.callOutsideTextSegment va) }
+      let va := vs.regs dst
+      let tSlot := ((va - vs.textBase) / 8).toNat
+      if tSlot * 8 < bytes.size && hasSlotBoundary bytes 0 (tSlot + 1) tSlot then
+        v3PushFrame vs (vs.pc + adv) tSlot
       else { vs with status := .fault (.callOutsideTextSegment va) }
 
 def v3MachineStep? (bytes : ByteArray) (vs : V3MachineState) : Option V3MachineState :=
@@ -392,7 +390,7 @@ private def v3ExecProg : ByteArray :=
   rawWordBytes (jmp32ImmOpc .eq) 1 0 2 5 ++ rawWordBytes (alu64ImmOpc .mov) 0 0 0 99 ++
   rawWordBytes 0x95 0 0 0 0 ++ rawWordBytes (alu64ImmOpc .mov) 2 0 0 0x12345678 ++
   rawWordBytes beOpc 2 0 0 32 ++ rawWordBytes (alu64ImmOpc .mov) 3 0 0 0x12340058 ++
-  rawWordBytes leOpc 3 0 0 16 ++ rawWordBytes callRegOpc 0 3 0 0 ++ rawWordBytes 0x95 0 0 0 0 ++
+  rawWordBytes leOpc 3 0 0 16 ++ rawWordBytes callRegOpc 3 0 0 0 ++ rawWordBytes 0x95 0 0 0 0 ++
   rawWordBytes (alu64RegOpc .mov) 0 2 0 0 ++ rawWordBytes 0x95 0 0 0 0
 
 private def mkTestV3State (cu : Nat) (regs : List MemoryRegion) : V3MachineState :=
@@ -415,7 +413,8 @@ theorem witness_v3_access_violation_ro_oob :
     let progRo := rawWordBytes (stImmOpc .b8) 1 0 0 7 ++ rawWordBytes 0x95 0 0 0 0
     let progOob := rawWordBytes (ldxOpc .b4) 0 1 0 0 ++ rawWordBytes 0x95 0 0 0 0
     (v3MachineRun progRo 2 stRo).status = .fault (.accessViolation .store 0x100 8) ∧
-    (v3MachineRun progOob 2 (mkTestV3State 10 regs)).status = .fault (.accessViolation .load 0 4) := by
+    (v3MachineRun progOob 2 (mkTestV3State 10 regs)).status = .fault (.accessViolation .load 0 4) ∧
+    checkMemoryAccess [⟨0xFFFFFFFFFFFFFFF8, 8, false⟩] .load 0xFFFFFFFFFFFFFFF8 8 = true := by
   decide +kernel
 
 theorem witness_v3_cu_exhausted :

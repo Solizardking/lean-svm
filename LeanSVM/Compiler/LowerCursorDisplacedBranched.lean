@@ -737,14 +737,25 @@ private theorem setVReg_preserves_jp {ctx : LowerCtx} {r : VReg} {jm : List (Mon
     JpEnvRel ctx jm jps (st.setVReg r w) :=
   jp_write hprot hj w
 
-/-- Soundness of `checkBranchedClock`: a checked branched `getClockSlot` displaced clock-buffer
-    region deterministically executes 9 or 10 source steps matched by 5 or 6 IR steps (including
-    the `brCmpImm` jump to `okBlk` and `load .b8 rSlot rPtr 0`), preserving `ScratchRel` and
-    every memory byte outside `priv x`. -/
-theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
-    (hn : n ∈ ctx.cert.nodes.toList) (h : checkBranchedClock ctx n = true) :
-    ScratchNodeSim priv ctx n := by
-  unfold checkBranchedClock checkBranchedClockCert checkBranchedClockWithFacts at h
+/-- Soundness of `checkBranchedClockCert` under an externally validated `RegFactsCert`. -/
+theorem branchedClock_sim_cert {priv : Input → Ptr → Prop} {ctx n}
+    (rf : RegFactsCert) (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkBranchedClockCert rf ctx n = true) :
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      StackFactsOk ctx.target rf (ic :: cs) →
+      DisplacedClockReady priv ctx x ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          CursorObsEqOutside priv x y z) ∧
+      ((∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+            ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') ∨
+       (∃ kMid mid', 0 < kMid ∧ MonoStepN ctx.source ctx.rodata kMid ms mid' ∧
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+            ScratchRel priv ctx n' ks' x mid' ic' cs')) := by
+  unfold checkBranchedClockCert checkBranchedClockWithFacts at h
   obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨hhead, hrest⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨_, hdepth⟩ := Bool.and_eq_true_iff.mp hhead
@@ -820,7 +831,7 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
           obtain ⟨altsAlloc, dfltAlloc, altsRc, dfltRc, altsCmp, dfltCmp, altsLoad, dfltLoad,
             okArm, cmpBody, rcBody, hcodeSpec, hfind1, hfind2, hrcBodyEq, hcmpBodyEq,
             hfind3, hokArmEq, hfind4⟩ := matchBranchedClockCode_spec hmatch
-          intro ks x ms ic cs hr _ _ hclockReady
+          intro ks x ms ic cs hr hrf hclockReady
           obtain ⟨code, env, k, mc, hms, hcursor, hsr⟩ := hr
           obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb,
             ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro, hv, hj⟩ := hsr
@@ -833,8 +844,8 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
           subst blk0
           obtain ⟨d, hd'⟩ := Option.isSome_iff_exists.mp hdepth
           have hhere : FactsHold
-              (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st :=
-            cursor_atLoc (hk.2 ic List.mem_cons_self) hf hb hblk hstmts
+              (atLoc ctx.target rf n.irLoc) ic.st :=
+            cursor_atLoc (hrf ic List.mem_cons_self) hf hb hblk hstmts
           have hargsAlloc : evalAtoms env [shape.sizeAtom, shape.stateAtom] =
               some [.scalar 40, .erased] :=
             allocArgs_evalAtoms hsize40 herasedSt hhere hv
@@ -1325,7 +1336,7 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
               exact .succ (.casesTake (by
                 simp [casesTarget, selectAlt, e5, e4, e3, MonoEnv.bind, okVal, hfind2, bindAll])) hTailN
             refine ⟨kTail + 5, .running shape.body e9 k mc2, by omega, hprefix,
-              j, by simp [hsucc], s, ks, icEnd, cs, hnode, StackSegs.of_segs hseg cs, ?_⟩
+              j, by simp, s, ks, icEnd, cs, hnode, StackSegs.of_segs hseg cs, ?_⟩
             have he9Jps : e9.jps = env.jps := by
               cases hzv : shape.zeroVar?
               all_goals simp [e9, e8, e7, e6, hzv, e5, e4, e3, e2, e1, MonoEnv.bind]
@@ -1403,6 +1414,18 @@ theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
                         rw [hzv, heq]
                       simp [e9, e8, e7, e6, hzv, e5, e4, e3, e2, e1, MonoEnv.bind,
                         hps3, hps, hne9, hpc, hnez, hne7, hne6, hne5, hne4, hne3, hne2, hne1, hve]
+
+/-- Soundness of `checkBranchedClock`: a checked branched `getClockSlot` displaced clock-buffer
+    region deterministically executes 9 or 10 source steps matched by 5 or 6 IR steps (including
+    the `brCmpImm` jump to `okBlk` and `load .b8 rSlot rPtr 0`), preserving `ScratchRel` and
+    every memory byte outside `priv x`. -/
+theorem branchedClock_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkBranchedClock ctx n = true) :
+    ScratchNodeSim priv ctx n := by
+  intro ks x ms ic cs hr _ _ hclockReady
+  have ⟨_, _, _, _, _, _, hsr⟩ := hr
+  exact branchedClock_sim_cert (computeRegFacts ctx.target) hn h
+    ks x ms ic cs hr (withFacts_rel.mp hsr).2 hclockReady
 
 end LeanSVM.Compiler.LowerCursorDisplacedBranched
 

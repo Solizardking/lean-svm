@@ -545,11 +545,325 @@ theorem LowerProgramReplay.cursor_validate_abi (r : LowerProgramReplay .cursorSc
   rw [← hRf, ← hNf]
   exact r.cursor_validate
 
+private def CertScratchRel (rf : RegFactsCert) (nf : NarrowFactsCert)
+    (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNode)
+    (ks : List CallFrameRel) (x : Input) (ms : MonoState)
+    (ic : IRCursor) (cs : List IRCursor) : Prop :=
+  LowerCursorDisplaced.ScratchRel priv ctx n ks x ms ic cs ∧
+    StackFactsOk ctx.target rf (ic :: cs) ∧
+    StackNarrowFactsOk ctx.target nf (ic :: cs)
+
+private def CertScratchNodeSim (rf : RegFactsCert) (nf : NarrowFactsCert)
+    (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNode) : Prop :=
+  ∀ ks x ms ic cs, CertScratchRel rf nf priv ctx n ks x ms ic cs →
+    LowerCursorDisplaced.BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+    AllocationReadyCert rf ctx x ms →
+    LowerCursorDisplaced.DisplacedClockReady priv ctx x ms →
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        CursorObsEqOutside priv x y z) ∧
+    ((∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          CertScratchRel rf nf priv ctx n' ks' x (.running code env k mc) ic' cs') ∨
+     (∃ kMid mid', 0 < kMid ∧ LowerCursorDisplaced.MonoStepN ctx.source ctx.rodata kMid ms mid' ∧
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          CertScratchRel rf nf priv ctx n' ks' x mid' ic' cs'))
+
+private theorem lift_scratch_cert {priv ctx n} {rf : CheckedRegFacts ctx.target}
+    {nf : CheckedNarrowFacts ctx.target}
+    (h : ∀ ks x ms ic cs, LowerCursorDisplaced.ScratchRel priv ctx n ks x ms ic cs →
+      StackFactsOk ctx.target rf.cert (ic :: cs) →
+      LowerCursorDisplaced.BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+      AllocationReadyCert rf.cert ctx x ms →
+      LowerCursorDisplaced.DisplacedClockReady priv ctx x ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          CursorObsEqOutside priv x y z) ∧
+      ((∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+            LowerCursorDisplaced.ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') ∨
+       (∃ kMid mid', 0 < kMid ∧ LowerCursorDisplaced.MonoStepN ctx.source ctx.rodata kMid ms mid' ∧
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+            LowerCursorDisplaced.ScratchRel priv ctx n' ks' x mid' ic' cs'))) :
+    CertScratchNodeSim rf.cert nf.cert priv ctx n := by
+  intro ks x ms ic cs ⟨hsr, hrf, hnf⟩ habi hready hclock
+  obtain ⟨hh, hnext⟩ := h ks x ms ic cs hsr hrf habi hready hclock
+  refine ⟨hh, ?_⟩
+  rcases hnext with h1 | ⟨kMid, mid', hpos, hmulti, j, hj, n', ks', ic', cs', hnode, hseg, hsr'⟩
+  · left
+    intro code env k mc hstep
+    obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hsr'⟩ := h1 code env k mc hstep
+    exact ⟨j, hj, n', ks', ic', cs', hnode, hseg, hsr',
+      StackSegs_preserves_facts rf.hCheck hseg hrf,
+      StackSegs_preserves_narrowFacts nf.hCheck hseg hnf⟩
+  · right
+    exact ⟨kMid, mid', hpos, hmulti, j, hj, n', ks', ic', cs', hnode, hseg, hsr',
+      StackSegs_preserves_facts rf.hCheck hseg hrf,
+      StackSegs_preserves_narrowFacts nf.hCheck hseg hnf⟩
+
+private theorem cert_scratch_ordinary {priv ctx n} {rf : CheckedRegFacts ctx.target}
+    {nf : CheckedNarrowFacts ctx.target}
+    (hsim : NodeSimulationWith (certifiedCertK rf.cert nf.cert) (ABIInvariant ctx) ctx n)
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (hsafe : LowerStackAlloc.Cursor.SafeCode n.srcCode) :
+    CertScratchNodeSim rf.cert nf.cert priv ctx n := by
+  intro ks x ms ic cs ⟨⟨code, env, k, mc, hms, _, hrC⟩, hrf, hnf⟩ habi _ _
+  obtain ⟨hrA, hcompF⟩ := withFacts_rel.mp hrC
+  have hcode : code = n.srcCode := by
+    obtain ⟨c, e, kont, mach, he, hc, _⟩ := hrA
+    cases he
+    exact hc
+  subst ms
+  have habiFull : ABIInvariant ctx { x with privateRegion := priv x } (.running code env k mc) :=
+    ⟨habi.1, (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).1⟩
+  have habi' : ABIInvariant ctx { x with privateRegion := priv x }
+      (.running code env k (LowerStackAlloc.Cursor.rebaseMach ic.env.stackSp mc)) :=
+    (LowerCursorScratch.cursor_abiInvariant_rebase ctx { x with privateRegion := priv x }
+      ic.env.stackSp code env k mc).mp habiFull
+  obtain ⟨hh, hnext⟩ := hsim ks { x with privateRegion := priv x } _ ic cs
+    (withNarrowFactsCert_rel.mpr ⟨withRegFactsCert_rel.mpr ⟨hrA, hrf⟩, hnf⟩) habi'
+  constructor
+  · intro y hstep
+    obtain ⟨ic', z, hseg, hret, ho⟩ := hh (LowerStackAlloc.Cursor.rebaseOutput ic.env.stackSp y)
+      (LowerStackAlloc.Cursor.step_rebase _ (hcode ▸ hsafe) hstep)
+    exact ⟨ic', z, hseg, hret,
+      LowerCursorScratch.cursor_obs_outside_of_rebase priv x ic.env.stackSp y z ho⟩
+  · left
+    intro code' env' k' mc' hstep
+    obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hrN'⟩ :=
+      hnext code' env' k' (LowerStackAlloc.Cursor.rebaseMach ic.env.stackSp mc')
+        (LowerStackAlloc.Cursor.step_rebase _ (hcode ▸ hsafe) hstep)
+    obtain ⟨hrR', hnf'⟩ := withNarrowFactsCert_rel.mp hrN'
+    obtain ⟨hrA', hrf'⟩ := withRegFactsCert_rel.mp hrR'
+    have hsp : ic'.env.stackSp = ic.env.stackSp := by
+      obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh0, _⟩ := hrA'
+      cases he
+      have hs := congrArg CompileProofs.SvmMeta.stackSp hh0
+      exact hs
+    refine ⟨j, hj, n', ks', ic', cs', hnode, hseg, ?_, hrf', hnf'⟩
+    apply LowerCursorDisplaced.scratchRel_of_rebased
+    rw [hsp]
+    exact withFacts_rel.mpr ⟨hrA', StackSegs_preserves_facts (compute_checked ctx.target) hseg hcompF⟩
+
+private theorem checkCursorScratchNodeCert_sound {priv : Input → Ptr → Prop} {ctx n}
+    (rf : CheckedRegFacts ctx.target) (nf : CheckedNarrowFacts ctx.target)
+    (hkind : checkFunctionKinds ctx.target = true) (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkCursorScratchNodeCertWithOuts (helperOutSummaries ctx.target nf.cert)
+      rf.cert nf.cert ctx n = true) :
+    CertScratchNodeSim rf.cert nf.cert priv ctx n := by
+  unfold checkCursorScratchNodeCertWithOuts at h
+  obtain h1 | habi := Bool.or_eq_true_iff.mp h
+  · obtain h2 | halloc := Bool.or_eq_true_iff.mp h1
+    · obtain h3 | hdisp := Bool.or_eq_true_iff.mp h2
+      · obtain h4 | hbr := Bool.or_eq_true_iff.mp h3
+        · obtain h5 | hhdr := Bool.or_eq_true_iff.mp h4
+          · obtain hsha | hlsj := Bool.or_eq_true_iff.mp h5
+            · exact lift_scratch_cert (rf := rf) (nf := nf)
+                (fun ks x ms ic cs hsr _ habi _ _ =>
+                  LowerCursorDisplaced.checkSha256ABI_sim_core hn hsha ks x ms ic cs hsr habi)
+            · exact lift_scratch_cert (rf := rf) (nf := nf)
+                (fun ks x ms ic cs hsr _ habi _ _ =>
+                  LowerCursorHeader.loopScalarJoinReturn_sim_core hn hlsj ks x ms ic cs hsr habi)
+          · exact lift_scratch_cert (rf := rf) (nf := nf)
+              (fun ks x ms ic cs hsr hrf habi _ _ =>
+                let ⟨hh, hnext⟩ := LowerCursorHeader.recursiveScalarHeaderCert_sim rf.cert rf.hCheck
+                  hn hhdr ks x ms ic cs hsr hrf habi
+                ⟨hh, Or.inl hnext⟩)
+        · exact lift_scratch_cert (rf := rf) (nf := nf)
+            (fun ks x ms ic cs hsr hrf _ _ hclock =>
+              LowerCursorDisplacedBranched.branchedClock_sim_cert rf.cert hn hbr
+                ks x ms ic cs hsr hrf hclock)
+      · exact lift_scratch_cert (rf := rf) (nf := nf)
+          (fun ks x ms ic cs hsr hrf _ _ hclock =>
+            LowerCursorDisplaced.displacedClock_sim_cert rf.cert hn hdisp
+              ks x ms ic cs hsr hrf hclock)
+    · exact lift_scratch_cert (rf := rf) (nf := nf)
+        (fun ks x ms ic cs hsr hrf _ hready _ =>
+          let ⟨hh, hnext⟩ := allocationABI_core_cert rf.cert hn halloc ks x ms ic cs hsr hrf hready
+          ⟨hh, Or.inl hnext⟩)
+  · obtain ⟨hsafe, hcore⟩ := Bool.and_eq_true_iff.mp habi
+    obtain habiCore | hsys := Bool.or_eq_true_iff.mp hcore
+    · exact cert_scratch_ordinary (rf := rf) (nf := nf)
+        (checkABICoreFactsCert_sound ctx n rf nf hkind hn habiCore) hn (of_decide_eq_true hsafe)
+    · exact lift_scratch_cert (rf := rf) (nf := nf)
+        (fun ks x ms ic cs hsr _ habi _ _ =>
+          LowerCursorDisplaced.checkSafeSyscallABI_scratch_sim_core hn (of_decide_eq_true hsafe) hsys
+            ks x ms ic cs hsr habi)
+
+private theorem cert_scratch_star (rf : RegFactsCert) (nf : NarrowFactsCert)
+    (priv : Input → Ptr → Prop) (ctx : LowerCtx)
+    (hsim : ∀ n ∈ ctx.cert.nodes.toList, CertScratchNodeSim rf nf priv ctx n) :
+    ∀ k ms y n ks x ic cs,
+      LowerCursorDisplaced.MonoStepN ctx.source ctx.rodata k ms (.halted y) →
+      n ∈ ctx.cert.nodes.toList →
+      CertScratchRel rf nf priv ctx n ks x ms ic cs →
+      StackGood ctx.target (ic :: cs) →
+      (∀ s, MonoStepStar ctx.source ctx.rodata ms s →
+        LowerCursorDisplaced.BoundaryABIInvariant ctx { x with privateRegion := priv x } s) →
+      (∀ s, MonoStepStar ctx.source ctx.rodata ms s → AllocationReadyCert rf ctx x s) →
+      (∀ s, MonoStepStar ctx.source ctx.rodata ms s →
+        LowerCursorDisplaced.DisplacedClockReady priv ctx x s) →
+      ∃ ic' z, IRSegs ctx.target (bottom ic cs) ic' ∧
+        ic'.Ret z.retCode z.finalMem z.finalHost ∧ CursorObsEqOutside priv x y z := by
+  intro k
+  induction k using Nat.strongRecOn with
+  | ind k ih =>
+    intro ms y n ks x ic cs hsteps hn hr hg habi hready hclock
+    obtain ⟨hh, hnext⟩ := hsim n hn ks x ms ic cs hr
+      (habi ms (.refl _)) (hready ms (.refl _)) (hclock ms (.refl _))
+    cases hsteps with
+    | zero =>
+      obtain ⟨⟨code, env, k', mc, hms, _⟩, _⟩ := hr
+      cases hms
+    | @succ k' _ mid _ hs hrest =>
+      rcases hnext with h1step | ⟨kMid, mid', hpos, hmulti, j, _, n', ks', ic', cs', hn', hseg, hr'⟩
+      · cases mid with
+        | halted o =>
+          have ho : o = y := by
+            cases hrest with
+            | zero => rfl
+            | succ h _ => cases h
+          subst o
+          have hcs : cs = [] := by
+            obtain ⟨⟨code, env, kont, mc, hms, _, hsr⟩, _⟩ := hr
+            obtain ⟨c, e, kt, mach, he, _, hk, _⟩ := hsr
+            cases he
+            subst ms
+            cases hs
+            exact (withFacts_empty LowerABIEndToEnd.abi_empty hk).2
+          subst cs
+          exact hh y hs
+        | trapped =>
+          cases hrest with
+          | succ h _ => cases h
+        | running code env kont mc =>
+          obtain ⟨j, _, n', ks', ic', cs', hn', hseg, hr'⟩ := h1step code env kont mc hs
+          have hmem : n' ∈ ctx.cert.nodes.toList :=
+            Array.mem_toList_iff.mpr (Array.mem_of_getElem? hn')
+          obtain ⟨hg', hbot⟩ := hseg.good_bottom hg
+          obtain ⟨last, z, hrun, hret, ho⟩ := ih k' (Nat.lt_succ_self k')
+            (.running code env kont mc) y n' ks' x ic' cs' hrest hmem hr' hg'
+            (fun s h => habi s (.step hs h))
+            (fun s h => hready s (.step hs h))
+            (fun s h => hclock s (.step hs h))
+          exact ⟨last, z, (hbot ic cs ic' cs' rfl rfl).trans hrun, hret, ho⟩
+      · obtain ⟨_, hrem⟩ := LowerCursorDisplaced.monoStepN_prefix_halted hmulti (.succ hs hrest)
+        have hlt : k' + 1 - kMid < k' + 1 := Nat.sub_lt (Nat.succ_pos k') hpos
+        have hmem : n' ∈ ctx.cert.nodes.toList :=
+          Array.mem_toList_iff.mpr (Array.mem_of_getElem? hn')
+        obtain ⟨hg', hbot⟩ := hseg.good_bottom hg
+        have hstarMid : MonoStepStar ctx.source ctx.rodata ms mid' :=
+          LowerCursorDisplaced.monoStepN_to_star hmulti
+        obtain ⟨last, z, hrun, hret, ho⟩ := ih (k' + 1 - kMid) hlt
+          mid' y n' ks' x ic' cs' hrem hmem hr' hg'
+          (fun s h => habi s (LowerCursorDisplaced.monoStepStar_trans hstarMid h))
+          (fun s h => hready s (LowerCursorDisplaced.monoStepStar_trans hstarMid h))
+          (fun s h => hclock s (LowerCursorDisplaced.monoStepStar_trans hstarMid h))
+        exact ⟨last, z, (hbot ic cs ic' cs' rfl rfl).trans hrun, hret, ho⟩
+
+private theorem cert_scratch_compose (priv : Input → Ptr → Prop) (ctx : LowerCtx)
+    (rf : CheckedRegFacts ctx.target) (nf : CheckedNarrowFacts ctx.target)
+    (he : EntryRelWith LowerABIEndToEnd.abiK ctx)
+    (hsim : ∀ n ∈ ctx.cert.nodes.toList, CertScratchNodeSim rf.cert nf.cert priv ctx n)
+    (x : Input)
+    (habi : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+      LowerCursorDisplaced.BoundaryABIInvariant ctx { x with privateRegion := priv x } s)
+    (hready : ReachableFrontierCertAt rf.cert ctx x)
+    (hclock : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+      LowerCursorDisplaced.DisplacedClockReady priv ctx x s) :
+    LowerRefinesCursorAt priv ctx.source ctx.rodata ctx.target x := by
+  intro y hy
+  unfold MonoHalts at hy
+  unfold ReachableFrontierCertAt at hready
+  generalize hinit : MonoState.init ctx.source x = s at hy habi hready hclock
+  cases s with
+  | halted o =>
+    unfold MonoState.init at hinit
+    split at hinit
+    · split at hinit
+      all_goals cases hinit
+    · cases hinit
+  | trapped =>
+    cases hy with
+    | step h _ => cases h
+  | running code env k mc =>
+    have heAll := nf.lift_entry (ctx := ctx)
+      (rf.lift_entry (ctx := ctx) (lift_entry (ctx := ctx) (compute_checked ctx.target) he))
+    obtain ⟨blk, hb, n, hn, hrAll⟩ := heAll { x with privateRegion := priv x } code env k mc hinit
+    obtain ⟨hrRF, hnf⟩ := withNarrowFactsCert_rel.mp hrAll
+    obtain ⟨hrC, hrf⟩ := withRegFactsCert_rel.mp hrRF
+    have hm : n ∈ ctx.cert.nodes.toList := Array.mem_toList_iff.mpr (Array.mem_of_getElem? hn)
+    obtain ⟨steps, hsteps⟩ := LowerCursorDisplaced.monoStepN_of_star hy
+    obtain ⟨last, z, hrun, hret, ho⟩ := cert_scratch_star rf.cert nf.cert priv ctx hsim steps
+      (.running code env k mc) y n [] x _ [] hsteps hm
+      ⟨LowerCursorDisplaced.scratchRel_of_exact hrC, hrf, hnf⟩ True.intro habi hready hclock
+    exact ⟨z, irRun_to_halts ⟨blk, hb, last, hrun, hret⟩, ho⟩
+
+private theorem cursor_sound_core (ctx : LowerCtx)
+    (rf : CheckedRegFacts ctx.target) (nf : CheckedNarrowFacts ctx.target)
+    (priv : Input → Ptr → Prop) (x : Input)
+    (hkind : checkFunctionKinds ctx.target = true)
+    (hroot : checkRootBindingABI ctx.source ctx.rodata ctx.target ctx.cert = true)
+    (hnodes : ctx.cert.nodes.toList.all
+      (checkCursorScratchNodeCertWithTbl (buildABITables ctx)
+        (helperOutSummaries ctx.target nf.cert) rf.cert nf.cert ctx) = true)
+    (hscratch : ReachableScratchAt priv ctx x)
+    (haccess : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate ctx
+        { x with privateRegion := priv x } s)
+    (hfrontier : ReachableFrontierCertAt rf.cert ctx x)
+    (hclock : ReachableDisplacedClockAt priv ctx x) :
+    LowerRefinesCursorAt priv ctx.source ctx.rodata ctx.target x := by
+  have hAll := List.all_eq_true.mp hnodes
+  refine cert_scratch_compose priv ctx rf nf
+    (checkRootBindingABI_sound ctx.source ctx.rodata ctx.target ctx.cert hroot) ?_ x
+    (fun s hs => ⟨hscratch s hs, haccess s hs⟩) hfrontier hclock
+  intro n hn
+  have hnode := (checkCursorScratchNodeCertWithTbl_build (helperOutSummaries ctx.target nf.cert)
+    rf.cert nf.cert ctx n).symm.trans (hAll n hn)
+  exact checkCursorScratchNodeCert_sound rf nf hkind hn hnode
+
+/-- **Cursor-Scratch Soundness via External Facts (`LowerProgramReplay.cursor_sound_checked`)**:
+    Lifts any cursor-scratch `LowerProgramReplay` directly to `LowerRefinesCursorAt` using its
+    externally validated `regFacts` / `narrowFacts` without requiring equality with
+    `computeRegFacts` or `computeNarrowFacts`. -/
+theorem LowerProgramReplay.cursor_sound_checked (r : LowerProgramReplay .cursorScratch)
+    (priv : Input → Ptr → Prop) (x : Input)
+    (hscratch : ReachableScratchAt priv r.ctx x)
+    (haccess : ∀ s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate r.ctx
+        { x with privateRegion := priv x } s)
+    (hfrontier : ReachableFrontierCertAt r.regFacts.cert r.ctx x)
+    (hclock : ReachableDisplacedClockAt priv r.ctx x) :
+    LowerRefinesCursorAt priv r.monoProg r.rodata r.target x := by
+  have hCov :
+      checkNodeCoverage r.cert ((r.entryReplay :: r.helperReplays).map (·.label?)) = true := by
+    simpa only [List.map_cons, r.hEntryLabel] using r.hCoverage
+  exact cursor_sound_core ⟨r.monoProg, r.rodata, r.target, r.cert⟩ r.regFacts r.narrowFacts priv x
+    r.hKinds r.hRoot (all_nodes_of_replays (r.entryReplay :: r.helperReplays) hCov)
+    hscratch haccess hfrontier hclock
+
+/-- Universal cursor-scratch soundness via externally validated `regFacts` / `narrowFacts`. -/
+theorem LowerProgramReplay.cursor_sound_all_checked (r : LowerProgramReplay .cursorScratch)
+    (priv : Input → Ptr → Prop)
+    (hscratch : ReachableScratch priv r.ctx)
+    (haccess : ∀ x s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate r.ctx
+        { x with privateRegion := priv x } s)
+    (hfrontier : ∀ x, ReachableFrontierCertAt r.regFacts.cert r.ctx x)
+    (hclock : ∀ x, ReachableDisplacedClockAt priv r.ctx x) :
+    ∀ x, LowerRefinesCursorAt priv r.monoProg r.rodata r.target x :=
+  fun x => r.cursor_sound_checked priv x (hscratch x) (haccess x) (hfrontier x) (hclock x)
+
 /-- **Cursor-Scratch Soundness (`LowerProgramReplay.cursor_sound`)**:
     Lifts a cursor-scratch `LowerProgramReplay` directly to `LowerRefinesCursorAt`. -/
 theorem LowerProgramReplay.cursor_sound (r : LowerProgramReplay .cursorScratch)
     (hRf : r.regFacts.cert = computeRegFacts r.target)
-    (hNf : r.narrowFacts.cert = computeNarrowFacts r.target)
+    (_hNf : r.narrowFacts.cert = computeNarrowFacts r.target)
     (priv : Input → Ptr → Prop) (x : Input)
     (hscratch : ReachableScratchAt priv r.ctx x)
     (haccess : ∀ s, MonoStepStar r.monoProg r.rodata (MonoState.init r.monoProg x) s →
@@ -558,8 +872,9 @@ theorem LowerProgramReplay.cursor_sound (r : LowerProgramReplay .cursorScratch)
     (hfrontier : Cursor.ReachableFrontierAt r.ctx x)
     (hclock : ReachableDisplacedClockAt priv r.ctx x) :
     LowerRefinesCursorAt priv r.monoProg r.rodata r.target x :=
-  validateLowerProgramABICursorScratch_sound_at r.monoProg r.rodata r.target r.cert priv x
-    (r.cursor_validate_abi hRf hNf) hscratch haccess hfrontier hclock
+  r.cursor_sound_checked priv x hscratch haccess
+    (fun s hs => by rw [hRf]
+                    exact hfrontier s hs) hclock
 
 /-! ### Concrete Kernel-Checked Direct-ABI and Cursor-Scratch Witnesses -/
 
@@ -786,6 +1101,50 @@ theorem cursorWitness_sound (priv : Input → Ptr → Prop) (x : Input)
     (hclock : ReachableDisplacedClockAt priv cursorWitnessReplay.ctx x) :
     LowerRefinesCursorAt priv cursorWitnessSrc [] (cursorWitnessIR (-8)) x :=
   cursorWitnessReplay.cursor_sound rfl rfl priv x hscratch haccess hfrontier hclock
+
+private def cursorExternalRegFacts : CheckedRegFacts (cursorWitnessIR (-8)) :=
+  CheckedRegFacts.ofParts (cursorWitnessIR (-8)) []
+    (by decide) (by decide) [⟨mixUnitHelper, by decide, by decide⟩] rfl
+
+private def cursorExternalNarrowFacts : CheckedNarrowFacts (cursorWitnessIR (-8)) :=
+  CheckedNarrowFacts.ofParts (cursorWitnessIR (-8)) []
+    (by decide) (by decide) [⟨mixUnitHelper, by decide, by decide⟩] rfl
+
+private theorem cursorExternalEntry_nodes_valid :
+    (funcNodes cursorWitnessCert none).all
+      (replayNodePred .cursorScratch (buildABITables cursorCtx)
+        (helperOutSummaries (cursorWitnessIR (-8)) cursorExternalNarrowFacts.cert)
+        cursorExternalRegFacts.cert cursorExternalNarrowFacts.cert cursorCtx) = true := by decide
+
+private theorem cursorExternalHelper_nodes_valid :
+    (funcNodes cursorWitnessCert (some "mixUnit")).all
+      (replayNodePred .cursorScratch (buildABITables cursorCtx)
+        (helperOutSummaries (cursorWitnessIR (-8)) cursorExternalNarrowFacts.cert)
+        cursorExternalRegFacts.cert cursorExternalNarrowFacts.cert cursorCtx) = true := by decide
+
+/-- Cursor-scratch replay using externally supplied empty fact tables (not `computeRegFacts` or
+    `computeNarrowFacts`). -/
+def cursorExternalReplay : LowerProgramReplay .cursorScratch :=
+  { monoProg := cursorWitnessSrc, rodata := [], target := cursorWitnessIR (-8),
+    cert := cursorWitnessCert, regFacts := cursorExternalRegFacts,
+    narrowFacts := cursorExternalNarrowFacts,
+    hMono := by decide, hCFG := by decide, hCertProg := by decide, hRodata := by decide,
+    hKinds := by decide, hRoot := by decide, hLinks := by decide,
+    entryReplay := ⟨none, cursorExternalEntry_nodes_valid⟩,
+    helperReplays := [⟨some "mixUnit", cursorExternalHelper_nodes_valid⟩],
+    hEntryLabel := rfl, hCoverage := by decide }
+
+/-- Cursor-scratch soundness with externally supplied fact tables via `cursor_sound_checked`,
+    requiring zero definitional equality with `computeRegFacts` or `computeNarrowFacts`. -/
+theorem cursorExternal_sound (priv : Input → Ptr → Prop) (x : Input)
+    (hscratch : ReachableScratchAt priv cursorExternalReplay.ctx x)
+    (haccess : ∀ s, MonoStepStar cursorWitnessSrc [] (MonoState.init cursorWitnessSrc x) s →
+      LowerCursorDisplaced.BoundaryLoadsOutsidePrivate cursorExternalReplay.ctx
+        { x with privateRegion := priv x } s)
+    (hfrontier : ReachableFrontierCertAt cursorExternalReplay.regFacts.cert cursorExternalReplay.ctx x)
+    (hclock : ReachableDisplacedClockAt priv cursorExternalReplay.ctx x) :
+    LowerRefinesCursorAt priv cursorWitnessSrc [] (cursorWitnessIR (-8)) x :=
+  cursorExternalReplay.cursor_sound_checked priv x hscratch haccess hfrontier hclock
 
 /-! ### Negative Kernel Checks (Corrupted Lowering Certificates Rejected) -/
 

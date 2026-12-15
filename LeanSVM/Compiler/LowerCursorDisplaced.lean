@@ -636,14 +636,31 @@ def ScratchNodeSim (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNo
         StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
         ScratchRel priv ctx n' ks' x mid ic' cs'))
 
-/-- Lift any `NodeSimulationWith (withFacts abiK) (ABIInvariant ctx)` to `ScratchNodeSim`
-    using `LowerCursorScratch.cursor_abiInvariant_rebase` and `cursor_obs_outside_of_rebase`. -/
-theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
+/-- Single- or multi-step scratch-simulation conclusion for a single node. -/
+abbrev ScratchStepResult (priv : Input → Ptr → Prop) (ctx : LowerCtx) (n : LowerNode)
+    (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor) : Prop :=
+  (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+    ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+      CursorObsEqOutside priv x y z) ∧
+  ((∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') ∨
+   (∃ kMid mid, 0 < kMid ∧ MonoStepN ctx.source ctx.rodata kMid ms mid ∧
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        ScratchRel priv ctx n' ks' x mid ic' cs'))
+
+/-- Core lift of `NodeSimulationWith (withFacts abiK) (ABIInvariant ctx)` without unused
+    `AllocationReady` / `DisplacedClockReady` premises. -/
+theorem scratch_ordinary_core {priv : Input → Ptr → Prop} {ctx n}
     (hsim : NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx n)
     (hn : n ∈ ctx.cert.nodes.toList)
     (hsafe : SafeCode n.srcCode) :
-    ScratchNodeSim priv ctx n := by
-  intro ks x ms ic cs hr habi _ _
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+      ScratchStepResult priv ctx n x ms ic cs := by
+  intro ks x ms ic cs hr habi
   obtain ⟨code, env, k, mc, hms, _, hr⟩ := hr
   have hcode : code = n.srcCode := by
     obtain ⟨c, e, kont, mach, he, hc, _⟩ := hr
@@ -675,6 +692,15 @@ theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
     apply scratchRel_of_rebased
     rw [hsp]
     exact hr'
+
+/-- Lift any `NodeSimulationWith (withFacts abiK) (ABIInvariant ctx)` to `ScratchNodeSim`
+    using `LowerCursorScratch.cursor_abiInvariant_rebase` and `cursor_obs_outside_of_rebase`. -/
+theorem scratch_ordinary {priv : Input → Ptr → Prop} {ctx n}
+    (hsim : NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx n)
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (hsafe : SafeCode n.srcCode) :
+    ScratchNodeSim priv ctx n :=
+  fun ks x ms ic cs hr habi _ _ => scratch_ordinary_core hsim hn hsafe ks x ms ic cs hr habi
 
 private theorem slicesVisible_of_mem_eq {R : UInt64 → Prop} {s t : SvmState} {p : UInt64} {n : Nat}
     (hm : s.mem = t.mem) (h : LowerSyscallFraming.SlicesVisible R s p n) :
@@ -781,11 +807,13 @@ private theorem sha256_step_rebase {m : MonoProgram} {ro : MonoRodata} (sp : Ptr
         | none => simp [hc] at he
         | some res => simp [hc] at he
 
-/-- Lift `checkSha256ABI` into `ScratchNodeSim` using `BoundaryLoadsOutsidePrivate`. -/
-theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
+/-- Core lift of `checkSha256ABI` without unused `AllocationReady` / `DisplacedClockReady`. -/
+theorem checkSha256ABI_sim_core {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkSha256ABI ctx n = true) :
-    ScratchNodeSim priv ctx n := by
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+      ScratchStepResult priv ctx n x ms ic cs := by
   have hshape : ∃ dst args body, n.srcCode = .letBind dst (.externCall "sol_sha256" args) body := by
     obtain ⟨_, hs⟩ := Bool.and_eq_true_iff.mp h
     cases hc : n.srcCode with
@@ -797,7 +825,7 @@ theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
       | _ => simp [hc] at hs
     | _ => simp [hc] at hs
   obtain ⟨dst, args, body, hsrc⟩ := hshape
-  intro ks x ms ic cs hr habi _ _
+  intro ks x ms ic cs hr habi
   obtain ⟨code, env, k, mc, hms, _, hr⟩ := hr
   have hcode : code = n.srcCode := by
     obtain ⟨c, e, kont, mach, he, hc, _⟩ := hr
@@ -837,16 +865,23 @@ theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
     rw [hsp]
     exact hr'
 
-/-- Framed syscall simulation under `ScratchRel` for cursor-safe syscalls (`log64`, `clock`,
-    `sol_try_find_program_address`, `sol_invoke_signed_c`), using `SyscallRespectsPrivate`
-    from `BoundaryLoadsOutsidePrivate` and `LowerStackAlloc.Cursor.syscall_rebase`. -/
-theorem checkSafeSyscallABI_scratch_sim {priv : Input → Ptr → Prop} {ctx n}
+/-- Lift `checkSha256ABI` into `ScratchNodeSim` using `BoundaryLoadsOutsidePrivate`. -/
+theorem checkSha256ABI_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkSha256ABI ctx n = true) :
+    ScratchNodeSim priv ctx n :=
+  fun ks x ms ic cs hr habi _ _ => checkSha256ABI_sim_core hn h ks x ms ic cs hr habi
+
+/-- Core framed syscall simulation without unused `AllocationReady` / `DisplacedClockReady`. -/
+theorem checkSafeSyscallABI_scratch_sim_core {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList)
     (hsafe : SafeCode n.srcCode)
     (h : checkSafeSyscallABI ctx n = true) :
-    ScratchNodeSim priv ctx n := by
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+      ScratchStepResult priv ctx n x ms ic cs := by
   obtain ⟨hc, _⟩ := Bool.and_eq_true_iff.mp h
-  intro ks x ms ic cs hr habi _ _
+  intro ks x ms ic cs hr habi
   obtain ⟨code, env, k, mc, hms, _, hrC⟩ := hr
   have hcode : code = n.srcCode := by
     obtain ⟨c, e, kont, mach, he, hc0, _⟩ := hrC
@@ -915,6 +950,17 @@ theorem checkSafeSyscallABI_scratch_sim {priv : Input → Ptr → Prop} {ctx n}
     rw [hsp]
     obtain ⟨c, e, kont, mach, he, hc0, hk, hd, hf, hb, hl, hm, hh0, hsp0, hro, hv, hj0⟩ := hr'
     exact ⟨c, e, kont, mach, he, hc0, ⟨hk, hfacts'⟩, hd, hf, hb, hl, hm, hh0, hsp0, hro, hv, hj0⟩
+
+/-- Framed syscall simulation under `ScratchRel` for cursor-safe syscalls (`log64`, `clock`,
+    `sol_try_find_program_address`, `sol_invoke_signed_c`), using `SyscallRespectsPrivate`
+    from `BoundaryLoadsOutsidePrivate` and `LowerStackAlloc.Cursor.syscall_rebase`. -/
+theorem checkSafeSyscallABI_scratch_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (hsafe : SafeCode n.srcCode)
+    (h : checkSafeSyscallABI ctx n = true) :
+    ScratchNodeSim priv ctx n :=
+  fun ks x ms ic cs hr habi _ _ =>
+    checkSafeSyscallABI_scratch_sim_core hn hsafe h ks x ms ic cs hr habi
 
 private theorem eval_loadState_after_binds (env : MonoEnv) (shape : DisplacedClockShape)
     (vAlloc vPtr vRc vPair : MonoVal)
@@ -1082,13 +1128,26 @@ theorem displacedClockSite?_spec {ctx n shape f rPtr off dRc rSlot}
           · contradiction
         · contradiction
 
-/-- Multi-step soundness of a displaced 40-byte clock-slot region under `ScratchRel`,
-    using `LowerClockRegionSim.clock_region_mem_and_slot` and `LowerClockNoEscape.varMapAvoids`. -/
-theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
-    (hn : n ∈ ctx.cert.nodes.toList)
-    (h : checkDisplacedClock ctx n = true) :
-    ScratchNodeSim priv ctx n := by
-  unfold checkDisplacedClock checkDisplacedClockCert at h
+/-- Multi-step soundness of a displaced 40-byte clock-slot region under `ScratchRel` with an
+    externally validated `RegFactsCert`. -/
+theorem displacedClock_sim_cert {priv : Input → Ptr → Prop} {ctx n}
+    (rf : RegFactsCert) (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkDisplacedClockCert rf ctx n = true) :
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      StackFactsOk ctx.target rf (ic :: cs) →
+      DisplacedClockReady priv ctx x ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          CursorObsEqOutside priv x y z) ∧
+      ((∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+            ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') ∨
+       (∃ kMid mid', 0 < kMid ∧ MonoStepN ctx.source ctx.rodata kMid ms mid' ∧
+          ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+            StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+            ScratchRel priv ctx n' ks' x mid' ic' cs')) := by
+  unfold checkDisplacedClockCert at h
   simp only [Bool.and_eq_true] at h
   obtain ⟨⟨hrule, hdepth⟩, hbody⟩ := h
   cases hsucc : n.succs with
@@ -1136,7 +1195,7 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
           obtain ⟨hleft, hsize40⟩ := hleft
           obtain ⟨hallocProg, hdispOff⟩ := hleft
           obtain ⟨hmatch, hfunc, b', rest2, hblkFind, hdrop⟩ := displacedClockSite?_spec hsite
-          intro ks x ms ic cs hr _ _ hclockReady
+          intro ks x ms ic cs hr hrf hclockReady
           obtain ⟨code, env, k, mc, hms, hcursor, hsr⟩ := hr
           obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb,
             ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro, hv, hj⟩ := hsr
@@ -1149,8 +1208,8 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
           subst b'
           obtain ⟨d, hd'⟩ := Option.isSome_iff_exists.mp hdepth
           have hhere : FactsHold
-              (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st :=
-            cursor_atLoc (hk.2 ic List.mem_cons_self) hf hb hblk hstmts
+              (atLoc ctx.target rf n.irLoc) ic.st :=
+            cursor_atLoc (hrf ic List.mem_cons_self) hf hb hblk hstmts
           have hargsAlloc : evalAtoms env [shape.sizeAtom, shape.stateAtom] =
               some [.scalar 40, .erased] :=
             allocArgs_evalAtoms hsize40 herasedSt hhere hv
@@ -1388,7 +1447,7 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
                 { mc with sp := a, host := { mc.host with stackSp := a } }
               let mc2 : MonoMach := ⟨t1.mem, t1.toMeta, a⟩
               refine ⟨5, .running shape.body env5 k mc2, by decide, ?_,
-                j, by simp [hsucc], s, ks, ic3, cs, hnode,
+                j, by simp, s, ks, ic3, cs, hnode,
                 StackSegs.of_segs hseg cs, ?_⟩
               · rw [hcodeEq]
                 refine .succ (.letVal hallocStep) ?_
@@ -1467,7 +1526,7 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
                 apply hrcPairNePtr
                 rw [hrcSome, he]
               refine ⟨6, .running shape.body env5 k mc2, by decide, ?_,
-                j, by simp [hsucc], s, ks, ic3, cs, hnode,
+                j, by simp, s, ks, ic3, cs, hnode,
                 StackSegs.of_segs hseg cs, ?_⟩
               · rw [hcodeEq]
                 refine .succ (.letVal hallocStep) ?_
@@ -1532,6 +1591,17 @@ theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
                   refine ⟨v, ?_, hvm⟩
                   simp [env5, env4, env3b, env3, env2, env1, MonoEnv.bind,
                     hps, hne4, hne3b, hne3, hne2, hne1, hve]
+
+/-- Multi-step soundness of a displaced 40-byte clock-slot region under `ScratchRel`,
+    using `LowerClockRegionSim.clock_region_mem_and_slot` and `LowerClockNoEscape.varMapAvoids`. -/
+theorem displacedClock_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkDisplacedClock ctx n = true) :
+    ScratchNodeSim priv ctx n := by
+  intro ks x ms ic cs hr _ _ hclockReady
+  have ⟨_, _, _, _, _, _, hsr⟩ := hr
+  exact displacedClock_sim_cert (computeRegFacts ctx.target) hn h
+    ks x ms ic cs hr (withFacts_rel.mp hsr).2 hclockReady
 
 /-- Whole-program trace composition supporting both single-step ABI/cursor nodes and
     multi-step displaced clock-region nodes via strong induction on source step count. -/

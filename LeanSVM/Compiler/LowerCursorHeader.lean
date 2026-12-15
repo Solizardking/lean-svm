@@ -58,10 +58,20 @@ def checkRecursiveScalarHeaderCert (rf : RegFactsCert) (ctx : LowerCtx) (n : Low
 def checkRecursiveScalarHeader (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkRecursiveScalarHeaderCert (computeRegFacts ctx.target) ctx n
 
-private theorem checkRecursiveScalarHeader_sim_abi {ctx n}
-    (h : checkRecursiveScalarHeader ctx n = true) :
-    NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx n := by
-  simp only [checkRecursiveScalarHeader, checkRecursiveScalarHeaderCert, Bool.and_eq_true] at h
+private theorem checkRecursiveScalarHeaderCert_sim_abi {ctx n}
+    (rf : RegFactsCert) (hRf : checkRegFacts ctx.target rf = true)
+    (h : checkRecursiveScalarHeaderCert rf ctx n = true) :
+    ∀ ks x ms ic cs, StateRelWith (withFacts LowerABIEndToEnd.abiK) ctx n ks x ms ic cs →
+      StackFactsOk ctx.target rf (ic :: cs) → ABIInvariant ctx x ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          ObsEq x y z) ∧
+      (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          StateRelWith (withFacts LowerABIEndToEnd.abiK) ctx n' ks' x
+            (.running code' env' k' mc') ic' cs') := by
+  simp only [checkRecursiveScalarHeaderCert, Bool.and_eq_true] at h
   obtain ⟨⟨⟨⟨_, hguard⟩, hsafe⟩, _⟩, h⟩ := h
   split at h
   next dst rhs body j hcode hsucc =>
@@ -75,7 +85,7 @@ private theorem checkRecursiveScalarHeader_sim_abi {ctx n}
           obtain ⟨hshape, hparams⟩ := Bool.and_eq_true_iff.mp hpre
           obtain ⟨hjp, hmode, hsite, hlabel, hidx, htarget, hn, hp, hkeys⟩ :=
             of_decide_eq_true hshape
-          intro ks x ms ic cs hr hinv
+          intro ks x ms ic cs hr hrf hinv
           obtain ⟨code, env, k, mc, he, hc, hk, hd, hfunc, hbid,
             ⟨blk0, hb0, hstmts⟩, hm, hen, hsp, hro, hv, hj⟩ := hr
           have hff : ic.func = f := Option.some.inj (hfunc.symm.trans hf)
@@ -126,24 +136,65 @@ private theorem checkRecursiveScalarHeader_sim_abi {ctx n}
           have hkFacts : StackFactsOk ctx.target (computeRegFacts ctx.target) (out :: cs) :=
             StackSegs_preserves_facts (compute_checked ctx.target)
               (StackSegs.of_segs hjump cs) hk.2
-          have hr' : StateRelWith (withFacts LowerABIEndToEnd.abiK) ctx
+          have hRfOut : StackFactsOk ctx.target rf (out :: cs) :=
+            StackSegs_preserves_facts hRf (StackSegs.of_segs hjump cs) hrf
+          have hOutFunc : (scalarHeaderView n s dst).irLoc.func? ctx.target = some out.func := by
+            simpa [scalarHeaderView, headerView, IRLoc.func?, hlabel] using hfunc
+          have hOutBid : out.bid = (scalarHeaderView n s dst).irLoc.blockId := htarget
+          have hOutStmts : out.stmts =
+              hdr.stmts.toList.drop (scalarHeaderView n s dst).irLoc.stmtIdx := by
+            simp [scalarHeaderView, headerView, out]
+          have hrAbi : StateRelWith LowerABIEndToEnd.abiK ctx
               (scalarHeaderView n s dst) ks x ms out cs := by
-            refine ⟨code, env, k, mc, he, hc, ⟨hkAbi, hkFacts⟩, hd, ?_, ?_, ⟨hdr, hh', ?_⟩,
+            refine ⟨code, env, k, mc, he, hc, hkAbi, hd, hOutFunc, hOutBid, ⟨hdr, hh', hOutStmts⟩,
               ?_, hen, ?_, ?_, hv', ?_⟩
-            · simpa [scalarHeaderView, headerView, IRLoc.func?, hlabel] using hfunc
-            · exact htarget
-            · simp [scalarHeaderView, headerView, out]
             · simpa [out, LowerProofs.bindBlockParams] using hm
             · simpa [out, LowerProofs.bindBlockParams] using hsp
             · simpa [out, LowerProofs.bindBlockParams] using hro
             · rw [show (scalarHeaderView n s dst).jpMap = [] from hjp]
               exact JpEnvRel.nil _ _ _
-          have hsimV : NodeSimulationWith (withFacts LowerABIEndToEnd.abiK) (ABIInvariant ctx) ctx
-              (scalarHeaderView n s dst) := by
+          have hr' : StateRelWith (withFacts LowerABIEndToEnd.abiK) ctx
+              (scalarHeaderView n s dst) ks x ms out cs :=
+            withFacts_rel.mpr ⟨hrAbi, hkFacts⟩
+          have hStepV :
+              (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+                ∃ ic' z, IRSegs ctx.target out ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+                  ObsEq x y z) ∧
+              (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+                ∃ j' ∈ (scalarHeaderView n s dst).succs, ∃ n' ks' ic' cs',
+                  ctx.cert.nodes[j']? = some n' ∧
+                  StackSegs ctx.target (out :: cs) (ic' :: cs') ∧
+                  StateRelWith (withFacts LowerABIEndToEnd.abiK) ctx n' ks' x
+                    (.running code' env' k' mc') ic' cs') := by
             obtain hs1 | hs2 := Bool.or_eq_true_iff.mp hsc
             · exact lift_simulation (compute_checked ctx.target) (ScalarLift.check_sound ctx _ hs1)
-            · exact ScalarLift.checkFacts_sound ctx _ hs2
-          obtain ⟨ha, hb2⟩ := hsimV ks x ms out cs hr' hinv
+                ks x ms out cs hr' hinv
+            · have hhere : FactsHold (atLoc ctx.target rf (scalarHeaderView n s dst).irLoc) out.st :=
+                cursor_atLoc (hRfOut out List.mem_cons_self) hOutFunc hOutBid hh' hOutStmts
+              have hStepAbi :
+                  (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+                    ∃ ic' z, IRSegs ctx.target out ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+                      ObsEq x y z) ∧
+                  (∀ code' env' k' mc', MonoStep ctx.source ctx.rodata ms (.running code' env' k' mc') →
+                    ∃ j' ∈ (scalarHeaderView n s dst).succs, ∃ n' ks' ic' cs',
+                      ctx.cert.nodes[j']? = some n' ∧
+                      StackSegs ctx.target (out :: cs) (ic' :: cs') ∧
+                      StateRelWith LowerABIEndToEnd.abiK ctx n' ks' x
+                        (.running code' env' k' mc') ic' cs') := by
+                unfold ScalarLift.checkFactsCert at hs2
+                obtain hz | hsc' := Bool.or_eq_true_iff.mp hs2
+                · exact LowerWidenZeroStep.checkWidenZeroStepWithFacts_step
+                    (fun hloc hkont hk0 => by
+                      simpa only [LowerABIEndToEnd.abiK, abiScopedK, hloc, hkont] using hk0)
+                    hz hrAbi hhere
+                · obtain hsc0 | hsc1 := Bool.or_eq_true_iff.mp hsc'
+                  · exact ScalarLift.facts_step_abi hsc0 hrAbi hhere
+                  · exact ScalarLift.facts_step_abi hsc1 hrAbi hhere
+              refine ⟨hStepAbi.1, fun c e k' m hm' => ?_⟩
+              obtain ⟨j', hj', n', ks', ic', cs', hn', hseg, hrel⟩ := hStepAbi.2 c e k' m hm'
+              exact ⟨j', hj', n', ks', ic', cs', hn', hseg,
+                withFacts_rel.mpr ⟨hrel, StackSegs_preserves_facts (compute_checked ctx.target) hseg hkFacts⟩⟩
+          obtain ⟨ha, hb2⟩ := hStepV
           constructor
           · intro y hy
             obtain ⟨ic', z, hz, hret, hobs⟩ := ha y hy
@@ -156,15 +207,68 @@ private theorem checkRecursiveScalarHeader_sim_abi {ctx n}
     · contradiction
   next => contradiction
 
+/-- Soundness lift of `checkRecursiveScalarHeaderCert` under externally validated `RegFactsCert`. -/
+theorem recursiveScalarHeaderCert_sim {priv : Input → Ptr → Prop} {ctx n}
+    (rf : RegFactsCert) (hRf : checkRegFacts ctx.target rf = true)
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkRecursiveScalarHeaderCert rf ctx n = true) :
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      StackFactsOk ctx.target rf (ic :: cs) →
+      BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          LowerScratchObs.CursorObsEqOutside priv x y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') := by
+  have hsafe : SafeCode n.srcCode := by
+    simp only [checkRecursiveScalarHeaderCert, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact h.1.2
+  intro ks x ms ic cs ⟨code, env, k, mc, hms, _, hrC⟩ hrf habi
+  have hcode : code = n.srcCode := by
+    obtain ⟨c, e, kont, mach, he, hc, _⟩ := hrC
+    cases he
+    exact hc
+  subst ms
+  have habiFull : ABIInvariant ctx { x with privateRegion := priv x } (.running code env k mc) :=
+    ⟨habi.1, (habi.2 ⟨n, hn, env, k, mc, hcode ▸ rfl⟩).1⟩
+  have habi' : ABIInvariant ctx { x with privateRegion := priv x }
+      (.running code env k (rebaseMach ic.env.stackSp mc)) :=
+    (LowerCursorScratch.cursor_abiInvariant_rebase ctx { x with privateRegion := priv x }
+      ic.env.stackSp code env k mc).mp habiFull
+  obtain ⟨hh, hnext⟩ := checkRecursiveScalarHeaderCert_sim_abi rf hRf h
+    ks { x with privateRegion := priv x } _ ic cs hrC hrf habi'
+  refine ⟨?_, ?_⟩
+  · intro y hstep
+    obtain ⟨ic', z, hseg, hret, ho⟩ := hh (rebaseOutput ic.env.stackSp y)
+      (LowerStackAlloc.Cursor.step_rebase _ (hcode ▸ hsafe) hstep)
+    exact ⟨ic', z, hseg, hret,
+      LowerCursorScratch.cursor_obs_outside_of_rebase priv x ic.env.stackSp y z ho⟩
+  · intro code' env' k' mc' hstep
+    obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hrC'⟩ :=
+      hnext code' env' k' (rebaseMach ic.env.stackSp mc')
+        (LowerStackAlloc.Cursor.step_rebase _ (hcode ▸ hsafe) hstep)
+    have hsp : ic'.env.stackSp = ic.env.stackSp := by
+      obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh0, _⟩ := hrC'
+      cases he
+      have hs := congrArg CompileProofs.SvmMeta.stackSp hh0
+      exact hs
+    refine ⟨j, hj, n', ks', ic', cs', hnode, hseg, ?_⟩
+    apply scratchRel_of_rebased
+    rw [hsp]
+    exact hrC'
+
 /-- Soundness lift of `checkRecursiveScalarHeader` directly into `ScratchNodeSim`. -/
 theorem recursiveScalarHeader_sim {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkRecursiveScalarHeader ctx n = true) :
     ScratchNodeSim priv ctx n := by
-  have hsafe : SafeCode n.srcCode := by
-    simp only [checkRecursiveScalarHeader, checkRecursiveScalarHeaderCert,
-      Bool.and_eq_true, decide_eq_true_eq] at h
-    exact h.1.2
-  exact scratch_ordinary (checkRecursiveScalarHeader_sim_abi h) hn hsafe
+  intro ks x ms ic cs hr habi _ _
+  have ⟨_, _, _, _, _, _, hsr⟩ := hr
+  have hrf : StackFactsOk ctx.target (computeRegFacts ctx.target) (ic :: cs) :=
+    (withFacts_rel.mp hsr).2
+  have ⟨hh, hnext⟩ := recursiveScalarHeaderCert_sim (computeRegFacts ctx.target)
+    (compute_checked ctx.target) hn h ks x ms ic cs hr hrf habi
+  exact ⟨hh, Or.inl hnext⟩
 
 /-- Loop-exit single-register scalar return join: unwinds tail-recursive loop frames and then
     dispatches through `LowerScalarJoin.checkScalarJoinReturn`. -/
@@ -176,10 +280,12 @@ def checkLoopScalarJoinReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
         LowerScalarJoin.checkScalarJoinReturn ctx { n with kont := .direct (some (j, dst)) }
     | _ => false
 
-/-- Soundness lift of `checkLoopScalarJoinReturn` into `ScratchNodeSim`. -/
-theorem loopScalarJoinReturn_sim {priv : Input → Ptr → Prop} {ctx n}
+/-- Core soundness lift of `checkLoopScalarJoinReturn` without unused readiness premises. -/
+theorem loopScalarJoinReturn_sim_core {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkLoopScalarJoinReturn ctx n = true) :
-    ScratchNodeSim priv ctx n := by
+    ∀ ks x ms ic cs, ScratchRel priv ctx n ks x ms ic cs →
+      BoundaryABIInvariant ctx { x with privateRegion := priv x } ms →
+      ScratchStepResult priv ctx n x ms ic cs := by
   simp only [checkLoopScalarJoinReturn, Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨_, hsafe⟩, hbody⟩ := h
   cases hkont : n.kont with
@@ -195,7 +301,13 @@ theorem loopScalarJoinReturn_sim {priv : Input → Ptr → Prop} {ctx n}
         InlineLift.unwind_sound hkont hu
           (LowerScalarJoin.checkScalarJoinReturn_sound ctx
             { n with kont := .direct (some (j, dst)) } hbase)
-      exact scratch_ordinary (lift_simulation (compute_checked ctx.target) hsimAbi) hn hsafe
+      exact scratch_ordinary_core (lift_simulation (compute_checked ctx.target) hsimAbi) hn hsafe
+
+/-- Soundness lift of `checkLoopScalarJoinReturn` into `ScratchNodeSim`. -/
+theorem loopScalarJoinReturn_sim {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkLoopScalarJoinReturn ctx n = true) :
+    ScratchNodeSim priv ctx n :=
+  fun ks x ms ic cs hr habi _ _ => loopScalarJoinReturn_sim_core hn h ks x ms ic cs hr habi
 
 end LeanSVM.Compiler.LowerCursorHeader
 

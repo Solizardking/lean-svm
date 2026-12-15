@@ -1161,10 +1161,117 @@ def checkAllocABICert (rf : RegFactsCert) (ctx : LowerCtx) (n : LowerNode) : Boo
 def checkAllocABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkAllocABICert (computeRegFacts ctx.target) ctx n
 
-private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
-    (hn : n ∈ ctx.cert.nodes.toList) (h : checkAllocABI ctx n = true) :
+/-- Allocation frontier readiness parameterized by an externally supplied `RegFactsCert`. -/
+def AllocationReadyCert (rf : RegFactsCert) (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
+  ∀ code env k mc, ms = .running code env k mc →
+    ∀ n ∈ ctx.cert.nodes.toList, n.srcCode = code →
+      ∀ site, LowerStackAlloc.nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n = some site →
+        ∀ d, n.callDepth? = some d →
+          LowerStackAlloc.checkStackAllocNodeCert rf ctx n = true →
+          mc.sp = (x.initStackSp + UInt64.ofNat (4096 * d) + Proofs.signExt16 site.off) +
+            UInt64.ofNat (LowerStackAlloc.align8 site.bytes)
+
+/-- Reachable allocation frontier parameterized by an externally supplied `RegFactsCert`. -/
+def ReachableFrontierCertAt (rf : RegFactsCert) (ctx : LowerCtx) (x : Input) : Prop :=
+  ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+    AllocationReadyCert rf ctx x s
+
+private theorem checkStackAllocNodeCert_sound {rf : RegFactsCert} {ctx : LowerCtx} {n : LowerNode}
+    (h : LowerStackAlloc.checkStackAllocNodeCert rf ctx n = true) :
+    ∃ dst fn args body j site f s,
+      n.srcCode = .letBind dst (.app fn args) body ∧ n.succs = [j] ∧
+      LowerStackAlloc.nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n = some site ∧
+      n.irLoc.func? ctx.target = some f ∧ ctx.cert.nodes[j]? = some s ∧
+      LowerStackAlloc.LayoutSites ctx.target f site (LowerStackAlloc.funcAllocSites rf ctx n) ∧
+      fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
+      s.srcCode = body ∧ LowerStackAlloc.NodePreserves ctx n s dst site := by
+  unfold LowerStackAlloc.checkStackAllocNodeCert at h
+  split at h
+  next dst fn args body j hc hs =>
+    split at h
+    next => contradiction
+    next =>
+      split at h
+      next site f s hsite hf hn =>
+        simp only [Bool.and_eq_true] at h
+        obtain ⟨⟨hl, _⟩, hp⟩ := h
+        exact ⟨dst, fn, args, body, j, site, f, s, hc, hs, hsite, hf, hn,
+          (LowerStackAlloc.checkStackAllocSites_sound hl).1, of_decide_eq_true hp⟩
+      next => contradiction
+  next => contradiction
+
+private theorem site_code_cert {rf ctx n site}
+    (h : LowerStackAlloc.nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n = some site) :
+    ∃ dst sizeAtom stateAtom bytes body, n.srcCode = .letBind dst
+      (.app `LeanSVM.rawStackAlloc [sizeAtom, stateAtom]) body ∧
+      LowerStackAlloc.allocSize? (atLoc ctx.target rf n.irLoc) n.varMap sizeAtom = some bytes ∧
+      LowerStackAlloc.allocErased n.varMap stateAtom = true ∧ site.bytes = bytes.toNat := by
+  unfold LowerStackAlloc.nodeSiteWithFacts? at h
+  split at h
+  next var fn sizeAtom stateAtom body he =>
+    split at h
+    next => contradiction
+    next hf =>
+      have hefn : fn = `LeanSVM.rawStackAlloc := by simpa using hf
+      subst fn
+      split at h
+      next => contradiction
+      next herased =>
+        have he' : LowerStackAlloc.allocErased n.varMap stateAtom = true := by simpa using herased
+        simp only [Bind.bind, Option.bind] at h
+        split at h
+        next => contradiction
+        next bytes hsize =>
+          dsimp only at h
+          split at h
+          next => contradiction
+          next f hfun =>
+            dsimp only at h
+            split at h
+            next => contradiction
+            next b hb =>
+              dsimp only at h
+              split at h
+              next d off rest hstmts =>
+                cases h
+                exact ⟨var, sizeAtom, stateAtom, bytes, body, he, hsize, he', rfl⟩
+              next => contradiction
+  next => contradiction
+
+private theorem site_tail_cert {rf ctx n site dst sizeAtom stateAtom body} {ic : IRCursor} {blk : Block}
+    (hcode : n.srcCode = .letBind dst
+      (.app `LeanSVM.rawStackAlloc [sizeAtom, stateAtom]) body)
+    (hs : LowerStackAlloc.nodeSiteWithFacts? (atLoc ctx.target rf n.irLoc) ctx n = some site)
+    (hf : n.irLoc.func? ctx.target = some ic.func) (hb : ic.bid = n.irLoc.blockId)
+    (hblk : findBlock? ic.func.blocks.toList ic.bid = some blk)
+    (hstmts : ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) :
+    ∃ rest, ic.stmts = .stackAddr site.dst site.off :: rest ∧
+      rest = blk.stmts.toList.drop (n.irLoc.stmtIdx + 1) := by
+  obtain ⟨_, _, _, bytes, _, hc, hsize, herased, _⟩ := site_code_cert hs
+  cases hcode.symm.trans hc
+  unfold LowerStackAlloc.nodeSiteWithFacts? at hs
+  simp only [hcode, bne_self_eq_false, Bool.false_eq_true, ite_false,
+    herased, Bool.not_true, hsize, hf, Bind.bind, Option.bind] at hs
+  rw [← hb, hblk] at hs
+  dsimp only at hs
+  cases ht : blk.stmts.toList.drop n.irLoc.stmtIdx with
+  | nil => simp [ht] at hs
+  | cons stmt rest =>
+    cases stmt
+    all_goals simp only [ht] at hs
+    all_goals try contradiction
+    next d off =>
+      cases hs
+      refine ⟨rest, hstmts.trans ht, ?_⟩
+      rw [List.drop_add_one_eq_tail_drop, ht]
+      rfl
+
+theorem allocationABI_core_cert {priv : Input → Ptr → Prop} {ctx n}
+    (rf : RegFactsCert) (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkAllocABICert rf ctx n = true) :
     ∀ ks x ms ic cs, LowerCursorDisplaced.ScratchRel priv ctx n ks x ms ic cs →
-      Cursor.AllocationReady ctx x ms →
+      StackFactsOk ctx.target rf (ic :: cs) →
+      AllocationReadyCert rf ctx x ms →
       (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
         ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
           CursorObsEqOutside priv x y z) ∧
@@ -1175,29 +1282,29 @@ private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
   obtain ⟨ha, hpend⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨hcheck, hdepth⟩ := Bool.and_eq_true_iff.mp ha
   obtain ⟨dst, fn, args, body, j, site, f, s, hcode, hsucc, hsite, hfunc, hnode,
-    hl, hfn, hdecl, hbody, hpres⟩ := LowerStackAlloc.checkStackAllocNode_sound hcheck
+    hl, hfn, hdecl, hbody, hpres⟩ := checkStackAllocNodeCert_sound hcheck
   obtain ⟨dst', sizeAtom, stateAtom, bytes, body', hcode', hsize, herased, hbytes⟩ :=
-    Cursor.site_code hsite
+    site_code_cert hsite
   cases hcode.symm.trans hcode'
   obtain ⟨hloc, hflow, hjps, hjprot, hout, hresult, hvars⟩ := hpres
   have hinst : LowerStackAlloc.checkStackAllocSites ctx.target f site
-      (LowerStackAlloc.funcAllocSites (computeRegFacts ctx.target) ctx n)
+      (LowerStackAlloc.funcAllocSites rf ctx n)
       (.stackAddr site.dst site.off) = true := by
     simp [LowerStackAlloc.checkStackAllocSites, hl]
-  intro ks x ms ic cs hr hready
+  intro ks x ms ic cs hr hrf hready
   obtain ⟨code, env, k, mc, hms, hcursor, hr⟩ := hr
   obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
     hm, hh, hsp, hro, hv, hj⟩ := hr
   cases he
-  have hhere : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st :=
-    cursor_atLoc (hk.2 ic List.mem_cons_self) hf hb hblk hstmts
+  have hhere : FactsHold (atLoc ctx.target rf n.irLoc) ic.st :=
+    cursor_atLoc (hrf ic List.mem_cons_self) hf hb hblk hstmts
   have hargs : evalAtoms env [sizeAtom, stateAtom] =
       some [.scalar (UInt64.ofNat site.bytes), .erased] := by
     rw [hbytes, UInt64.ofNat_toNat]
     exact LowerStackAlloc.allocArgs_evalAtoms hsize herased hhere hv
   have hff : f = ic.func := Option.some.inj (hfunc.symm.trans hf)
   subst f
-  obtain ⟨rest, htail, hrest⟩ := Cursor.site_tail hcode hsite hf hb hblk hstmts
+  obtain ⟨rest, htail, hrest⟩ := site_tail_cert hcode hsite hf hb hblk hstmts
   obtain ⟨d, hd'⟩ := Option.isSome_iff_exists.mp hdepth
   have hfront : LowerStackAlloc.Frontier site mc ic.st := by
     unfold LowerStackAlloc.Frontier
@@ -1266,6 +1373,22 @@ private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
         [.scalar (UInt64.ofNat site.bytes), .erased] mc = _ at heval
       rw [LowerStackAlloc.source_allocation] at heval
       contradiction
+
+private theorem allocationABI_core {priv : Input → Ptr → Prop} {ctx n}
+    (hn : n ∈ ctx.cert.nodes.toList) (h : checkAllocABI ctx n = true) :
+    ∀ ks x ms ic cs, LowerCursorDisplaced.ScratchRel priv ctx n ks x ms ic cs →
+      Cursor.AllocationReady ctx x ms →
+      (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+        ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          CursorObsEqOutside priv x y z) ∧
+      (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+        ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+          StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+          LowerCursorDisplaced.ScratchRel priv ctx n' ks' x (.running code env k mc) ic' cs') := by
+  intro ks x ms ic cs hr hready
+  have ⟨_, _, _, _, _, _, hsr⟩ := hr
+  exact allocationABI_core_cert (computeRegFacts ctx.target) hn h ks x ms ic cs hr
+    (withFacts_rel.mp hsr).2 hready
 
 private theorem allocationABI_step {priv : Input → Ptr → Prop} {ctx n}
     (hn : n ∈ ctx.cert.nodes.toList) (h : checkAllocABI ctx n = true) :

@@ -270,6 +270,75 @@ def jpClosureAux (ctx : LowerCtx) : Nat → List Nat → List Nat → List Nat
     let added := children.eraseDups
     jpClosureAux ctx fuel (added ++ rest) (added ++ seen)
 
+/-- Worklist traversal for `jpClosure` backed by a `Std.HashSet` mirroring `seen`. -/
+def jpClosureAuxSet (ctx : LowerCtx) :
+    Nat → List Nat → List Nat → Std.HashSet Nat → List Nat
+  | 0, _, seen, _ => seen
+  | _ + 1, [], seen, _ => seen
+  | fuel + 1, i :: rest, seen, seenSet =>
+    let children := match ctx.cert.nodes[i]? with
+      | none => []
+      | some n => (n.jpMap.map Prod.snd).filter (fun j => !seenSet.contains j)
+    let added := children.eraseDups
+    let seenSet' := added.foldl (fun s j => s.insert j) seenSet
+    jpClosureAuxSet ctx fuel (added ++ rest) (added ++ seen) seenSet'
+
+/-- Fast `jpClosureAux` mirroring `seen` in a `Std.HashSet` for O(1) membership checks. -/
+def jpClosureAuxFast (ctx : LowerCtx) (fuel : Nat) (work seen : List Nat) : List Nat :=
+  jpClosureAuxSet ctx fuel work seen (Std.HashSet.ofList seen)
+
+private theorem jpClosure_foldl_insert (added : List Nat) (s : Std.HashSet Nat) (j : Nat) :
+    (added.foldl (fun acc k => acc.insert k) s).contains j =
+      (added.contains j || s.contains j) := by
+  induction added generalizing s with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.foldl_cons, List.contains_cons]
+    rw [ih, Std.HashSet.contains_insert, Bool.or_assoc]
+    by_cases h : j = a
+    · subst h
+      simp only [beq_self_eq_true, Bool.true_or, Bool.or_true]
+    · have h1 : (j == a) = false := beq_false_of_ne h
+      have h2 : (a == j) = false := beq_false_of_ne (Ne.symm h)
+      simp only [h1, h2, Bool.false_or]
+
+private theorem jpClosure_foldl_contains (added seen : List Nat) (seenSet : Std.HashSet Nat)
+    (hinv : ∀ j, seenSet.contains j = seen.contains j) (j : Nat) :
+    (added.foldl (fun s k => s.insert k) seenSet).contains j =
+      (added ++ seen).contains j := by
+  rw [jpClosure_foldl_insert, List.contains_append, hinv j]
+
+theorem jpClosureAuxSet_eq (ctx : LowerCtx) (fuel : Nat) (work seen : List Nat)
+    (seenSet : Std.HashSet Nat) (hinv : ∀ j, seenSet.contains j = seen.contains j) :
+    jpClosureAuxSet ctx fuel work seen seenSet = jpClosureAux ctx fuel work seen := by
+  induction fuel generalizing work seen seenSet with
+  | zero => rfl
+  | succ fuel ih =>
+    cases work with
+    | nil => rfl
+    | cons i rest =>
+      simp only [jpClosureAuxSet, jpClosureAux]
+      have hfilt : (match ctx.cert.nodes[i]? with
+          | none => []
+          | some n => (n.jpMap.map Prod.snd).filter (fun j => !seenSet.contains j)) =
+        (match ctx.cert.nodes[i]? with
+          | none => []
+          | some n => (n.jpMap.map Prod.snd).filter (fun j => !seen.contains j)) := by
+        cases ctx.cert.nodes[i]? with
+        | none => rfl
+        | some n =>
+          dsimp only
+          congr 1
+          funext j
+          rw [hinv j]
+      rw [hfilt]
+      exact ih _ _ _ (jpClosure_foldl_contains _ seen seenSet hinv)
+
+@[csimp] theorem jpClosureAux_eq_fast : jpClosureAux = jpClosureAuxFast := by
+  funext ctx fuel work seen
+  exact (jpClosureAuxSet_eq ctx fuel work seen (Std.HashSet.ofList seen)
+    (fun j => Std.HashSet.contains_ofList)).symm
+
 /-- Compute a finite join-point closure, retaining cycles without recursive unfolding. -/
 def jpClosure (ctx : LowerCtx) (roots : List (MonoVar × Nat)) : List Nat :=
   match roots with

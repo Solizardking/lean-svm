@@ -443,6 +443,20 @@ def checkFunction (p : Program) (fc : FuncCert) : Bool :=
   (fc.func.blocks.toList ++ fc.alloc.orderedBlocks.toList).all (fun b =>
     checkBlockWithCalls p fc b && checkEdgeRefinement fc b)
 
+/-- Fast `checkFunction` hoisting per-function code generation and structural checks out of the
+    per-block loop. -/
+def checkFunctionFast (p : Program) (fc : FuncCert) : Bool :=
+  checkParameters fc &&
+  let code := generateFuncCodeWithAlloc fc.func fc.alloc
+  let bEquiv := blocksLookupEquiv fc.func.blocks.toList fc.alloc.orderedBlocks.toList
+  let noDup := listNoDup (fc.alloc.orderedBlocks.toList.map (·.id))
+  (fc.func.blocks.toList ++ fc.alloc.orderedBlocks.toList).all (fun b =>
+    checkBlockWithCalls p fc b && checkEdgeRefinementWith fc code bEquiv noDup b)
+
+@[csimp] theorem checkFunction_eq_fast : checkFunction = checkFunctionFast := by
+  funext p fc
+  simp only [checkFunction, checkFunctionFast, checkEdgeRefinementWith_eq]
+
 /-- Program-aware helper placement walk: helper bodies resolve calls against the full program. -/
 def checkProgramHelpers (p : Program) (whole : Array Insn) :
     List (FuncCert × Func) → Nat → Bool

@@ -1709,6 +1709,19 @@ def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
     validateLowerProgramABICert rf [] m ro p cert .allocationCursor ||
       validateLowerProgramABICert rf (computeNarrowFacts p) m ro p cert .allocationCursor
 
+/-- Exact-host ABI validator parameterized by precomputed `rf` and `nf` certificates. -/
+def validateLowerProgramABIExactWith (rf : RegFactsCert) (nf : NarrowFactsCert)
+    (m : MonoProgram) (ro : MonoRodata) (p : Program) (cert : LowerCert) : Bool :=
+  if certHasStackAlloc cert then false
+  else
+    validateLowerProgramABICert rf [] m ro p cert .exactHost ||
+      validateLowerProgramABICert rf nf m ro p cert .exactHost
+
+theorem validateLowerProgramABI_exact_eq (m : MonoProgram) (ro : MonoRodata) (p : Program)
+    (cert : LowerCert) :
+    validateLowerProgramABIExactWith (computeRegFacts p) (computeNarrowFacts p) m ro p cert =
+      validateLowerProgramABI m ro p cert := rfl
+
 private theorem validateLowerProgramABI_to_computed {m ro p cert policy}
     (h : validateLowerProgramABI m ro p cert policy = true) :
     validateLowerProgramABICert (computeRegFacts p) (computeNarrowFacts p) m ro p cert policy = true := by
@@ -2099,6 +2112,12 @@ def validateLowerProgramABICursorScratchWith (rf : RegFactsCert) (nf : NarrowFac
 def validateLowerProgramABICursorScratch (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) : Bool :=
   validateLowerProgramABICursorScratchWith (computeRegFacts p) (computeNarrowFacts p) m ro p cert
+
+theorem validateLowerProgramABICursorScratch_with_eq (m : MonoProgram) (ro : MonoRodata)
+    (p : Program) (cert : LowerCert) :
+    validateLowerProgramABICursorScratchWith (computeRegFacts p) (computeNarrowFacts p)
+      m ro p cert =
+    validateLowerProgramABICursorScratch m ro p cert := rfl
 
 private theorem validateLowerProgramABICursorScratch_to_computed {m ro p cert}
     (h : validateLowerProgramABICursorScratch m ro p cert = true) :

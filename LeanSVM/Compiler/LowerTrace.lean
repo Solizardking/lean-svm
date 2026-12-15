@@ -951,6 +951,179 @@ def joinCandidates (f : Func) (arity : Nat) : List Block :=
   hits.filter (fun b => !arithJoins.contains b.id) ++
     hits.filter (fun b => arithJoins.contains b.id)
 
+/-- First-occurrence `Std.HashMap` indexing a block list by `BlockId`. -/
+private def blockTable (blocks : List Block) : Std.HashMap BlockId Block :=
+  blocks.foldl (fun m b => if m.contains b.id then m else m.insert b.id b) {}
+
+private theorem foldl_blockTable_get (blocks : List Block)
+    (m : Std.HashMap BlockId Block) (bid : BlockId) :
+    (blocks.foldl (fun m b => if m.contains b.id then m else m.insert b.id b) m)[bid]? =
+      m[bid]?.or (findBlock? blocks bid) := by
+  induction blocks generalizing m with
+  | nil =>
+    simp only [List.foldl_nil, findBlock?, List.find?_nil]
+    cases m[bid]? with
+    | none => rfl
+    | some _ => rfl
+  | cons b rest ih =>
+    simp only [List.foldl_cons, findBlock?, List.find?_cons]
+    rw [ih]
+    by_cases hmb : m.contains b.id = true
+    · simp only [hmb, ↓reduceIte]
+      cases hm : m[bid]? with
+      | none =>
+        have hne : (b.id == bid) = false := by
+          cases hbe : (b.id == bid) with
+          | false => rfl
+          | true =>
+            have heq : b.id = bid := beq_iff_eq.mp hbe
+            subst heq
+            rw [Std.HashMap.contains_eq_isSome_getElem?, hm] at hmb
+            contradiction
+        rw [hne]
+        rfl
+      | some v => rfl
+    · simp only [hmb, Bool.false_eq_true, ↓reduceIte]
+      by_cases heq : (b.id == bid) = true
+      · have hbid : b.id = bid := beq_iff_eq.mp heq
+        subst hbid
+        have hm : m[b.id]? = none := by
+          rw [Std.HashMap.contains_eq_isSome_getElem?] at hmb
+          cases hget : m[b.id]? with
+          | none => rfl
+          | some _ =>
+            rw [hget] at hmb
+            contradiction
+        rw [Std.HashMap.getElem?_insert_self, hm, heq]
+        rfl
+      · have hne : (b.id == bid) = false := Bool.eq_false_iff.mpr heq
+        rw [Std.HashMap.getElem?_insert, hne]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        rfl
+
+private theorem blockTable_get (blocks : List Block) (bid : BlockId) :
+    (blockTable blocks)[bid]? = findBlock? blocks bid := by
+  have h := foldl_blockTable_get blocks {} bid
+  simpa [blockTable] using h
+
+private def insertBlockIds (s : Std.HashSet BlockId) (ids : List BlockId) : Std.HashSet BlockId :=
+  ids.foldl (fun s' id => s'.insert id) s
+
+private theorem insertBlockIds_contains (s : Std.HashSet BlockId) (ids : List BlockId)
+    (x : BlockId) :
+    (insertBlockIds s ids).contains x = (ids.contains x || s.contains x) := by
+  induction ids generalizing s with
+  | nil => rfl
+  | cons a rest ih =>
+    have hfold : insertBlockIds s (a :: rest) = insertBlockIds (s.insert a) rest := rfl
+    rw [hfold, ih, List.contains_cons, Std.HashSet.contains_insert, Bool.or_assoc]
+    by_cases h : x = a
+    · subst h
+      simp only [beq_self_eq_true, Bool.true_or, Bool.or_true]
+    · have h1 : (x == a) = false := beq_false_of_ne h
+      have h2 : (a == x) = false := beq_false_of_ne (Ne.symm h)
+      simp only [h1, h2, Bool.false_or]
+
+private def incomingSetOf (f : Func) : Std.HashSet BlockId :=
+  f.blocks.toList.foldl (fun s b => insertBlockIds s b.term.succs.toList) {}
+
+private theorem incomingSetOf_foldl_contains (blocks : List Block) (s : Std.HashSet BlockId)
+    (x : BlockId) :
+    (blocks.foldl (fun acc b => insertBlockIds acc b.term.succs.toList) s).contains x =
+      ((blocks.flatMap (fun b => b.term.succs.toList)).contains x || s.contains x) := by
+  induction blocks generalizing s with
+  | nil => rfl
+  | cons b rest ih =>
+    simp only [List.foldl_cons, List.flatMap_cons, List.contains_append]
+    rw [ih, insertBlockIds_contains]
+    simp only [Bool.or_assoc, Bool.or_left_comm]
+
+private theorem incomingSetOf_contains (f : Func) (x : BlockId) :
+    (incomingSetOf f).contains x =
+      (f.blocks.toList.flatMap (fun b => b.term.succs.toList)).contains x := by
+  have h := incomingSetOf_foldl_contains f.blocks.toList {} x
+  simpa [incomingSetOf] using h
+
+private def arithJoinStep (blkTbl : Std.HashMap BlockId Block) (t : Term) : Option BlockId :=
+  match LowerArithmetic.zeroGuard? t with
+  | some (_, nz, _, _) =>
+    match blkTbl[nz]? with
+    | some nb => match nb.term with | .jmp tgt _ => some tgt | _ => none
+    | none => none
+  | none => none
+
+private def arithJoinSetOf (blkTbl : Std.HashMap BlockId Block) (f : Func) :
+    Std.HashSet BlockId :=
+  f.blocks.toList.foldl (fun s b =>
+    match arithJoinStep blkTbl b.term with
+    | some tgt => s.insert tgt
+    | none => s) {}
+
+private theorem arithJoinStep_eq (blocks : List Block) (t : Term) :
+    arithJoinStep (blockTable blocks) t =
+      (match LowerArithmetic.zeroGuard? t with
+      | some (_, nz, _, _) =>
+        match findBlock? blocks nz with
+        | some nb => match nb.term with | .jmp tgt _ => some tgt | _ => none
+        | none => none
+      | none => none) := by
+  simp only [arithJoinStep, blockTable_get]
+
+private theorem arithJoinSetOf_foldl_contains (blkTbl : Std.HashMap BlockId Block)
+    (blocks : List Block) (s : Std.HashSet BlockId) (x : BlockId) :
+    (blocks.foldl (fun acc b =>
+      match arithJoinStep blkTbl b.term with
+      | some tgt => acc.insert tgt
+      | none => acc) s).contains x =
+      ((blocks.filterMap (fun b => arithJoinStep blkTbl b.term)).contains x || s.contains x) := by
+  induction blocks generalizing s with
+  | nil => rfl
+  | cons b rest ih =>
+    simp only [List.foldl_cons, List.filterMap_cons]
+    cases hs : arithJoinStep blkTbl b.term with
+    | none => exact ih s
+    | some tgt =>
+      simp only [List.contains_cons]
+      rw [ih (s.insert tgt), Std.HashSet.contains_insert, Bool.or_assoc]
+      by_cases h : x = tgt
+      · subst h
+        simp only [beq_self_eq_true, Bool.true_or, Bool.or_true]
+      · have h1 : (x == tgt) = false := beq_false_of_ne h
+        have h2 : (tgt == x) = false := beq_false_of_ne (Ne.symm h)
+        simp only [h1, h2, Bool.false_or]
+
+private theorem arithJoinSetOf_contains (f : Func) (x : BlockId) :
+    (arithJoinSetOf (blockTable f.blocks.toList) f).contains x =
+      (arithJoinBlocks f).contains x := by
+  have h := arithJoinSetOf_foldl_contains (blockTable f.blocks.toList) f.blocks.toList {} x
+  have hf : f.blocks.toList.filterMap (fun b => arithJoinStep (blockTable f.blocks.toList) b.term) =
+      arithJoinBlocks f := by
+    unfold arithJoinBlocks
+    congr 1
+    funext b
+    exact arithJoinStep_eq f.blocks.toList b.term
+  rw [hf] at h
+  simpa [arithJoinSetOf] using h
+
+/-- Hash-table-backed `joinCandidates` preserving exact block order. -/
+def joinCandidatesFast (f : Func) (arity : Nat) : List Block :=
+  let blkTbl := blockTable f.blocks.toList
+  let incomingSet := incomingSetOf f
+  let arithSet := arithJoinSetOf blkTbl f
+  let hits := f.blocks.toList.filter (fun b => b.params.size == arity && incomingSet.contains b.id)
+  hits.filter (fun b => !arithSet.contains b.id) ++
+    hits.filter (fun b => arithSet.contains b.id)
+
+theorem joinCandidatesFast_eq (f : Func) (arity : Nat) :
+    joinCandidatesFast f arity = joinCandidates f arity := by
+  unfold joinCandidatesFast joinCandidates
+  dsimp only
+  simp only [incomingSetOf_contains, arithJoinSetOf_contains]
+
+@[csimp] theorem joinCandidates_eq_fast : joinCandidates = joinCandidatesFast := by
+  funext f arity
+  exact (joinCandidatesFast_eq f arity).symm
+
 /-- A source join with no jumps still needs its independently checked body reservation. -/
 private def usesJoin (j : MonoVar) : Nat → MonoCode → Bool
   | 0, _ => true
@@ -2220,6 +2393,38 @@ private def replayFuel (p : Program) : Nat :=
     p.helpers.toList.foldl (fun acc f => acc + f.blocks.size) 0
   if totalBlocks < 128 then 512 else totalBlocks * 4
 
+/-- Replay the extracted source against the final program using precomputed facts. -/
+def emitRawWith (rf : LowerRegFacts.RegFactsCert) (nf : LowerNarrowMask.NarrowFactsCert)
+    (entry : Lean.Name) (p : Program) (m : MonoProgram)
+    (ro : LowerSemantics.MonoRodata) (prune : Bool := true) : Except String LowerEvidence :=
+  match findDecl m entry with
+  | none => .error "missing replay entry"
+  | some d =>
+    match d.params with
+    | [arg] =>
+      match (replay m p (replayFuel p) d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
+          (.direct none)
+          (some 0) none).run {
+            pruneJoins := prune
+            regFacts := rf
+            narrowFacts := nf
+            narrowOuts := LowerNarrowMask.helperOutSummaries p nf
+          } with
+      | .error msg => .error msg
+      | .ok (root, st) =>
+        let cert : LowerCert := ⟨(finish st).nodes, root, st.helpers⟩
+        let ctx : LowerCtx := ⟨m, ro, p, cert⟩
+        let allocOk := cert.nodes.all fun n =>
+          match n.rule, n.srcCode with
+          | .mem, .letBind _ (.app `LeanSVM.rawStackAlloc _) _ =>
+            LowerStackAlloc.checkStackAllocNodeCert st.regFacts ctx n ||
+              LowerCursorDisplaced.checkDisplacedClockCert st.regFacts ctx n ||
+              LowerCursorDisplacedBranched.checkBranchedClockCert st.regFacts ctx n
+          | _, _ => true
+        if allocOk then .ok ⟨m, ro, cert, false⟩
+        else .error "replay stack allocation rejected"
+    | _ => .error "replay entry must be unary"
+
 /-- Replay the extracted source against the final program before independent validation. -/
 def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     (ro : LowerSemantics.MonoRodata) (prune : Bool := true) : Except String LowerEvidence :=
@@ -2251,6 +2456,12 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
         if allocOk then .ok ⟨m, ro, cert, false⟩
         else .error "replay stack allocation rejected"
     | _ => .error "replay entry must be unary"
+
+theorem emitRaw_eq_with (entry : Lean.Name) (p : Program) (m : MonoProgram)
+    (ro : LowerSemantics.MonoRodata) (prune : Bool := true) :
+    emitRawWith (LowerRegFacts.computeRegFacts p) (LowerNarrowMask.computeNarrowFacts p)
+      entry p m ro prune = emitRaw entry p m ro prune :=
+  rfl
 
 /-- Diagnostic count of actual block attempts, optionally using the former arity-only search.
     Failed choices retain only this counter. Transactional replay still restores the whole state. -/
@@ -2294,6 +2505,46 @@ def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except Str
     else if LowerABIEndToEnd.validateLowerProgramABICursorScratch ev.monoProg ev.rodata p ev.lowerCert then
       return { ev with cursorScratch := true }
     else throw "replayed lowering certificate rejected"
+
+/-- Fast `emit` computing `computeRegFacts` and `computeNarrowFacts` once and sharing them
+    between `emitRawWith` and the independent ABI / cursor-scratch validator. -/
+def emitFast (env : Lean.Environment) (entry : Lean.Name) (p : Program) :
+    Except String LowerEvidence := do
+  let (m, ro) ← LowerExtract.extractForLower env entry
+  let rf := LowerRegFacts.computeRegFacts p
+  let nf := LowerNarrowMask.computeNarrowFacts p
+  let ev ← emitRawWith rf nf entry p m ro
+  if prefersCursorScratch ev then
+    if LowerABIEndToEnd.validateLowerProgramABICursorScratchWith rf nf
+        ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := true }
+    else if LowerABIEndToEnd.validateLowerProgramABIExactWith rf nf
+        ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := false }
+    else throw "replayed lowering certificate rejected"
+  else
+    if LowerABIEndToEnd.validateLowerProgramABIExactWith rf nf
+        ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := false }
+    else if LowerABIEndToEnd.validateLowerProgramABICursorScratchWith rf nf
+        ev.monoProg ev.rodata p ev.lowerCert then
+      return { ev with cursorScratch := true }
+    else throw "replayed lowering certificate rejected"
+
+@[csimp] theorem emit_eq_fast : emit = emitFast := by
+  funext env entry p
+  unfold emit emitFast
+  dsimp only
+  simp only [emitRaw_eq_with,
+    LowerABIEndToEnd.validateLowerProgramABI_exact_eq,
+    LowerABIEndToEnd.validateLowerProgramABICursorScratch_with_eq]
+  cases LowerExtract.extractForLower env entry with
+  | error _ => rfl
+  | ok pair =>
+    dsimp only [bind, Except.bind]
+    cases emitRaw entry p pair.1 pair.2 with
+    | error _ => rfl
+    | ok _ => rfl
 
 /-- Successful emission always passes the independent checker under its recorded policy. -/
 theorem emit_valid (env : Lean.Environment) (entry : Lean.Name) (p : Program)

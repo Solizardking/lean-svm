@@ -647,15 +647,18 @@ def markedCode (fc : FuncCert) (b : Block) : Array Insn :=
     orderedBlocks := fc.alloc.orderedBlocks.map (fun blk =>
       if blk.id == b.id then { blk with term := .unreach } else blk) }
 
+/-- `termPc` parameterized by an already-computed `marked` array. -/
+def termPcOf (fc : FuncCert) (b : Block) (marked : Array Insn) : Nat :=
+  let suffix := fc.alloc.orderedBlocks.toList.dropWhile (fun blk => blk.id != b.id)
+  let ending := match suffix with
+    | _ :: next :: _ => (findLabelIdx marked (blockLabel fc.func next.id)).getD marked.size
+    | _ => marked.size
+  ending - 2
+
 /-- The PC before that fixed suffix, measured from the next emitted block label or the end.
     The checker also compares the marked prefix with the actual generated prefix. -/
 def termPc (fc : FuncCert) (b : Block) : Nat :=
-  let suffix := fc.alloc.orderedBlocks.toList.dropWhile (fun blk => blk.id != b.id)
-  let code := markedCode fc b
-  let ending := match suffix with
-    | _ :: next :: _ => (findLabelIdx code (blockLabel fc.func next.id)).getD code.size
-    | _ => code.size
-  ending - 2
+  termPcOf fc b (markedCode fc b)
 
 def dispatchPc (fc : FuncCert) (b : Block) : Nat :=
   termPc fc b + (operandCode fc.alloc b.term).length
@@ -673,17 +676,44 @@ def termArms : Term → List (Bool × BlockId × Array VReg)
     [(true, tb, ta), (false, eb, ea)]
   | _ => []
 
-/-- Check each possible IR outcome against the instructions fetched from the actual program. -/
-def checkArm (fc : FuncCert) (b : Block) (arm : Bool × BlockId × Array VReg) : Bool :=
-  let code := generateFuncCodeWithAlloc fc.func fc.alloc
+/-- Check one outgoing arm using precomputed emitted `code` and dispatch PC `dpc`. -/
+def checkArmAt (fc : FuncCert) (code : Array Insn) (b : Block) (dpc : Nat)
+    (arm : Bool × BlockId × Array VReg) : Bool :=
   match findBlock? fc.func.blocks.toList arm.2.1,
       findLabelIdx code (blockLabel fc.func arm.2.1) with
   | some tb, some target =>
     match termTest fc.alloc b.term with
-    | none => checkPath code (code.size + 1) (dispatchPc fc b) (edgeCode fc tb.params arm.2.2) target
-    | some test => checkChoice code (code.size + 1) (dispatchPc fc b) test arm.1
+    | none => checkPath code (code.size + 1) dpc (edgeCode fc tb.params arm.2.2) target
+    | some test => checkChoice code (code.size + 1) dpc test arm.1
         (edgeCode fc tb.params arm.2.2) target
   | _, _ => false
+
+/-- Check each possible IR outcome against the instructions fetched from the actual program. -/
+def checkArm (fc : FuncCert) (b : Block) (arm : Bool × BlockId × Array VReg) : Bool :=
+  checkArmAt fc (generateFuncCodeWithAlloc fc.func fc.alloc) b (dispatchPc fc b) arm
+
+/-- Structural block correspondence and emitted-path validation with per-function hoisted
+    code generation and structural checks. -/
+def EmittedChecksAt (fc : FuncCert) (code : Array Insn)
+    (bEquiv noDup : Bool) (b : Block) : Prop :=
+  bEquiv = true ∧
+  noDup = true ∧
+  (findBlock? fc.func.blocks.toList b.id == some b) = true ∧
+  let marked := markedCode fc b
+  let tpc := termPcOf fc b marked
+  let dpc := tpc + (operandCode fc.alloc b.term).length
+  checkPath code (code.size + 1) tpc (operandCode fc.alloc b.term) dpc = true ∧
+  (termArms b.term).all (checkArmAt fc code b dpc) = true ∧
+  (match b.term with
+   | .ret _ => decide (code[dpc]? = some .exit)
+   | .unreach => false
+   | _ => true) = true ∧
+  code.toList.take tpc = marked.toList.take tpc
+
+instance (fc : FuncCert) (code : Array Insn) (bEquiv noDup : Bool) (b : Block) :
+    Decidable (EmittedChecksAt fc code bEquiv noDup b) := by
+  unfold EmittedChecksAt
+  infer_instance
 
 /-- Structural block correspondence and actual emitted-path validation are decidable. -/
 def EmittedChecks (fc : FuncCert) (b : Block) : Prop :=
@@ -703,9 +733,22 @@ instance (fc : FuncCert) (b : Block) : Decidable (EmittedChecks fc b) := by
   unfold EmittedChecks
   infer_instance
 
+/-- Edge-refinement check using per-function hoisted values. -/
+def checkEdgeRefinementWith (fc : FuncCert) (code : Array Insn)
+    (bEquiv noDup : Bool) (b : Block) : Bool :=
+  checkDataRefinement fc b && decide (EmittedChecksAt fc code bEquiv noDup b)
+
 /-- Validate source operands, successor parameters, allocation order, and every emitted path. -/
 def checkEdgeRefinement (fc : FuncCert) (b : Block) : Bool :=
   checkDataRefinement fc b && decide (EmittedChecks fc b)
+
+theorem checkEdgeRefinementWith_eq (fc : FuncCert) (b : Block) :
+    checkEdgeRefinementWith fc (generateFuncCodeWithAlloc fc.func fc.alloc)
+      (blocksLookupEquiv fc.func.blocks.toList fc.alloc.orderedBlocks.toList)
+      (listNoDup (fc.alloc.orderedBlocks.toList.map (·.id))) b =
+    checkEdgeRefinement fc b := by
+  simp only [checkEdgeRefinementWith, checkEdgeRefinement]
+  exact congrArg (checkDataRefinement fc b && ·) (decide_eq_decide.mpr Iff.rfl)
 
 private theorem selected_choice (alloc : AllocResult) (t : Term) (s : MachineState)
     (tgt : BlockId) (args : Array VReg) (ho : observeTerm alloc t s = .jump tgt args) :
@@ -754,7 +797,7 @@ private theorem checked_arm_run (fc : FuncCert) (b tb : Block) (choice : Bool)
       z.pc = target ∧ z.status = .running ∧
       dataState z = execStraight (edgeCode fc tb.params args) (dataState s) ∧
       z.frames = s.frames ∧ z.host = s.host := by
-  unfold checkArm at h
+  unfold checkArm checkArmAt at h
   simp only [htb, htarget] at h
   cases ht : termTest fc.alloc b.term with
   | none =>

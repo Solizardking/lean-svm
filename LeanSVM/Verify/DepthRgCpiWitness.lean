@@ -1,16 +1,12 @@
 /-
   LeanSVM.Verify.DepthRgCpiWitness
-  Zero-hypothesis end-to-end depth-2 locked callback witness (`Fin 5`) for `DepthRgCpi`
-  and `CalleeLinkDepth.depthCpiFullHandler`:
-  - Concrete `kProgA`, `kProgB`, `kProgC`, `wInvPub`, `wRely`, `wGuar`, `wFallback`, `wReg`
-  - All RG obligations (`wFallback_ok`, `wReg_ok`, `wCov_ok`, `wPre_ok`) proved from 0 hypotheses
-  - Concrete depth-2 `B -> C` `DepthHeapStep` constructed AND `A -> B -> A` reentrancy disproved
-  - Concrete `CalleeLinkDepth.ProgramRegistry` (`execReg`) executed via `depthCpiFullHandler`
-    with `decide +kernel`, verifying `A -> B -> C` (`500 -> 550 -> 650`), `A -> B -> A` rejection,
-    and preservation of `LockHeld kLockKey` and `kVaultKey ↦ vaultAcct` via `DepthCpiRefines`!
+  Zero-hypothesis end-to-end depth-2 locked callback witness (`Fin 5`) connecting
+  `CalleeLinkDepth.depthCpiFullHandler` (`execReg`) to `DepthHeapStep` (`wReg`) via a
+  concrete `DepthCpiRefines` instance (`wRefines`) and `depthCpiFullHandler_rg_sep_sound`,
+  preserving `((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct))`
+  on the **actual post-CPI memory `wOuterPostMem`** with a **non-empty** disjoint frame!
 -/
-import LeanSVM.Verify.DepthRgCpi
-import LeanSVM.Verify.Harness
+import LeanSVM.Verify.DepthRgCpiLayout
 
 set_option autoImplicit false
 
@@ -18,225 +14,61 @@ namespace LeanSVM.Verify.DepthRgCpiWitness
 
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.SepHeap
 open LeanSVM.Verify.CalleeLinkDepth LeanSVM.Verify.DepthRgCpi
-open LeanSVM.Verify.Harness
+open LeanSVM.Verify.DepthRgCpiLayout
 
-/-! ### 1. Concrete Keys, Invariant, Rely/Guarantee, and Discharged `HeapProgRegistry` -/
+private def acctEqOpt (o : Option ChainAcct) (k : Pubkey) (m : UInt64 → UInt8) : Bool :=
+  match o, wAbs m k with
+  | none, none => true
+  | some a, some b =>
+    a.key == b.key && a.owner == b.owner && a.lamports == b.lamports &&
+    a.data.data == b.data.data && a.executable == b.executable
+  | _, _ => false
 
-def kProgA : Pubkey := ⟨0xA1, 0, 0, 0⟩
-def kProgB : Pubkey := ⟨0xB2, 0, 0, 0⟩
-def kProgC : Pubkey := ⟨0xC3, 0, 0, 0⟩
-def kPubKey : Pubkey := ⟨1, 0, 0, 0⟩
-def kLockKey : Pubkey := ⟨2, 0, 0, 0⟩
-def kVaultKey : Pubkey := ⟨3, 0, 0, 0⟩
+private def wAbs3B (m : UInt64 → UInt8) (oPub oLock oVault : Option ChainAcct) : Bool :=
+  acctEqOpt oPub kPubKey m && acctEqOpt oLock kLockKey m && acctEqOpt oVault kVaultKey m
 
-def isByte0Locked (a : ChainAcct) : Bool :=
-  a.data.size > 0 && a.data.get! 0 == 1
+private theorem acctEqOpt_sound {o : Option ChainAcct} {k : Pubkey} {m : UInt64 → UInt8}
+    (h : acctEqOpt o k m = true) : wAbs m k = o := by
+  cases o with
+  | none =>
+    cases hW : wAbs m k with
+    | none => rfl
+    | some b => simp [acctEqOpt, hW] at h
+  | some a =>
+    cases hW : wAbs m k with
+    | none => simp [acctEqOpt, hW] at h
+    | some b =>
+      simp only [acctEqOpt, hW, Bool.and_eq_true, beq_iff_eq] at h
+      rcases a with ⟨ak, ao, al, ad, ae⟩
+      rcases b with ⟨bk, bo, bl, bd, be⟩
+      rcases h with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hData⟩, rfl⟩
+      have hB : bd = ad := by
+        cases bd
+        cases ad
+        subst hData
+        rfl
+      subst hB
+      rfl
 
-def wInvPub : HeapPred := fun h =>
-  ∃ a, h = HeapSingleton kPubKey a ∧ a.key = kPubKey ∧ a.owner = kProgA ∧ 500 ≤ a.lamports.toNat
+private theorem wAbs_eq_of_3B {m : UInt64 → UInt8} {oPub oLock oVault : Option ChainAcct}
+    (h : wAbs3B m oPub oLock oVault = true) :
+    wAbs m kPubKey = oPub ∧ wAbs m kLockKey = oLock ∧ wAbs m kVaultKey = oVault ∧
+    (∀ k, k ≠ kPubKey → k ≠ kLockKey → k ≠ kVaultKey → wAbs m k = none) := by
+  simp only [wAbs3B, Bool.and_eq_true] at h
+  refine ⟨acctEqOpt_sound h.1.1, acctEqOpt_sound h.1.2, acctEqOpt_sound h.2, fun k h1 h2 h3 => ?_⟩
+  simp [wAbs, h1, h2, h3]
 
-def wRely : RelyGuarRel := fun _ h' =>
-  ∃ a, h' kPubKey = some a ∧ a.key = kPubKey ∧ a.owner = kProgA ∧ 500 ≤ a.lamports.toNat
-
-def wGuar : RelyGuarRel := fun _ h' =>
-  wInvPub h'
-
-def wMetas : List TxAccMeta := [{ key := kPubKey, isWritable := true }]
-
-theorem wCov_ok (hC : PartialHeap) (hInv : wInvPub hC) : KeysWritableCovered wMetas hC := by
-  rcases hInv with ⟨a, rfl, _⟩
-  intro m hm _
-  simp only [wMetas, List.mem_cons, List.not_mem_nil, or_false] at hm
-  subst hm
-  simp [HeapSingleton]
-
-def wFallback : List TxAccMeta → PartialHeap → PartialHeap → Prop :=
-  fun _ h h' => h' kPubKey = h kPubKey
-
-def wBodyC : HeapProgBody := fun _ _ _ _ h h' =>
-  ∃ a a', h kPubKey = some a ∧ h' kPubKey = some a' ∧
-    a'.key = a.key ∧ a'.owner = a.owner ∧ a.lamports.toNat ≤ a'.lamports.toNat ∧
-    ∀ k, k ≠ kPubKey → h' k = h k
-
-def wBodyB : HeapProgBody := fun inner stack _calleeId metas h h' =>
-  ∃ hMid a aMid,
-    h kPubKey = some a ∧
-    hMid kPubKey = some aMid ∧
-    aMid.key = a.key ∧ aMid.owner = a.owner ∧ a.lamports.toNat ≤ aMid.lamports.toNat ∧
-    (∀ k, k ≠ kPubKey → hMid k = h k) ∧
-    AgaveHeapWriteRule metas hMid h' ∧
-    inner stack kProgC metas hMid h'
-
-def wReg : HeapProgRegistry := fun cid =>
-  if cid == kProgB then some wBodyB
-  else if cid == kProgC then some wBodyC
-  else none
-
-private theorem restrict_singleton_of_some {a a' : ChainAcct} {h' : PartialHeap}
-    (hSome : h' kPubKey = some a') :
-    restrictToDom h' (HeapSingleton kPubKey a) = HeapSingleton kPubKey a' := by
-  funext k
-  unfold restrictToDom HeapSingleton
-  by_cases hk : k = kPubKey
-  · subst hk
-    simp [hSome]
-  · simp [hk]
-
-theorem wFallback_ok : FallbackRgOk wInvPub wRely wGuar wFallback := by
-  intro metas hCallee hR h' _ _ hInv _ hFb
-  rcases hInv with ⟨a, rfl, hK, hO, hLam⟩
-  have hPre : (HeapUnion (HeapSingleton kPubKey a) hR) kPubKey = some a := by
-    simp [HeapUnion, HeapSingleton]
-  have hPost : h' kPubKey = some a := hFb.trans hPre
-  refine ⟨?_, ⟨a, hPost, hK, hO, hLam⟩, ?_⟩
-  · rw [restrict_singleton_of_some hPost]
-    exact ⟨a, rfl, hK, hO, hLam⟩
-  · rw [restrict_singleton_of_some hPost]
-    exact ⟨a, rfl, hK, hO, hLam⟩
-
-private theorem wBodyC_ok : ProgRgOk wInvPub wRely wGuar wBodyC := by
-  intro _ _ _ _ _ _ hCallee hR h' _ _ hInv _ hBody
-  rcases hInv with ⟨a, rfl, hK, hO, hLam⟩
-  rcases hBody with ⟨a0, a', h0, hPostPub, hK', hO', hLe, _⟩
-  have hPre : (HeapUnion (HeapSingleton kPubKey a) hR) kPubKey = some a := by
-    simp [HeapUnion, HeapSingleton]
-  rw [hPre] at h0
-  rcases Option.some.inj h0 with rfl
-  have hInv' : wInvPub (restrictToDom h' (HeapSingleton kPubKey a)) := by
-    rw [restrict_singleton_of_some hPostPub]
-    exact ⟨a', rfl, hK'.trans hK, hO'.trans hO, Nat.le_trans hLam hLe⟩
-  exact ⟨hInv', ⟨a', hPostPub, hK'.trans hK, hO'.trans hO, Nat.le_trans hLam hLe⟩, hInv'⟩
-
-private theorem wBodyB_ok : ProgRgOk wInvPub wRely wGuar wBodyB := by
-  intro d inner hInner stack calleeId metas hCallee hR h' hd hCov hInv _ hBody
-  rcases hInv with ⟨a, rfl, hK, hO, hLam⟩
-  rcases hBody with ⟨hMid, a0, aMid, h0, hMidPub, hKM, hOM, hLeM, hOther, _, hStepInner⟩
-  have hPre : (HeapUnion (HeapSingleton kPubKey a) hR) kPubKey = some a := by
-    simp [HeapUnion, HeapSingleton]
-  rw [hPre] at h0
-  rcases Option.some.inj h0 with rfl
-  have hdMid : HeapDisjoint (HeapSingleton kPubKey aMid) hR := by
-    intro k
-    by_cases hk : k = kPubKey
-    · subst hk
-      rcases hd kPubKey with hL | hRN
-      · simp [HeapSingleton] at hL
-      · exact Or.inr hRN
-    · exact Or.inl (by simp [HeapSingleton, hk])
-  have hMidEq : hMid = HeapUnion (HeapSingleton kPubKey aMid) hR := by
-    funext k
-    by_cases hk : k = kPubKey
-    · subst hk
-      simp [HeapUnion, HeapSingleton, hMidPub]
-    · rw [hOther k hk]
-      simp [HeapUnion, HeapSingleton, hk]
-  have hCovMid : KeysWritableCovered metas (HeapSingleton kPubKey aMid) := by
-    intro m hm hw
-    have hSome := hCov m hm hw
-    by_cases hmk : m.key = kPubKey
-    · simp [HeapSingleton, hmk]
-    · simp [HeapSingleton, hmk] at hSome
-  have hInvMid : wInvPub (HeapSingleton kPubKey aMid) :=
-    ⟨aMid, rfl, hKM.trans hK, hOM.trans hO, Nat.le_trans hLam hLeM⟩
-  rw [hMidEq] at hStepInner
-  obtain ⟨_, hGuar', _, hInvPost⟩ :=
-    hInner stack kProgC metas (HeapSingleton kPubKey aMid) hR h' hdMid hCovMid hInvMid hStepInner
-  have hSubDom : restrictToDom h' (HeapSingleton kPubKey a) =
-      restrictToDom h' (HeapSingleton kPubKey aMid) := by
-    funext k
-    unfold restrictToDom HeapSingleton
-    by_cases hk : k = kPubKey
-    · subst hk
-      simp
-    · simp [hk]
-  rw [← hSubDom] at hGuar' hInvPost
-  rcases hInvPost with ⟨aFin, hFinDom, hKF, hOF, hLamF⟩
-  have hPubFin : h' kPubKey = some aFin := by
-    have h1 := congrFun hFinDom kPubKey
-    simp only [restrictToDom, HeapSingleton, beq_self_eq_true, ↓reduceIte] at h1
-    exact h1
-  exact ⟨hGuar', ⟨aFin, hPubFin, hKF, hOF, hLamF⟩, ⟨aFin, hFinDom, hKF, hOF, hLamF⟩⟩
-
-theorem wReg_ok : ∀ cid body, wReg cid = some body → ProgRgOk wInvPub wRely wGuar body := by
-  intro cid body hLook
-  unfold wReg at hLook
-  by_cases hB : (cid == kProgB) = true
-  · simp only [hB, ↓reduceIte, Option.some.injEq] at hLook
-    subst hLook
-    exact wBodyB_ok
-  · have hBF : (cid == kProgB) = false := Bool.eq_false_iff.mpr hB
-    by_cases hC : (cid == kProgC) = true
-    · simp only [hBF, hC, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hLook
-      subst hLook
-      exact wBodyC_ok
-    · have hCF : (cid == kProgC) = false := Bool.eq_false_iff.mpr hC
-      simp only [hBF, hCF, Bool.false_eq_true, ↓reduceIte] at hLook
-      cases hLook
-
-/-! ### 2. Concrete Agave `depthCpiFullHandler` Execution + `decide +kernel` Witnesses -/
-
-private def execProgC (input : Ptr) : SolanaM Unit := do
-  let (pubAcc, _ix, _progId) ← Input.parseStrict1 input
-  let cur ← AccountView.lamports pubAcc
-  AccountView.setLamports pubAcc (cur + 100)
-
-private def execProgB (input : Ptr) : SolanaM Unit := do
-  let (pubAcc, progC, _ix, _progId) ← Input.parseStrict2 input
-  let cur ← AccountView.lamports pubAcc
-  AccountView.setLamports pubAcc (cur + 50)
-  let buf ← stackAlloc 128
-  CPI.writeMeta buf pubAcc 1 0
-  CPI.writeAccountInfo (buf + 16) pubAcc
-  CPI.writeInstruction (buf + 72) (AccountView.keyPtr progC) buf 1 (buf + 112) 0
-  let rc ← sysInvokeSignedC (buf + 72) (buf + 16) 1 0 0
-  SolanaM.require (rc == 0) Err.customBase
-
-private def execReg : ProgramRegistry := fun cid =>
-  if cid == kProgB then some execProgB
-  else if cid == kProgC then some execProgC
-  else none
-
-def wPubAcct : ChainAcct := { key := kPubKey, owner := kProgA, lamports := 500, data := ByteArray.empty }
-def wLockAcct : ChainAcct := { key := kLockKey, owner := kProgA, lamports := 1, data := ByteArray.mk #[1] }
-def wVaultAcct : ChainAcct := { key := kVaultKey, owner := kProgA, lamports := 900, data := ByteArray.empty }
-
-private def wTx : HarnessTx :=
-  { programId := kProgA
-    slot := 10
-    accounts :=
-      [ { key := kPubKey, owner := kProgA, lamports := 500, data := ByteArray.empty, isWritable := true },
-        { key := kProgC, executable := true },
-        { key := kLockKey, owner := kProgA, lamports := 1, data := ByteArray.mk #[1], isWritable := false },
-        { key := kVaultKey, owner := kProgA, lamports := 900, data := ByteArray.empty, isWritable := false } ] }
-
-private def execDepth2Check : Bool :=
-  let (s0, input) := wTx.build
-  let prog : Ptr → SolanaM Unit := fun inp => do
-    let buf0 ← stackAlloc 256
-    let acc0 := Input.firstAccount inp
-    let progC ← AccountView.nextCursor acc0
-    CPI.writeMeta buf0 acc0 1 0
-    CPI.writeMeta (buf0 + 16) progC 0 0
-    CPI.writeAccountInfo (buf0 + 32) acc0
-    CPI.writeAccountInfo (buf0 + 88) progC
-    let progBPtr := buf0 + 160
-    storeU64 progBPtr 0 kProgB.w0
-    storeU64 progBPtr 8 kProgB.w1
-    storeU64 progBPtr 16 kProgB.w2
-    storeU64 progBPtr 24 kProgB.w3
-    CPI.writeInstruction (buf0 + 192) progBPtr buf0 2 (buf0 + 240) 0
-    let rc ← sysInvokeSignedC (buf0 + 192) (buf0 + 32) 2 0 0
-    SolanaM.require (rc == 0) Err.customBase
-  match prog input (withDepthCpi s0 execReg 2 []) with
-  | .ok () sPost =>
-    let pPub := accPtrAt wTx 0
-    let pLock := accPtrAt wTx 2
-    let pVault := accPtrAt wTx 3
-    memReadU64 sPost.mem (pPub + ABI.accLamportsOffset) == 650 &&
-    memReadU64 sPost.mem (pLock + ABI.accLamportsOffset) == 1 &&
-    sPost.mem (AccountView.dataPtr pLock) == 1 &&
-    memReadU64 sPost.mem (pVault + ABI.accLamportsOffset) == 900
-  | .err _ _ => false
+private def calleeCommitOkB (calleeId : Pubkey) (callee : Ptr → SolanaM Unit)
+    (d : Nat) (stack : List Pubkey) (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (check : (UInt64 → UInt8) → Bool) : Bool :=
+  let inner := depthCpiFullHandler execReg d wFallbackFn stack []
+  match marshalCpiCalleeStateWith calleeId mem inv
+      (fun m i => (inner m i).1) [] (fun m i => (inner m i).2) with
+  | none => false
+  | some cs =>
+    match callee ACC_MEM_LO cs with
+    | .err _ _ => false
+    | .ok () cs' => check (commitCpiCalleeWritable mem inv cs')
 
 private def execReentRejectedCheck : Bool :=
   let (s0, _) := wTx.build
@@ -251,113 +83,267 @@ private def execReentRejectedCheck : Bool :=
   | ((1, _), none) => true
   | _ => false
 
-theorem witness_depth2_exec_decide :
-    execDepth2Check = true ∧ execReentRejectedCheck = true := by
-  decide +kernel
+private def outerMetasOkB : Bool :=
+  match invTxMetas wOuterMem wOuterInv with
+  | [m0, m1] => m0.key == kPubKey && m0.isWritable && m1.key == kProgC && !m1.isWritable
+  | _ => false
 
-/-! ### 3. Zero-Hypothesis End-to-End `DepthHeapStep` + `SepHeap` Callback Witness -/
+private theorem eval_wf_out_decide : wLayoutWfB wOuterMem wOuterInv = true := by decide +kernel
+private theorem eval_wf_in_decide : wLayoutWfB wInnerMem wInnerInv = true := by decide +kernel
+private theorem eval_key_out_decide : memReadPubkey wOuterMem wOuterInv.progKeyPtr = kProgB := by decide +kernel
+private theorem eval_key_in_decide : memReadPubkey wInnerMem wInnerInv.progKeyPtr = kProgC := by decide +kernel
+private theorem eval_cid_out_decide : bytesToPubkey wOuterInv.callerProgramId = kProgA := by decide +kernel
+private theorem eval_cid_in_decide : bytesToPubkey wInnerInv.callerProgramId = kProgB := by decide +kernel
+private theorem eval_metas_out_decide :
+    invTxMetas wOuterMem wOuterInv =
+      [{ key := kPubKey, isWritable := true }, { key := kProgC, isWritable := false }] := by
+  have hB : outerMetasOkB = true := by decide +kernel
+  unfold outerMetasOkB at hB
+  cases hM : invTxMetas wOuterMem wOuterInv with
+  | nil => simp [hM] at hB
+  | cons m0 rest =>
+    cases rest with
+    | nil => simp [hM] at hB
+    | cons m1 rest2 =>
+      cases rest2 with
+      | nil =>
+        rcases m0 with ⟨k0, w0⟩
+        rcases m1 with ⟨k1, w1⟩
+        simp only [hM, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hB
+        rcases hB with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+        rfl
+      | cons _ _ => simp [hM] at hB
 
-def wPubPostB : ChainAcct := { wPubAcct with lamports := 550 }
-def wPubPostC : ChainAcct := { wPubAcct with lamports := 650 }
+private theorem eval_abs_pre_decide :
+    wAbs3B wOuterMem (some wPubAcct) (some wLockAcct) (some wVaultAcct) = true := by decide +kernel
+private theorem eval_abs_mid_decide :
+    wAbs3B wInnerMem (some wPubPostB) none none = true := by decide +kernel
+private theorem eval_abs_post_decide :
+    wAbs3B wOuterPostMem (some wPubPostC) (some wLockAcct) (some wVaultAcct) = true := by decide +kernel
+private theorem eval_out_rc_decide :
+    (depthCpiFullHandler execReg 2 wFallbackFn [kProgA] [] wOuterMem wOuterInv).1.1 = 0 := by decide +kernel
+private theorem eval_in_rc_decide :
+    (depthCpiFullHandler execReg 1 wFallbackFn [kProgB, kProgA] [] wInnerMem wInnerInv).1.1 = 0 := by decide +kernel
+private theorem eval_commit_b_decide :
+    calleeCommitOkB kProgB execProgB 1 [kProgB, kProgA] wOuterMem wOuterInv
+      (fun m => wAbs3B m (some wPubPostC) (some wLockAcct) (some wVaultAcct)) = true := by decide +kernel
+private theorem eval_commit_c_decide :
+    calleeCommitOkB kProgC execProgC 0 [kProgC, kProgB, kProgA] wInnerMem wInnerInv
+      (fun m => wAbs3B m (some wPubPostC) none none) = true := by decide +kernel
+private theorem eval_no_reent_exec_decide : execReentRejectedCheck = true := by decide +kernel
 
-def wPreHeap : PartialHeap :=
-  HeapUnion (HeapUnion (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct))
-    (HeapSingleton kVaultKey wVaultAcct)
+private theorem wCov_outer (hC : PartialHeap) (hInv : wInvPub hC) :
+    KeysWritableCovered (invTxMetas wOuterMem wOuterInv) hC := by
+  rw [eval_metas_out_decide]
+  rcases hInv with ⟨a, rfl, _⟩
+  intro m hm hw
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl
+  · simp [HeapSingleton]
+  · simp at hw
 
-def wMidHeap : PartialHeap :=
-  fun k => if k == kPubKey then some wPubPostB else wPreHeap k
+private theorem wRefines :
+    DepthCpiRefines execReg wReg wFallbackFn wFallback wAbs wWfState kProgA := by
+  refine ⟨wAbs_local, ?_, ?_⟩
+  · intro d stack lp mem proposedMem inv hWf _ _ hExecNone _
+    rcases hWf with ⟨_, ⟨_, _, _, hMemEq, hInvEq⟩ | ⟨_, _, _, hMemEq, hInvEq⟩⟩
+    · rw [hMemEq, hInvEq, eval_key_out_decide] at hExecNone
+      simp [execReg] at hExecNone
+    · rw [hMemEq, hInvEq, eval_key_in_decide] at hExecNone
+      have hCB : (kProgC == kProgB) = false := by decide
+      simp [execReg, hCB] at hExecNone
+  · intro calleeId callee hExec
+    unfold execReg at hExec
+    by_cases hB : (calleeId == kProgB) = true
+    · simp only [hB, ↓reduceIte, Option.some.injEq] at hExec
+      subst hExec
+      have hId : calleeId = kProgB := beq_iff_eq.mp hB
+      subst hId
+      refine ⟨wBodyB, by simp [wReg], ?_⟩
+      intro d stack lp mem inv cs cs' hWf _ hKey _ effStack innerFull hInner hM hRun
+      rcases hWf with ⟨_, ⟨hD2, hStk, hLp, hMemEq, hInvEq⟩ | ⟨_, _, _, hMemEq, hInvEq⟩⟩
+      · cases Nat.succ.inj hD2
+        subst hStk
+        subst hLp
+        have hInOk : (innerFull wInnerMem wInnerInv).1 = (0, wInnerPostMem) := by
+          rw [wInnerPostMem_eq]
+          exact Prod.ext eval_in_rc_decide rfl
+        have hInWf : wWfState 1 [kProgB, kProgA] [] wInnerMem wInnerInv :=
+          ⟨eval_wf_in_decide, Or.inr ⟨rfl, rfl, rfl, rfl, rfl⟩⟩
+        have hStepIn := hInner wInnerMem wInnerInv wInnerPostMem hInWf hInOk
+        rcases hStepIn with ⟨_, _, hBodyIn⟩
+        have hRegC : wReg kProgC = some wBodyC := by
+          have hCB : (kProgC == kProgB) = false := by decide
+          simp [wReg, hCB]
+        rw [eval_key_in_decide, hRegC] at hBodyIn
+        rcases hBodyIn with ⟨_, _, hInK, _, _, _, _, _⟩
+        have hCB' := eval_commit_b_decide
+        unfold calleeCommitOkB at hCB'
+        dsimp only at hCB'
+        rw [hMemEq, hInvEq] at hM
+        dsimp only [effStack, innerFull] at hM
+        simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte] at hM
+        rw [hM] at hCB'
+        dsimp only at hCB'
+        rw [hRun] at hCB'
+        dsimp only at hCB'
+        obtain ⟨hPrePub, hPreLk, hPreV, hPreO⟩ := wAbs_eq_of_3B eval_abs_pre_decide
+        obtain ⟨hMidPub, _, _, _⟩ := wAbs_eq_of_3B eval_abs_mid_decide
+        obtain ⟨hPostPub, hPostLk, hPostV, hPostO⟩ := wAbs_eq_of_3B hCB'
+        rw [hMidPub] at hInK
+        rcases Option.some.inj hInK with rfl
+        let mPost := commitCpiCalleeWritable mem inv cs'
+        let hMid : PartialHeap := fun k => if k == kPubKey then some wPubPostB else wAbs mem k
+        have hMidOther : ∀ k, k ≠ kPubKey → hMid k = wAbs mem k := fun k hk => by simp [hMid, hk]
+        have hPostOther : ∀ k, k ≠ kPubKey → wAbs mPost k = hMid k := by
+          intro k hk
+          rw [hMidOther k hk]
+          have hPreEq : wAbs mem = wAbs wOuterMem := congrArg wAbs hMemEq
+          have hmPostEq : mPost = commitCpiCalleeWritable wOuterMem wOuterInv cs' := by
+            dsimp only [mPost]
+            rw [hMemEq, hInvEq]
+          rw [hPreEq, hmPostEq]
+          by_cases hL : k = kLockKey
+          · subst hL
+            rw [hPostLk, hPreLk]
+          · by_cases hV : k = kVaultKey
+            · subst hV
+              rw [hPostV, hPreV]
+            · rw [hPostO k hk hL hV, hPreO k hk hL hV]
+        have hWriteMid : AgaveHeapWriteRule (invTxMetas mem inv) hMid (wAbs mPost) := by
+          intro k hkRO
+          have hkNe : k ≠ kPubKey := by
+            intro hkEq
+            subst hkEq
+            rw [hMemEq, hInvEq, eval_metas_out_decide] at hkRO
+            simp [metaIsWritable] at hkRO
+          exact hPostOther k hkNe
+        have hPrePubM : wAbs mem kPubKey = some wPubAcct := by
+          rw [hMemEq]
+          exact hPrePub
+        have hPostPubM : wAbs mPost kPubKey = some wPubPostC := by
+          dsimp only [mPost]
+          rw [hMemEq, hInvEq]
+          exact hPostPub
+        refine ⟨hMid, wPubAcct, wPubPostB, hPrePubM, by simp [hMid], rfl, rfl, by decide, hMidOther,
+          hWriteMid, by decide, hWriteMid, ?_⟩
+        rw [hRegC]
+        exact ⟨wPubPostB, wPubPostC, by simp [hMid], hPostPubM, rfl, rfl, by decide, hPostOther⟩
+      · rw [hMemEq, hInvEq, eval_key_in_decide] at hKey
+        exact False.elim ((by decide : kProgC ≠ kProgB) hKey)
+    · have hBF : (calleeId == kProgB) = false := Bool.eq_false_iff.mpr hB
+      by_cases hC : (calleeId == kProgC) = true
+      · simp only [hBF, hC, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hExec
+        subst hExec
+        have hId : calleeId = kProgC := beq_iff_eq.mp hC
+        subst hId
+        refine ⟨wBodyC, by simp [wReg, hBF], ?_⟩
+        intro d stack lp mem inv cs cs' hWf _ hKey _ effStack innerFull _ hM hRun
+        rcases hWf with ⟨_, ⟨_, _, _, hMemEq, hInvEq⟩ | ⟨hD1, hStk, hLp, hMemEq, hInvEq⟩⟩
+        · rw [hMemEq, hInvEq, eval_key_out_decide] at hKey
+          exact False.elim ((by decide : kProgB ≠ kProgC) hKey)
+        · cases Nat.succ.inj hD1
+          subst hStk
+          subst hLp
+          have hCC := eval_commit_c_decide
+          unfold calleeCommitOkB at hCC
+          dsimp only at hCC
+          rw [hMemEq, hInvEq] at hM
+          dsimp only [effStack, innerFull] at hM
+          simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte] at hM
+          rw [hM] at hCC
+          dsimp only at hCC
+          rw [hRun] at hCC
+          dsimp only at hCC
+          obtain ⟨hMidPub, hMidLk, hMidV, hMidO⟩ := wAbs_eq_of_3B eval_abs_mid_decide
+          obtain ⟨hPostPub, hPostLk, hPostV, hPostO⟩ := wAbs_eq_of_3B hCC
+          have hMidPubM : wAbs mem kPubKey = some wPubPostB := by
+            rw [hMemEq]
+            exact hMidPub
+          have hPostPubM : wAbs (commitCpiCalleeWritable mem inv cs') kPubKey = some wPubPostC := by
+            rw [hMemEq, hInvEq]
+            exact hPostPub
+          refine ⟨wPubPostB, wPubPostC, hMidPubM, hPostPubM, rfl, rfl, by decide, fun k hk => ?_⟩
+          rw [hMemEq, hInvEq]
+          by_cases hL : k = kLockKey
+          · subst hL
+            rw [hPostLk, hMidLk]
+          · by_cases hV : k = kVaultKey
+            · subst hV
+              rw [hPostV, hMidV]
+            · rw [hPostO k hk hL hV, hMidO k hk hL hV]
+      · have hCF : (calleeId == kProgC) = false := Bool.eq_false_iff.mpr hC
+        simp only [hBF, hCF, Bool.false_eq_true, ↓reduceIte] at hExec
+        cases hExec
 
-def wPostHeap : PartialHeap :=
-  fun k => if k == kPubKey then some wPubPostC else wPreHeap k
-
-private theorem wDisj12 : HeapDisjoint (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct) := by
-  intro k
-  by_cases h1 : k = kPubKey
-  · subst h1
-    exact Or.inr (by simp [HeapSingleton, (by decide : kPubKey ≠ kLockKey)])
-  · exact Or.inl (by simp [HeapSingleton, h1])
-
-private theorem wDisj123 :
-    HeapDisjoint (HeapUnion (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct))
-      (HeapSingleton kVaultKey wVaultAcct) := by
-  intro k
-  by_cases h3 : k = kVaultKey
-  · subst h3
-    exact Or.inl (by
-      simp [HeapUnion, HeapSingleton, (by decide : kVaultKey ≠ kPubKey),
-        (by decide : kVaultKey ≠ kLockKey)])
-  · exact Or.inr (by simp [HeapSingleton, h3])
-
-private theorem wPre_sat :
-    ((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct)) wPreHeap :=
-  ⟨HeapUnion (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct),
-   HeapSingleton kVaultKey wVaultAcct, wDisj123, rfl,
-   ⟨HeapSingleton kPubKey wPubAcct, HeapSingleton kLockKey wLockAcct, wDisj12, rfl,
-    ⟨wPubAcct, rfl, rfl, rfl, by decide⟩,
-    ⟨wLockAcct, rfl, by decide⟩⟩, rfl⟩
-
-private theorem wStep_depth2_concrete :
-    DepthHeapStep wReg wFallback kProgA
-      (⟨2, by decide⟩ : Fin MAX_INSTRUCTION_STACK_DEPTH).val
-      [kProgA] kProgB wMetas wPreHeap wPostHeap := by
-  have hReentB : stackIndirectReentrancy kProgA [kProgA] kProgB = false := by decide
-  have hReentC : stackIndirectReentrancy kProgA [kProgB, kProgA] kProgC = false := by decide
-  have hWritePre : AgaveHeapWriteRule wMetas wPreHeap wPostHeap := by
-    intro k hkRO
-    have hkNe : k ≠ kPubKey := by
-      intro hkEq
-      subst hkEq
-      simp [wMetas, metaIsWritable] at hkRO
-    simp [wPostHeap, hkNe]
-  have hWriteMid : AgaveHeapWriteRule wMetas wMidHeap wPostHeap := by
-    intro k hkRO
-    have hkNe : k ≠ kPubKey := by
-      intro hkEq
-      subst hkEq
-      simp [wMetas, metaIsWritable] at hkRO
-    simp [wPostHeap, wMidHeap, hkNe]
-  have hRegB : wReg kProgB = some wBodyB := by simp [wReg]
-  have hRegC : wReg kProgC = some wBodyC := by
-    have hCB : (kProgC == kProgB) = false := by decide
-    simp [wReg, hCB]
-  refine ⟨hReentB, hWritePre, ?_⟩
-  rw [hRegB]
-  dsimp only
-  refine ⟨wMidHeap, wPubAcct, wPubPostB, by simp [wPreHeap, HeapUnion, HeapSingleton],
-    by simp [wMidHeap], rfl, rfl, by decide, fun k hk => by simp [wMidHeap, hk], hWriteMid, ?_⟩
-  refine ⟨hReentC, hWriteMid, ?_⟩
-  rw [hRegC]
-  exact ⟨wPubPostB, wPubPostC, by simp [wMidHeap], by simp [wPostHeap],
-    rfl, rfl, by decide, fun k hk => by simp [wPostHeap, wMidHeap, hk]⟩
-
-/-- **ZERO-HYPOTHESIS DEPTH-2 WITNESS (`witness_depth2_locked_callback`)**:
-    With zero assumed `hStep`, `hFallback`, `hReg`, or `hCalleeSat`:
-    1. Concrete depth-2 execution `A -> B -> C` (`500 -> 550 -> 650`) preserves
-       `((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct))`,
-       `wRely`, and exact untouched `wVaultAcct` / `wLockAcct` values.
-    2. Indirect `A -> B -> A` reentrancy at depth 1 is provably impossible (`¬ DepthHeapStep`).
-    3. Both concrete `depthCpiFullHandler` kernel checks (`execDepth2Check`, `execReentRejectedCheck`) hold. -/
+/-- **END-TO-END DEPTH-2 LOCKED CALLBACK WITNESS (`witness_depth2_locked_callback`)**:
+    Connects `execReg` / `CalleeLinkDepth.depthCpiFullHandler` directly to `DepthHeapStep` via
+    `wRefines : DepthCpiRefines` and `depthCpiFullHandler_rg_sep_sound`, proving from 0
+    hypotheses that the **actual post-CPI memory `wOuterPostMem`** preserves `(wInvPub ∗
+    LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct)` with a **non-empty** frame! -/
 theorem witness_depth2_locked_callback :
     kPubKey ≠ kLockKey ∧ kLockKey ≠ kVaultKey ∧
-    ((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct)) wPostHeap ∧
-    wRely wPreHeap wPostHeap ∧
-    wPostHeap kVaultKey = some wVaultAcct ∧
-    wPostHeap kLockKey = some wLockAcct ∧
-    (¬ DepthHeapStep wReg wFallback kProgA 1 [kProgB, kProgA] kProgA wMetas wMidHeap wPostHeap) ∧
-    execDepth2Check = true ∧
+    ((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct)) (wAbs wOuterPostMem) ∧
+    wRely (wAbs wOuterMem) (wAbs wOuterPostMem) ∧
+    wAbs wOuterPostMem kPubKey = some wPubPostC ∧
+    wAbs wOuterPostMem kLockKey = some wLockAcct ∧
+    wAbs wOuterPostMem kVaultKey = some wVaultAcct ∧
+    (¬ DepthHeapStep wReg wFallback kProgA 1 [kProgB, kProgA] kProgA wMetas (wAbs wInnerMem) (wAbs wOuterPostMem)) ∧
     execReentRejectedCheck = true := by
-  obtain ⟨hPost, hRely, aLk, hLkPost, _, _⟩ := depth_rg_locked_callback_sound wReg wFallback kProgA
-    wInvPub (kVaultKey ↦ wVaultAcct) kLockKey isByte0Locked wRely wGuar wFallback_ok wReg_ok
-    2 [kProgA] kProgB wMetas wCov_ok wPre_sat wStep_depth2_concrete
-  have hVault : wPostHeap kVaultKey = some wVaultAcct :=
-    sep_ptsTo_lookup (sep_comm _ (kVaultKey ↦ wVaultAcct) wPostHeap hPost)
-  have hLkEq : wPostHeap kLockKey = some wLockAcct := by
-    simp [wPostHeap, (by decide : kLockKey ≠ kPubKey), wPreHeap, HeapUnion, HeapSingleton]
-  have hNoReent : ¬ DepthHeapStep wReg wFallback kProgA 1 [kProgB, kProgA] kProgA wMetas wMidHeap wPostHeap :=
-    DepthHeapStep_indirect_reentrancy_false wReg wFallback kProgA 0 [kProgB, kProgA] kProgA
-      wMetas wMidHeap wPostHeap (by decide)
-  exact ⟨by decide, by decide, hPost, hRely, hVault, hLkEq, hNoReent,
-    witness_depth2_exec_decide.1, witness_depth2_exec_decide.2⟩
+  obtain ⟨hPrePub, hPreLk, hPreV, hPreO⟩ := wAbs_eq_of_3B eval_abs_pre_decide
+  have hPreEq : wAbs wOuterMem =
+      HeapUnion (HeapUnion (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct))
+        (HeapSingleton kVaultKey wVaultAcct) := by
+    funext k
+    by_cases h1 : k = kPubKey
+    · subst h1
+      simp [hPrePub, HeapUnion, HeapSingleton]
+    · by_cases h2 : k = kLockKey
+      · subst h2
+        simp [hPreLk, HeapUnion, HeapSingleton, h1]
+      · by_cases h3 : k = kVaultKey
+        · subst h3
+          simp [hPreV, HeapUnion, HeapSingleton, h1, h2]
+        · simp [hPreO k h1 h2 h3, HeapUnion, HeapSingleton, h1, h2, h3]
+  have hDisj12 : HeapDisjoint (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct) := by
+    intro k
+    by_cases h1 : k = kPubKey
+    · subst h1
+      exact Or.inr (by simp [HeapSingleton, (by decide : kPubKey ≠ kLockKey)])
+    · exact Or.inl (by simp [HeapSingleton, h1])
+  have hDisj123 : HeapDisjoint
+      (HeapUnion (HeapSingleton kPubKey wPubAcct) (HeapSingleton kLockKey wLockAcct))
+      (HeapSingleton kVaultKey wVaultAcct) := by
+    intro k
+    by_cases h3 : k = kVaultKey
+    · subst h3
+      exact Or.inl (by simp [HeapUnion, HeapSingleton,
+        (by decide : kVaultKey ≠ kPubKey), (by decide : kVaultKey ≠ kLockKey)])
+    · exact Or.inr (by simp [HeapSingleton, h3])
+  have hPreSat : ((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct)) (wAbs wOuterMem) := by
+    rw [hPreEq]
+    exact ⟨_, _, hDisj123, rfl, ⟨_, _, hDisj12, rfl, ⟨wPubAcct, rfl, rfl, rfl, by decide⟩,
+      ⟨wLockAcct, rfl, by decide⟩⟩, rfl⟩
+  have hWfOuter : wWfState 2 [kProgA] [] wOuterMem wOuterInv :=
+    ⟨eval_wf_out_decide, Or.inl ⟨rfl, rfl, rfl, rfl, rfl⟩⟩
+  have hOkOuter : (depthCpiFullHandler execReg 2 wFallbackFn [kProgA] [] wOuterMem wOuterInv).1 =
+      (0, wOuterPostMem) := by
+    rw [wOuterPostMem_eq]
+    exact Prod.ext eval_out_rc_decide rfl
+  obtain ⟨hPost, hRely⟩ := depthCpiFullHandler_rg_sep_sound wRefines
+    wInvPub (LockHeld kLockKey isByte0Locked ∗ (kVaultKey ↦ wVaultAcct)) wRely wGuar
+    wFallback_ok wReg_ok 2 [kProgA] [] wOuterMem wOuterPostMem wOuterInv
+    hWfOuter wCov_outer (Or.inr eval_cid_out_decide)
+    (sep_assoc wInvPub (LockHeld kLockKey isByte0Locked) (kVaultKey ↦ wVaultAcct) (wAbs wOuterMem) hPreSat)
+    hOkOuter
+  have hPostAssoc : ((wInvPub ∗ LockHeld kLockKey isByte0Locked) ∗ (kVaultKey ↦ wVaultAcct))
+      (wAbs wOuterPostMem) :=
+    (sep_assoc_iff wInvPub (LockHeld kLockKey isByte0Locked) (kVaultKey ↦ wVaultAcct)
+      (wAbs wOuterPostMem)).mpr hPost
+  obtain ⟨hPPub, hPLk, hPV, _⟩ := wAbs_eq_of_3B eval_abs_post_decide
+  have hNoReent := DepthHeapStep_indirect_reentrancy_false wReg wFallback kProgA 0 [kProgB, kProgA] kProgA
+    wMetas (wAbs wInnerMem) (wAbs wOuterPostMem) (by decide)
+  exact ⟨by decide, by decide, hPostAssoc, hRely, hPPub, hPLk, hPV, hNoReent, eval_no_reent_exec_decide⟩
 
 end LeanSVM.Verify.DepthRgCpiWitness
 

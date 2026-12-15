@@ -1,10 +1,8 @@
 /-
   LeanSVM.Verify.DepthRgCpi
-  Depth-indexed Rely-Guarantee CPI verification over `SepHeap` (`InvPub ∗ LockHeld ∗ R`),
-  retiring axiom C7 constructively via `CalleeLinkDepth.depthCpiFullHandler` refinement,
-  call-stack discipline (`Fin 5`, indirect `A -> B -> A` reentrancy blocked, direct `A -> A`
-  allowed), Agave writable-meta framing (`KeysWritableCovered` + `AgaveHeapWriteRule`), and
-  ownership-transferring `cpi_sep_frame`.
+  Depth-indexed Rely-Guarantee CPI verification over `SepHeap`, retiring axiom C7 via
+  `CalleeLinkDepth.depthCpiFullHandler` refinement, call-stack discipline (`Fin 5`),
+  Agave writable-meta framing (`KeysWritableCovered` + `AgaveHeapWriteRule`), and `cpi_sep_frame`.
 -/
 import LeanSVM.Verify.CalleeLinkDepth
 import LeanSVM.Verify.SepHeap
@@ -28,18 +26,15 @@ def LockHeld (lockKey : Pubkey) (isLocked : ChainAcct → Bool) : HeapPred :=
 def Unlocked (lockKey : Pubkey) (isLocked : ChainAcct → Bool) : HeapPred :=
   ptsToPred lockKey (fun a => isLocked a = false)
 def BoundaryInv (InvPub LockPred : HeapPred) : HeapPred := InvPub ∨ₕ LockPred
-
 theorem boundaryInv_of_pub {InvPub LockPred : HeapPred} : InvPub ⊢ₕ BoundaryInv InvPub LockPred :=
   fun _ h => Or.inl h
 theorem boundaryInv_of_lock {InvPub LockPred : HeapPred} : LockPred ⊢ₕ BoundaryInv InvPub LockPred :=
   fun _ h => Or.inr h
-
 theorem lockHeld_lookup {lockKey : Pubkey} {isLocked : ChainAcct → Bool} {R : HeapPred}
     {h : PartialHeap} (hSat : (LockHeld lockKey isLocked ∗ R) h) :
     ∃ a, h lockKey = some a ∧ isLocked a = true := by
   rcases hSat with ⟨h1, h2, _, rfl, ⟨a, rfl, hLk⟩, _⟩
   exact ⟨a, by simp [HeapUnion, HeapSingleton], hLk⟩
-
 theorem sep_lockHeld_ne_left {k lockKey : Pubkey} {a : ChainAcct}
     {isLocked : ChainAcct → Bool} {R : HeapPred} {h : PartialHeap}
     (hSat : ((k ↦ a) ∗ (LockHeld lockKey isLocked ∗ R)) h) : k ≠ lockKey := by
@@ -119,9 +114,7 @@ theorem DepthHeapStep_zero_false (reg : HeapProgRegistry)
     (fallback : List TxAccMeta → PartialHeap → PartialHeap → Prop)
     (callerId : Pubkey) (stack : List Pubkey) (calleeId : Pubkey)
     (metas : List TxAccMeta) (h h' : PartialHeap) :
-    ¬ DepthHeapStep reg fallback callerId 0 stack calleeId metas h h' :=
-  fun hf => hf
-
+    ¬ DepthHeapStep reg fallback callerId 0 stack calleeId metas h h' := fun hf => hf
 theorem DepthHeapStep_indirect_reentrancy_false (reg : HeapProgRegistry)
     (fallback : List TxAccMeta → PartialHeap → PartialHeap → Prop)
     (callerId : Pubkey) (d : Nat) (stack : List Pubkey) (calleeId : Pubkey)
@@ -206,16 +199,16 @@ theorem depth_rg_cpi_sound (reg : HeapProgRegistry)
     (InvPub R : HeapPred) (Rely Guar : RelyGuarRel)
     (hFallback : FallbackRgOk InvPub Rely Guar fallback)
     (hReg : ∀ cid body, reg cid = some body → ProgRgOk InvPub Rely Guar body)
-    (hCovAll : ∀ metas hP, InvPub hP → KeysWritableCovered metas hP)
     (d : Nat) (stack : List Pubkey) (calleeId : Pubkey) (metas : List TxAccMeta)
+    (hCov : ∀ hP, InvPub hP → KeysWritableCovered metas hP)
     {h h' : PartialHeap} (hPre : (InvPub ∗ R) h)
     (hStep : DepthHeapStep reg fallback callerId d stack calleeId metas h h') :
     (InvPub ∗ R) h' ∧ Rely h h' := by
   have hSpec := depth_rg_cpi_step_spec reg fallback callerId InvPub Rely Guar hFallback hReg d
   have hFrame := cpi_sep_frame
-    (cpiSubHeapSpec_of_depthRgSpec hSpec stack calleeId metas (hCovAll metas)) hPre hStep
+    (cpiSubHeapSpec_of_depthRgSpec hSpec stack calleeId metas hCov) hPre hStep
   rcases hPre with ⟨hCallee, hR, hd, rfl, hInv, _⟩
-  exact ⟨hFrame, (hSpec stack calleeId metas hCallee hR h' hd (hCovAll metas hCallee hInv) hInv hStep).2.2.1⟩
+  exact ⟨hFrame, (hSpec stack calleeId metas hCallee hR h' hd (hCov hCallee hInv) hInv hStep).2.2.1⟩
 
 /-- Fin-bounded (`Fin MAX_INSTRUCTION_STACK_DEPTH`, Solana max CPI depth 4) corollary. -/
 theorem depth_rg_cpi_sound_fin5 (reg : HeapProgRegistry)
@@ -223,13 +216,13 @@ theorem depth_rg_cpi_sound_fin5 (reg : HeapProgRegistry)
     (InvPub R : HeapPred) (Rely Guar : RelyGuarRel)
     (hFallback : FallbackRgOk InvPub Rely Guar fallback)
     (hReg : ∀ cid body, reg cid = some body → ProgRgOk InvPub Rely Guar body)
-    (hCovAll : ∀ metas hP, InvPub hP → KeysWritableCovered metas hP)
     (d : Fin MAX_INSTRUCTION_STACK_DEPTH) (stack : List Pubkey) (calleeId : Pubkey)
-    (metas : List TxAccMeta) {h h' : PartialHeap} (hPre : (InvPub ∗ R) h)
+    (metas : List TxAccMeta) (hCov : ∀ hP, InvPub hP → KeysWritableCovered metas hP)
+    {h h' : PartialHeap} (hPre : (InvPub ∗ R) h)
     (hStep : DepthHeapStep reg fallback callerId d.val stack calleeId metas h h') :
     (InvPub ∗ R) h' ∧ Rely h h' :=
-  depth_rg_cpi_sound reg fallback callerId InvPub R Rely Guar hFallback hReg hCovAll d.val
-    stack calleeId metas hPre hStep
+  depth_rg_cpi_sound reg fallback callerId InvPub R Rely Guar hFallback hReg d.val
+    stack calleeId metas hCov hPre hStep
 
 /-- **THEOREM (`depth_rg_locked_callback_sound`)**: Depth-indexed locked-callback preservation.
     Derives `KeysWritableCovered` preservation on the caller lock and untouched `R_rest` via
@@ -274,13 +267,13 @@ theorem depth_rg_boundary_inv_sound (reg : HeapProgRegistry)
     (InvPub LockPred R : HeapPred) (Rely Guar : RelyGuarRel)
     (hFallback : FallbackRgOk (BoundaryInv InvPub LockPred) Rely Guar fallback)
     (hReg : ∀ cid body, reg cid = some body → ProgRgOk (BoundaryInv InvPub LockPred) Rely Guar body)
-    (hCovAll : ∀ metas hP, BoundaryInv InvPub LockPred hP → KeysWritableCovered metas hP)
     (d : Nat) (stack : List Pubkey) (calleeId : Pubkey) (metas : List TxAccMeta)
+    (hCov : ∀ hP, BoundaryInv InvPub LockPred hP → KeysWritableCovered metas hP)
     {h h' : PartialHeap} (hPre : (BoundaryInv InvPub LockPred ∗ R) h)
     (hStep : DepthHeapStep reg fallback callerId d stack calleeId metas h h') :
     (BoundaryInv InvPub LockPred ∗ R) h' ∧ Rely h h' :=
   depth_rg_cpi_sound reg fallback callerId (BoundaryInv InvPub LockPred) R Rely Guar
-    hFallback hReg hCovAll d stack calleeId metas hPre hStep
+    hFallback hReg d stack calleeId metas hCov hPre hStep
 
 /-! ### 4. Refinement Bridge from `CalleeLinkDepth.depthCpiFullHandler` to `DepthHeapStep` -/
 
@@ -290,10 +283,12 @@ def invTxMetas (mem : UInt64 → UInt8) (inv : CpiInvocation) : List TxAccMeta :
     { key := memReadPubkey mem m.pubkeyPtr
       isWritable := m.isWritable }
 
-/-- Memory abstraction `abs` respects `commitCpiCalleeWritable` write-lock locality when any
-    write confined to writable `info ∈ cpiInfoPool inv` preserves `abs` on non-writable keys. -/
-def MemToHeapLocal (abs : (UInt64 → UInt8) → PartialHeap) : Prop :=
-  ∀ mem proposedMem inv,
+/-- Memory abstraction `abs` respects `commitCpiCalleeWritable` write-lock locality under
+    non-aliasing invariant `wfInv` when writes confined to writable `cpiInfoPool inv`
+    spans preserve `abs` on non-writable keys. -/
+def MemToHeapLocal (wfInv : (UInt64 → UInt8) → CpiInvocation → Prop)
+    (abs : (UInt64 → UInt8) → PartialHeap) : Prop :=
+  ∀ mem proposedMem inv, wfInv mem inv →
     (∀ x : UInt64,
       (∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true → ¬ inSpanNat info.ownerPtr 32 x) →
       (∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true → ¬ inSpanNat (info.infoPtr + 16) 8 x) →
@@ -305,14 +300,19 @@ def MemToHeapLocal (abs : (UInt64 → UInt8) → PartialHeap) : Prop :=
     AgaveHeapWriteRule (invTxMetas mem inv) (abs mem) (abs proposedMem)
 
 /-- Concrete refinement hypothesis linking `execReg : ProgramRegistry` and `fallback` to
-    `heapReg : HeapProgRegistry` and `heapFallback` under `abs`. -/
+    `heapReg : HeapProgRegistry` and `heapFallback` under `abs` and `wfState`. -/
 structure DepthCpiRefines (execReg : ProgramRegistry) (heapReg : HeapProgRegistry)
     (fallback : VerifyCpiFullHandler)
     (heapFallback : List TxAccMeta → PartialHeap → PartialHeap → Prop)
-    (abs : (UInt64 → UInt8) → PartialHeap) (callerId : Pubkey) : Prop where
-  absLocal : MemToHeapLocal abs
-  fallbackRefines : ∀ (stack : List Pubkey) (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation),
-    bytesToPubkey inv.callerProgramId = callerId →
+    (abs : (UInt64 → UInt8) → PartialHeap)
+    (wfState : Nat → List Pubkey → List (List UInt8) → (UInt64 → UInt8) → CpiInvocation → Prop)
+    (callerId : Pubkey) : Prop where
+  absLocal : MemToHeapLocal
+    (fun m i => ∃ d stack lp, wfState (d + 1) stack lp m i) abs
+  fallbackRefines : ∀ (d : Nat) (stack : List Pubkey) (lp : List (List UInt8))
+    (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation),
+    wfState (d + 1) stack lp mem inv →
+    (stack.isEmpty = false ∨ bytesToPubkey inv.callerProgramId = callerId) →
     isIndirectReentrancy inv stack (memReadPubkey mem inv.progKeyPtr) = false →
     execReg (memReadPubkey mem inv.progKeyPtr) = none →
     (fallback mem inv).1 = (0, proposedMem) →
@@ -324,12 +324,13 @@ structure DepthCpiRefines (execReg : ProgramRegistry) (heapReg : HeapProgRegistr
     ∃ body, heapReg calleeId = some body ∧
       ∀ (d : Nat) (stack : List Pubkey) (linkedProgs : List (List UInt8))
         (mem : UInt64 → UInt8) (inv : CpiInvocation) (cs cs' : SvmState),
-        bytesToPubkey inv.callerProgramId = callerId →
+        wfState (d + 1) stack linkedProgs mem inv →
+        (stack.isEmpty = false ∨ bytesToPubkey inv.callerProgramId = callerId) →
         memReadPubkey mem inv.progKeyPtr = calleeId →
         isIndirectReentrancy inv stack calleeId = false →
         let effStack := if stack.isEmpty then [callerId] else stack
         let innerFull := depthCpiFullHandler execReg d fallback (calleeId :: effStack) linkedProgs
-        (∀ m i p, bytesToPubkey i.callerProgramId = callerId →
+        (∀ m i p, wfState d (calleeId :: effStack) linkedProgs m i →
           (innerFull m i).1 = (0, p) →
           DepthHeapStep heapReg heapFallback callerId d
             (calleeId :: effStack) (memReadPubkey m i.progKeyPtr) (invTxMetas m i) (abs m) (abs p)) →
@@ -339,27 +340,27 @@ structure DepthCpiRefines (execReg : ProgramRegistry) (heapReg : HeapProgRegistr
         body (DepthHeapStep heapReg heapFallback callerId d) (calleeId :: effStack) calleeId
           (invTxMetas mem inv) (abs mem) (abs (commitCpiCalleeWritable mem inv cs'))
 
-/-- **REFINEMENT THEOREM (`depthCpiFullHandler_refines_depthHeapStep`)**:
-    Every succeeding depth-`d` execution of `CalleeLinkDepth.depthCpiFullHandler` refines
-    `DepthHeapStep`, deriving `AgaveHeapWriteRule` on `commitCpiCalleeWritable` directly from
-    `commitCpiCalleeWritable_preserves_outside`. -/
+/-- Refinement theorem connecting `depthCpiFullHandler` to `DepthHeapStep`. -/
 theorem depthCpiFullHandler_refines_depthHeapStep
     {execReg : ProgramRegistry} {heapReg : HeapProgRegistry}
     {fallback : VerifyCpiFullHandler}
     {heapFallback : List TxAccMeta → PartialHeap → PartialHeap → Prop}
-    {abs : (UInt64 → UInt8) → PartialHeap} {callerId : Pubkey}
-    (hRef : DepthCpiRefines execReg heapReg fallback heapFallback abs callerId) :
+    {abs : (UInt64 → UInt8) → PartialHeap}
+    {wfState : Nat → List Pubkey → List (List UInt8) → (UInt64 → UInt8) → CpiInvocation → Prop}
+    {callerId : Pubkey}
+    (hRef : DepthCpiRefines execReg heapReg fallback heapFallback abs wfState callerId) :
     ∀ (d : Nat) (stack : List Pubkey) (linkedProgs : List (List UInt8))
       (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation),
-      bytesToPubkey inv.callerProgramId = callerId →
+      wfState d stack linkedProgs mem inv →
+      (stack.isEmpty = false ∨ bytesToPubkey inv.callerProgramId = callerId) →
       (depthCpiFullHandler execReg d fallback stack linkedProgs mem inv).1 = (0, proposedMem) →
       DepthHeapStep heapReg heapFallback callerId d
         stack (memReadPubkey mem inv.progKeyPtr) (invTxMetas mem inv)
         (abs mem) (abs proposedMem)
-  | 0, _, _, mem, proposedMem, inv, _, hOk => by
+  | 0, _, _, mem, proposedMem, inv, _, _, hOk => by
     unfold depthCpiFullHandler at hOk
     cases hOk
-  | d + 1, stack, linkedProgs, mem, proposedMem, inv, hCaller, hOk => by
+  | d + 1, stack, linkedProgs, mem, proposedMem, inv, hWf, hCaller, hOk => by
     have ih := depthCpiFullHandler_refines_depthHeapStep hRef d
     have hReentFalse : isIndirectReentrancy inv stack (memReadPubkey mem inv.progKeyPtr) = false := by
       cases hR : isIndirectReentrancy inv stack (memReadPubkey mem inv.progKeyPtr) with
@@ -367,16 +368,25 @@ theorem depthCpiFullHandler_refines_depthHeapStep
       | true =>
         unfold depthCpiFullHandler at hOk
         simp [hR] at hOk
+    have hEffEq : (if stack.isEmpty then [bytesToPubkey inv.callerProgramId] else stack) =
+        (if stack.isEmpty then [callerId] else stack) := by
+      rcases hCaller with hStk | hCid
+      · simp [hStk]
+      · simp [hCid]
     have hStackFalse : stackIndirectReentrancy callerId stack (memReadPubkey mem inv.progKeyPtr) = false := by
-      rw [← hCaller, stackIndirectReentrancy_eq_isIndirectReentrancy]
-      exact hReentFalse
+      rcases hCaller with hStk | hCid
+      · cases stack with
+        | nil => simp at hStk
+        | cons x xs => simpa [stackIndirectReentrancy, isIndirectReentrancy] using hReentFalse
+      · rw [← hCid, stackIndirectReentrancy_eq_isIndirectReentrancy]
+        exact hReentFalse
     cases hExec : execReg (memReadPubkey mem inv.progKeyPtr) with
     | none =>
       have hFbRun : (fallback mem inv).1 = (0, proposedMem) := by
         unfold depthCpiFullHandler at hOk
         simpa [hReentFalse, hExec] using hOk
-      obtain ⟨hHeapNone, hWrite, hFb⟩ := hRef.fallbackRefines stack mem proposedMem inv
-        hCaller hReentFalse hExec hFbRun
+      obtain ⟨hHeapNone, hWrite, hFb⟩ := hRef.fallbackRefines d stack linkedProgs mem proposedMem inv
+        hWf hCaller hReentFalse hExec hFbRun
       refine ⟨hStackFalse, hWrite, ?_⟩
       rw [hHeapNone]
       exact hFb
@@ -388,38 +398,40 @@ theorem depthCpiFullHandler_refines_depthHeapStep
       obtain ⟨body, hHeapSome, hBodyRef⟩ := hRef.regRefines (memReadPubkey mem inv.progKeyPtr) callee hExec
       have hWrite : AgaveHeapWriteRule (invTxMetas mem inv)
           (abs mem) (abs (commitCpiCalleeWritable mem inv cs')) :=
-        hRef.absLocal mem (commitCpiCalleeWritable mem inv cs') inv fun x h1 h2 h3 h4 h5 =>
-          commitCpiCalleeWritable_preserves_outside mem inv cs' x h1 h2 h3 h4 h5
+        hRef.absLocal mem (commitCpiCalleeWritable mem inv cs') inv ⟨d, stack, linkedProgs, hWf⟩
+          fun x h1 h2 h3 h4 h5 => commitCpiCalleeWritable_preserves_outside mem inv cs' x h1 h2 h3 h4 h5
       refine ⟨hStackFalse, hWrite, ?_⟩
       rw [hHeapSome]
-      exact hBodyRef d stack linkedProgs mem inv cs cs' hCaller rfl hReentFalse
-        (fun m i p hCi hInner => ih _ linkedProgs m p i hCi hInner)
-        (by simpa [hCaller] using hM) hRun
+      rw [hEffEq] at hM
+      exact hBodyRef d stack linkedProgs mem inv cs cs' hWf hCaller rfl hReentFalse
+        (fun m i p hWfI hInner => ih _ linkedProgs m p i hWfI (Or.inl rfl) hInner)
+        hM hRun
 
-/-- **END-TO-END COROLLARY (`depthCpiFullHandler_rg_sep_sound`)**:
-    Combines `depthCpiFullHandler_refines_depthHeapStep` with `depth_rg_cpi_sound` to verify
-    `CalleeLinkDepth.depthCpiFullHandler` directly against `(InvPub ∗ R)` and `Rely` without C7! -/
+/-- End-to-end RG corollary over `depthCpiFullHandler` with `KeysWritableCovered` scoped to `invTxMetas mem inv`. -/
 theorem depthCpiFullHandler_rg_sep_sound
     {execReg : ProgramRegistry} {heapReg : HeapProgRegistry}
     {fallback : VerifyCpiFullHandler}
     {heapFallback : List TxAccMeta → PartialHeap → PartialHeap → Prop}
-    {abs : (UInt64 → UInt8) → PartialHeap} {callerId : Pubkey}
-    (hRef : DepthCpiRefines execReg heapReg fallback heapFallback abs callerId)
+    {abs : (UInt64 → UInt8) → PartialHeap}
+    {wfState : Nat → List Pubkey → List (List UInt8) → (UInt64 → UInt8) → CpiInvocation → Prop}
+    {callerId : Pubkey}
+    (hRef : DepthCpiRefines execReg heapReg fallback heapFallback abs wfState callerId)
     (InvPub R : HeapPred) (Rely Guar : RelyGuarRel)
     (hFallbackOk : FallbackRgOk InvPub Rely Guar heapFallback)
     (hRegOk : ∀ cid body, heapReg cid = some body → ProgRgOk InvPub Rely Guar body)
-    (hCovAll : ∀ metas hP, InvPub hP → KeysWritableCovered metas hP)
     (d : Nat) (stack : List Pubkey) (linkedProgs : List (List UInt8))
     (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
-    (hCaller : bytesToPubkey inv.callerProgramId = callerId)
+    (hWf : wfState d stack linkedProgs mem inv)
+    (hCov : ∀ hP, InvPub hP → KeysWritableCovered (invTxMetas mem inv) hP)
+    (hCaller : stack.isEmpty = false ∨ bytesToPubkey inv.callerProgramId = callerId)
     (hPre : (InvPub ∗ R) (abs mem))
     (hOk : (depthCpiFullHandler execReg d fallback stack linkedProgs mem inv).1 = (0, proposedMem)) :
     (InvPub ∗ R) (abs proposedMem) ∧ Rely (abs mem) (abs proposedMem) :=
-  depth_rg_cpi_sound heapReg heapFallback callerId InvPub R Rely Guar hFallbackOk hRegOk hCovAll
-    d stack (memReadPubkey mem inv.progKeyPtr) (invTxMetas mem inv) hPre
-    (depthCpiFullHandler_refines_depthHeapStep hRef d stack linkedProgs mem proposedMem inv hCaller hOk)
+  depth_rg_cpi_sound heapReg heapFallback callerId InvPub R Rely Guar hFallbackOk hRegOk
+    d stack (memReadPubkey mem inv.progKeyPtr) (invTxMetas mem inv) hCov hPre
+    (depthCpiFullHandler_refines_depthHeapStep hRef d stack linkedProgs mem proposedMem inv hWf hCaller hOk)
 
-/-- Low-level memory Rely-Guarantee bridge to `CalleeLinkDepth.depthCpiHandler_preserves_inv_fin5`. -/
+/-- Low-level memory RG bridge to `CalleeLinkDepth.depthCpiHandler_preserves_inv_fin5`. -/
 theorem depthCpi_memory_rg_sound (reg : ProgramRegistry) (InvMem : (UInt64 → UInt8) → Prop)
     (fallback : VerifyCpiHandler) (hFallback : HandlerPreservesInv InvMem fallback)
     (hReg : ∀ calleeId p, reg calleeId = some p → ProgramPreservesCpiInv InvMem calleeId p)

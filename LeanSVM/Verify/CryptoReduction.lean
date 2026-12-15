@@ -1,9 +1,9 @@
 /-
   LeanSVM.Verify.CryptoReduction
   Items 3 & 4 of `lean-svm#79`:
-  1. Constructive SHA-256 Collision Reduction over `LeanSVM.Verify.sha256` / `pdaDerive`:
-     eliminates per-step `VaultScopedTrace` / `VaultSeedScope` boilerplate WITHOUT any
-     vacuous `sha256_injective` axiom (`(DomainScopedPdaUnique ∧ ProtocolSafe) ∨ Sha256Collision`).
+  1. Constructive Trace-Specific SHA-256 Collision Reduction over `LeanSVM.Verify.sha256`:
+     eliminates per-step `VaultScopedTrace` boilerplate WITHOUT any vacuous `sha256_injective`
+     axiom (`(DomainScopedPdaUnique ∧ ProtocolSafe) ∨ TraceSha256Collision derivations`).
   2. Genesis / `BookMarginFits` (`size * markPrice < 2^64` & `u128` widening), Supply &
      Saturation (`satAddU64` / `satSubU64`), Layer-2 `HandlerKRate` / `HandlerInsDeposit`
      arithmetic preservation, and Clock bounds with `decide +kernel` witnesses.
@@ -18,7 +18,7 @@ namespace LeanSVM.Verify.CryptoReduction
 
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.ScopedPda LeanSVM.Verify.MathSpecs
 
-/-! ### 1. Constructive SHA-256 Collision Reduction (Retiring `VaultScopedTrace` Boilerplate) -/
+/-! ### 1. Constructive Trace-Specific SHA-256 Collision Reduction -/
 
 /-- Canonical `ByteArray` wrapper over kernel-verified FIPS 180-4 `LeanSVM.Verify.sha256`. -/
 def sha256Bytes (m : ByteArray) : ByteArray :=
@@ -28,9 +28,47 @@ def sha256Bytes (m : ByteArray) : ByteArray :=
 def pdaPreimage (seeds : List UInt8) (progId : Pubkey) : ByteArray :=
   ByteArray.mk (seeds ++ pubkeyToBytes progId ++ pdaMarkerBytes).toArray
 
-/-- Explicit SHA-256 collision witness (`∃ m₁ m₂ : ByteArray, m₁ ≠ m₂ ∧ sha256Bytes m₁ = sha256Bytes m₂`). -/
-def Sha256Collision : Prop :=
-  ∃ m₁ m₂ : ByteArray, m₁ ≠ m₂ ∧ sha256Bytes m₁ = sha256Bytes m₂
+/-- Concrete PDA derivation record `(seeds, progId)` recorded during trace execution. -/
+structure PdaDerivation where
+  seeds  : List UInt8
+  progId : Pubkey
+  deriving DecidableEq, Repr
+
+def PdaDerivation.preimage (d : PdaDerivation) : ByteArray :=
+  pdaPreimage d.seeds d.progId
+
+/-- Trace-specific SHA-256 collision witness: two actual PDA derivations in `derivations`
+    whose distinct preimages hash to the same 32-byte digest (not provable by pigeonhole on
+    small finite traces). -/
+def TraceSha256Collision (derivations : List PdaDerivation) : Prop :=
+  ∃ d₁ ∈ derivations, ∃ d₂ ∈ derivations,
+    d₁.preimage ≠ d₂.preimage ∧ sha256Bytes d₁.preimage = sha256Bytes d₂.preimage
+
+def traceSha256CollisionB (derivations : List PdaDerivation) : Bool :=
+  derivations.any fun d₁ =>
+    derivations.any fun d₂ =>
+      (d₁.preimage.data.toList != d₂.preimage.data.toList) &&
+        ((sha256Bytes d₁.preimage).data.toList == (sha256Bytes d₂.preimage).data.toList)
+
+theorem traceSha256Collision_mono {ds₁ ds₂ : List PdaDerivation}
+    (hSub : ∀ d ∈ ds₁, d ∈ ds₂) (hCol : TraceSha256Collision ds₁) :
+    TraceSha256Collision ds₂ := by
+  rcases hCol with ⟨d₁, h1, d₂, h2, hNe, hEq⟩
+  exact ⟨d₁, hSub d₁ h1, d₂, hSub d₂ h2, hNe, hEq⟩
+
+theorem no_traceSha256Collision_of_bool_false {derivations : List PdaDerivation}
+    (hFalse : traceSha256CollisionB derivations = false) :
+    ¬ TraceSha256Collision derivations := by
+  rintro ⟨d₁, h1, d₂, h2, hNe, hEq⟩
+  have hTrue : traceSha256CollisionB derivations = true := by
+    unfold traceSha256CollisionB
+    refine List.any_eq_true.mpr ⟨d₁, h1, List.any_eq_true.mpr ⟨d₂, h2, ?_⟩⟩
+    simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq]
+    exact ⟨fun hL => hNe (by
+      unfold PdaDerivation.preimage pdaPreimage at hL ⊢
+      exact congrArg ByteArray.mk (Array.toList_inj.mp hL)), congrArg (fun b => b.data.toList) hEq⟩
+  rw [hFalse] at hTrue
+  cases hTrue
 
 private theorem byteArray_mk_inj {a b : Array UInt8} (h : ByteArray.mk a = ByteArray.mk b) : a = b := by
   cases h
@@ -61,19 +99,21 @@ theorem pdaPreimage_injective {s₁ s₂ : List UInt8} {p₁ p₂ : Pubkey}
 
 /-- **CONSTRUCTIVE PDA COLLISION REDUCTION (`pdaDerive_constructive_reduction`)**:
     For ANY distinct `(s₁, p₁) ≠ (s₂, p₂)`, either their derived Solana PDAs are distinct OR we
-    constructively extract a concrete SHA-256 collision pair `(m₁, m₂)` on `ByteArray`. -/
+    constructively extract a trace-specific SHA-256 collision on `[⟨s₁, p₁⟩, ⟨s₂, p₂⟩]`. -/
 theorem pdaDerive_constructive_reduction (s₁ s₂ : List UInt8) (p₁ p₂ : Pubkey)
     (hNe : s₁ ≠ s₂ ∨ p₁ ≠ p₂) :
-    pdaDerive s₁ (pubkeyToBytes p₁) ≠ pdaDerive s₂ (pubkeyToBytes p₂) ∨ Sha256Collision := by
+    pdaDerive s₁ (pubkeyToBytes p₁) ≠ pdaDerive s₂ (pubkeyToBytes p₂) ∨
+    TraceSha256Collision [⟨s₁, p₁⟩, ⟨s₂, p₂⟩] := by
   by_cases hEq : pdaDerive s₁ (pubkeyToBytes p₁) = pdaDerive s₂ (pubkeyToBytes p₂)
   · right
-    refine ⟨pdaPreimage s₁ p₁, pdaPreimage s₂ p₂, ?_, ?_⟩
+    refine ⟨⟨s₁, p₁⟩, by simp, ⟨s₂, p₂⟩, by simp, ?_, ?_⟩
     · intro hPre
       obtain ⟨hs, hp⟩ := pdaPreimage_injective hPre
       rcases hNe with h | h
       · exact h hs
       · exact h hp
-    · rw [sha256Bytes_pdaPreimage, sha256Bytes_pdaPreimage, hEq]
+    · unfold PdaDerivation.preimage
+      rw [sha256Bytes_pdaPreimage, sha256Bytes_pdaPreimage, hEq]
   · exact Or.inl hEq
 
 /-- Tagged 3-seed PDA invocation `(tag, keySeed, bump)` under `pda3SeedsBytes`. -/
@@ -94,23 +134,28 @@ theorem taggedPda3_toSeeds_injective {a b : TaggedPda3} (h : a.toSeeds = b.toSee
   subst ht hk hb
   rfl
 
-/-- Syntactically distinct domain tags `(t₁.tag ≠ t₂.tag)` force distinct PDAs modulo `Sha256Collision`. -/
+/-- Syntactically distinct domain tags `(t₁.tag ≠ t₂.tag)` force distinct PDAs modulo
+    trace-specific collision between `t₁` and `t₂`. -/
 theorem distinct_tags_pda3_reduction (progId : Pubkey) (t₁ t₂ : TaggedPda3)
     (hTagNe : t₁.tag ≠ t₂.tag) :
     pdaDerive t₁.toSeeds (pubkeyToBytes progId) ≠ pdaDerive t₂.toSeeds (pubkeyToBytes progId) ∨
-    Sha256Collision := by
+    TraceSha256Collision [⟨t₁.toSeeds, progId⟩, ⟨t₂.toSeeds, progId⟩] := by
   apply pdaDerive_constructive_reduction t₁.toSeeds t₂.toSeeds progId progId
   left
   intro hEq
   have hT := congrArg TaggedPda3.tag (taggedPda3_toSeeds_injective hEq)
   exact hTagNe hT
 
+def traceDerivations (progId : Pubkey) (targetSeeds : List UInt8)
+    (trace : List (List UInt8)) : List PdaDerivation :=
+  ⟨targetSeeds, progId⟩ :: trace.map (fun s => ⟨s, progId⟩)
+
 private theorem trace_pda_scan_reduction (progId : Pubkey) (targetSeeds : List UInt8)
     (targetKey : Pubkey)
     (hDerTarget : pdaDerive targetSeeds (pubkeyToBytes progId) = pubkeyToBytes targetKey) :
     ∀ trace : List (List UInt8),
       (∀ s ∈ trace, s ≠ targetSeeds → pdaDerive s (pubkeyToBytes progId) ≠ pubkeyToBytes targetKey) ∨
-      Sha256Collision
+      TraceSha256Collision (traceDerivations progId targetSeeds trace)
   | [] => Or.inl (fun _ hMem => by cases hMem)
   | s :: rest => by
     rcases trace_pda_scan_reduction progId targetSeeds targetKey hDerTarget rest with hRest | hCol
@@ -127,17 +172,27 @@ private theorem trace_pda_scan_reduction (progId : Pubkey) (targetSeeds : List U
           · rw [← hDerTarget]
             exact hNeDig
           · exact hRest x hMemRest hNe
-        · exact Or.inr hCol
-    · exact Or.inr hCol
+        · right
+          refine traceSha256Collision_mono (fun d hd => ?_) hCol
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+          rcases hd with rfl | rfl
+          · exact List.mem_cons_of_mem _ List.mem_cons_self
+          · exact List.mem_cons_self
+    · right
+      refine traceSha256Collision_mono (fun d hd => ?_) hCol
+      rcases List.mem_cons.mp hd with rfl | hM
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hM)
 
 /-- **FINITE-TRACE `DomainScopedPdaUnique` CONSTRUCTIVE REDUCTION (`trace_domainScoped_reduction`)**:
-    For ANY finite trace `trace : List (List UInt8)` and ANY target PDA `(targetSeeds, targetKey)`
-    derived under `progId`, EITHER `DomainScopedPdaUnique (traceDomain trace) progId targetSeeds targetKey`
-    holds unconditionally across the trace, OR constructively `Sha256Collision` holds! -/
+    For ANY finite trace `trace` and target PDA `(targetSeeds, targetKey)` under `progId`, EITHER
+    `DomainScopedPdaUnique (traceDomain trace) progId targetSeeds targetKey` holds, OR
+    constructively two derivations in `traceDerivations progId targetSeeds trace` collide! -/
 theorem trace_domainScoped_reduction (trace : List (List UInt8)) (progId : Pubkey)
     (targetSeeds : List UInt8) (targetKey : Pubkey)
     (hDerTarget : pdaDerive targetSeeds (pubkeyToBytes progId) = pubkeyToBytes targetKey) :
-    DomainScopedPdaUnique (traceDomain trace) progId targetSeeds targetKey ∨ Sha256Collision := by
+    DomainScopedPdaUnique (traceDomain trace) progId targetSeeds targetKey ∨
+    TraceSha256Collision (traceDerivations progId targetSeeds trace) := by
   rcases trace_pda_scan_reduction progId targetSeeds targetKey hDerTarget trace with hOk | hCol
   · left
     intro s hs hDer
@@ -147,10 +202,8 @@ theorem trace_domainScoped_reduction (trace : List (List UInt8)) (progId : Pubke
   · exact Or.inr hCol
 
 /-- **TOP-LEVEL PROTOCOL SAFETY REDUCTION (`protocolSafe_of_tagged_trace_reduction`)**:
-    If `ProtocolSafe trace` follows from `DomainScopedPdaUnique` (for example on a tagged trace
-    where every non-target seed carries a distinct tag `t.tag ≠ target.tag`), then EVERY
-    finite trace satisfies `(DomainScopedPdaUnique ∧ ProtocolSafe) ∨ Sha256Collision` with ZERO
-    per-step `VaultScopedStep` certificates and ZERO `sha256_injective` axioms! -/
+    On a tagged trace, EVERY finite trace satisfies `(DomainScopedPdaUnique ∧ ProtocolSafe)` OR
+    `TraceSha256Collision (traceDerivations progId target.toSeeds trace)`. -/
 theorem protocolSafe_of_tagged_trace_reduction
     {ProtocolSafe : List (List UInt8) → Prop}
     (trace : List (List UInt8)) (progId : Pubkey) (target : TaggedPda3) (targetKey : Pubkey)
@@ -160,9 +213,10 @@ theorem protocolSafe_of_tagged_trace_reduction
       ProtocolSafe trace) :
     (DomainScopedPdaUnique (traceDomain trace) progId target.toSeeds targetKey ∧
       (∀ s ∈ trace, s = target.toSeeds ∨
-        pdaDerive s (pubkeyToBytes progId) ≠ pubkeyToBytes targetKey ∨ Sha256Collision) ∧
+        pdaDerive s (pubkeyToBytes progId) ≠ pubkeyToBytes targetKey ∨
+        TraceSha256Collision (traceDerivations progId target.toSeeds trace)) ∧
       ProtocolSafe trace) ∨
-    Sha256Collision := by
+    TraceSha256Collision (traceDerivations progId target.toSeeds trace) := by
   rcases trace_domainScoped_reduction trace progId target.toSeeds targetKey hDerTarget with hUniq | hCol
   · left
     refine ⟨hUniq, fun s hs => ?_, hSafe hUniq⟩
@@ -172,7 +226,13 @@ theorem protocolSafe_of_tagged_trace_reduction
       · exact Or.inr (Or.inl (by
           rw [← hDerTarget]
           exact hNe))
-      · exact Or.inr (Or.inr hC)
+      · right
+        right
+        refine traceSha256Collision_mono (fun d hd => ?_) hC
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+        rcases hd with rfl | rfl
+        · exact List.mem_cons_of_mem _ (List.mem_map.mpr ⟨t.toSeeds, hs, rfl⟩)
+        · exact List.mem_cons_self
   · exact Or.inr hCol
 
 /-! ### 2. Genesis / `BookMarginFits` / Supply / Saturation / Layer-2 & Clock Bounds (#79 Item 4) -/
@@ -319,14 +379,19 @@ private def crVault : Pubkey :=
   ⟨0x183fed3ae2bf6450, 0x641fb5f7dbfe1023, 0x09593df0d4f04807, 0x5b4ab1d17608477e⟩
 
 /-- Kernel witness (`decide +kernel`) covering:
-    1. Syntactically distinct PDA domain tags (`TAG_DEX_VAULT`, `TAG_MARKET`, `TAG_INSURANCE`, `TAG_ORACLE`),
+    1. Syntactically distinct PDA tags + `traceSha256CollisionB ... = false` over 4-tag trace,
     2. Constructive trace separation over real `createProgramAddress` digests (`vault` vs `market`),
-    3. `bookMarginFitsB` (`100_000 * 1_000_000 < 2^64`) + saturation (`satAddU64`, `satSubU64`) +
-       clock & insurance deposit arithmetic bounds. -/
+    3. `bookMarginFitsB` (`100_000 * 1_000_000 < 2^64`) + saturation (`satAddU64`, `satSubU64`). -/
 theorem witness_crypto_reduction_and_bounds_decide :
+    let ds4 : List PdaDerivation :=
+      [ ⟨(⟨TAG_DEX_VAULT, crDex, 255⟩ : TaggedPda3).toSeeds, crProg⟩,
+        ⟨(⟨TAG_MARKET, crDex, 255⟩ : TaggedPda3).toSeeds, crProg⟩,
+        ⟨(⟨TAG_INSURANCE, crDex, 255⟩ : TaggedPda3).toSeeds, crProg⟩,
+        ⟨(⟨TAG_ORACLE, crDex, 255⟩ : TaggedPda3).toSeeds, crProg⟩ ]
     (TAG_DEX_VAULT != TAG_MARKET &&
      TAG_MARKET != TAG_INSURANCE &&
      TAG_INSURANCE != TAG_ORACLE &&
+     !traceSha256CollisionB ds4 &&
      (createProgramAddress (pda3SeedsBytes TAG_DEX_VAULT crDex 255) crProg == crVault) &&
      (createProgramAddress (pda3SeedsBytes TAG_MARKET crDex 255) crProg != crVault) &&
      bookMarginFitsB 100000 1000000 &&
@@ -335,26 +400,28 @@ theorem witness_crypto_reduction_and_bounds_decide :
      (satSubU64 5 20 == 0)) = true := by
   decide +kernel
 
-/-- Concrete constructive trace safety theorem over `[vaultSeeds, marketSeeds]`, proving
-    `DomainScopedPdaUnique` directly from `trace_domainScoped_reduction` (with zero axioms). -/
+/-- Concrete non-vacuous finite-trace witness: proves `¬ TraceSha256Collision` by
+    `decide +kernel` and derives `DomainScopedPdaUnique` via `trace_domainScoped_reduction`. -/
 theorem witness_tagged_trace_pda_safe :
     let vaultT : TaggedPda3 := ⟨TAG_DEX_VAULT, crDex, 255⟩
     let marketT : TaggedPda3 := ⟨TAG_MARKET, crDex, 255⟩
     let trace := [vaultT.toSeeds, marketT.toSeeds]
+    ¬ TraceSha256Collision (traceDerivations crProg vaultT.toSeeds trace) ∧
     DomainScopedPdaUnique (traceDomain trace) crProg vaultT.toSeeds crVault ∧
     BookMarginFits 100000 1000000 := by
-  refine ⟨?_, ?_⟩
-  · intro s hs hDer
-    simp only [traceDomain, List.mem_cons, List.not_mem_nil, or_false] at hs
-    rcases hs with rfl | rfl
-    · rfl
-    · have hNe : pdaDerive (TaggedPda3.toSeeds ⟨TAG_MARKET, crDex, 255⟩) (pubkeyToBytes crProg) ≠
-          pubkeyToBytes crVault := by
-        rw [pdaDerive_eq_createProgramAddressBytes]
-        decide
-      exact False.elim (hNe hDer)
-  · unfold BookMarginFits U64_MOD
-    decide
+  intro vaultT marketT trace
+  have hNoCol : ¬ TraceSha256Collision (traceDerivations crProg vaultT.toSeeds trace) :=
+    no_traceSha256Collision_of_bool_false (by decide +kernel)
+  have hDerTarget : pdaDerive vaultT.toSeeds (pubkeyToBytes crProg) = pubkeyToBytes crVault := by
+    rw [pdaDerive_eq_createProgramAddressBytes]
+    decide +kernel
+  have hUniq : DomainScopedPdaUnique (traceDomain trace) crProg vaultT.toSeeds crVault := by
+    rcases trace_domainScoped_reduction trace crProg vaultT.toSeeds crVault hDerTarget with hOk | hCol
+    · exact hOk
+    · exact False.elim (hNoCol hCol)
+  refine ⟨hNoCol, hUniq, ?_⟩
+  unfold BookMarginFits U64_MOD
+  decide +kernel
 
 end LeanSVM.Verify.CryptoReduction
 

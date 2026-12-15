@@ -17,6 +17,32 @@ Write **succinct, non-circular, fast-checking, pure-kernel Lean 4 proofs** direc
 
 ---
 
+## 0. Mandatory Standard: Four Battle-Tested PL / Formal-Verification Frameworks (Zero-Slop Architecture)
+
+Every new protocol verification, bug-fix proof, or Strangler-Fig replacement MUST be structured around these **four battle-tested frameworks** (CompCert, Iris/VST/Bedrock2, seL4, UC / Rely-Guarantee) so proofs stay ~10× smaller, composable across N programs, and immune to hand-rolled byte-framing slop:
+
+1. **CompCert — Two-Tier Refinement (`CompiledStep ⊑ AbstractStep`):**
+   - **NEVER** prove multi-transaction safety, conservation, solvency, or liveness directly over raw `SvmState`/`ByteArray`/`AccountDb` traces!
+   - **Layer 1 (Refinement, proved ONCE per opcode):** Define a pure, typed `AbstractWorld` (e.g., `Pubkey → Option Struct`) and a faithful relational abstraction `AbsRel progId c w` (NEVER an `abstractOf` stub or ghost parameter — every field must read real committed account bytes). For each compiled handler, prove `CompiledStep c c' → AbsRel c w → ∃ w', AbstractStep w w' ∧ AbsRel c' w'`.
+   - **Layer 2 (Protocol Math, pure & fast):** Prove ALL protocol invariants (custody/conservation, frozen rules, outflow characterization, shortfall accounting, liveness) purely on `AbstractStep` / `AbstractTrace` in `< 300`-LOC leaves, then lift to arbitrary compiled `AccountDb` traces in 1 line via `refinement_lifts_trace`!
+   - **Zero-Strength-Loss Rule:** Every opcode, mode (e.g., mode-0 ADL vs mode-1 takeover), step-indexed event provenance, and multi-step `Frozen`/`PflMmExact` postcondition must be preserved at equal or stronger tier — never drop opcodes or existentially quantify unlinked event lists.
+
+2. **Iris / VST / Bedrock2 — Separation Logic & Reflective Frame Rule (`LeanSVM.Verify.SeparationFrameTactic`):**
+   - **NEVER** write per-account `a ≠ b` / `inSpan` / `MemStackOr` boilerplate walls!
+   - Use `AcctPred`, `owns`/`ownsSome`/`ownsNone`/`ownsOpt`, `ModifiesOnly`, `FrameOn`, and the 1-line `acct_frame_rule` (`svm_acct_frame`), plus reflective sorted-interval disjointness (`checkSortedDisjoint_sound` / `svm_layout_disjoint`: 12 fields = all 132 pairs in **40 heartbeats** via `rfl`) and `SymExec` (`svm_symexec` + `svm_frame_close`).
+
+3. **seL4 — Monotonicity, Frozen-Field & Read-Only Transport (`LeanSVM.Verify.MonoTransportTactic`):**
+   - **NEVER** re-prove frozen-authority, monotonic-counter, or persistent-status lemmas hop-by-hop across multi-tx chains!
+   - Express them as `TracePreorder` / `ReflTransGen` / `FrozenAcross` / `MonoNatAcross` / `PersistentAcross` and discharge multi-hop conjunctive transport in 1 line with `svm_mono_bfs` (**~66 heartbeats** for 6-hop transport).
+
+4. **UC / Rely-Guarantee — Compositional Multi-Program CPI Security:**
+   - Model each program `P_i` as an `RGModule` with its own compiled `Step_i`, invariant `Inv_i`, purely operational `Rely_i` (what other programs may do — NEVER circularly mentioning `Inv_i`), and `Guar_i` (what `P_i` does), with pairwise compatibility `∀ i ≠ j, Guar_j ⊆ Rely_i`.
+   - Compose N programs with `rg_n_compose` + `rg_lifts_compiled` so arbitrary interleaved N-program traces preserve `⋂_i Inv_i` with **zero Core-direct bypasses** and **zero tautological invariant conjuncts**.
+
+**Leaf Budget & Strangler-Fig Rule:** Keep every new consumer proof leaf `< 300 LOC` (`< 450 LOC` in `lean-svm`), `≤ 120` chars/line, `0` `;`/`<;>` anywhere (including comments), `0` warnings under `--wfail`, `#eval LeanSVM.Verify.Hygiene.auditNamespace` in every leaf, and delete legacy slop one verified, Astra-audited promise at a time with ZERO loss of proof strength.
+
+---
+
 ## 1. Non-Negotiable Anti-Circularity & Proof-Hygiene Rules
 
 Apply these rules at **every** verification step:
@@ -357,8 +383,11 @@ Provides `DataOwnerEq`, `LamportCreditOnly` (preserving data, owner, executable,
 **C25. Delayed-withdrawal queues, sequential drain traces & multi-leg `UInt64` algebra (`LeanSVM.Verify.QueueDrainAuto`; standalone import).**
 Provides `QueueMaturity`, `QueueState` (`Covers`, `OtherQueueStep`/`OtherQueueTrace` non-interference, `cancel_requeue_conserves`, `partial_withdraw_pending_split`, `prorated_cap_*`, `queued_vs_liquid_solvency`), `DrainTrace` (`.preserves_inv`, `.measure_exact`, `.measure_zero_of_full`, `.exists_of_step`), `seqProRataPayouts`/`seqCappedPayouts`, and multi-leg `UInt64` waterfall/rebalance algebra (`satAddRoom_no_wrap`, `three_tier_shortfall_toNat`, `senior_credit_u64_conservation`, `lock_rebalance_dichotomy`).
 
-**C26. Certified-ELF refinement & admissible-stack chain lift (`LeanSVM.Verify.CertifiedProgramAuto`; `import LeanSVM.Verify`).**
-Provides `StrictElfArtifact` (keyed by `(expectedSize, expectedSha256Hex)`), `CursorScratchRuntimeObligations`, `AccMemEq` (`.readU8`/`.readU16`/`.readU32`/`.readU64`/`.readPubkey`/`.readByteArray`/`.readChainAcctFromSlot`/`.commitTx_eq`), `machineSvmState`, `CertifiedMachineOutcome`/`CertifiedExactMachineOutcome`, `certified_elf_refines_{runEntry,dispatch_ok,dispatch_err}`, `certified_outcome_loader_exec`, `serializeTxWithCpiSp`/`serializeTxSp`/`executeChainTxnWithCpiSp`/`StackSpAccAgreement`, `lift_chain_txn{_canon}_to_certified_elf`, and the joint non-vacuity lemma `inputRep_and_runtimeAdmissibility_nonvacuous` at `initSp = STACK_MEM_LO + 4096`.
+**C26. Environment-independent Certified-ELF discharge & source simulation (`LeanSVM.Verify.CheckedProgramAuto`, `LeanSVM.Compiler.StrictElfDischarge`, `LeanSVM.Compiler.StrictElfDischargeCursor`, `LeanSVM.Compiler.LowerReachEndToEnd`, `LeanSVM.Compiler.SourceSimulationGen`).**
+Prefer the **zero-`Lean.Environment`**, **zero-`StrictElfArtifact`** replay-certificate stack for all certified-ELF proofs:
+- `CheckedArtifact expectedSize expectedSha256Hex` + `DirectRuntimeObligations` / `CheckedCursorRuntimeObligations` (`LowerReachEndToEnd.checkedCursorRuntimeObligations_of_replay`).
+- `FullReplayCertificate` / `fullReplay_to_checkedArtifact` (`.direct` ABI) and `FullCursorReplayCertificate` / `fullCursorReplay_to_checkedArtifact` (`.cursorScratch` + per-frame `frameSpillPrivate` + `.rodataLoad` + M10–M13d) + 1-line `svm_source_sim` (`SourceSimulationGen`) discharging `SourceCorrespondenceOn RuntimeInputContract` directly to `CheckedArtifact`, `ArtifactBinding`, `RuntimeAdmissibility`, `CheckedCursorRuntimeObligations`, and `SolanaM → MachineHalts` refinement.
+- *(Legacy `LeanSVM.Verify.CertifiedProgramAuto` `StrictElfArtifact` / `CursorScratchRuntimeObligations` is superseded — do NOT introduce new `StrictElfArtifact` or `Lean.Environment` dependencies.)*
 
 **C27. N-account range framing & multi-slot `commitTx` readback (`LeanSVM.Verify.MultiAccountFrameAuto`; `import LeanSVM.Verify`).**
 Provides `InAnyRange`/`SpanDisjointRanges`/`WritesOnlyRanges` (reflexivity, transitivity, monotonicity, `MemStackOr`/`ExecFrame` bridges, primitive `writeU*`/`store*` constructors, disjoint `readU8`/`U16`/`U32`/`U64`/`Pubkey`/`ByteArray`/`TypedStructCodec` readback), plus arbitrary-`List TxAccMeta` multi-slot commit combinators (`dirtyDataRanges`, `dirtyKeysOfMetas`, `ModifiedSlotReadback`, `MultiSlotCommitFrame`, `commitTx_multiSlot_frame`, `commitTx_multiSlot_frame_ranges`, `modifiedSlot_unchanged_{u64,pubkey}`).

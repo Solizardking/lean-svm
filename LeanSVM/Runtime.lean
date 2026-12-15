@@ -571,10 +571,11 @@ def resolveCpiMetaInfos (mem : UInt64 → UInt8) (infos : List CpiAccountInfo) :
       | some rest => some (info :: rest)
 
 /-- Resolve `inv`'s decoded `SolAccountMeta`s against `inv.infos` by pubkey.
-    Returns `none` if `metasLen > 0 && metasPtr == 0` or if any meta's pubkey is not in `inv.infos`. -/
+    Returns `none` if `(metasLen > 0 && metasPtr == 0) || metasLen > 255` or if any meta's
+    pubkey is not in `inv.infos`. -/
 def resolveDefaultCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
     Option (List CpiAccountInfo) :=
-  if inv.metasLen != 0 && inv.metasPtr == 0 then none
+  if (inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255 then none
   else resolveCpiMetaInfos mem inv.infos (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
 
 /-- Built-in Agave-faithful CPI handler for canonical Solana programs:

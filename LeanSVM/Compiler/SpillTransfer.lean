@@ -2,6 +2,7 @@
    join, block-entry, call, and return soundness over `SpillSafe` / `SpillSafeProofs`. -/
 import LeanSVM.Compiler.SpillSafeProofs
 import LeanSVM.Compiler.LowerProofs
+import LeanSVM.Compiler.ProgramRefinement
 import LeanSVM.Verify.Hygiene
 namespace LeanSVM.Compiler.SpillTransfer
 open LeanSVM.SBPF LeanSVM.Compiler LeanSVM.Compiler.Proofs
@@ -239,13 +240,42 @@ def spillStmtEnv (sp frameLo : Int) (stackAllocBytes : Nat) (env : SpillEnv) : S
   | .cmp op d l r =>
       env.set d ((spillCmp op (env.get l) (env.get r)).map (fun b => .const (if b then 1 else 0)) |>.getD (.range 0 1))
   | .stackAddr d off => env.set d (spillFrameSlot sp frameLo stackAllocBytes off)
-  | .neg64 d _ | .load _ d _ _ | .loadStack _ d _ | .rodataLoad _ d _ _ _ => env.set d .unknown
-  | .store .. | .storeImm .. | .storeStack .. | .storeStackImm .. | .syscall .. | .call .. => env
+  | .neg64 d _ | .load _ d _ _ | .loadStack _ d _ | .rodataLoad _ d _ _ _
+  | .syscall (some d) _ _ => env.set d .unknown
+  | .store .. | .storeImm .. | .storeStack .. | .storeStackImm ..
+  | .syscall none _ _ | .call .. => env
+/-- Check that a syscall's memory-writing arguments are verified spill-disjoint (or reject). -/
+def checkSpillSyscallWrites (env : SpillEnv) (sym : String) (args : Array VReg) : Bool :=
+  let a (i : Nat) := (args[i]?.map env.get).getD .unknown
+  if sym == "sol_log_" || sym == "sol_log_64_" ||
+      sym == "sol_log_compute_units_" || sym == "sol_set_return_data" then true
+  else if sym == "sol_memcpy_" || sym == "sol_memmove_" || sym == "sol_memset_" then
+    match a 2 with
+    | .const n => spillWritable (a 0) n.toNat
+    | .range _ h | .bits _ h _ _ => decide (0 ≤ h) && spillWritable (a 0) h.toNat
+    | _ => false
+  else if sym == "sol_memcmp_" then spillWritable (a 3) 4
+  else if sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" then
+    spillWritable (a 2) 32
+  else if sym == "sol_secp256k1_recover" then spillWritable (a 3) 64
+  else if sym == "sol_get_clock_sysvar" then spillWritable (a 0) 40
+  else if sym == "sol_get_rent_sysvar" then spillWritable (a 0) 24
+  else if sym == "sol_create_program_address" then spillWritable (a 3) 32
+  else if sym == "sol_try_find_program_address" then
+    spillWritable (a 3) 32 && spillWritable (a 4) 1
+  else if sym == "sol_get_return_data" then
+    match a 1 with
+    | .const n => n == 0 || (spillWritable (a 0) n.toNat && spillWritable (a 2) 32)
+    | .range _ h | .bits _ h _ _ =>
+        decide (0 ≤ h) && (h == 0 || (spillWritable (a 0) h.toNat && spillWritable (a 2) 32))
+    | _ => false
+  else false
 def checkSpillStmt (sp frameLo : Int) (stackAllocBytes : Nat) (preEnv postEnv : SpillEnv) (s : Stmt) : Bool :=
   let writeOk := match s with
     | .store sz b o _ | .storeImm sz b o _ => spillWritable (spillShiftAddr sp (preEnv.get b) o) (rodataStride sz)
     | .storeStack sz o _ | .storeStackImm sz o _ =>
         spillWritable (spillFrameSlot sp frameLo stackAllocBytes o) (rodataStride sz)
+    | .syscall _ sym args => checkSpillSyscallWrites preEnv sym args
     | _ => true
   writeOk && (spillStmtEnv sp frameLo stackAllocBytes preEnv s).le postEnv
 private theorem spillEnvModels_set (sp frameLo : Int) (env : SpillEnv) (st : IRState)
@@ -324,6 +354,33 @@ theorem spillStore_disjoint_spills (sp frameLo : Int) (stackAllocBytes : Nat)
   simp only [checkSpillStmt, Bool.and_eq_true] at hCheck
   exact spillWritable_disjoint_spills sp frameLo _ _ (rodataStride sz) hFrame
     (spillShiftAddr_sound sp frameLo (preEnv.get base) (st.vregs base) off (hPre.2 base)) hCheck.1
+/-- Bridge from `spillRegionDisjointFromSpills` to frame-level `¬ inFrameSpill`:
+    every byte of a non-wrapping region disjoint from `[STACK_MEM_LO, frameLo)` lies strictly
+    outside any stack frame's spill slots when `STACK_MEM_LO + total ≤ sp` and `sp - base ≤ frameLo`. -/
+theorem spillRegionDisjointFromSpills_not_inFrameSpill (spInt frameLo : Int)
+    (addr : UInt64) (n : Nat) (sp : UInt64) (base total : Nat) (i : Nat)
+    (hi : i < n) (hDisj : spillRegionDisjointFromSpills spInt frameLo addr n)
+    (hNoWrap : addr.toNat + n ≤ 2 ^ 64)
+    (hSpLo : 0x200000000 + total ≤ sp.toNat)
+    (hSpHi : (sp.toNat : Int) - (base : Int) ≤ frameLo)
+    (hTot : total ≤ 4096) :
+    ¬ ProgramRefinement.inFrameSpill sp base total (addr + UInt64.ofNat i) := by
+  intro ⟨off, k, hoLo, hoHi, hk, hEq⟩
+  have hSpLt : sp.toNat < 2 ^ 64 := sp.toNat_lt
+  have hMid := toNat_add_signExt16 sp off (by omega) (by omega)
+  have hRhs : ((sp + signExt16 off + UInt64.ofNat k).toNat : Int) =
+      (sp.toNat : Int) + off.toInt + k := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show k < 2 ^ 64 by omega),
+      Nat.mod_eq_of_lt (by omega)]
+    omega
+  have hLhs : ((addr + UInt64.ofNat i).toNat : Int) = (addr.toNat : Int) + i := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega),
+      Nat.mod_eq_of_lt (by omega)]
+    omega
+  have hEqNat := congrArg (fun x : UInt64 => (x.toNat : Int)) hEq
+  rw [hLhs, hRhs] at hEqNat
+  have hD := hDisj i hi
+  omega
 /-! ## 4. Block-Entry / CFG Edge Transfer (`checkSpillEdge`, `spillBlockEntry_sound`) -/
 def bindSpillParams (env : SpillEnv) (params args : Array VReg) : SpillEnv :=
   (params.toList.zip (args.toList.map env.get)).foldl (fun acc kv => acc.set kv.1 kv.2) env
@@ -416,31 +473,39 @@ private def wE0 : SpillEnv := ⟨[(0, .inputPtr 0 0)]⟩
 private def wJ : SpillEnv := ⟨[(4, .inputPtr 0 16), (1, .const 16)]⟩
 private def wP : SpillEnv := ⟨[(5, .range 0 100), (4, .inputPtr 0 16), (1, .const 16)]⟩
 private def wSum : SpillCallSummary := ⟨#[10], ⟨[(10, .inputPtr 0 16)]⟩, .range 0 100⟩
-/-- Multi-block witness: pointer arithmetic + 2-way branch join + spill-disjoint store + call/return. -/
+/-- Multi-block witness: pointer arithmetic + 2-way branch join + spill-disjoint store + call/return,
+    with non-tautological `frameLo = STACK_MEM_HI = 0x300000000`. -/
 theorem witness_multiblock_sound (st0 st1 st2 st3 : IRState) (takeLeft : Bool)
-    (retVal : UInt64) (retMem : UInt64 → UInt8) (h0 : SpillEnvModels 0x200001000 0x200000000 wE0 st0)
+    (retVal : UInt64) (retMem : UInt64 → UInt8) (h0 : SpillEnvModels 0x200001000 0x300000000 wE0 st0)
     (hS1 : evalIRStmt (.constImm 1 16) st0 = some st1) (hS2 : evalIRStmt (.binOp .add64 2 0 1) st1 = some st2)
     (hStore : evalIRStmt (.store .b8 4 0 1) (bindBlockParams #[4] (if takeLeft then #[2] else #[0]) st2) = some st3)
-    (hRet : wSum.calleeRetVal.Models 0x200002000 0x200001000 retVal) :
+    (hRet : wSum.calleeRetVal.Models 0x200002000 0x300000000 retVal) :
     let stJ := bindBlockParams #[4] (if takeLeft then #[2] else #[0]) st2
-    SpillEnvModels 0x200001000 0x200000000 wP (returnToCallerState st3 (some 5) retVal retMem) ∧
-    spillRegionDisjointFromSpills 0x200001000 0x200000000 (stJ.vregs 4 + signExt16 0) 8 := by
-  have hE1 : SpillEnvModels 0x200001000 0x200000000 ⟨[(1, .const 16), (0, .inputPtr 0 0)]⟩ st1 :=
+    SpillEnvModels 0x200001000 0x300000000 wP (returnToCallerState st3 (some 5) retVal retMem) ∧
+    spillRegionDisjointFromSpills 0x200001000 0x300000000 (stJ.vregs 4 + signExt16 0) 8 := by
+  have hE1 : SpillEnvModels 0x200001000 0x300000000 ⟨[(1, .const 16), (0, .inputPtr 0 0)]⟩ st1 :=
     spillTransfer_sound _ _ 64 wE0 _ _ _ _ h0 hS1 (by decide)
-  have h2 : SpillEnvModels 0x200001000 0x200000000 ⟨[(2, .inputPtr 16 16), (1, .const 16), (0, .inputPtr 0 0)]⟩ st2 :=
+  have h2 : SpillEnvModels 0x200001000 0x300000000 ⟨[(2, .inputPtr 16 16), (1, .const 16), (0, .inputPtr 0 0)]⟩ st2 :=
     spillTransfer_sound _ _ 64 _ _ _ _ _ hE1 hS2 (by decide)
-  have hJ : SpillEnvModels 0x200001000 0x200000000 wJ (bindBlockParams #[4] (if takeLeft then #[2] else #[0]) st2) := by
+  have hJ : SpillEnvModels 0x200001000 0x300000000 wJ (bindBlockParams #[4] (if takeLeft then #[2] else #[0]) st2) := by
     cases takeLeft
     · exact spillBlockEntry_sound _ _ _ _ #[4] #[0] st2 h2 (by decide)
     · exact spillBlockEntry_sound _ _ _ _ #[4] #[2] st2 h2 (by decide)
-  exact ⟨spillReturn_sound 0x200001000 0x200002000 0x200001000 0x200000000 wJ wP (some 5) #[4] wSum st3
+  exact ⟨spillReturn_sound 0x200001000 0x200002000 0x300000000 0x300000000 wJ wP (some 5) #[4] wSum st3
       retVal retMem (spillTransfer_sound _ _ 64 wJ wJ _ _ _ hJ hStore (by decide)) hRet (by decide),
     spillStore_disjoint_spills _ _ 64 wJ wJ .b8 4 1 0 _ (by omega) hJ (by decide)⟩
-/-- Negative tests: unsound join narrowing, unsafe store, invalid transfer, and unsound call return. -/
+/-- Negative tests: unsound join narrowing, unsafe store, invalid transfer, syscall invalidation/writes,
+    and unsound call return. -/
 theorem negative_unsound_rejected :
     checkSpillEdge ⟨[(0, .inputPtr 0 16)]⟩ ⟨[(4, .inputPtr 8 16)]⟩ #[4] #[0] = false ∧
-    checkSpillStmt 0x200001000 0x200000000 64 ⟨[(0, .unknown)]⟩ ⟨[(0, .unknown)]⟩ (.store .b8 0 0 0) = false ∧
-    checkSpillStmt 0x200001000 0x200000000 64 ⟨[]⟩ ⟨[(1, .range 0 3)]⟩ (.constImm 1 5) = false ∧
+    checkSpillStmt 0x200001000 0x300000000 64 ⟨[(0, .unknown)]⟩ ⟨[(0, .unknown)]⟩ (.store .b8 0 0 0) = false ∧
+    checkSpillStmt 0x200001000 0x300000000 64 ⟨[]⟩ ⟨[(1, .range 0 3)]⟩ (.constImm 1 5) = false ∧
+    checkSpillStmt 0x200001000 0x300000000 64 ⟨[(0, .inputPtr 0 0)]⟩ ⟨[(0, .inputPtr 0 0)]⟩
+      (.syscall (some 0) "sol_log_64_" #[]) = false ∧
+    checkSpillStmt 0x200001000 0x300000000 64 ⟨[(0, .unknown), (2, .const 8)]⟩ ⟨[]⟩
+      (.syscall none "sol_memcpy_" #[0, 1, 2]) = false ∧
+    checkSpillStmt 0x200001000 0x300000000 64 ⟨[]⟩ ⟨[]⟩
+      (.syscall none "sol_invoke_signed_c" #[]) = false ∧
     checkSpillCallSummary 0x200001000 0x200002000 ⟨[]⟩ ⟨[(5, .range 0 10)]⟩ (some 5) #[]
       ⟨#[], ⟨[]⟩, .unknown⟩ = false := by decide
 open Lean Elab Command in

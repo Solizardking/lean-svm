@@ -666,7 +666,7 @@ theorem resolveDefaultCpiInfos_splTransferChecked_of_metas4
     · rw [hEqD] at hRes
       have hRes2 : resolveDefaultCpiInfos mem inv = some [src, mint, src, auth'] := by
         unfold resolveDefaultCpiInfos at hRes ⊢
-        have hCond : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+        have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
           simp [hMLen, hMPtr]
         have h4 : (4 : UInt64).toNat = 4 := rfl
         rw [hCond, hMLen, h4, hInfos] at hRes ⊢

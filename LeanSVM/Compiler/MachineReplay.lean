@@ -291,16 +291,29 @@ theorem MachineReplay.labelsUnique (r : MachineReplay)
   have hl2 := checkLabels_sound r.whole _ f2.offset (hWholeEq f2 hf2 ▸ f2.hLabels) i2 name h2
   exact Option.some.inj (hl1.symm.trans hl2)
 
+/-- Standalone pre-construction emission equality: `certifiedInsns` equals the sequential
+    concatenation of each replayed function's certificate-emitted code, without requiring a
+    pre-built `MachineReplay` (allowing downstream drivers to discharge `MachineReplay.hWhole`). -/
+theorem certifiedInsns_eq_foldl (prog : Program) (entryReplay : FunctionReplay)
+    (helperReplays : List FunctionReplay)
+    (hEntryFunc : entryReplay.func = prog.entry)
+    (hHelpersFunc : helperReplays.map (·.func) = prog.helpers.toList) :
+    certifiedInsns prog entryReplay.fc (helperReplays.map (·.fc)) =
+      helperReplays.foldl
+        (fun acc hr => acc ++ generateFuncCodeWithAlloc hr.fc.func hr.fc.alloc)
+        (generateFuncCodeWithAlloc entryReplay.fc.func entryReplay.fc.alloc) := by
+  unfold certifiedInsns
+  rw [← hHelpersFunc, ← hEntryFunc, entryReplay.emission_eq]
+  exact foldl_emission_eq helperReplays _
+
 /-- Exact certified emission equality: `certifiedInsns` equals the sequential concatenation
     of each replayed function's certificate-emitted code. -/
 theorem MachineReplay.emission_eq (r : MachineReplay) :
     certifiedInsns r.prog r.entryReplay.fc (r.helperReplays.map (·.fc)) =
       r.helperReplays.foldl
         (fun acc hr => acc ++ generateFuncCodeWithAlloc hr.fc.func hr.fc.alloc)
-        (generateFuncCodeWithAlloc r.entryReplay.fc.func r.entryReplay.fc.alloc) := by
-  unfold certifiedInsns
-  rw [← r.hHelpersFunc, ← r.hEntryFunc, r.entryReplay.emission_eq]
-  exact foldl_emission_eq r.helperReplays _
+        (generateFuncCodeWithAlloc r.entryReplay.fc.func r.entryReplay.fc.alloc) :=
+  certifiedInsns_eq_foldl r.prog r.entryReplay r.helperReplays r.hEntryFunc r.hHelpersFunc
 
 /-- End-to-end operational soundness lifted directly from `MachineReplay` to
     `ProgramEndToEnd.validateMachineProgram_sound`. -/

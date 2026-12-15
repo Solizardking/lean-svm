@@ -43,7 +43,7 @@ theorem transferChecked_mismatched_meta1_missing_fails
     (hM1Missing : ∀ info ∈ inv.infos, memEq32 mem info.keyPtr m1.pubkeyPtr = false) :
     defaultCpiHandler mem inv = (1, mem) := by
   have hPtrBeq : (inv.metasPtr == 0) = false := beq_false_of_ne hMetasPtr
-  have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     rw [hMetasLen, hPtrBeq]
     decide
   have hFindM1 : inv.infos.find? (fun info => memEq32 mem info.keyPtr m1.pubkeyPtr) = none := by
@@ -82,7 +82,7 @@ theorem transferChecked_meta1_wrong_account_fails
   have hNotSys := isSplTokenV1_not_system mem inv hSpl
   have hSplRaw := isSplTokenV1_raw mem inv hSpl
   have hPtrBeq : (inv.metasPtr == 0) = false := beq_false_of_ne hMetasPtr
-  have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     rw [hMetasLen, hPtrBeq]
     decide
   have hFindM0 : inv.infos.find? (fun info => memEq32 mem info.keyPtr m0.pubkeyPtr) = some src := by
@@ -206,7 +206,7 @@ theorem splTransfer_reordered_infos_succeeds
   have hNotSys := isSplTokenV1_not_system mem inv hSpl
   have hSplRaw := isSplTokenV1_raw mem inv hSpl
   have hPtrBeq : (inv.metasPtr == 0) = false := beq_false_of_ne hMetasPtr
-  have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     rw [hMetasLen, hPtrBeq]
     decide
   have hRes : resolveDefaultCpiInfos mem inv = some [src, dst, auth] := by
@@ -278,7 +278,7 @@ theorem splTransfer_deduplicated_self_transfer_succeeds
   have hNotSys := isSplTokenV1_not_system mem inv hSpl
   have hSplRaw := isSplTokenV1_raw mem inv hSpl
   have hPtrBeq : (inv.metasPtr == 0) = false := beq_false_of_ne hMetasPtr
-  have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     rw [hMetasLen, hPtrBeq]
     decide
   have hRes : resolveDefaultCpiInfos mem inv = some [acc, acc, auth] := by
@@ -302,6 +302,20 @@ theorem splTransfer_deduplicated_self_transfer_succeeds
     memEq32_self, bne_self_eq_false,
     hOwnerMatch, hNoDel, show ((0 : UInt32) == 1) = false by decide,
     hNotSrcLt, Bool.and_self, Bool.false_and, Bool.not_true]
+
+/-- Issue #75 regression 5: `resolveDefaultCpiInfos` rejects `inv.metasLen > 255`
+matching `cpiPrivilegesValid` and Agave's 255-account limit. -/
+theorem resolveDefaultCpiInfos_metasLen_gt_255_none
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hTooMany : inv.metasLen > 255) :
+    resolveDefaultCpiInfos mem inv = none ∧ defaultCpiHandler mem inv = (1, mem) := by
+  have hGt : decide (inv.metasLen > 255) = true := decide_eq_true hTooMany
+  have hRes : resolveDefaultCpiInfos mem inv = none := by
+    unfold resolveDefaultCpiInfos
+    simp [hGt]
+  refine ⟨hRes, ?_⟩
+  unfold defaultCpiHandler
+  rw [hRes]
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM

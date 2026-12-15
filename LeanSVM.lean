@@ -45,3 +45,8 @@ import LeanSVM.Compiler.ExecutionContractRegression
 import LeanSVM.Compiler.RuntimeFrameSafety
 import LeanSVM.Compiler.MachineReplay
 import LeanSVM.Compiler.SpillTransfer
+import LeanSVM.Compiler.SpillReachability
+import LeanSVM.Compiler.ElfReplay
+import LeanSVM.Compiler.CertificateReify
+import LeanSVM.Compiler.CertificateExport
+import LeanSVM.Compiler.LowerReachSafety

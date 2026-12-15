@@ -1246,7 +1246,7 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
       have size := input.sourceSize
       rw [eq, input.mintSize] at size
       contradiction
-    have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+    have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
       simp [invCount, invMetas, metaPtr]
     have hSrcFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
       simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
@@ -1824,7 +1824,7 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     have srcMint : memEq32 pre.mem src.keyPtr mint.keyPtr = false :=
       Bool.eq_false_iff.mpr fun h =>
         input.srcMintDistinct ((keyEq _ _ (hdr _ (by simp)) (hdr _ (by simp))).mp h)
-    have hGuard : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+    have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
       simp [invCount, invMetas, metaPtr]
     have hSrcFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
       simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]

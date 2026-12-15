@@ -424,6 +424,7 @@ private theorem pairwise_memEq32_unique (mem : UInt64 → UInt8) :
     align 1-to-1 with `inv.infos`, `resolveDefaultCpiInfos mem inv = some inv.infos`. -/
 theorem resolveDefaultCpiInfos_aligned (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hPtr : inv.metasLen ≠ 0 → inv.metasPtr ≠ 0)
+    (hLenBound : inv.metasLen ≤ 255)
     (hPairwise : inv.infos.Pairwise (fun a b => memEq32 mem a.keyPtr b.keyPtr = false))
     (hLen : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length = inv.infos.length)
     (hAlign : ∀ (i : Nat) (hi : i < inv.infos.length)
@@ -460,7 +461,13 @@ theorem resolveDefaultCpiInfos_aligned (mem : UInt64 → UInt8) (inv : CpiInvoca
         unfold resolveCpiMetaInfos
         rw [hFind, hTail]
   unfold resolveDefaultCpiInfos
-  have hCond : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
+    have hNotGt : decide (inv.metasLen > 255) = false := by
+      rw [decide_eq_false_iff_not]
+      change ¬ (255 < inv.metasLen.toNat)
+      have hLe : inv.metasLen.toNat ≤ 255 := hLenBound
+      omega
+    rw [hNotGt, Bool.or_false]
     cases hL : (inv.metasLen != 0)
     · rfl
     · simp only [Bool.true_and, beq_eq_false_iff_ne]
@@ -479,7 +486,7 @@ theorem resolveDefaultCpiInfos_metas1 (mem : UInt64 → UInt8) (inv : CpiInvocat
     (hM0 : memEq32 mem a.keyPtr (memReadU64 mem inv.metasPtr) = true) :
     resolveDefaultCpiInfos mem inv = some [a] := by
   unfold resolveDefaultCpiInfos
-  have hCond : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     simp [hMLen, hMPtr]
   rw [hCond, hMLen, hInfos]
   simp [decodeCpiMetas, resolveCpiMetaInfos, hM0]
@@ -495,7 +502,7 @@ theorem resolveDefaultCpiInfos_metas2_any (mem : UInt64 → UInt8) (inv : CpiInv
     ∃ b', (b' = a ∨ b' = b) ∧ memEq32 mem b'.keyPtr b.keyPtr = true ∧
       resolveDefaultCpiInfos mem inv = some [a, b'] := by
   unfold resolveDefaultCpiInfos
-  have hCond : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     simp [hMLen, hMPtr]
   rw [hCond, hMLen, hInfos]
   cases ha1 : memEq32 mem a.keyPtr (memReadU64 mem (inv.metasPtr + 16)) with
@@ -583,7 +590,7 @@ theorem resolveDefaultCpiInfos_metas4_any (mem : UInt64 → UInt8) (inv : CpiInv
   refine ⟨b', c', d', by simpa using hbMem, by simpa using hcMem, by simpa using hdMem,
     hbEq, hcEq, hdEq, ?_⟩
   unfold resolveDefaultCpiInfos
-  have hCond : (inv.metasLen != 0 && inv.metasPtr == 0) = false := by
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
     simp [hMLen, hMPtr]
   have h4 : (4 : UInt64).toNat = 4 := rfl
   rw [hCond, hMLen, h4, hInfos]

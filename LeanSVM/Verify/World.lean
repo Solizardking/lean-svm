@@ -1123,10 +1123,12 @@ inductive ChainStep (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat)
       (hSlot : c.slot.toNat ≤ c'.slot.toNat) :
       ChainStep progId entrypoint isOffCurve isProgPda allowedSigners c c'
@@ -1142,25 +1144,29 @@ theorem externalTx_pda_vault_non_debit
       a.isInitSplTokenV1 →
       ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
       (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+      (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
       ∃ a', c'.accts k = some a' ∧
         a'.isInitSplTokenV1 ∧
         a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
         a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+        a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
         a.splAmount.toNat ≤ a'.splAmount.toNat)
     {vaultKey : Pubkey} {a : ChainAcct}
     (hVault : c.accts vaultKey = some a)
     (hInit : a.isInitSplTokenV1)
     (hOff : isOffCurve a.splOwner)
     (hPda : isProgPda a.splOwner)
-    (hNoDel : a.splDelegateOpt = 0) :
+    (hNoDel : a.splDelegateOpt = 0)
+    (hNoClose : a.splCloseAuthOpt = 0) :
     ∃ a', c'.accts vaultKey = some a' ∧
       a'.isInitSplTokenV1 ∧
       a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
       a'.splDelegateOpt = 0 ∧
+      a'.splCloseAuthOpt = 0 ∧
       a.splAmount.toNat ≤ a'.splAmount.toNat := by
-  rcases hSplAuth vaultKey a hVault hInit (Or.inl ⟨hOff, hPda⟩) (Or.inl hNoDel) with
-    ⟨a', hEq, hInit', hMint, hOwn, hDelOpt, _, hBal⟩
-  exact ⟨a', hEq, hInit', hMint, hOwn, by rw [hDelOpt, hNoDel], hBal⟩
+  rcases hSplAuth vaultKey a hVault hInit (Or.inl ⟨hOff, hPda⟩) (Or.inl hNoDel) (Or.inl hNoClose) with
+    ⟨a', hEq, hInit', hMint, hOwn, hDelOpt, _, hClsOpt, _, hBal⟩
+  exact ⟨a', hEq, hInit', hMint, hOwn, by rw [hDelOpt, hNoDel], by rw [hClsOpt, hNoClose], hBal⟩
 
 /-- Arbitrary finite multi-transaction trace over the persistent Account-Database `Chain`. -/
 inductive ChainTrace (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
@@ -1217,10 +1223,12 @@ theorem chainTrace_preserves {progId : Pubkey} {entrypoint : Ptr → SolanaM Uni
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat) →
       c.slot.toNat ≤ c'.slot.toNat →
       Inv c')

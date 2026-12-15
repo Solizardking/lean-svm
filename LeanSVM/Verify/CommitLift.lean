@@ -1844,9 +1844,11 @@ theorem extendedChainTrace_universal_acct_pred_of_writesWithin
       (∀ k a, c.accts k = some a → a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧ a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat) →
       c.slot.toNat ≤ c'.slot.toNat →
       ∀ k a', c'.accts k = some a' → Inv k a')

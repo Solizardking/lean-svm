@@ -33,9 +33,11 @@ abbrev ExtSplAuthRule (isOffCurve : IsOffCurvePda) (isProgPda allowedSigners : P
   ∀ k a, c.accts k = some a → a.isInitSplTokenV1 →
     ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
     (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+    (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
     ∃ a', c'.accts k = some a' ∧ a'.isInitSplTokenV1 ∧
       a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
       a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+      a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
       a.splAmount.toNat ≤ a'.splAmount.toNat
 abbrev TargetTxPres (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
     (isOffCurve : IsOffCurvePda) (allowedSigners : Pubkey → Prop) (Inv : Chain → Prop) : Prop :=
@@ -209,23 +211,25 @@ structure VaultSolvencyCfg where
 def VaultSolvencyInv (cfg : VaultSolvencyCfg) (c : Chain) : Prop :=
   ∃ st v, c.accts cfg.stateKey = some st ∧ cfg.statePred st ∧
     c.accts cfg.vaultKey = some v ∧ v.isInitSplTokenV1 ∧
-    v.splOwner = cfg.vaultAuth ∧ v.splDelegateOpt = 0 ∧ cfg.liability st ≤ v.splAmount.toNat
+    v.splOwner = cfg.vaultAuth ∧ v.splDelegateOpt = 0 ∧ v.splCloseAuthOpt = 0 ∧
+    cfg.liability st ≤ v.splAmount.toNat
 theorem VaultSolvencyInv.of_accts_eq {cfg : VaultSolvencyCfg} {c c' : Chain}
     (hAccts : c'.accts = c.accts) (hInv : VaultSolvencyInv cfg c) :
     VaultSolvencyInv cfg c' := by
-  obtain ⟨st, v, hSt, hP, hV, hInit, hOwn, hDel, hSolv⟩ := hInv
+  obtain ⟨st, v, hSt, hP, hV, hInit, hOwn, hDel, hCls, hSolv⟩ := hInv
   exact ⟨st, v, (tick_acct_eq hAccts _).trans hSt, hP, (tick_acct_eq hAccts _).trans hV,
-    hInit, hOwn, hDel, hSolv⟩
+    hInit, hOwn, hDel, hCls, hSolv⟩
 theorem VaultSolvencyInv.of_externalTx {cfg : VaultSolvencyCfg}
     {allowedSigners : Pubkey → Prop} {c c' : Chain}
     (hProgOwned : ExtProgOwnedRule cfg.progId c c')
     (hSplAuth : ExtSplAuthRule cfg.isOffCurve cfg.isProgPda allowedSigners c c')
     (hInv : VaultSolvencyInv cfg c) : VaultSolvencyInv cfg c' := by
-  obtain ⟨st, v, hSt, hP, hV, hInit, hVaultOwn, hDel, hSolv⟩ := hInv
+  obtain ⟨st, v, hSt, hP, hV, hInit, hVaultOwn, hDel, hCls, hSolv⟩ := hInv
   obtain ⟨st', hSt', hDE, _⟩ := externalTx_progOwned_dataOwnerEq hProgOwned hSt (cfg.hOwn st hP)
-  obtain ⟨v', hV', hInit', _, hOwn', hDel', hBal⟩ :=
-    externalTx_pda_vault_non_debit hSplAuth hV hInit (hVaultOwn ▸ cfg.hOff) (hVaultOwn ▸ cfg.hPda) hDel
-  refine ⟨st', v', hSt', cfg.hData hDE hP, hV', hInit', hOwn'.trans hVaultOwn, hDel', ?_⟩
+  obtain ⟨v', hV', hInit', _, hOwn', hDel', hCls', hBal⟩ :=
+    externalTx_pda_vault_non_debit hSplAuth hV hInit (hVaultOwn ▸ cfg.hOff)
+      (hVaultOwn ▸ cfg.hPda) hDel hCls
+  refine ⟨st', v', hSt', cfg.hData hDE hP, hV', hInit', hOwn'.trans hVaultOwn, hDel', hCls', ?_⟩
   rw [← cfg.hLiab hDE]
   exact Nat.le_trans hSolv hBal
 

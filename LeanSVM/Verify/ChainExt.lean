@@ -833,9 +833,11 @@ def AgaveExternalEffects (progId : Pubkey) (isOffCurve : IsOffCurvePda)
   (∀ k a, c.accts k = some a → a.isInitSplTokenV1 →
     ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
     (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+    (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
     ∃ a', c'.accts k = some a' ∧ a'.isInitSplTokenV1 ∧
       a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
       a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+      a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
       a.splAmount.toNat ≤ a'.splAmount.toNat) ∧
   c.slot.toNat ≤ c'.slot.toNat
 
@@ -940,10 +942,12 @@ inductive ExtendedChainStep (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat)
       (hSlot : c.slot.toNat ≤ c'.slot.toNat) :
       ExtendedChainStep progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas c c'
@@ -1030,10 +1034,12 @@ theorem extendedChainTrace_preserves_of_handler
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat) →
       c.slot.toNat ≤ c'.slot.toNat →
       Inv c')

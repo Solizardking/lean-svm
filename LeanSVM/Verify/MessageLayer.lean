@@ -368,7 +368,7 @@ structure AgaveExternalIxStep (extProgId : Pubkey) (isOffCurve : IsOffCurvePda)
     ∃ signers : List Pubkey,
       ExternalSignersValid isOffCurve isProgPda allowedSigners signers ∧
       (∀ k a, c.accts k = some a → a.isInitSplTokenV1 →
-        SplTokenV1AcctRule signers a (c'.accts k))
+        SplTokenV1AcctRuleFull signers a (c'.accts k))
 
 private theorem agaveExternalIxStep_derives_splAuth
     {extProgId : Pubkey} {isOffCurve : IsOffCurvePda}
@@ -377,21 +377,26 @@ private theorem agaveExternalIxStep_derives_splAuth
     ∀ k a, c.accts k = some a → a.isInitSplTokenV1 →
       ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
       (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+      (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
       ∃ a', c'.accts k = some a' ∧ a'.isInitSplTokenV1 ∧
         a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
         a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+        a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
         a.splAmount.toNat ≤ a'.splAmount.toNat := by
-  intro k a hGet hInit hOwnNoSign hDelNoSign
+  intro k a hGet hInit hOwnNoSign hDelNoSign hCloseNoSign
   by_cases hSplProg : extProgId = splTokenProgId
   · obtain ⟨signers, hSigsValid, hRule⟩ := hExt.splTokenRule hSplProg
-    rcases hRule k a hGet hInit with hCredit | hOwnIn | ⟨hDelNz, hDelIn⟩
+    rcases hRule k a hGet hInit with hCredit | hOwnIn | ⟨hDelNz, hDelIn⟩ | ⟨hClsNz, hClsIn⟩
     · exact hCredit
     · exact absurd hOwnNoSign (hSigsValid a.splOwner hOwnIn)
     · rcases hDelNoSign with hDelZero | hDelCannot
       · exact absurd hDelZero hDelNz
       · exact absurd hDelCannot (hSigsValid a.splDelegate hDelIn)
+    · rcases hCloseNoSign with hClsZero | hClsCannot
+      · exact absurd hClsZero hClsNz
+      · exact absurd hClsCannot (hSigsValid a.splCloseAuth hClsIn)
   · obtain ⟨lam', _, hPost⟩ := hExt.ownerRule k a hGet (by rw [hInit.1]; exact Ne.symm hSplProg)
-    exact ⟨{ a with lamports := lam' }, hPost, hInit, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+    exact ⟨{ a with lamports := lam' }, hPost, hInit, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
 
 /-- **DERIVED THEOREM (`agaveExternalIxStep_implies_extendedChainStep`, W3)**:
     For ANY `extProgId ≠ progId`, `AgaveExternalIxStep` derives `ExtendedChainStep.externalTx`! -/
@@ -881,9 +886,12 @@ theorem agaveExternalIxStep_splDonation_witness :
         refine ⟨vaultPost, by simp [c1, mkOneAcctChain, vaultPost, h1],
           ⟨rfl, by simp [vaultPost, mkDemoSplVaultData, ByteArray.size],
             by change byteArrayRead (mkDemoSplVaultData 150) 108 = 1
-               rw [byteArrayRead_mkDemoSplVaultData 150 108 (by decide)]; rfl⟩,
+               rw [byteArrayRead_mkDemoSplVaultData 150 108 (by decide)]
+               rfl⟩,
           hSamePk 0 (by decide) (fun j hj => by omega), hSamePk 32 (by decide) (fun j hj => by omega),
-          hSameU32 72 (by decide) (fun j hj => by omega), hSamePk 76 (by decide) (fun j hj => by omega), hAmtLe⟩
+          hSameU32 72 (by decide) (fun j hj => by omega), hSamePk 76 (by decide) (fun j hj => by omega),
+          hSameU32 129 (by decide) (fun j hj => by omega), hSamePk 133 (by decide) (fun j hj => by omega),
+          hAmtLe⟩
       · simp only [h1, ↓reduceIte] at hGet; cases hGet
   exact ⟨hStep, agaveExternalIxStep_implies_extendedChainStep (by decide) hStep⟩
 

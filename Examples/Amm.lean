@@ -758,7 +758,7 @@ private theorem transferGeometry_of_slot_agree {c : Chain} {metas : List TxAccMe
     (b : TxSlotBundle c metas signers ix progId n) {s : SvmState}
     {iTok iSrc iMint iDst iAuth : Fin n}
     (hNdT : b.nonDup iTok = true) (hNdS : b.nonDup iSrc = true) (hNdM : b.nonDup iMint = true)
-    (hNdD : b.nonDup iDst = true) (hNdA : b.nonDup iAuth = true)
+    (hNdD : b.nonDup iDst = true) (hNdA : b.nonDup iAuth = true) (hNeSD : iSrc ≠ iDst)
     (hTokId : b.key iTok = splTokenProgId)
     (hAgreeT : ∀ x, (b.slotPtr iTok.val).toNat ≤ x.toNat →
       x.toNat < (b.slotPtr iTok.val).toNat + 88 → s.mem x = b.sPre.mem x)
@@ -805,7 +805,22 @@ private theorem transferGeometry_of_slot_agree {c : Chain} {metas : List TxAccMe
         unfold inSpan at hx
         exact hAgreeD x (by omega) (by omega))
     exact hL.trans hD.2.2.2.2.2.2.1
-  refine ⟨hT.1, by omega, hTokKey, hS.1, ?_, hD.1, ?_, hM.1, by omega, hA.1, by omega⟩
+  have hNeKey : accKey s (b.slotPtr iSrc.val) ≠ accKey s (b.slotPtr iDst.val) := by
+    have hKPS := keyPtr_toNat_of_lt (a := b.slotPtr iSrc.val) (by omega)
+    have hKPD := keyPtr_toNat_of_lt (a := b.slotPtr iDst.val) (by omega)
+    have h32 : (32 : UInt64).toNat = 32 := rfl
+    have hKS := readPubkey_eq_of_memEqRange (s1 := s) (s2 := b.sPre)
+      (a := AccountView.keyPtr (b.slotPtr iSrc.val)) (by omega) (fun x hx => by
+        unfold inSpan at hx
+        exact hAgreeS x (by omega) (by omega))
+    have hKD := readPubkey_eq_of_memEqRange (s1 := s) (s2 := b.sPre)
+      (a := AccountView.keyPtr (b.slotPtr iDst.val)) (by omega) (fun x hx => by
+        unfold inSpan at hx
+        exact hAgreeD x (by omega) (by omega))
+    intro hEq
+    apply b.key_ne hNeSD hNdS hNdD
+    exact (hS.2.2.2.1.symm.trans hKS.symm).trans (hEq.trans (hKD.trans hD.2.2.2.1))
+  refine ⟨hT.1, by omega, hTokKey, hS.1, ?_, hD.1, ?_, hM.1, by omega, hA.1, by omega, fun h => absurd h hNeKey⟩
   · rw [hLenS, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega
   · rw [hLenD, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega
 
@@ -849,12 +864,12 @@ theorem entrypoint_swap_dir0_spl_v2
       (∃ sMid1 sCpi1 sCpi2,
         SplTransferPostGen sMid1 sCpi1 (b.slotPtr 7) (b.slotPtr 3) (b.slotPtr 5)
           (b.slotPtr 0) amtIn ∧
-        SplTransferPrivileges sMid1 (b.slotPtr 7) (b.slotPtr 5) (b.slotPtr 0) ∧
+        SplTransferPrivileges sMid1 (b.slotPtr 7) (b.slotPtr 3) (b.slotPtr 5) (b.slotPtr 0) ∧
         (splBalance sCpi1 (b.slotPtr 7)).toNat + (splBalance sCpi1 (b.slotPtr 5)).toNat =
           (splBalance sMid1 (b.slotPtr 7)).toNat + (splBalance sMid1 (b.slotPtr 5)).toNat ∧
         SplTransferPostGen sCpi1 sCpi2 (b.slotPtr 6) (b.slotPtr 4) (b.slotPtr 8)
           (b.slotPtr 2) amtOut ∧
-        SplSignedPrivileges sCpi1 (b.slotPtr 6) (b.slotPtr 8) (b.slotPtr 2)
+        SplSignedPrivileges sCpi1 (b.slotPtr 6) (b.slotPtr 4) (b.slotPtr 8) (b.slotPtr 2)
           tagPool (AccountView.keyPtr (b.slotPtr 1)) (b.sPre.readU8 (b.dataPtr 1 + offBump)) ∧
         (splBalance sCpi2 (b.slotPtr 6)).toNat + (splBalance sCpi2 (b.slotPtr 8)).toNat =
           (splBalance sCpi1 (b.slotPtr 6)).toNat + (splBalance sCpi1 (b.slotPtr 8)).toNat ∧
@@ -956,7 +971,8 @@ theorem entrypoint_swap_dir0_spl_v2
     exact hFramePre.mem x (fun hor => hor.elim (fun hl => by rw [hSp] at hl; omega) False.elim)
   have hGeo1 : TransferGeometry s₂ (b.slotPtr 9) (b.slotPtr 7) (b.slotPtr 3)
       (b.slotPtr 5) (b.slotPtr 0) := by
-    refine transferGeometry_of_slot_agree b nd9 nd7 nd3 nd5 nd0 (hTokIn (by omega))
+    refine transferGeometry_of_slot_agree b nd9 nd7 nd3 nd5 nd0
+      (Fin.ne_of_val_ne (show (7 : Nat) ≠ 5 from by decide)) (hTokIn (by omega))
       (fun x _ _ => hPreMem x (by have := (b.slot_info nd9).1; omega))
       (fun x _ _ => hPreMem x (by have := (b.slot_info nd7).1; omega))
       (fun x _ _ => hPreMem x (by have := (b.slot_info nd5).1; omega))
@@ -1004,7 +1020,8 @@ theorem entrypoint_swap_dir0_spl_v2
     exact hEq.trans (hPreMem x (by have := (b.slot_info hNdJ).1; omega))
   have hGeo2 : TransferGeometry sCpi1 (b.slotPtr 10) (b.slotPtr 6) (b.slotPtr 4)
       (b.slotPtr 8) (b.slotPtr 2) := by
-    refine transferGeometry_of_slot_agree b nd10 nd6 nd4 nd8 nd2 (hTokOut (by omega))
+    refine transferGeometry_of_slot_agree b nd10 nd6 nd4 nd8 nd2
+      (Fin.ne_of_val_ne (show (6 : Nat) ≠ 8 from by decide)) (hTokOut (by omega))
       (hAgreeCpi1 tokOutSlot ⟨Fin.ne_of_val_ne (show (10 : Nat) ≠ 7 from by decide),
         Fin.ne_of_val_ne (show (10 : Nat) ≠ 5 from by decide)⟩ nd10)
       (hAgreeCpi1 vaultOutSlot ⟨Fin.ne_of_val_ne (show (6 : Nat) ≠ 7 from by decide),
@@ -1235,7 +1252,37 @@ theorem entrypoint_swap_dir0_spl_v2
       unfold SplTokenSpecs.accCallerSigner
       rw [hPrivCpi1, hEq]
       exact hPreSig
-    have hPda0 := (privOut.2.2 hNotIn).1
+    have keySlot (j : Fin metas.length) (hnd : b.nonDup j = true) (hne7 : j.val ≠ 7) (hne5 : j.val ≠ 5) :
+        accKey sCpi1 (b.slotPtr j.val) = b.key j := by
+      have hInfJ := b.slot_info hnd
+      have hKP := keyPtr_toNat_of_lt (a := b.slotPtr j.val) (by omega)
+      have h32 : (32 : UInt64).toNat = 32 := rfl
+      have hAgr := hAgreeCpi1 j ⟨Fin.ne_of_val_ne hne7, Fin.ne_of_val_ne hne5⟩ hnd
+      have hK := readPubkey_eq_of_memEqRange (s1 := sCpi1) (s2 := b.sPre)
+        (a := AccountView.keyPtr (b.slotPtr j.val)) (by omega) fun x hx => by
+          unfold inSpan at hx
+          exact hAgr x (by omega) (by omega)
+      exact hK.trans hInfJ.2.2.2.1
+    have kPda : accKey sCpi1 (b.slotPtr 2) = b.key pdaSlot :=
+      keySlot pdaSlot nd2 (show (2 : Nat) ≠ 7 from by decide) (show (2 : Nat) ≠ 5 from by decide)
+    have hPda0 := (privOut.2.2 fun a ha hEq => by
+      rcases List.mem_cons.mp ha with rfl | ha
+      · have hK : b.key vaultOutSlot = b.key pdaSlot :=
+          (keySlot vaultOutSlot nd6 (show (6 : Nat) ≠ 7 from by decide)
+            (show (6 : Nat) ≠ 5 from by decide)).symm.trans (hEq.trans kPda)
+        exact absurd hK (b.key_ne (Fin.ne_of_val_ne (show (6 : Nat) ≠ 2 from by decide)) nd6 nd2)
+      · rcases List.mem_cons.mp ha with rfl | ha
+        · have hK : b.key mintOutSlot = b.key pdaSlot :=
+            (keySlot mintOutSlot nd4 (show (4 : Nat) ≠ 7 from by decide)
+              (show (4 : Nat) ≠ 5 from by decide)).symm.trans (hEq.trans kPda)
+          exact absurd hK (b.key_ne (Fin.ne_of_val_ne (show (4 : Nat) ≠ 2 from by decide)) nd4 nd2)
+        · rcases List.mem_cons.mp ha with rfl | ha
+          · have hK : b.key userOutSlot = b.key pdaSlot :=
+              (keySlot userOutSlot nd8 (show (8 : Nat) ≠ 7 from by decide)
+                (show (8 : Nat) ≠ 5 from by decide)).symm.trans (hEq.trans kPda)
+            exact absurd hK (b.key_ne (Fin.ne_of_val_ne (show (8 : Nat) ≠ 2 from by decide)) nd8 nd2)
+          · rw [List.mem_singleton.mp ha]
+            exact hNotIn).1
     have hCallerCpi1 : sCpi1.callerProgramId = pubkeyToBytes progId :=
       callerIn.trans hPreCaller
     have hPoolKey : readPubkey sCpi1 (AccountView.keyPtr (b.slotPtr 1)) = b.key poolSlot := by

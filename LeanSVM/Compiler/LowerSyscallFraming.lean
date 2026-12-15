@@ -261,7 +261,7 @@ def invocation (m : Memory) (h : SvmMeta) (a : Args) : CpiInvocation :=
     h.callerProgramId h.txDataAllocated h.callerSlotPrivileges
 
 def cpiWindows (m prop : Memory) (h : SvmMeta) (inv : CpiInvocation) :=
-  inv.infos.filterMap (cpiWriteWindowOf m prop inv · (cpiModeOf (SvmState.ofMemMeta m h) inv))
+  (cpiActiveInfos m inv).filterMap (cpiWriteWindowOf m prop inv · (cpiModeOf (SvmState.ofMemMeta m h) inv))
 
 def cpiMemory (m prop : Memory) (h : SvmMeta) (inv : CpiInvocation) : Memory :=
   fun a => if (cpiWindows m prop h inv).any (·.contains a) then prop a else m a
@@ -273,7 +273,7 @@ def cpiReturn (m : Memory) (h : SvmMeta) (inv : CpiInvocation) : List UInt8 × L
 
 def cpiHost (m prop : Memory) (h : SvmMeta) (inv : CpiInvocation) : SvmMeta :=
   { h with
-    txDataAllocated := h.txDataAllocated + cpiTotalDataIncrease m prop inv inv.infos
+    txDataAllocated := h.txDataAllocated + cpiTotalDataIncrease m prop inv (cpiActiveInfos m inv)
     returnData := (cpiReturn m h inv).1
     returnDataProgramId := (cpiReturn m h inv).2
     cpiTrace := h.cpiTrace ++ [inv] }
@@ -284,16 +284,16 @@ The callee proposal is tied to the real handler, not selected independently of e
 structure CpiReady (m prop : Memory) (h : SvmMeta) (a : Args) : Prop where
   pointers : (a.1 == 0 || (a.2.2.1 != 0 && a.2.1 == 0) || a.2.2.1 > 255) = false
   privileges : cpiPrivilegesValid m (invocation m h a) = true
-  infos : cpiAccountInfosValid (invocation m h a) = true
+  infos : cpiAccountInfosValid m (invocation m h a) = true
   baseline : h.cpiBaselineMem = none
   callee : h.cpiHandler m (invocation m h a) = (0, prop)
   committed : (cpiModeOf (SvmState.ofMemMeta m h) (invocation m h a) == .committed &&
     !cpiCommittedWritebackOk m prop (invocation m h a)) = false
-  lengths : cpiDataLensValid m prop (invocation m h a) (invocation m h a).infos = true
+  lengths : cpiDataLensValid m prop (invocation m h a) (cpiActiveInfos m (invocation m h a)) = true
   budget :
-    (h.txDataAllocated + cpiTotalDataIncrease m prop (invocation m h a) (invocation m h a).infos <
+    (h.txDataAllocated + cpiTotalDataIncrease m prop (invocation m h a) (cpiActiveInfos m (invocation m h a)) <
       h.txDataAllocated ||
-    h.txDataAllocated + cpiTotalDataIncrease m prop (invocation m h a) (invocation m h a).infos >
+    h.txDataAllocated + cpiTotalDataIncrease m prop (invocation m h a) (cpiActiveInfos m (invocation m h a)) >
       MAX_TX_DATA_ALLOC) = false
 
 theorem invoke_exact (m prop : Memory) (h : SvmMeta) (a : Args) (hr : CpiReady m prop h a) :
@@ -301,7 +301,7 @@ theorem invoke_exact (m prop : Memory) (h : SvmMeta) (a : Args) (hr : CpiReady m
       some (0, cpiMemory m prop h (invocation m h a), cpiHost m prop h (invocation m h a)) := by
   simp only [solanaSyscallSem, sysInvokeSignedC, hr.pointers, Bool.false_eq_true, ite_false]
   change (match (if !cpiPrivilegesValid m (invocation m h a) ||
-      !cpiAccountInfosValid (invocation m h a) then _ else _ : SvmStep UInt64) with
+      !cpiAccountInfosValid m (invocation m h a) then _ else _ : SvmStep UInt64) with
     | .ok rc s => some (rc, s.mem, s.toMeta)
     | .err _ _ => none) = _
   simp only [hr.privileges, hr.infos, Bool.not_true, Bool.or_self, Bool.false_eq_true, ite_false]
@@ -335,8 +335,8 @@ theorem invoke_observation (priv : Input → UInt64 → Prop) (x : Input)
     (hp : MemAgreeOutside (priv x) prop₁ prop₂)
     (hi : invocation m₁ h a = invocation m₂ h a)
     (hw : cpiWindows m₁ prop₁ h (invocation m₁ h a) = cpiWindows m₂ prop₂ h (invocation m₂ h a))
-    (hg : cpiTotalDataIncrease m₁ prop₁ (invocation m₁ h a) (invocation m₁ h a).infos =
-      cpiTotalDataIncrease m₂ prop₂ (invocation m₂ h a) (invocation m₂ h a).infos)
+    (hg : cpiTotalDataIncrease m₁ prop₁ (invocation m₁ h a) (cpiActiveInfos m₁ (invocation m₁ h a)) =
+      cpiTotalDataIncrease m₂ prop₂ (invocation m₂ h a) (cpiActiveInfos m₂ (invocation m₂ h a)))
     (hd : cpiReturn m₁ h (invocation m₁ h a) = cpiReturn m₂ h (invocation m₂ h a)) :
     ObsEqOutside priv x
       ⟨0, cpiMemory m₁ prop₁ h (invocation m₁ h a), cpiHost m₁ prop₁ h (invocation m₁ h a)⟩
@@ -358,8 +358,8 @@ theorem invoke_calls_agree (priv : Input → UInt64 → Prop) (x : Input)
     (hm : MemAgreeOutside (priv x) m₁ m₂) (hp : MemAgreeOutside (priv x) prop₁ prop₂)
     (hi : invocation m₁ h a = invocation m₂ h a)
     (hw : cpiWindows m₁ prop₁ h (invocation m₁ h a) = cpiWindows m₂ prop₂ h (invocation m₂ h a))
-    (hg : cpiTotalDataIncrease m₁ prop₁ (invocation m₁ h a) (invocation m₁ h a).infos =
-      cpiTotalDataIncrease m₂ prop₂ (invocation m₂ h a) (invocation m₂ h a).infos)
+    (hg : cpiTotalDataIncrease m₁ prop₁ (invocation m₁ h a) (cpiActiveInfos m₁ (invocation m₁ h a)) =
+      cpiTotalDataIncrease m₂ prop₂ (invocation m₂ h a) (cpiActiveInfos m₂ (invocation m₂ h a)))
     (hd : cpiReturn m₁ h (invocation m₁ h a) = cpiReturn m₂ h (invocation m₂ h a)) :
     let y : Output := ⟨0, cpiMemory m₁ prop₁ h (invocation m₁ h a), cpiHost m₁ prop₁ h (invocation m₁ h a)⟩
     let z : Output := ⟨0, cpiMemory m₂ prop₂ h (invocation m₂ h a), cpiHost m₂ prop₂ h (invocation m₂ h a)⟩

@@ -355,74 +355,223 @@ private theorem metas_all_ok_iff_resolve (mem : UInt64 → UInt8) (inv : CpiInvo
           exact ⟨⟨(hPriv 0 (by simp) (by simp)).1, (hPriv 0 (by simp) (by simp)).2⟩,
             restRes, rfl, fun i' hm' hr' => hPriv (i' + 1) (Nat.succ_lt_succ hm') (Nat.succ_lt_succ hr')⟩
 
+private theorem metas_callerSlots_all_ok_iff (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (metas : List CpiAccountMeta) :
+    metas.all (fun m =>
+      match cpiCallerSlotLookup mem inv m.pubkeyPtr with
+      | none => false
+      | some cs =>
+        (cs.isExecutable || (inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr)).isSome) &&
+        (!m.isWritable || ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).2 && !cs.isExecutable)) &&
+        (!m.isSigner || (cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).1 ||
+          cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen)) = true ↔
+    ∀ m ∈ metas,
+      match cpiCallerSlotLookup mem inv m.pubkeyPtr with
+      | none => False
+      | some cs =>
+        (cs.isExecutable = true ∨
+          (inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr)).isSome = true) ∧
+        (!m.isWritable ||
+          ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).2 && !cs.isExecutable)) = true ∧
+        (!m.isSigner || (cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).1 ||
+          cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen) = true := by
+  rw [List.all_eq_true]
+  constructor
+  · intro h m hm
+    have hm' := h m hm
+    cases hLk : cpiCallerSlotLookup mem inv m.pubkeyPtr with
+    | none =>
+      rw [hLk] at hm'
+      cases hm'
+    | some cs =>
+      rw [hLk] at hm'
+      dsimp only at hm'
+      simp only [Bool.and_eq_true] at hm'
+      exact ⟨(Bool.or_eq_true _ _).mp hm'.1.1, hm'.1.2, hm'.2⟩
+  · intro h m hm
+    have hm' := h m hm
+    cases hLk : cpiCallerSlotLookup mem inv m.pubkeyPtr with
+    | none =>
+      rw [hLk] at hm'
+      exact False.elim hm'
+    | some cs =>
+      rw [hLk] at hm'
+      dsimp only
+      simp only [Bool.and_eq_true]
+      exact ⟨⟨(Bool.or_eq_true _ _).mpr hm'.1, hm'.2.1⟩, hm'.2.2⟩
+
 theorem cpiMetasResolveOk_eq_true_iff (mem : UInt64 → UInt8) (inv : CpiInvocation) :
     cpiMetasResolveOk mem inv = true ↔
-      inv.seedsLen ≤ MAX_CPI_SIGNERS ∧ (inv.seedsLen ≠ 0 → inv.seedsPtr ≠ 0) ∧
+      cpiSignerSeedsValid mem inv = true ∧
       inv.metasLen ≤ 255 ∧ (inv.metasLen ≠ 0 → inv.metasPtr ≠ 0) ∧
-      ∃ resolved,
-        resolveCpiInfos mem inv = some resolved ∧
-        ∀ (i : Nat) (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
-          (hr : i < resolved.length),
-          (!((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isWritable ||
-            (cpiCallerPrivileges inv.callerSlotPrivileges mem (resolved[i]'hr)).2) = true ∧
-          (!((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isSigner ||
-            (cpiCallerPrivileges inv.callerSlotPrivileges mem (resolved[i]'hr)).1 ||
-            cpiSignedBySeeds mem inv.callerProgramId (resolved[i]'hr).keyPtr inv.seedsPtr inv.seedsLen) = true := by
-  unfold cpiMetasResolveOk cpiPrivilegesValid
-  by_cases hSeed : (inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0)) = true
-  · simp only [hSeed, ↓reduceIte]
-    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hSeed
-    exact Iff.intro (fun h => Bool.noConfusion h) fun ⟨h1, h2, _⟩ => hSeed.elim
-      (fun hGt => absurd (UInt64.not_lt.mpr h1) (by simpa [GT.gt] using hGt))
-      (fun ⟨hNe, hZ⟩ => absurd hZ (h2 hNe))
-  · simp only [hSeed, Bool.false_eq_true, ↓reduceIte]
-    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq, not_or, not_and] at hSeed
-    by_cases hMeta : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = true
-    · simp only [hMeta, ↓reduceIte]
+      (inv.metasLen ≠ 0 →
+        cpiMetaFlagsValid mem inv.metasPtr inv.metasLen.toNat = true ∧
+        if inv.callerSlots.isEmpty then
+          ∃ resolved,
+            resolveCpiInfos mem inv = some resolved ∧
+            ∀ (i : Nat) (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+              (hr : i < resolved.length),
+              (!((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isWritable ||
+                (cpiCallerPrivileges inv.callerSlotPrivileges mem (resolved[i]'hr)).2) = true ∧
+              (!((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isSigner ||
+                (cpiCallerPrivileges inv.callerSlotPrivileges mem (resolved[i]'hr)).1 ||
+                cpiSignedBySeeds mem inv.callerProgramId (resolved[i]'hr).keyPtr inv.seedsPtr inv.seedsLen) = true
+        else
+          ∀ m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat,
+            match cpiCallerSlotLookup mem inv m.pubkeyPtr with
+            | none => False
+            | some cs =>
+              (cs.isExecutable = true ∨
+                (inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr)).isSome = true) ∧
+              (!m.isWritable ||
+                ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).2 && !cs.isExecutable)) = true ∧
+              (!m.isSigner || (cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).1 ||
+                cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen) = true) := by
+  by_cases hSeed : cpiSignerSeedsValid mem inv = true
+  · by_cases hMeta : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = true
+    · have hFalse : cpiMetasResolveOk mem inv = false := by
+        simp [cpiMetasResolveOk, cpiPrivilegesValid, hSeed, hMeta]
+      rw [hFalse]
       simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hMeta
-      exact Iff.intro (fun h => Bool.noConfusion h) fun ⟨_, _, h3, h4, _⟩ => hMeta.elim
+      exact Iff.intro (fun h => Bool.noConfusion h) fun ⟨_, h3, h4, _⟩ => hMeta.elim
         (fun hGt => absurd (UInt64.not_lt.mpr h3) (by simpa [GT.gt] using hGt))
         (fun ⟨hNe, hZ⟩ => absurd hZ (h4 hNe))
-    · simp only [hMeta, Bool.false_eq_true, ↓reduceIte]
-      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq, not_or, not_and] at hMeta
-      have hSeedOk : inv.seedsLen ≤ MAX_CPI_SIGNERS ∧ (inv.seedsLen ≠ 0 → inv.seedsPtr ≠ 0) :=
-        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hSeed.1), hSeed.2⟩
+    · have hMetaB := hMeta
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+        not_or, not_and] at hMetaB
       have hMetaOk : inv.metasLen ≤ 255 ∧ (inv.metasLen ≠ 0 → inv.metasPtr ≠ 0) :=
-        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hMeta.1), hMeta.2⟩
+        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hMetaB.1), hMetaB.2⟩
       by_cases hZ : (inv.metasLen == 0) = true
-      · have hZNat : inv.metasLen.toNat = 0 := by rw [beq_iff_eq.mp hZ]; rfl
-        simp only [hZ, ↓reduceIte, resolveCpiInfos, hZNat, decodeCpiMetas, List.map_nil, resolveKeys]
-        exact ⟨fun _ => ⟨hSeedOk.1, hSeedOk.2, hMetaOk.1, hMetaOk.2, [], rfl, fun _ hm => by cases hm⟩,
-               fun _ => trivial⟩
-      · simp only [hZ, Bool.false_eq_true, ↓reduceIte]
-        have hAll := metas_all_ok_iff_resolve mem inv (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
-        exact ⟨fun h => ⟨hSeedOk.1, hSeedOk.2, hMetaOk.1, hMetaOk.2, hAll.mp h⟩,
-               fun h => hAll.mpr h.2.2.2.2⟩
+      · have hTrue : cpiMetasResolveOk mem inv = true := by
+          simp [cpiMetasResolveOk, cpiPrivilegesValid, hSeed, hMeta, hZ]
+        rw [hTrue]
+        have hZEq : inv.metasLen = 0 := beq_iff_eq.mp hZ
+        exact ⟨fun _ => ⟨hSeed, hMetaOk.1, hMetaOk.2, fun hNe => absurd hZEq hNe⟩, fun _ => rfl⟩
+      · have hNe0 : inv.metasLen ≠ 0 := fun hz => hZ (beq_iff_eq.mpr hz)
+        by_cases hFlags : cpiMetaFlagsValid mem inv.metasPtr inv.metasLen.toNat = true
+        · cases hEmp : inv.callerSlots.isEmpty
+          · have hLhs : cpiMetasResolveOk mem inv =
+                (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).all (fun m =>
+                  match cpiCallerSlotLookup mem inv m.pubkeyPtr with
+                  | none => false
+                  | some cs =>
+                    (cs.isExecutable ||
+                      (inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr)).isSome) &&
+                    (!m.isWritable ||
+                      ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).2 && !cs.isExecutable)) &&
+                    (!m.isSigner || (cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).1 ||
+                      cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen)) := by
+              simp [cpiMetasResolveOk, cpiPrivilegesValid, hSeed, hMeta, hZ, hFlags, hEmp]
+              rfl
+            rw [hLhs, metas_callerSlots_all_ok_iff]
+            constructor
+            · intro h
+              refine ⟨hSeed, hMetaOk.1, hMetaOk.2, fun _ => ⟨hFlags, ?_⟩⟩
+              simpa [hEmp] using h
+            · rintro ⟨_, _, _, hRest⟩
+              have hS := (hRest hNe0).2
+              simpa [hEmp] using hS
+          · have hLhs : cpiMetasResolveOk mem inv =
+                (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).all (fun m =>
+                  match inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+                  | none => false
+                  | some info =>
+                    (!m.isWritable || (cpiCallerPrivileges inv.callerSlotPrivileges mem info).2) &&
+                    (!m.isSigner || (cpiCallerPrivileges inv.callerSlotPrivileges mem info).1 ||
+                      cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen)) := by
+              simp [cpiMetasResolveOk, cpiPrivilegesValid, hSeed, hMeta, hZ, hFlags, hEmp]
+              rfl
+            rw [hLhs, metas_all_ok_iff_resolve]
+            change (∃ resolved, resolveCpiInfos mem inv = some resolved ∧ _) ↔ _
+            constructor
+            · intro h
+              refine ⟨hSeed, hMetaOk.1, hMetaOk.2, fun _ => ⟨hFlags, ?_⟩⟩
+              simpa [hEmp] using h
+            · rintro ⟨_, _, _, hRest⟩
+              have hS := (hRest hNe0).2
+              simpa [hEmp] using hS
+        · have hFalse : cpiMetasResolveOk mem inv = false := by
+            simp [cpiMetasResolveOk, cpiPrivilegesValid, hSeed, hMeta, hZ, hFlags]
+          rw [hFalse]
+          exact ⟨fun h => Bool.noConfusion h, fun ⟨_, _, _, hRest⟩ => absurd (hRest hNe0).1 hFlags⟩
+  · have hFalse : cpiMetasResolveOk mem inv = false := by
+      simp [cpiMetasResolveOk, cpiPrivilegesValid, hSeed]
+    rw [hFalse]
+    exact ⟨fun h => Bool.noConfusion h, fun ⟨hS, _⟩ => absurd hS hSeed⟩
 
 theorem cpiMetasResolveOk_of_subset_unique (mem : UInt64 → UInt8) (inv₁ inv₂ : CpiInvocation)
     (hMetasPtr : inv₂.metasPtr = inv₁.metasPtr) (hMetasLen : inv₂.metasLen = inv₁.metasLen)
     (hSeedsPtr : inv₂.seedsPtr = inv₁.seedsPtr) (hSeedsLen : inv₂.seedsLen = inv₁.seedsLen)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
+    (hCallerSlots : inv₂.callerSlots = inv₁.callerSlots)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos) (hOk : cpiMetasResolveOk mem inv₁ = true) :
     cpiMetasResolveOk mem inv₂ = true := by
-  obtain ⟨hS1, hS2, hM1, hM2, resolved, hRes1, hPriv⟩ := (cpiMetasResolveOk_eq_true_iff mem inv₁).mp hOk
-  have hRes2 := resolveCpiInfos_eq_of_subset_unique mem inv₁ inv₂ resolved hMetasPtr hMetasLen hNd1 hNd2 hSub hRes1
+  obtain ⟨hSeed, hM1, hM2, hRest⟩ := (cpiMetasResolveOk_eq_true_iff mem inv₁).mp hOk
   refine (cpiMetasResolveOk_eq_true_iff mem inv₂).mpr ?_
-  rw [hSeedsLen, hSeedsPtr, hMetasLen, hMetasPtr, hCaller, hCallerPriv]
-  exact ⟨hS1, hS2, hM1, hM2, resolved, by simpa [← hMetasPtr, ← hMetasLen] using hRes2, hPriv⟩
+  have hSeed2 : cpiSignerSeedsValid mem inv₂ = true := by
+    simpa [cpiSignerSeedsValid, hSeedsLen, hSeedsPtr, hCaller] using hSeed
+  refine ⟨hSeed2, ?_, ?_, fun hNe => ?_⟩
+  · rw [hMetasLen]
+    exact hM1
+  · rw [hMetasLen, hMetasPtr]
+    exact hM2
+  rw [hMetasLen] at hNe
+  obtain ⟨hFlags, hBody⟩ := hRest hNe
+  refine ⟨?_, ?_⟩
+  · rw [hMetasPtr, hMetasLen]
+    exact hFlags
+  cases hEmp : inv₁.callerSlots.isEmpty
+  · have hEmp2 : inv₂.callerSlots.isEmpty = false := by rw [hCallerSlots, hEmp]
+    simp only [hEmp, hEmp2, Bool.false_eq_true, ↓reduceIte] at hBody ⊢
+    intro m hm
+    rw [hMetasPtr, hMetasLen] at hm
+    have hm1 := hBody m hm
+    have hLkEq : cpiCallerSlotLookup mem inv₂ m.pubkeyPtr = cpiCallerSlotLookup mem inv₁ m.pubkeyPtr := by
+      simp [cpiCallerSlotLookup, hCallerSlots]
+    rw [hLkEq]
+    cases hLk : cpiCallerSlotLookup mem inv₁ m.pubkeyPtr with
+    | none =>
+      rw [hLk] at hm1
+      exact False.elim hm1
+    | some cs =>
+      rw [hLk] at hm1
+      refine ⟨?_, ?_, ?_⟩
+      · rcases hm1.1 with hEx | hSome
+        · exact Or.inl hEx
+        · right
+          obtain ⟨i1, hi1⟩ := Option.isSome_iff_exists.mp hSome
+          have hMem1 := List.mem_of_find?_eq_some hi1
+          have hPred1 := List.find?_some hi1
+          have hMem2 := hSub i1 hMem1
+          cases hF2 : inv₂.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+          | none =>
+            exact absurd hPred1 (by simp [List.find?_eq_none.mp hF2 i1 hMem2])
+          | some _ => rfl
+      · simpa [hCallerPriv] using hm1.2.1
+      · simpa [hCallerPriv, hCaller, hSeedsPtr, hSeedsLen] using hm1.2.2
+  · have hEmp2 : inv₂.callerSlots.isEmpty = true := by rw [hCallerSlots, hEmp]
+    simp only [hEmp, hEmp2, ↓reduceIte] at hBody ⊢
+    obtain ⟨resolved, hRes1, hPriv⟩ := hBody
+    have hRes2 := resolveCpiInfos_eq_of_subset_unique mem inv₁ inv₂ resolved hMetasPtr hMetasLen hNd1 hNd2 hSub hRes1
+    refine ⟨resolved, hRes2, fun i hm hr => ?_⟩
+    have hm1 : i < (decodeCpiMetas mem inv₁.metasPtr inv₁.metasLen.toNat).length := by
+      simpa [hMetasPtr, hMetasLen] using hm
+    have hP := hPriv i hm1 hr
+    simpa [hMetasPtr, hMetasLen, hCallerPriv, hCaller, hSeedsPtr, hSeedsLen] using hP
 
 theorem cpiMetasResolveOk_of_perm_unique (mem : UInt64 → UInt8) (inv₁ inv₂ : CpiInvocation)
     (hMetasPtr : inv₂.metasPtr = inv₁.metasPtr) (hMetasLen : inv₂.metasLen = inv₁.metasLen)
     (hSeedsPtr : inv₂.seedsPtr = inv₁.seedsPtr) (hSeedsLen : inv₂.seedsLen = inv₁.seedsLen)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
+    (hCallerSlots : inv₂.callerSlots = inv₁.callerSlots)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hPerm : inv₁.infos.Perm inv₂.infos)
     (hOk : cpiMetasResolveOk mem inv₁ = true) :
     cpiMetasResolveOk mem inv₂ = true :=
   cpiMetasResolveOk_of_subset_unique mem inv₁ inv₂ hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller
-    hCallerPriv hNd1 ((hPerm.map _).nodup_iff.mp hNd1) (fun _ hx => hPerm.mem_iff.mp hx) hOk
+    hCallerPriv hCallerSlots hNd1 ((hPerm.map _).nodup_iff.mp hNd1) (fun _ hx => hPerm.mem_iff.mp hx) hOk
 
 /-! ===========================================================================
     SECTION 3: PRIVILEGE MERGING & DUPLICATE-META CANONICALIZATION
@@ -448,8 +597,9 @@ theorem cpiCalleeIsSigner_implies_cpiMetaAllowsSign (mem : UInt64 → UInt8)
     cases hGet : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => simp [hGet] at h
     | some m =>
-      rw [hGet] at h; simp only [Bool.and_eq_true] at h ⊢
-      exact ⟨h.2, List.any_eq_true.mpr ⟨m, List.mem_of_getElem? hGet, (Bool.and_eq_true _ _).mpr ⟨h.1.1, h.1.2⟩⟩⟩
+      rw [hGet] at h
+      simp only [Bool.and_eq_true] at h ⊢
+      exact ⟨h.1.2, h.2⟩
 
 /-- Build the non-duplicate sBPF v1 `SerializedAccSpec` for one canonical resolved CPI `info`. -/
 def cpiCalleeAccSpec (mem : UInt64 → UInt8) (inv : CpiInvocation)

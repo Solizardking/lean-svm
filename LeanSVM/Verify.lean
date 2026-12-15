@@ -90,3 +90,4 @@ import LeanSVM.Verify.SeparationFrameTactic
 import LeanSVM.Verify.CheckedProgramAuto
 import LeanSVM.Verify.MonoTransportTactic
 import LeanSVM.Verify.CpiResolveRuntimeTest
+import LeanSVM.Verify.CpiAgaveParity

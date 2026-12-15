@@ -40,7 +40,9 @@ theorem transferChecked_mismatched_meta1_missing_fails
     (hMetasPtr : inv.metasPtr ≠ 0)
     (hInfos : inv.infos = [src, mint, dst, auth])
     (hMetas : decodeCpiMetas mem inv.metasPtr 4 = [m0, m1, m2, m3])
-    (hM1Missing : ∀ info ∈ inv.infos, memEq32 mem info.keyPtr m1.pubkeyPtr = false) :
+    (hM1Missing : ∀ info ∈ inv.infos, memEq32 mem info.keyPtr m1.pubkeyPtr = false)
+    (hM1NoExec : ∀ cs ∈ inv.callerSlots,
+      (cs.isExecutable && memEq32 mem cs.info.keyPtr m1.pubkeyPtr) = false) :
     defaultCpiHandler mem inv = (1, mem) := by
   have hPtrBeq : (inv.metasPtr == 0) = false := beq_false_of_ne hMetasPtr
   have hGuard : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
@@ -50,14 +52,19 @@ theorem transferChecked_mismatched_meta1_missing_fails
     rw [hInfos] at hM1Missing ⊢
     simp [hM1Missing src (by simp), hM1Missing mint (by simp),
       hM1Missing dst (by simp), hM1Missing auth (by simp)]
+  have hFindSlotM1 :
+      inv.callerSlots.find? (fun cs => cs.isExecutable && memEq32 mem cs.info.keyPtr m1.pubkeyPtr) = none := by
+    rw [List.find?_eq_none]
+    intro cs hMem
+    simp [hM1NoExec cs hMem]
   have hRes : resolveDefaultCpiInfos mem inv = none := by
     unfold resolveDefaultCpiInfos
     rw [hGuard]
     simp only [Bool.false_eq_true, ↓reduceIte, hMetasLen,
       show (4 : UInt64).toNat = 4 from rfl, hMetas, resolveCpiMetaInfos]
-    cases inv.infos.find? (fun info => memEq32 mem info.keyPtr m0.pubkeyPtr)
+    split
     · rfl
-    · simp [hFindM1]
+    · simp [hFindM1, hFindSlotM1]
   unfold defaultCpiHandler
   rw [hRes]
 
@@ -101,12 +108,23 @@ theorem transferChecked_meta1_wrong_account_fails
       simp only [Bool.false_eq_true, ↓reduceIte, hMetasLen,
         show (4 : UInt64).toNat = 4 from rfl, hMetas, resolveCpiMetaInfos,
         hFindM0, hFindM1] at hRes
-      cases hF2 : inv.infos.find? (fun info => memEq32 mem info.keyPtr m2.pubkeyPtr)
-      · simp [hF2] at hRes
-      · cases hF3 : inv.infos.find? (fun info => memEq32 mem info.keyPtr m3.pubkeyPtr)
-        · simp [hF2, hF3] at hRes
-        · simp only [hF2, hF3, Option.some.injEq] at hRes
-          exact ⟨_, _, hRes.symm⟩
+      split at hRes
+      · cases hRes
+      · rename_i rest1 heq1
+        split at heq1
+        · cases heq1
+        · rename_i rest2 heq2
+          split at heq2
+          · cases heq2
+          · rename_i d heq3
+            split at heq2
+            · cases heq2
+            · rename_i rest3 heq4
+              split at heq4
+              · cases heq4
+              · rename_i a _
+                simp only [Option.some.injEq] at heq1 heq2 heq4 hRes
+                exact ⟨d, a, by rw [← hRes, ← heq1, ← heq2, ← heq4]⟩
     rcases hHead with ⟨d, a, rfl⟩
     have hNotLt1 : ¬ (inv.dataLen < 1) := u64_not_lt_of_ge hDataLen (by decide)
     have hNotLt10 : ¬ (inv.dataLen < 10) := u64_not_lt_of_ge hDataLen (by decide)
@@ -139,7 +157,7 @@ theorem initializeAccount3_metasLen1_fails
       unfold resolveDefaultCpiInfos at hRes
       split at hRes
       · cases hRes
-      · have hL := resolveCpiMetaInfos_length mem inv.infos
+      · have hL := resolveCpiMetaInfos_length mem inv.infos inv.callerSlots
           (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) resolved hRes
         rw [hMetasLen] at hL
         simpa [decodeCpiMetas] using hL

@@ -414,7 +414,7 @@ private theorem mirror_self
   subst hEqPtr
   obtain ⟨sPrep, sI0, sI2, proposedMem, hAbvI0, hAbvI2, hPrepOut, hAboveEq, _, _, hPrepCaller, hPrepPriv,
     hSpPost, hHandPost, hCallerPost, hSlotPost, hInvProg, hInvDP, hInvDL, hOp, _, hInfos,
-    ⟨hInvMPtr, hInvMLen, hMPtrNe0, hMR0, hMR1, hMR2, hMR3⟩, hProgSpl, hDefOk, hMemPost⟩ :=
+    ⟨hInvMPtr, hInvMLen, hMPtrNe0, hMR0, hMR1, hMR2, hMR3⟩, hProgSpl, _, hDefOk, hMemPost⟩ :=
     mirrorExecTransferChecked_base hPol hHand hSpLo hSpHi hAcc0 hAcc1 hAcc2 hAcc3 hTokLo (by omega) hTokId
       hSrcLo (by omega) hDstLo (by omega) hExec
   have hRS1 := accHeader_eq_of_above hMintLo (by omega) hAbvI0

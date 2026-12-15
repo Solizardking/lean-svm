@@ -749,7 +749,7 @@ theorem systemTransfer_ok
           hSI0.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
           hSM1.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
           hSM0.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
-    obtain ⟨_, _, _, proposedMem, hHandCall, hSp', hH', hC', hSl', hMem', _, _⟩ :=
+    obtain ⟨_, _, hPrivValid, proposedMem, hHandCall, hSp', hH', hC', hSl', hMem', _, _⟩ :=
       sysInvokeSignedC_ok0_elim b (b + 72) 2 0 0 sPrep s' hSys
     have hPrepSp : sPrep.stackSp = b := by
       rw [hSIx.1, hSI1.1, hSI0.1, hSM1.1, hSM0.1]; change sA.stackSp = b; rw [hsA]
@@ -963,7 +963,8 @@ theorem systemTransfer_ok
           (SplTokenSpecs.tcInfo s (b + 72 + 56) toAcc)).2 = true := by
         rwa [← hPrepPriv]
       exact SplTokenSpecs.accCallerWritable_of_cpi rfl rfl hToLo (by omega) hAbv hw'
-    have hInWrt : ∀ (info : CpiAccountInfo) (acc : AccountView) (idx : Nat), info ∈ inv.infos →
+    have hInWrt : ∀ (info : CpiAccountInfo) (acc : AccountView) (idx : Nat),
+        info ∈ cpiActiveInfos sPrep.mem inv →
         cpiCalleeIsWritable sPrep.mem inv idx info = true → info.lamportsPtr = acc + ABI.accLamportsOffset →
         (acc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64 →
         (memEq32 sPrep.mem info.ownerPtr inv.progKeyPtr = true ∨
@@ -972,8 +973,11 @@ theorem systemTransfer_ok
       intro info acc idx hMemI hWI hLP hNW hLamOk x hx
       rw [hMem' x]
       have hIn : x - info.lamportsPtr < 8 := by
-        rw [hLP]; unfold inSpan at hx
-        exact UInt64.lt_iff_toNat_lt.mpr (by rw [u64_sub_toNat_noWrap hx.1]; omega)
+        rw [hLP]
+        unfold inSpan at hx
+        exact UInt64.lt_iff_toNat_lt.mpr (by
+          rw [u64_sub_toNat_noWrap hx.1]
+          omega)
       have hAllow : (memEq32 sPrep.mem info.ownerPtr inv.progKeyPtr ||
           decide (memReadU64 sPrep.mem info.lamportsPtr ≤ memReadU64 proposedMem info.lamportsPtr)) = true := by
         rcases hLamOk with hO | hL
@@ -1001,15 +1005,42 @@ theorem systemTransfer_ok
       exact hFO.trans hIP.symm
     have hToLe : s.readU64 (toAcc + ABI.accLamportsOffset) ≤ s.readU64 (toAcc + ABI.accLamportsOffset) + lamports :=
       UInt64.le_iff_toNat_le.mpr (by rw [u64_add_toNat_noWrap hNoOv]; omega)
+    have hInfo0' : inv.infos = [SplTokenSpecs.tcInfo s (b + 72) fromAcc,
+        SplTokenSpecs.tcInfo s (b + 72 + 56) toAcc] := hInfo0
+    have hNotSelf : memEq32 sPrep.mem (AccountView.keyPtr fromAcc) (AccountView.keyPtr toAcc) = false := by
+      cases heq : memEq32 sPrep.mem (AccountView.keyPtr fromAcc) (AccountView.keyPtr toAcc)
+      · rfl
+      · exfalso
+        apply hDistinct
+        have hK := (memEq32_iff_readPubkey sPrep _ _).mp heq
+        have hFKP := keyPtr_toNat_of_lt (a := fromAcc) (by omega)
+        have hTKP := keyPtr_toNat_of_lt (a := toAcc) (by omega)
+        rw [readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s) (by omega)
+              (fun x hx => hAbv x (by
+                unfold inSpan at hx
+                omega)),
+            readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s) (by omega)
+              (fun x hx => hAbv x (by
+                unfold inSpan at hx
+                omega))] at hK
+        exact hK
+    have hFromAct : SplTokenSpecs.tcInfo s (b + 72) fromAcc ∈ cpiActiveInfos sPrep.mem inv :=
+      mem_cpiActiveInfos_of_writable_head sPrep.mem inv _ _ hInfo0' hPrivValid
+        (cpiMetaAllowsWrite_of_calleeWritable sPrep.mem inv 0 _ hCW0)
+    have hToAct : SplTokenSpecs.tcInfo s (b + 72 + 56) toAcc ∈ cpiActiveInfos sPrep.mem inv := by
+      refine mem_cpiActiveInfos_of_writable_find? sPrep.mem inv _ hPrivValid
+        (cpiMetaAllowsWrite_of_calleeWritable sPrep.mem inv 1 _ hCW1) ?_
+      rw [hInfo0', List.find?_cons]
+      simp [SplTokenSpecs.tcInfo, hNotSelf, memEq32_self]
     have hFromPost' : s'.readU64 (fromAcc + ABI.accLamportsOffset) =
         s.readU64 (fromAcc + ABI.accLamportsOffset) - lamports := by
       rw [readU64_eq_of_memEqRange (s1 := s') (s2 := { SvmState.empty with mem := proposedMem }) hFLamNW
-        (hInWrt _ fromAcc 0 (by show _ ∈ decodeCpiInfos sPrep.mem (b + 72) 2; rw [hInfo0]; simp) hCW0 rfl hFLamNW (Or.inl hFromOwn))]
+        (hInWrt _ fromAcc 0 hFromAct hCW0 rfl hFLamNW (Or.inl hFromOwn))]
       exact hFromPost
     have hToPost' : s'.readU64 (toAcc + ABI.accLamportsOffset) =
         s.readU64 (toAcc + ABI.accLamportsOffset) + lamports := by
       rw [readU64_eq_of_memEqRange (s1 := s') (s2 := { SvmState.empty with mem := proposedMem }) hTLamNW
-        (hInWrt _ toAcc 1 (by show _ ∈ decodeCpiInfos sPrep.mem (b + 72) 2; rw [hInfo0]; simp) hCW1 rfl hTLamNW
+        (hInWrt _ toAcc 1 hToAct hCW1 rfl hTLamNW
           (Or.inr (by dsimp only; rw [hToPost, hTLamPre]; exact hToLe)))]
       exact hToPost
     have hMemStack : MemStackOr s s' (fun x =>

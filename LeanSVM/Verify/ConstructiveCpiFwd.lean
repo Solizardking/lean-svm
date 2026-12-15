@@ -17,20 +17,23 @@ theorem sysInvokeSignedC_succeeds (ixPtr infosPtr infosLen seedsPtr seedsLen : U
     (hInv : inv = decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)
     (hPriv : cpiPrivilegesValid s.mem inv = true)
-    (hAccs : cpiAccountInfosValid inv = true)
+    (hAccs : cpiAccountInfosValid s.mem inv = true)
     (hBase : s.cpiBaselineMem.isSome = true →
       cpiDirectDiffValid (s.cpiBaselineMem.getD s.mem) s.mem s.callerProgramId
         s.cpiBaselineSlots = true)
     (hCall : s.cpiHandler s.mem inv = (0, propMem))
     (hWb : cpiModeOf s inv = .committed → cpiCommittedWritebackOk s.mem propMem inv = true)
-    (hLens : cpiDataLensValid s.mem propMem inv inv.infos = true)
-    (hNoWrap : s.txDataAllocated ≤ s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv inv.infos)
-    (hBudget : s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv inv.infos ≤ MAX_TX_DATA_ALLOC) :
+    (hLens : cpiDataLensValid s.mem propMem inv (cpiActiveInfos s.mem inv) = true)
+    (hNoWrap : s.txDataAllocated ≤ s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv
+      (cpiActiveInfos s.mem inv))
+    (hBudget : s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv
+      (cpiActiveInfos s.mem inv) ≤ MAX_TX_DATA_ALLOC) :
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 { s with
-      mem := fun a => if (inv.infos.filterMap
+      mem := fun a => if ((cpiActiveInfos s.mem inv).filterMap
           (cpiWriteWindowOf s.mem propMem inv · (cpiModeOf s inv))).any (·.contains a)
         then propMem a else s.mem a,
-      txDataAllocated := s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv inv.infos,
+      txDataAllocated := s.txDataAllocated +
+        cpiTotalDataIncrease s.mem propMem inv (cpiActiveInfos s.mem inv),
       returnData := (match s.cpiReturnDataHandler s.mem inv with
         | none => ([], [])
         | some (pid, rdata) => if rdata.isEmpty then ([], []) else (rdata, pid)).1,
@@ -38,7 +41,7 @@ theorem sysInvokeSignedC_succeeds (ixPtr infosPtr infosLen seedsPtr seedsLen : U
         | none => ([], [])
         | some (pid, rdata) => if rdata.isEmpty then ([], []) else (rdata, pid)).2,
       cpiBaselineMem := if s.cpiBaselineMem.isSome then
-        some (fun a => if (inv.infos.filterMap
+        some (fun a => if ((cpiActiveInfos s.mem inv).filterMap
           (cpiWriteWindowOf s.mem propMem inv · (cpiModeOf s inv))).any (·.contains a)
           then propMem a else s.mem a) else s.cpiBaselineMem,
       cpiTrace := s.cpiTrace ++ [inv] } := by
@@ -60,9 +63,11 @@ theorem sysInvokeSignedC_succeeds (ixPtr infosPtr infosLen seedsPtr seedsLen : U
     cases h : cpiModeOf s inv
     · rfl
     · simp [hWb h]
-  have noWrap : ¬ (s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv inv.infos <
+  have noWrap : ¬ (s.txDataAllocated +
+      cpiTotalDataIncrease s.mem propMem inv (cpiActiveInfos s.mem inv) <
       s.txDataAllocated) := UInt64.not_lt.mpr hNoWrap
-  have budget : ¬ (s.txDataAllocated + cpiTotalDataIncrease s.mem propMem inv inv.infos >
+  have budget : ¬ (s.txDataAllocated +
+      cpiTotalDataIncrease s.mem propMem inv (cpiActiveInfos s.mem inv) >
       MAX_TX_DATA_ALLOC) := UInt64.not_lt.mpr hBudget
   simp only [hPriv, hAccs, base, hCall, wb, hLens, noWrap, budget, Bool.not_true, Bool.or_self,
     Bool.false_eq_true, ↓reduceIte]

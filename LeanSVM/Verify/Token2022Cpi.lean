@@ -188,7 +188,7 @@ theorem patches_metadata {mem : UInt64 → UInt8} {inv : CpiInvocation} {ps : Li
 
 /-- Pinned serialized geometry, bounded pointers, and a consistent length word. -/
 def layout (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
-  cpiAccountInfosValid inv && cpiPrivilegesValid mem inv &&
+  cpiAccountInfosValid mem inv && cpiPrivilegesValid mem inv &&
   ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).zip inv.infos).all
     (fun (m, i) => memEq32 mem m.pubkeyPtr i.keyPtr) &&
   decide (8 ≤ inv.progKeyPtr.toNat ∧ inv.progKeyPtr.toNat + 32 < 2 ^ 64) &&

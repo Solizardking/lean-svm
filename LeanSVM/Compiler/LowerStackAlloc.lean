@@ -1772,7 +1772,7 @@ private theorem invoke_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
   · simp only [h1, Bool.false_eq_true, ↓reduceIte]
     generalize decodeCpiInvocation s.mem a b c d e s.callerProgramId
       s.txDataAllocated s.callerSlotPrivileges = inv
-    by_cases h2 : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+    by_cases h2 : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [h2, ↓reduceIte]
     · simp only [h2, Bool.false_eq_true, ↓reduceIte]
       by_cases h3 : (s.cpiBaselineMem.isSome &&
@@ -1789,10 +1789,10 @@ private theorem invoke_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
               !cpiCommittedWritebackOk s.mem (s.cpiHandler s.mem inv).2 inv) = true
           · simp only [h5, ↓reduceIte]
           · simp only [h5, Bool.false_eq_true, ↓reduceIte]
-            by_cases h6 : (!cpiDataLensValid s.mem (s.cpiHandler s.mem inv).2 inv inv.infos) = true
+            by_cases h6 : (!cpiDataLensValid s.mem (s.cpiHandler s.mem inv).2 inv (cpiActiveInfos s.mem inv)) = true
             · simp only [h6, ↓reduceIte]
             · simp only [h6, Bool.false_eq_true, ↓reduceIte]
-              generalize cpiTotalDataIncrease s.mem (s.cpiHandler s.mem inv).2 inv inv.infos = growth
+              generalize cpiTotalDataIncrease s.mem (s.cpiHandler s.mem inv).2 inv (cpiActiveInfos s.mem inv) = growth
               by_cases h7 : (s.txDataAllocated + growth < s.txDataAllocated ||
                   s.txDataAllocated + growth > MAX_TX_DATA_ALLOC) = true
               · simp only [h7, ↓reduceIte]

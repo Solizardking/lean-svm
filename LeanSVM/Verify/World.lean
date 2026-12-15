@@ -957,12 +957,41 @@ private theorem commitAcctsGo_keysConsistent (allMetas : List TxAccMeta)
     over-approximation that propagates both `progId`-owned state and CPI-mutated writable
     accounts (SPL Token v1, System Program, external matchers), while `sysInvokeSignedC` enforces
     Agave's ownership/lamport rules on callees and programs establish `WritesWithin` their own
-    accounts + CPI targets. -/
+    accounts + CPI targets.
+
+    Note (Issue #81): Agave (`svm/src/transaction_processor.rs:1188-1199`) runs a post-transaction
+    rent-state verification (`InsufficientFundsForRent`) rejecting transactions that leave a writable
+    account rent-paying unless it was already rent-paying without growing data, losing lamports, or
+    changing owner. Omitting that check in `commitTx` is a model-loose over-approximation (preserving
+    universal commit-safety invariants) while `RentStateTransitionValid` captures the exact Agave rule. -/
 def commitTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (sPost : SvmState) : Chain :=
   let specs := txAccSpecs c metas signers
   { c with
     accts := commitAcctsGo metas specs sPost 0 metas specs c.accts
     keysConsistent := commitAcctsGo_keysConsistent metas specs sPost 0 metas specs c.accts c.keysConsistent }
+
+/-- Agave `Rent::minimum_balance(dataLen)` for standard `exemptionThreshold = 2.0`:
+    `(128 + dataLen) * lamportsPerByteYear * 2` (`890,880` for 0B, `904,800` for 2B,
+    `2,039,280` for 165B at mainnet `3480`). -/
+def rentExemptMinBalance (r : RentSysvar) (dataLen : Nat) : Nat :=
+  (128 + dataLen) * r.lamportsPerByteYear.toNat * 2
+
+/-- Executable Agave post-transaction rent-state transition check (`rent_calculator.rs:96-186`
+    and SIMD-392 `transaction_account_state_info.rs:75-89`).
+    Returns `true` iff `pre ↦ post` avoids `InsufficientFundsForRent`: `post.lamports = 0`,
+    `post` is rent-exempt (`post.lamports ≥ rentExemptMinBalance r post.data.size`), or `pre`
+    was already nonzero and neither shrunk lamports, grew data, nor changed owner. -/
+def rentStateTransitionValid (r : RentSysvar) (pre post : ChainAcct) : Bool :=
+  post.lamports == 0 ||
+  decide (rentExemptMinBalance r post.data.size ≤ post.lamports.toNat) ||
+  (pre.lamports > 0 &&
+   decide (post.data.size ≤ pre.data.size) &&
+   post.owner == pre.owner &&
+   post.lamports ≥ pre.lamports)
+
+/-- Prop-level Agave post-transaction rent-state transition validity. -/
+def RentStateTransitionValid (r : RentSysvar) (pre post : ChainAcct) : Prop :=
+  rentStateTransitionValid r pre post = true
 
 /-- Read-only accounts (and accounts absent from `metas`) are NEVER modified by `commitTx`. -/
 theorem commitTx_readOnly_eq (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)

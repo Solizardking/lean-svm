@@ -717,7 +717,7 @@ theorem sysInvokeSignedC_ok0_elim
     simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hBad
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h
       cases h
     · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h
@@ -771,13 +771,13 @@ theorem sysInvokeSignedC_ok0_elim
                       !cpiCommittedWritebackOk s.mem proposedMem inv) = true := by
                     simp [hMode, hOk]
                   exact hCom this
-              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv inv.infos) = true
+              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv (cpiActiveInfos s.mem inv)) = true
               · simp only [inv, hDL, ↓reduceIte] at h
                 cases h
               · simp only [inv, hDL, Bool.false_eq_true, ↓reduceIte] at h
                 by_cases hOv : (s.txDataAllocated +
-                    cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos >
+                    cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) < s.txDataAllocated ||
+                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) >
                       MAX_TX_DATA_ALLOC) = true
                 · simp only [inv, hOv, ↓reduceIte] at h
                   cases h
@@ -788,8 +788,8 @@ theorem sysInvokeSignedC_ok0_elim
                     hBaseOk⟩
                   rw [← hs']
                   dsimp only
-                  rw [filterMap_any_contains_eq_cpiAddrWritable s.mem proposedMem inv inv.infos a
-                    (cpiModeOf s inv)]
+                  rw [filterMap_any_contains_eq_cpiAddrWritable s.mem proposedMem inv
+                    (cpiActiveInfos s.mem inv) a (cpiModeOf s inv)]
                   rfl
 
 /-- Universal frame lift through `sysInvokeSignedC`: if `proposedMem x = s.mem x`, then `s'.mem x = s.mem x`. -/
@@ -829,7 +829,7 @@ theorem sysInvokeSignedC_swap_handler
   · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h ⊢
       cases h
     · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h ⊢
@@ -857,13 +857,13 @@ theorem sysInvokeSignedC_swap_handler
             · simp only [inv, hModeEq, hCom, ↓reduceIte] at h ⊢
               cases h
             · simp only [inv, hModeEq, hCom, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv inv.infos) = true
+              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv (cpiActiveInfos s.mem inv)) = true
               · simp only [inv, hDL, ↓reduceIte] at h ⊢
                 cases h
               · simp only [inv, hDL, Bool.false_eq_true, ↓reduceIte] at h ⊢
                 by_cases hOv : (s.txDataAllocated +
-                    cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos >
+                    cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) < s.txDataAllocated ||
+                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) >
                       MAX_TX_DATA_ALLOC) = true
                 · simp only [inv, hOv, ↓reduceIte] at h ⊢
                   cases h
@@ -891,7 +891,7 @@ theorem sysInvokeSignedC_swap_returnDataHandler
   · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h ⊢
       cases h
     · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h ⊢
@@ -918,13 +918,13 @@ theorem sysInvokeSignedC_swap_returnDataHandler
             · simp only [inv, hModeEq, hCom, ↓reduceIte] at h ⊢
               cases h
             · simp only [inv, hModeEq, hCom, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv inv.infos) = true
+              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv (cpiActiveInfos s.mem inv)) = true
               · simp only [inv, hDL, ↓reduceIte] at h ⊢
                 cases h
               · simp only [inv, hDL, Bool.false_eq_true, ↓reduceIte] at h ⊢
                 by_cases hOv : (s.txDataAllocated +
-                    cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos >
+                    cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) < s.txDataAllocated ||
+                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) >
                       MAX_TX_DATA_ALLOC) = true
                 · simp only [inv, hOv, ↓reduceIte] at h ⊢
                   cases h
@@ -967,13 +967,17 @@ theorem cpiMetaAllowsWrite_of_calleeWritable (mem : UInt64 → UInt8) (inv : Cpi
   split at h
   · cases h
   · rename_i hok; simp only [hok, Bool.false_eq_true, ↓reduceIte]
+    dsimp only at h
     cases hm : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => rw [hm] at h; cases h
-    | some m => rw [hm] at h; exact List.any_eq_true.mpr ⟨m, List.mem_of_getElem? hm, h⟩
+    | some m =>
+      rw [hm] at h
+      simp only [Bool.and_eq_true] at h
+      exact h.2
 
 theorem cpiAddrWritable_of_owned_data (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (info : CpiAccountInfo) (a : UInt64)
-    (hMem : info ∈ inv.infos) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
+    (hMem : info ∈ cpiActiveInfos origMem inv) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
     (hOwn : memEq32 origMem info.ownerPtr inv.progKeyPtr = true)
     (hNWLen : info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat < 2 ^ 64)
     (hLenMax : info.dataLen ≤ MAX_ACCOUNT_DATA_LEN)
@@ -1002,7 +1006,7 @@ theorem cpiAddrWritable_of_owned_data (origMem proposedMem : UInt64 → UInt8) (
 
 theorem cpiAddrWritable_of_owned_dataLen (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (info : CpiAccountInfo) (a : UInt64)
-    (hMem : info ∈ inv.infos) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
+    (hMem : info ∈ cpiActiveInfos origMem inv) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
     (hOwn : memEq32 origMem info.ownerPtr inv.progKeyPtr = true)
     (hIn : a - (info.lamportsPtr + 8) < 8) :
     cpiAddrWritable origMem proposedMem inv a = true := by
@@ -1492,9 +1496,19 @@ theorem cpiCalleeIsSigner_eq_false_of_metas_no_signer (mem : UInt64 → UInt8) (
     ∀ idx info, cpiCalleeIsSigner mem inv idx info = false := by
   intro idx info; unfold cpiCalleeIsSigner; split
   · rfl
-  · cases hm : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
+  · dsimp only
+    cases hm : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => rfl
-    | some m => simp [hNoMetaSig m (List.mem_of_getElem? hm)]
+    | some m =>
+      have hAnyF : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).any fun m' =>
+          m'.isSigner && memEq32 mem info.keyPtr m'.pubkeyPtr) = false := by
+        cases hAny : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).any fun m' =>
+            m'.isSigner && memEq32 mem info.keyPtr m'.pubkeyPtr
+        · rfl
+        · obtain ⟨m', hm', hAnd⟩ := List.any_eq_true.mp hAny
+          rw [hNoMetaSig m' hm'] at hAnd
+          cases hAnd
+      simp [hAnyF]
 
 private theorem splTransferStep_fails_no_pda_auth
     {mem : UInt64 → UInt8} {inv : CpiInvocation}

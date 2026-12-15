@@ -78,16 +78,27 @@ theorem resolved_keys_eq : resolved.map (cpiInfoKey origMem) = metas.map (cpiMet
   rw [resolveCpiInfos_keys_eq h.resolved_eq, h.metas_eq]
 theorem resolved_mem_subset : ∀ info ∈ resolved, info ∈ inv.infos := resolveCpiInfos_mem_subset h.resolved_eq
 theorem metaAllowsWrite_true (hPriv : cpiPrivilegesValid origMem inv = true) {i : Nat} (hi : i < resolved.length)
-    (hW : (metas[i]'(h.resolved_length ▸ hi)).isWritable = true) :
+    (hW : (metas[i]'(h.resolved_length ▸ hi)).isWritable = true)
+    (hCallerW : (cpiCallerPrivileges inv.callerSlotPrivileges origMem (resolved[i]'hi)).2 = true) :
     cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = true := by
-  have hm : i < (decodeCpiMetas origMem inv.metasPtr inv.metasLen.toNat).length :=
-    h.metas_eq.symm ▸ (h.resolved_length ▸ hi)
-  obtain ⟨info, hInfo, hSpec⟩ := resolveMeta hPriv (show (decodeCpiMetas origMem inv.metasPtr inv.metasLen.toNat)[i]? =
-    some (metas[i]'(h.resolved_length ▸ hi)) by rw [h.metas_eq, List.getElem?_eq_getElem])
-  have hEqInfo : some info = some (resolved[i]'hi) := by
-    rw [← hInfo, cpiMetaInfo, List.getElem?_eq_getElem hm]
-    exact resolveCpiInfos_getElem h.resolved_eq hm hi
-  exact Option.some.inj hEqInfo ▸ hSpec.writeAllowed hW
+  have hm : i < metas.length := h.resolved_length ▸ hi
+  obtain ⟨_, _, nonnull, _⟩ := (cpiMetasResolveOk_eq_true_iff origMem inv).mp hPriv
+  have hLenNz : inv.metasLen ≠ 0 := by
+    intro hz
+    rw [h.resolved_length_metasLen, hz] at hi
+    exact Nat.not_lt_zero _ hi
+  have hKey : cpiInfoKey origMem (resolved[i]'hi) = cpiMetaKey origMem (metas[i]'hm) := by
+    simpa [List.getElem?_map, List.getElem?_eq_getElem hi,
+      List.getElem?_eq_getElem hm] using congrArg (fun l => l[i]?) h.resolved_keys_eq
+  have hEq32 : memEq32 origMem (resolved[i]'hi).keyPtr (metas[i]'hm).pubkeyPtr = true :=
+    (memEq32_iff_memReadPubkey origMem _ _).mpr hKey
+  have hBad : (!(cpiCallerPrivileges inv.callerSlotPrivileges origMem (resolved[i]'hi)).2 ||
+      inv.metasLen == 0 || inv.metasPtr == 0) = false := by
+    simp [hCallerW, beq_false_of_ne hLenNz, beq_false_of_ne (nonnull hLenNz)]
+  unfold cpiMetaAllowsWrite
+  simp only [hBad, Bool.false_eq_true, ↓reduceIte, List.any_eq_true]
+  refine ⟨metas[i]'hm, h.metas_eq ▸ List.getElem_mem hm, ?_⟩
+  simp [hW, hEq32]
 theorem metaAllowsWrite_false {i : Nat} (hi : i < resolved.length)
     (hRO : (metas[i]'(h.resolved_length ▸ hi)).isWritable = false) :
     cpiMetaAllowsWrite origMem inv (resolved[i]'hi) = false := by
@@ -673,7 +684,8 @@ private theorem bench_cpi_decode_bundle {origMem : UInt64 → UInt8} {inv : CpiI
     {progId : Pubkey} {m0 m1 : CpiAccountMeta} {ixData : ByteSlice} {signers : Ptr × UInt64}
     {resolved : List CpiAccountInfo} (hDec : CpiDecodedInv origMem inv progId [m0, m1] ixData signers resolved)
     (hPriv : cpiPrivilegesValid origMem inv = true) (hW0 : m0.isWritable = true) (hRO1 : m1.isWritable = false)
-    (h0 : 0 < resolved.length) (h1 : 1 < resolved.length) :
+    (h0 : 0 < resolved.length) (h1 : 1 < resolved.length)
+    (hCallerW0 : (cpiCallerPrivileges inv.callerSlotPrivileges origMem (resolved[0]'h0)).2 = true) :
     memReadPubkey origMem inv.progKeyPtr = progId ∧ resolveCpiInfos origMem inv = some resolved ∧
     resolved.length = 2 ∧ (cpiCalleeAccSpecs origMem inv).length = resolved.length ∧
     cpiMetaAllowsWrite origMem inv (resolved[0]'h0) = true ∧

@@ -133,6 +133,42 @@ def cpiAccountInfoPinned (info : CpiAccountInfo) : Bool :=
   info.ownerPtr == info.lamportsPtr - 32 &&
   info.dataPtr == info.lamportsPtr + 16
 
+/-- Decoded serialized caller instruction-account slot at `ACC_MEM_LO` (non-duplicate entry). -/
+structure CpiCallerSlot where
+  info         : CpiAccountInfo
+  isExecutable : Bool
+  deriving Repr, BEq
+
+/-- Walk `n` serialized caller instruction slots starting at `slotPtr`, extracting each
+    non-duplicate slot's canonical `CpiAccountInfo` and `isExecutable` flag. -/
+def decodeCpiCallerSlotsLoop (mem : UInt64 → UInt8) (slotPtr : UInt64) : Nat → List CpiCallerSlot
+  | 0 => []
+  | k + 1 =>
+    if mem slotPtr == ABI.nonDupMarker then
+      let dataLen := memReadU64 mem (slotPtr + ABI.accDataLenOffset)
+      let slot : CpiCallerSlot :=
+        { info :=
+            { infoPtr     := slotPtr + 64
+              keyPtr      := slotPtr + ABI.accKeyOffset
+              lamportsPtr := slotPtr + ABI.accLamportsOffset
+              dataLen     := dataLen
+              dataPtr     := slotPtr + ABI.accDataOffset
+              ownerPtr    := slotPtr + ABI.accOwnerOffset
+              isSigner    := mem (slotPtr + ABI.accIsSignerOffset) != 0
+              isWritable  := mem (slotPtr + ABI.accIsWritableOffset) != 0 }
+          isExecutable := mem (slotPtr + ABI.accIsExecutableOffset) != 0 }
+      let nextPtr := slotPtr + ((dataLen + ABI.accStrideRoundAdd) &&& ABI.align8Mask)
+      slot :: decodeCpiCallerSlotsLoop mem nextPtr k
+    else
+      decodeCpiCallerSlotsLoop mem (slotPtr + 8) k
+
+/-- Decode serialized caller instruction-account slots at `ACC_MEM_LO` when `numAccs ∈ [1, 255]`.
+    Returns `[]` when `numAccs == 0` or `numAccs > 255` (preserving standalone test memories). -/
+def decodeCpiCallerSlots (mem : UInt64 → UInt8) : List CpiCallerSlot :=
+  let numAccs := memReadU64 mem ACC_MEM_LO
+  if numAccs == 0 || numAccs > 255 then []
+  else decodeCpiCallerSlotsLoop mem (ACC_MEM_LO + 8) numAccs.toNat
+
 /-- Decoded CPI call passed to `sol_invoke_signed_c(ixPtr, infosPtr, infosLen, seedsPtr, seedsLen)`. -/
 structure CpiInvocation where
   progKeyPtr      : UInt64
@@ -146,16 +182,12 @@ structure CpiInvocation where
   callerProgramId : List UInt8 := List.replicate 32 0
   txDataAllocated : UInt64 := 0
   callerSlotPrivileges : UInt64 → Option (Bool × Bool) := fun _ => none
+  callerSlots     : List CpiCallerSlot := []
 
 /-- Mark an authoritative caller slot table at address zero, which is never a pinned account pointer.
     This preserves the function-valued state ABI and distinguishes an absent table from an empty table. -/
 def pinCpiCallerSlots (slots : UInt64 → Option (Bool × Bool)) : UInt64 → Option (Bool × Bool) :=
   fun p => if p == 0 then some (false, false) else slots p
-
-/-- Every CPI info must name a serialized caller slot when a privilege map is installed. -/
-def cpiAccountInfosValid (inv : CpiInvocation) : Bool :=
-  inv.infos.all cpiAccountInfoPinned && inv.infos.all fun info =>
-    !(inv.callerSlotPrivileges 0).isSome || (inv.callerSlotPrivileges info.lamportsPtr).isSome
 
 /-- Decode `n` consecutive 16-byte `SolAccountMeta` entries starting at `metasPtr`. -/
 def decodeCpiMetas (mem : UInt64 → UInt8) (metasPtr : UInt64) : Nat → List CpiAccountMeta
@@ -182,6 +214,102 @@ def decodeCpiInfos (mem : UInt64 → UInt8) (infosPtr : UInt64) : Nat → List C
         isWritable  := mem (infosPtr + 49) != 0 }
     info :: decodeCpiInfos mem (infosPtr + 56) k
 
+/-- Lookup a caller instruction slot matching `pubkeyPtr` from `inv.callerSlots`. -/
+def cpiCallerSlotLookup (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (pubkeyPtr : UInt64) : Option CpiCallerSlot :=
+  inv.callerSlots.find? (fun cs => memEq32 mem cs.info.keyPtr pubkeyPtr)
+
+/-- Returns `true` iff `pubkeyPtr`'s matching caller slot in `inv.callerSlots` is executable. -/
+def cpiIsExecutableKey (mem : UInt64 → UInt8) (inv : CpiInvocation) (pubkeyPtr : UInt64) : Bool :=
+  match cpiCallerSlotLookup mem inv pubkeyPtr with
+  | some cs => cs.isExecutable
+  | none => false
+
+/-- Non-executable `SolAccountMeta`s in `inv` (excluding metas matching an executable caller slot). -/
+def cpiNonExecMetas (mem : UInt64 → UInt8) (inv : CpiInvocation) : List CpiAccountMeta :=
+  if inv.metasLen == 0 || inv.metasPtr == 0 || inv.metasLen > 255 then []
+  else
+    (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).filter fun m =>
+      !cpiIsExecutableKey mem inv m.pubkeyPtr
+
+/-- Active `SolAccountInfo`s: keeps `inv.infos[idx]` iff it is the first info matching at least one
+    non-executable `SolAccountMeta`, preserving original order with no duplicates. -/
+def cpiActiveInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) : List CpiAccountInfo :=
+  let nonExec := cpiNonExecMetas mem inv
+  inv.infos.zipIdx.filterMap fun (info, idx) =>
+    if nonExec.any (fun m =>
+        inv.infos.findIdx? (fun j => memEq32 mem j.keyPtr m.pubkeyPtr) == some idx) then
+      some info
+    else none
+
+private theorem mem_filterMap_zipIdx {α : Type} (f : α × Nat → Option α)
+    (hf : ∀ x i y, f (x, i) = some y → y = x) :
+    ∀ (l : List α) (k : Nat) {a : α}, a ∈ (l.zipIdx k).filterMap f → a ∈ l
+  | [], _, _, h => by cases h
+  | x :: xs, k, a, h => by
+    simp only [List.zipIdx_cons, List.filterMap_cons] at h
+    cases hfx : f (x, k) with
+    | none =>
+      rw [hfx] at h
+      exact List.mem_cons_of_mem x (mem_filterMap_zipIdx f hf xs (k + 1) h)
+    | some y =>
+      rw [hfx] at h
+      cases List.mem_cons.mp h with
+      | inl heq =>
+        rw [heq, hf x k y hfx]
+        exact List.mem_cons_self
+      | inr htail =>
+        exact List.mem_cons_of_mem x (mem_filterMap_zipIdx f hf xs (k + 1) htail)
+
+private theorem sublist_filterMap_zipIdx {α : Type} (f : α × Nat → Option α)
+    (hf : ∀ x i y, f (x, i) = some y → y = x) :
+    ∀ (l : List α) (k : Nat), ((l.zipIdx k).filterMap f).Sublist l
+  | [], _ => List.Sublist.slnil
+  | x :: xs, k => by
+    simp only [List.zipIdx_cons, List.filterMap_cons]
+    cases hfx : f (x, k) with
+    | none => exact List.Sublist.cons x (sublist_filterMap_zipIdx f hf xs (k + 1))
+    | some y =>
+      rw [hf x k y hfx]
+      exact List.Sublist.cons_cons x (sublist_filterMap_zipIdx f hf xs (k + 1))
+
+private theorem filterMap_ite_eq {α : Type} (c : Bool) (x y : α)
+    (h : (if c = true then some x else none) = some y) : y = x := by
+  by_cases hc : c = true
+  · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+    exact h.symm
+  · simp [hc] at h
+
+/-- Every active CPI info belongs to `inv.infos`. -/
+theorem cpiActiveInfos_mem {mem : UInt64 → UInt8} {inv : CpiInvocation} {info : CpiAccountInfo}
+    (h : info ∈ cpiActiveInfos mem inv) : info ∈ inv.infos := by
+  unfold cpiActiveInfos at h
+  exact mem_filterMap_zipIdx _ (fun _ _ _ h1 => filterMap_ite_eq _ _ _ h1) inv.infos 0 h
+
+/-- `cpiActiveInfos mem inv` is a sublist of `inv.infos`. -/
+theorem cpiActiveInfos_sublist (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    (cpiActiveInfos mem inv).Sublist inv.infos := by
+  unfold cpiActiveInfos
+  exact sublist_filterMap_zipIdx _ (fun _ _ _ h1 => filterMap_ite_eq _ _ _ h1) inv.infos 0
+
+/-- Every active CPI info (first match of a non-executable meta) must have pinned geometry and
+    name a serialized caller slot when a privilege map is installed. Unused and executable infos
+    are ignored (matching Agave `cpi.rs:970-978, 1034-1041`). -/
+def cpiAccountInfosValid (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
+  let active := cpiActiveInfos mem inv
+  active.all cpiAccountInfoPinned && active.all fun info =>
+    !(inv.callerSlotPrivileges 0).isSome || (inv.callerSlotPrivileges info.lamportsPtr).isSome
+
+theorem cpiAccountInfosValid_of_all (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hPin : inv.infos.all cpiAccountInfoPinned = true)
+    (hSlots : inv.infos.all (fun info =>
+      !(inv.callerSlotPrivileges 0).isSome || (inv.callerSlotPrivileges info.lamportsPtr).isSome) = true) :
+    cpiAccountInfosValid mem inv = true := by
+  unfold cpiAccountInfosValid
+  rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
+  exact ⟨fun info hi => List.all_eq_true.mp hPin info (cpiActiveInfos_mem hi),
+    fun info hi => List.all_eq_true.mp hSlots info (cpiActiveInfos_mem hi)⟩
+
 /-- Decode a 40-byte `SolInstruction` + `infosLen` `SolAccountInfo` array from `mem`. -/
 def decodeCpiInvocation (mem : UInt64 → UInt8)
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64)
@@ -198,7 +326,8 @@ def decodeCpiInvocation (mem : UInt64 → UInt8)
     seedsLen        := seedsLen
     callerProgramId := callerProgramId
     txDataAllocated := txDataAllocated
-    callerSlotPrivileges := callerSlotPrivileges }
+    callerSlotPrivileges := callerSlotPrivileges
+    callerSlots     := decodeCpiCallerSlots mem }
 
 /-- Decode one PDA signer seed slice array (`numSeeds` × 16-byte `SolSignerSeedC [addr, len]`),
     enforcing Agave's `MAX_SEED_LEN = 32` bound on each seed. -/
@@ -253,55 +382,109 @@ def cpiCallerPrivileges (priv : UInt64 → Option (Bool × Bool)) (mem : UInt64 
     | some p => p
     | none => (mem (info.lamportsPtr - 71) != 0, mem (info.lamportsPtr - 70) != 0)
 
-/-- Agave `sol_invoke_signed_c` privilege-escalation guard:
-    - Enforces `seedsLen <= 16` and non-null `seedsPtr` when `seedsLen > 0`.
-    - Enforces `metasLen <= 255` and non-null `metasPtr` when `metasLen > 0`
-      (rejects `metasLen > 0 && metasPtr == 0` instead of bypassing checks!).
-    - Validates every `SolAccountMeta` against `inv.infos`: no read-only account may be escalated
-      to writable, and no non-signer account may be escalated to signer unless authorized by
-      `inv.seedsPtr`/`inv.seedsLen` for `inv.callerProgramId`. -/
+/-- Agave `translate_instruction_c` meta-flag check: every `is_writable` (`+8`) and
+    `is_signer` (`+9`) byte must be `0` or `1` (`≤ 1`). -/
+def cpiMetaFlagsValid (mem : UInt64 → UInt8) (metasPtr : UInt64) : Nat → Bool
+  | 0 => true
+  | k + 1 =>
+    mem (metasPtr + 8) ≤ 1 && mem (metasPtr + 9) ≤ 1 &&
+    cpiMetaFlagsValid mem (metasPtr + 16) k
+
+/-- Validate all `n` consecutive 16-byte `SolSignerSeedsC` groups (`translate_signers`):
+    every group must decode within `MAX_PDA_SEEDS = 16` / `MAX_PDA_SEED_LEN = 32` with
+    `callerProgId.length == 32` and derive an off-curve SHA-256 PDA address. -/
+def cpiSignerSeedsValidLoop (mem : UInt64 → UInt8) (callerProgId : List UInt8)
+    (signersPtr : UInt64) : Nat → Bool
+  | 0 => true
+  | k + 1 =>
+    let seedsArrPtr := memReadU64 mem signersPtr
+    let numSeeds    := memReadU64 mem (signersPtr + 8)
+    if numSeeds > MAX_PDA_SEEDS || (numSeeds != 0 && seedsArrPtr == 0) ||
+        callerProgId.length != 32 then
+      false
+    else
+      match decodeSignerSeedGroup mem seedsArrPtr numSeeds.toNat with
+      | none => false
+      | some seedBytes =>
+        let digest := LeanSVM.Sha256.hash (seedBytes ++ callerProgId ++ pdaMarkerBytes)
+        LeanSVM.Ed25519.isOffCurveBytes digest &&
+        cpiSignerSeedsValidLoop mem callerProgId (signersPtr + 16) k
+
+/-- Returns `true` iff `inv`'s signer-seed table is empty or every group is valid and off-curve. -/
+def cpiSignerSeedsValid (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
+  if inv.seedsLen == 0 then true
+  else if inv.seedsLen > MAX_CPI_SIGNERS || inv.seedsPtr == 0 then false
+  else cpiSignerSeedsValidLoop mem inv.callerProgramId inv.seedsPtr inv.seedsLen.toNat
+
+/-- Agave `sol_invoke_signed_c` privilege-escalation & input guard:
+    - Validates every signer-seed group when `seedsLen > 0` (`cpiSignerSeedsValid`).
+    - Enforces `metasLen <= 255`, non-null `metasPtr` when `metasLen > 0`, and valid
+      boolean meta flags (`cpiMetaFlagsValid`, rejecting bytes `> 1`).
+    - Validates every `SolAccountMeta` against caller slots (`inv.callerSlots` when populated,
+      allowing executable caller slots without a `SolAccountInfo`, or `inv.infos` when
+      `inv.callerSlots` is empty): no privilege escalation beyond caller privileges or
+      valid PDA signer seeds. -/
 def cpiPrivilegesValid (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
-  if inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0) then false
+  if !cpiSignerSeedsValid mem inv then false
   else if inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0) then false
   else if inv.metasLen == 0 then true
+  else if !cpiMetaFlagsValid mem inv.metasPtr inv.metasLen.toNat then false
   else
     let metas := decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat
     metas.all fun m =>
-      match inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
-      | none => false
-      | some info =>
-        let (origSigner, origWritable) :=
-          cpiCallerPrivileges inv.callerSlotPrivileges mem info
-        (!m.isWritable || origWritable) &&
-        (!m.isSigner || origSigner ||
-          cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen)
+      if inv.callerSlots.isEmpty then
+        match inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+        | none => false
+        | some info =>
+          let (origSigner, origWritable) :=
+            cpiCallerPrivileges inv.callerSlotPrivileges mem info
+          (!m.isWritable || origWritable) &&
+          (!m.isSigner || origSigner ||
+            cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen)
+      else
+        match cpiCallerSlotLookup mem inv m.pubkeyPtr with
+        | none => false
+        | some cs =>
+          let hasInfo := cs.isExecutable ||
+            (inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr)).isSome
+          let (origSigner, origWritable) :=
+            cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info
+          hasInfo &&
+          (!m.isWritable || (origWritable && !cs.isExecutable)) &&
+          (!m.isSigner || origSigner ||
+            cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen)
 
-/-- Effective callee signer privilege for `inv.infos[idx]`:
-    requires non-empty `SolAccountMeta` (`metasLen > 0 && metasPtr != 0`), a matching
-    `SolAccountMeta` at `idx` with `isSigner = true`, AND caller `info.isSigner` OR valid PDA seeds.
-    NEVER falls back to caller privileges when `metasPtr == 0` or `metasLen == 0`! -/
+/-- Effective callee signer privilege for `inv.infos[idx]` (with Agave duplicate-meta flag merge):
+    requires non-empty `SolAccountMeta` (`metasLen > 0 && metasPtr != 0`), matching pubkey at
+    `metas[idx]`, some matching `SolAccountMeta` with `isSigner = true`, AND caller signer
+    privilege OR valid PDA seeds. -/
 def cpiCalleeIsSigner (mem : UInt64 → UInt8) (inv : CpiInvocation) (idx : Nat)
     (info : CpiAccountInfo) : Bool :=
   if inv.metasLen == 0 || inv.metasPtr == 0 then false
   else
+    let metas := decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat
     let auth := (cpiCallerPrivileges inv.callerSlotPrivileges mem info).1 ||
       cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen
-    match (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
-    | some m => m.isSigner && memEq32 mem info.keyPtr m.pubkeyPtr && auth
-    | none   => false
+    match metas[idx]? with
+    | some m =>
+      memEq32 mem info.keyPtr m.pubkeyPtr && auth &&
+      metas.any (fun m' => m'.isSigner && memEq32 mem info.keyPtr m'.pubkeyPtr)
+    | none => false
 
-/-- Effective callee writable privilege for `inv.infos[idx]`:
-    requires caller `info.isWritable`, non-empty `SolAccountMeta` (`metasLen > 0 && metasPtr != 0`),
-    AND a matching `SolAccountMeta` at `idx` with `isWritable = true`.
-    NEVER falls back to caller privileges when `metasPtr == 0` or `metasLen == 0`! -/
+/-- Effective callee writable privilege for `inv.infos[idx]` (with Agave duplicate-meta flag merge):
+    requires caller writable privilege, non-empty `SolAccountMeta` (`metasLen > 0 && metasPtr != 0`),
+    matching pubkey at `metas[idx]`, AND some matching `SolAccountMeta` with `isWritable = true`. -/
 def cpiCalleeIsWritable (mem : UInt64 → UInt8) (inv : CpiInvocation) (idx : Nat)
     (info : CpiAccountInfo) : Bool :=
   if !(cpiCallerPrivileges inv.callerSlotPrivileges mem info).2 ||
       inv.metasLen == 0 || inv.metasPtr == 0 then false
   else
-    match (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
-    | some m => m.isWritable && memEq32 mem info.keyPtr m.pubkeyPtr
-    | none   => false
+    let metas := decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat
+    match metas[idx]? with
+    | some m =>
+      memEq32 mem info.keyPtr m.pubkeyPtr &&
+      metas.any (fun m' => m'.isWritable && memEq32 mem info.keyPtr m'.pubkeyPtr)
+    | none => false
 
 /-- Effective Agave callee writability for `info` across `inv`'s `SolAccountMeta` table:
     an account is writable by the CPI callee iff BOTH the caller holds it writable
@@ -422,10 +605,10 @@ def cpiAccountWritable (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvoca
   | none => false
   | some w => w.contains a
 
-/-- Returns `true` iff address `a` lies within an account field writable by the callee in `inv`. -/
+/-- Returns `true` iff address `a` lies within an active callee-writable account field in `inv`. -/
 def cpiAddrWritable (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation) (a : UInt64)
     (mode : CpiWritebackMode := .direct) : Bool :=
-  inv.infos.any (cpiAccountWritable origMem proposedMem inv · a mode)
+  (cpiActiveInfos origMem inv).any (cpiAccountWritable origMem proposedMem inv · a mode)
 
 theorem filterMap_any_contains_eq_cpiAddrWritable (origMem proposedMem : UInt64 → UInt8)
     (inv : CpiInvocation) (infos : List CpiAccountInfo) (a : UInt64)
@@ -536,11 +719,12 @@ def cpiDirectDiffValid (baseMem curMem : UInt64 → UInt8) (progId : List UInt8)
     else newLen ≤ oldLen + MAX_PERMITTED_DATA_INCREASE
 
 /-- Committed-writeback guards: lamport conservation (deduped by slot) and no owner change
-    on non-zero-data accounts. -/
+    on non-zero-data accounts, evaluated strictly over `cpiActiveInfos origMem inv`. -/
 def cpiCommittedWritebackOk (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
-  cpiLamportsSumDedup origMem proposedMem inv origMem inv.infos ==
-    cpiLamportsSumDedup origMem proposedMem inv proposedMem inv.infos &&
-  inv.infos.all fun info =>
+  let active := cpiActiveInfos origMem inv
+  cpiLamportsSumDedup origMem proposedMem inv origMem active ==
+    cpiLamportsSumDedup origMem proposedMem inv proposedMem active &&
+  active.all fun info =>
     !cpiMetaAllowsWrite origMem inv info ||
     info.dataLen == 0 ||
     memEq32 proposedMem info.ownerPtr inv.progKeyPtr ||
@@ -550,33 +734,42 @@ def cpiCommittedWritebackOk (origMem proposedMem : UInt64 → UInt8) (inv : CpiI
 /-- Accepted committed proposals conserve mathematical lamports, without a word-size bound. -/
 theorem committed_lamports_conserved_nat (origMem proposedMem : UInt64 → UInt8)
     (inv : CpiInvocation) (accepted : cpiCommittedWritebackOk origMem proposedMem inv = true) :
-    cpiLamportsSumDedup origMem proposedMem inv proposedMem inv.infos =
-      cpiLamportsSumDedup origMem proposedMem inv origMem inv.infos := by
+    cpiLamportsSumDedup origMem proposedMem inv proposedMem (cpiActiveInfos origMem inv) =
+      cpiLamportsSumDedup origMem proposedMem inv origMem (cpiActiveInfos origMem inv) := by
   unfold cpiCommittedWritebackOk at accepted
   simp only [Bool.and_eq_true, beq_iff_eq] at accepted
   exact accepted.1.symm
 
-/-- Resolve each `SolAccountMeta` in `metas` against `infos` by 32-byte pubkey equality
-    (`memEq32 mem info.keyPtr m.pubkeyPtr`), matching Agave's `translate_accounts` pipeline.
-    Returns `none` if any meta's pubkey is missing from `infos`. -/
-def resolveCpiMetaInfos (mem : UInt64 → UInt8) (infos : List CpiAccountInfo) :
-    List CpiAccountMeta → Option (List CpiAccountInfo)
+/-- Resolve each `SolAccountMeta` in `ms` against `infos` by 32-byte pubkey equality
+    (`memEq32 mem info.keyPtr m.pubkeyPtr`), falling back to executable caller slots in
+    `callerSlots` when no `SolAccountInfo` is supplied (`Agave cpi.rs:1034-1041`). -/
+def resolveCpiMetaInfos (mem : UInt64 → UInt8) (infos : List CpiAccountInfo)
+    (ms : List CpiAccountMeta) (callerSlots : List CpiCallerSlot := []) :
+    Option (List CpiAccountInfo) :=
+  match ms with
   | [] => some []
-  | m :: ms =>
-    match infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+  | m :: ms' =>
+    let found :=
+      match infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+      | some info => some info
+      | none =>
+        (callerSlots.find? (fun cs =>
+          cs.isExecutable && memEq32 mem cs.info.keyPtr m.pubkeyPtr)).map (·.info)
+    match found with
     | none => none
     | some info =>
-      match resolveCpiMetaInfos mem infos ms with
+      match resolveCpiMetaInfos mem infos ms' callerSlots with
       | none => none
       | some rest => some (info :: rest)
 
-/-- Resolve `inv`'s decoded `SolAccountMeta`s against `inv.infos` by pubkey.
-    Returns `none` if `(metasLen > 0 && metasPtr == 0) || metasLen > 255` or if any meta's
-    pubkey is not in `inv.infos`. -/
+/-- Resolve `inv`'s decoded `SolAccountMeta`s against `inv.infos` (or executable
+    `inv.callerSlots`). Returns `none` if `(metasLen > 0 && metasPtr == 0) || metasLen > 255`
+    or if any non-executable meta's pubkey is missing from `inv.infos`. -/
 def resolveDefaultCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
     Option (List CpiAccountInfo) :=
   if (inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255 then none
-  else resolveCpiMetaInfos mem inv.infos (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+  else resolveCpiMetaInfos mem inv.infos
+    (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) inv.callerSlots
 
 /-- Built-in Agave-faithful CPI handler for canonical Solana programs:
     - **System Program** (`1111...1111`):
@@ -2848,7 +3041,7 @@ theorem cpiModeOf_with_cpiReturnDataHandler (s : SvmState)
   else
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    if !cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv then
+    if !cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv then
       .err 1 s
     else if s.cpiBaselineMem.isSome &&
         !cpiDirectDiffValid (s.cpiBaselineMem.getD s.mem) s.mem s.callerProgramId
@@ -2862,14 +3055,15 @@ theorem cpiModeOf_with_cpiReturnDataHandler (s : SvmState)
           !cpiCommittedWritebackOk s.mem proposedMem inv then
         .err 1 s
       else
-        let growth := cpiTotalDataIncrease s.mem proposedMem inv inv.infos
+        let active := cpiActiveInfos s.mem inv
+        let growth := cpiTotalDataIncrease s.mem proposedMem inv active
         let newTxAlloc := s.txDataAllocated + growth
-        if !cpiDataLensValid s.mem proposedMem inv inv.infos then
+        if !cpiDataLensValid s.mem proposedMem inv active then
           .err 1 s
         else if newTxAlloc < s.txDataAllocated || newTxAlloc > MAX_TX_DATA_ALLOC then
           .err 1 s
         else
-          let windows := inv.infos.filterMap (cpiWriteWindowOf s.mem proposedMem inv · (cpiModeOf s inv))
+          let windows := active.filterMap (cpiWriteWindowOf s.mem proposedMem inv · (cpiModeOf s inv))
           let (nextRetData, nextRetProgId) :=
             match s.cpiReturnDataHandler s.mem inv with
             | none => ([], [])
@@ -2888,8 +3082,9 @@ theorem cpiModeOf_with_cpiReturnDataHandler (s : SvmState)
 /-- Invalid pointer geometry or an unknown authoritative caller slot rejects before the callee runs. -/
 theorem sysInvokeSignedC_rejects_invalid_account_infos
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s : SvmState)
-    (invalid : cpiAccountInfosValid (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = false) :
+    (invalid : cpiAccountInfosValid s.mem
+      (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = false) :
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s := by
   unfold sysInvokeSignedC
   split
@@ -2901,9 +3096,9 @@ theorem sysInvokeSignedC_rejects_invalid_account_infos
 theorem sysInvokeSignedC_account_infos_valid
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s t : SvmState) (rc : UInt64)
     (run : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc t) :
-    cpiAccountInfosValid (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+    cpiAccountInfosValid s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = true := by
-  cases valid : cpiAccountInfosValid (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+  cases valid : cpiAccountInfosValid s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) with
   | true => rfl
   | false =>
@@ -2971,7 +3166,7 @@ theorem sysInvokeSignedC_readonly_account_preserved
   unfold cpiAddrWritable
   rw [List.any_eq_false]
   intro info hmem
-  have hPriv := hro info hmem
+  have hPriv := hro info (cpiActiveInfos_mem hmem)
   have hPriv' : (cpiCallerPrivileges
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
         s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).callerSlotPrivileges
@@ -3077,7 +3272,7 @@ theorem sysInvokeSignedC_preserves_foreign_account_data
   | false => simp
   | true =>
     simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, CpiWriteWindow.contains]
-    have ⟨hNoLamp, hOwnOrOut⟩ := hForeign info hmem hmaw
+    have ⟨hNoLamp, hOwnOrOut⟩ := hForeign info (cpiActiveInfos_mem hmem) hmaw
     have hLampF : decide (a - info.lamportsPtr < 8) = false := decide_eq_false hNoLamp
     simp only [hLampF, Bool.and_false, Bool.false_or]
     rcases hOwnOrOut with ⟨hNotOwn, hMode⟩ | ⟨hNoWrap, hNoOwn, hNoLen1, hNoLen2, hNoData⟩

@@ -950,12 +950,12 @@ theorem agave_commit_checks_ok {origMem : UInt64 → UInt8}
         simp [r2, r3, ← r5, decide_eq_true r6]
   · unfold cpiCommittedWritebackOk
     simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true]
-    refine ⟨(cpiLamportsSumDedup_eq_of_pointwise inv.infos
-      (fun info hMem hW => (hInfoPt info hMem hW).1)).symm, ?_⟩
+    refine ⟨(cpiLamportsSumDedup_eq_of_pointwise (cpiActiveInfos origMem inv)
+      (fun info hMem hW => (hInfoPt info (cpiActiveInfos_mem hMem) hW).1)).symm, ?_⟩
     intro info hMem
     cases hW : cpiMetaAllowsWrite origMem inv info
     · simp
-    · obtain ⟨-, -, -, r4, -⟩ := hInfoPt info hMem hW
+    · obtain ⟨-, -, -, r4, -⟩ := hInfoPt info (cpiActiveInfos_mem hMem) hW
       have hWord : ∀ off : UInt64, off.toNat + 8 ≤ 32 →
           memReadU64 (commitCpiCalleeWritable origMem inv cs') (info.ownerPtr + off) =
             memReadU64 origMem (info.ownerPtr + off) := fun off hoff =>
@@ -1045,8 +1045,8 @@ theorem agave_commit_checks_ok_general {s : SvmState}
     (geom : CpiSlotsGeom resolved views)
     (hLamSum :
       let prop := commitCpiCalleeWritable s.mem inv cs'
-      cpiLamportsSumDedup s.mem prop inv prop inv.infos =
-        cpiLamportsSumDedup s.mem prop inv s.mem inv.infos)
+      cpiLamportsSumDedup s.mem prop inv prop (cpiActiveInfos s.mem inv) =
+        cpiLamportsSumDedup s.mem prop inv s.mem (cpiActiveInfos s.mem inv))
     (hSlot : ∀ info ∈ inv.infos, cpiMetaAllowsWrite s.mem inv info = true →
       let prop := commitCpiCalleeWritable s.mem inv cs'
       (∃ (i : Nat) (hi : i < resolved.length), resolved[i]'hi = info ∧
@@ -1129,7 +1129,7 @@ theorem agave_commit_checks_ok_general {s : SvmState}
     cases hW : cpiMetaAllowsWrite s.mem inv info
     · simp
     · simp only [Bool.not_true, Bool.false_or]
-      rcases hSlot info hMem hW with ⟨i, hi, rfl, -, hOwnOk⟩ | ⟨-, hExtOwn⟩
+      rcases hSlot info (cpiActiveInfos_mem hMem) hW with ⟨i, hi, rfl, -, hOwnOk⟩ | ⟨-, hExtOwn⟩
       · rcases hOwnOk with hRest | hBytes
         · simp [hRest]
         · obtain ⟨-, -, -, rb4, -⟩ := commitCpiCalleeWritable_slot_readback hRes hNd geom hi hW

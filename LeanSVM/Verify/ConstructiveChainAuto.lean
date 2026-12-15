@@ -1203,6 +1203,8 @@ structure SplTransferFacts (src mint dst : ChainAcct) (mintKey authKey : Pubkey)
   noMatchingDelegate : src.splDelegateOpt ≠ 1 ∨ src.splDelegate ≠ authKey
   debit : amount.toNat ≤ src.splAmount.toNat
   credit : dst.splAmount.toNat + amount.toNat < 2 ^ 64
+  srcNonExec : src.executable = false
+  dstNonExec : dst.executable = false
 
 namespace LocalTxSetup
 
@@ -1305,7 +1307,13 @@ theorem transferInputs (S : LocalTxSetup c metas signers ix progId) {tok src min
       · exact S.callerAccount src
       · exact S.callerAccount mint
       · exact S.callerAccount dst
-      · exact S.callerAccount auth)⟩
+      · exact S.callerAccount auth),
+    AgaveAuto.CallerSlotConsistent.of_txSlotBundle S.slots src (S.nonDup src)
+      (by simp [facts.srcNonExec]),
+    AgaveAuto.CallerSlotConsistent.of_txSlotBundle S.slots mint (S.nonDup mint) rfl,
+    AgaveAuto.CallerSlotConsistent.of_txSlotBundle S.slots dst (S.nonDup dst)
+      (by simp [facts.dstNonExec]),
+    AgaveAuto.CallerSlotConsistent.of_txSlotBundle S.slots auth (S.nonDup auth) rfl⟩
   · have r := fs.splMint (by omega)
     simp only [Verify.splMint, SPL_TOKEN_MINT_OFF, u64_add_0] at r
     exact (r.trans facts.srcMint).trans fm.key.symm

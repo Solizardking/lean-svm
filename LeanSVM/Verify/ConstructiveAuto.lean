@@ -285,6 +285,108 @@ private theorem infoListCpiCfg (accounts : List AccountView) (p : Ptr)
       exact ⟨rfl, rfl, rfl⟩
     exact same.trans (ih (p + 56) tail)
 
+private theorem cpiMetaFlagsValid_congr {m1 m2 : Ptr → UInt8} :
+    ∀ (p : Ptr) (n : Nat),
+      p.toNat + 16 * n < 2 ^ 64 →
+      (∀ x : Ptr, inSpanNat p (16 * n) x → m1 x = m2 x) →
+      cpiMetaFlagsValid m1 p n = cpiMetaFlagsValid m2 p n := by
+  intro p n
+  induction n generalizing p with
+  | zero => exact fun _ _ => rfl
+  | succ k ih =>
+    intro hNW hEq
+    have h16 : (16 : UInt64).toNat = 16 := rfl
+    have hP16 : (p + 16).toNat = p.toNat + 16 := by
+      rw [u64_add_toNat_noWrap (by
+        rw [h16]
+        omega), h16]
+    have h8 : m1 (p + 8) = m2 (p + 8) := by
+      apply hEq
+      have h8n : (8 : UInt64).toNat = 8 := rfl
+      have hP8 : (p + 8).toNat = p.toNat + 8 := by
+        rw [u64_add_toNat_noWrap (by
+          rw [h8n]
+          omega), h8n]
+      exact ⟨by omega, by omega⟩
+    have h9 : m1 (p + 9) = m2 (p + 9) := by
+      apply hEq
+      have h9n : (9 : UInt64).toNat = 9 := rfl
+      have hP9 : (p + 9).toNat = p.toNat + 9 := by
+        rw [u64_add_toNat_noWrap (by
+          rw [h9n]
+          omega), h9n]
+      exact ⟨by omega, by omega⟩
+    have hTail := ih (p + 16) (by
+      rw [hP16]
+      omega) fun x hx =>
+      hEq x ⟨by
+        unfold inSpanNat at hx
+        rw [hP16] at hx
+        omega,
+        by
+        unfold inSpanNat at hx
+        rw [hP16] at hx
+        omega⟩
+    unfold cpiMetaFlagsValid
+    rw [h8, h9, hTail]
+
+theorem cpiMetaFlagsValid_of_writeMetasList :
+    ∀ (entries : List (AccountView × UInt8 × UInt8)) (metasPtr : Ptr) (s s' : SvmState),
+      metasPtr.toNat + 16 * entries.length < 2 ^ 64 →
+      (∀ e ∈ entries, e.2.1 ≤ 1 ∧ e.2.2 ≤ 1) →
+      writeMetasList metasPtr entries s = .ok () s' →
+      cpiMetaFlagsValid s'.mem metasPtr entries.length = true := by
+  intro entries
+  induction entries with
+  | nil =>
+    intro metasPtr s s' _ _ h
+    unfold writeMetasList at h
+    rw [pure_ok_iff] at h
+    rfl
+  | cons entry rest ih =>
+    rcases entry with ⟨acc, w, sg⟩
+    intro metasPtr s s' hNW hFlags h
+    unfold writeMetasList at h
+    rcases (bind_ok_iff _ _ () s s').mp h with ⟨_, s1, h1, h2⟩
+    have h16 : (16 : UInt64).toNat = 16 := rfl
+    have hLen : (⟨acc, w, sg⟩ :: rest).length = rest.length + 1 := rfl
+    have hNW0 : metasPtr.toNat + 16 * (rest.length + 1) < 2 ^ 64 := hLen ▸ hNW
+    have hP16 : (metasPtr + 16).toNat = metasPtr.toNat + 16 := by
+      rw [u64_add_toNat_noWrap (by
+        rw [h16]
+        omega), h16]
+    have hs1 := writeMeta_ok_spec metasPtr acc w sg s s1 (by omega) h1
+    have hs2 := writeMetasList_ok_spec rest (metasPtr + 16) s1 s'
+      (by
+        rw [hP16]
+        omega) h2
+    have hB8 : s'.mem (metasPtr + 8) = w := by
+      rw [hs2.2.2.2.2.2.2 _ fun hin => by
+        unfold inSpanNat at hin
+        have h8 : (8 : UInt64).toNat = 8 := rfl
+        rw [hP16, u64_add_toNat_noWrap (by
+          rw [h8]
+          omega), h8] at hin
+        omega]
+      exact hs1.2.2.2.2.2.1
+    have hB9 : s'.mem (metasPtr + 9) = sg := by
+      rw [hs2.2.2.2.2.2.2 _ fun hin => by
+        unfold inSpanNat at hin
+        have h9 : (9 : UInt64).toNat = 9 := rfl
+        rw [hP16, u64_add_toNat_noWrap (by
+          rw [h9]
+          omega), h9] at hin
+        omega]
+      exact hs1.2.2.2.2.2.2.1
+    have hSelf := hFlags (acc, w, sg) List.mem_cons_self
+    have hTail := ih (metasPtr + 16) s1 s' (by
+      rw [hP16]
+      omega)
+      (fun e he => hFlags e (List.mem_cons_of_mem _ he)) h2
+    rw [hLen]
+    unfold cpiMetaFlagsValid
+    simp [hB8, hB9, hSelf.1, hSelf.2, hTail]
+
 /-- Modular spec for the 344-byte `TransferChecked` CPI stack frame inside `CPI.cpiExecTransferChecked`. -/
 theorem writeTransferCheckedBuf_spec
     (st : SvmState) (tokProg src mint dst auth : AccountView) (amount : UInt64) (dec : UInt8)
@@ -316,6 +418,7 @@ theorem writeTransferCheckedBuf_spec
           { pubkeyPtr := AccountView.keyPtr dst,  isWritable := true,  isSigner := false },
           { pubkeyPtr := AccountView.keyPtr auth, isWritable := false, isSigner := true  } ] ∧
       decodeCpiInfos sPre.mem infos 4 = expectedCpiInfosList st infos [src, mint, dst, auth] ∧
+      cpiMetaFlagsValid sPre.mem metas 4 = true ∧
       (∀ x : UInt64, ¬ inSpanNat buf 344 x → sPre.mem x = st.mem x) := by
   intro buf metas infos data
   have hBuf : buf.toNat = st.stackSp.toNat - 344 := u64_sub_toNat_noWrap hSpLo
@@ -396,7 +499,7 @@ theorem writeTransferCheckedBuf_spec
     tc.trans (ic.trans (mc.trans sdMeta.1)), ti.trans (ii.trans (mi.trans sdMeta.2.1)),
     ta.trans (ia.trans (ma.trans sdMeta.2.2)), bufPriv,
     bufCfg.1, bufCfg.2.1, bufCfg.2.2,
-    pk, mp, nm, dp, dl, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    pk, mp, nm, dp, dl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro α k r u hk
     unfold transferCheckedBuffer
     exact bind_step (show stackAlloc 344 st = .ok buf alloc from rfl)
@@ -419,6 +522,15 @@ theorem writeTransferCheckedBuf_spec
   · rw [decodeCpiInfos_congr infos 4 (by omega) (fun x hx =>
       instrOutside x (inSpanNat_disjoint_left (by omega) hx))]
     exact infoRead
+  · have hSmFlags : cpiMetaFlagsValid sm.mem metas 4 = true := by
+      refine cpiMetaFlagsValid_of_writeMetasList entries metas sd sm metaFit (fun e he => ?_) ms
+      simp only [entries, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl | rfl
+      · exact ⟨show (1 : UInt8) ≤ 1 from by decide, show (0 : UInt8) ≤ 1 from by decide⟩
+      · exact ⟨show (0 : UInt8) ≤ 1 from by decide, show (0 : UInt8) ≤ 1 from by decide⟩
+      · exact ⟨show (1 : UInt8) ≤ 1 from by decide, show (0 : UInt8) ≤ 1 from by decide⟩
+      · exact ⟨show (0 : UInt8) ≤ 1 from by decide, show (1 : UInt8) ≤ 1 from by decide⟩
+    exact (cpiMetaFlagsValid_congr metas 4 (by omega) afterMetas).trans hSmFlags
   · intro x hx
     have fit (base : Ptr) (width : Nat) (lo : buf.toNat ≤ base.toNat)
         (hi : base.toNat + width ≤ buf.toNat + 344) : ¬ inSpanNat base width x :=
@@ -636,6 +748,10 @@ structure TransferInputs (s : SvmState) (token src mint dst auth : AccountView)
       slot.1.toNat + 88 + (memReadU64 (s.cpiBaselineMem.getD s.mem) (slot.1 + 80)).toNat < 2 ^ 64
   directMode : ¬ s.linkedCalleeProgs.contains (pubkeyToBytes splTokenProgId)
   callerSlots : ∀ a ∈ [src, mint, dst, auth], CallerAccount s a
+  sourceSlotOk : AgaveAuto.CallerSlotConsistent s src true
+  mintSlotOk : AgaveAuto.CallerSlotConsistent s mint false
+  destSlotOk : AgaveAuto.CallerSlotConsistent s dst true
+  authSlotOk : AgaveAuto.CallerSlotConsistent s auth false
 
 /-- Input facts for a PDA-signed classic SPL Token transfer without a global canonical-key
     requirement on the four `AccountInfo` slots. The `src` and `mint` keys stay distinct, an
@@ -688,6 +804,10 @@ structure TransferInputsGeneral (s : SvmState) (token src mint dst auth : Accoun
       slot.1.toNat + 88 + (memReadU64 (s.cpiBaselineMem.getD s.mem) (slot.1 + 80)).toNat < 2 ^ 64
   directMode : ¬ s.linkedCalleeProgs.contains (pubkeyToBytes splTokenProgId)
   callerSlots : ∀ a ∈ [src, mint, dst, auth], CallerAccount s a
+  sourceSlotOk : AgaveAuto.CallerSlotConsistent s src true
+  mintSlotOk : AgaveAuto.CallerSlotConsistent s mint false
+  destSlotOk : AgaveAuto.CallerSlotConsistent s dst true
+  authSlotOk : AgaveAuto.CallerSlotConsistent s auth false
 
 /-- Lift canonical `TransferInputs` to `TransferInputsGeneral`. The key-separation fields follow
     from `canonical` plus the 165 vs 82 data lengths. The cross-slot disjointness against `mint`
@@ -701,6 +821,10 @@ theorem TransferInputs.toGeneral {s : SvmState} {token src mint dst auth : Accou
     TransferInputsGeneral s token src mint dst auth amount decimals := by
   refine {
     callerSlots := input.callerSlots
+    sourceSlotOk := input.sourceSlotOk
+    mintSlotOk := input.mintSlotOk
+    destSlotOk := input.destSlotOk
+    authSlotOk := input.authSlotOk
     handler := input.handler
     budget := input.budget
     tokenSpan := input.tokenSpan
@@ -805,7 +929,7 @@ private theorem cpiSignedBySeeds_congr_key {mem : Ptr → UInt8} {callerProgramI
 
 theorem balanceWriteAllowed {s : SvmState} {inv : CpiInvocation} {proposed : Ptr → UInt8}
     {i : CpiAccountInfo} {idx : Nat} {x : Ptr}
-    (member : i ∈ inv.infos) (wr : cpiCalleeIsWritable s.mem inv idx i = true)
+    (member : i ∈ cpiActiveInfos s.mem inv) (wr : cpiCalleeIsWritable s.mem inv idx i = true)
     (own : memEq32 s.mem i.ownerPtr inv.progKeyPtr = true) (size : i.dataLen = 165)
     (addr : (i.dataPtr + 64).toNat = i.dataPtr.toNat + 64) (within : inSpan (i.dataPtr + 64) 8 x) :
     cpiAddrWritable s.mem proposed inv x = true := by
@@ -966,6 +1090,90 @@ private theorem cpiDirectDiffValid_congr_curMem (baseMem m1 m2 : UInt64 → UInt
         (memReadU64 baseMem (slot.1 + 80)).toNat (by omega) (fun x hlo _ => hAbove x (by omega))
     rw [hLam, hLen, hOwn, hData, ih (fun s hs => hSlots s (List.mem_cons_of_mem _ hs))]
 
+private theorem transfer_priv_ok {s pre : SvmState} {inv : CpiInvocation}
+    {src mint dst auth : AccountView} {si mi di ai ai' : CpiAccountInfo}
+    (hSeeds : cpiSignerSeedsValid pre.mem inv = true)
+    (hGuard : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = false)
+    (hMLenNz : (inv.metasLen == 0) = false)
+    (hFlags : cpiMetaFlagsValid pre.mem inv.metasPtr inv.metasLen.toNat = true)
+    (hMetas : decodeCpiMetas pre.mem inv.metasPtr inv.metasLen.toNat =
+      [⟨src.keyPtr, true, false⟩, ⟨mint.keyPtr, false, false⟩,
+        ⟨dst.keyPtr, true, false⟩, ⟨auth.keyPtr, false, true⟩])
+    (_hInfos : inv.infos = [si, mi, di, ai])
+    (hSlots : inv.callerSlots = decodeCpiCallerSlots pre.mem)
+    (hAgree : ∀ x, STACK_MEM_HI.toNat ≤ x.toNat → pre.mem x = s.mem x)
+    (hSrcFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si)
+    (hMintFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr) = some mi)
+    (hDstFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di)
+    (hAuthFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr) = some ai')
+    (hSw : (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem si).2 = true)
+    (hDw : (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem di).2 = true)
+    (hAuthPriv : ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem ai').1 ||
+      cpiSignedBySeeds pre.mem inv.callerProgramId ai'.keyPtr inv.seedsPtr inv.seedsLen) = true)
+    (hSrcOk : AgaveAuto.CallerSlotConsistent s src true)
+    (hMintOk : AgaveAuto.CallerSlotConsistent s mint false)
+    (hDstOk : AgaveAuto.CallerSlotConsistent s dst true)
+    (hAuthOk : AgaveAuto.CallerSlotConsistent s auth false)
+    (hSiKey : si.keyPtr = src.keyPtr) (hSiLam : si.lamportsPtr = src + ABI.accLamportsOffset)
+    (hMiKey : mi.keyPtr = mint.keyPtr) (hMiLam : mi.lamportsPtr = mint + ABI.accLamportsOffset)
+    (hDiKey : di.keyPtr = dst.keyPtr) (hDiLam : di.lamportsPtr = dst + ABI.accLamportsOffset)
+    (_hAiKey : ai'.keyPtr = auth.keyPtr)
+    (hAiLam : ∀ (cs : CpiCallerSlot), cpiCallerSlotLookup pre.mem inv auth.keyPtr = some cs →
+      cs.info.keyPtr = auth.keyPtr →
+      ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem cs.info).1 ||
+        cpiSignedBySeeds pre.mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen) = true) :
+    cpiPrivilegesValid pre.mem inv = true := by
+  unfold cpiPrivilegesValid
+  simp only [hSeeds, Bool.not_true, hGuard, Bool.false_eq_true, ↓reduceIte, hMLenNz, hFlags,
+    hMetas, List.all_cons, List.all_nil, Bool.and_true]
+  cases hEmp : inv.callerSlots.isEmpty
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have mS := hSrcOk.to_match hAgree hSlots hSiKey hSiLam
+    have mM := hMintOk.to_match hAgree hSlots hMiKey hMiLam
+    have mD := hDstOk.to_match hAgree hSlots hDiKey hDiLam
+    have hNotEmp : inv.callerSlots ≠ [] := by
+      intro h
+      rw [h] at hEmp
+      cases hEmp
+    rcases mS with h | ⟨csS, hLookupS, hNonExS, hPrivS⟩
+    · exact absurd h hNotEmp
+    rcases mM with h | ⟨csM, hLookupM, _, _⟩
+    · exact absurd h hNotEmp
+    rcases mD with h | ⟨csD, hLookupD, hNonExD, hPrivD⟩
+    · exact absurd h hNotEmp
+    rcases hAuthOk with ⟨_, hEmpFn⟩ | ⟨csA, _, _, hCsAKey, _, hFindA⟩
+    · exact absurd (hSlots.trans (hEmpFn pre.mem hAgree)) hNotEmp
+    have hLookupA : cpiCallerSlotLookup pre.mem inv auth.keyPtr = some csA := by
+      unfold cpiCallerSlotLookup
+      rw [hSlots]
+      exact hFindA pre.mem hAgree
+    simp only [hLookupS, hLookupM, hLookupD, hLookupA]
+    have hInfoS : (inv.infos.find? fun info => memEq32 pre.mem info.keyPtr src.keyPtr).isSome = true := by
+      rw [hSrcFind]
+      rfl
+    have hInfoM : (inv.infos.find? fun info => memEq32 pre.mem info.keyPtr mint.keyPtr).isSome = true := by
+      rw [hMintFind]
+      rfl
+    have hInfoD : (inv.infos.find? fun info => memEq32 pre.mem info.keyPtr dst.keyPtr).isSome = true := by
+      rw [hDstFind]
+      rfl
+    have hInfoA : (inv.infos.find? fun info => memEq32 pre.mem info.keyPtr auth.keyPtr).isSome = true := by
+      rw [hAuthFind]
+      rfl
+    have hCSw : (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem csS.info).2 = true := by
+      rw [← hPrivS]
+      exact hSw
+    have hCDw : (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem csD.info).2 = true := by
+      rw [← hPrivD]
+      exact hDw
+    have hCSa := hAiLam csA hLookupA hCsAKey
+    simp only [hInfoS, hInfoM, hInfoD, hInfoA, Bool.or_true, Bool.false_or,
+      Bool.not_false, Bool.true_or, Bool.true_and, Bool.and_true]
+    simp only [Bool.not_true, Bool.false_or] at hNonExS hNonExD
+    simp [hNonExS, hNonExD, hCSw, hCDw, hCSa]
+  · simp only [↓reduceIte, hSrcFind, hMintFind, hDstFind, hAuthFind, Bool.false_or,
+      Bool.not_false, Bool.true_or, Bool.and_true, hSw, hDw, hAuthPriv]
+
 private theorem transferInvoke {s st : SvmState} {token src mint dst auth : AccountView}
     {amount : UInt64} {dec : UInt8} {signers : Ptr}
     (input : TransferInputs s token src mint dst auth amount dec) (room : StackRoom st 345)
@@ -980,9 +1188,8 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
       (∀ x, ¬ inSpanNat (st.stackSp - 344) 344 x → pre.mem x = st.mem x) →
       (∀ x, STACK_MEM_HI.toNat ≤ x.toNat → pre.mem x = s.mem x) →
       pre.callerProgramId = st.callerProgramId →
-      (SplTokenSpecs.accCallerSigner s auth ||
-        cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers
-          (if signers == 0 then 0 else 1)) = true) :
+      (if signers == 0 then SplTokenSpecs.accCallerSigner s auth
+       else cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers 1) = true) :
     TxExecution (transferBalanceWrites src dst)
       (transferCheckedBuffer token src mint dst auth amount dec fun b infos => do
         let rc ← sysInvokeSignedC b infos 4 signers (if signers == 0 then 0 else 1)
@@ -1016,7 +1223,8 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     · exact authH
   obtain ⟨pre, runBuf, stackPre, slotPre, timePre, epochPre, handPre, pidPre, usagePre, privPre,
       preBase, preSlots, preLinked,
-      ixKey, ixMetas, ixCount, ixData, ixLen, opcode, amt, decimals, metaList, infoList, bufFrame⟩ :=
+      ixKey, ixMetas, ixCount, ixData, ixLen, opcode, amt, decimals, metaList, infoList,
+      metaFlags, bufFrame⟩ :=
     writeTransferCheckedBuf_spec st token src mint dst auth amount dec (by omega) hi
       sourceH.1
       (by
@@ -1102,37 +1310,60 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     have size := input.mintSize
     rw [eq, input.destSize] at size
     contradiction
-  have authOk := sign pre bufFrame above pidPre
+  have authOk :
+      (SplTokenSpecs.accCallerSigner s auth ||
+        cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true := by
+    have hS := sign pre bufFrame above pidPre
+    by_cases hs : signers = 0
+    · simp only [hs, beq_self_eq_true, ↓reduceIte] at hS
+      simp [hS]
+    · have hNz : (signers == 0) = false := beq_false_of_ne hs
+      simp only [hNz, Bool.false_eq_true, ↓reduceIte] at hS
+      change (SplTokenSpecs.accCallerSigner s auth ||
+        cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers
+          (if signers == 0 then 0 else 1)) = true
+      simp [hNz, hS]
   have metaPtr : metas ≠ 0 := nonzeroPtr (by omega)
   have noMeta : (inv.metasLen == 0 || inv.metasPtr == 0) = false := by
     simp [invCount, invMetas, metaPtr]
   have w0 : cpiCalleeIsWritable pre.mem inv 0 si = true := by
     unfold cpiCalleeIsWritable
     rw [sw]
-    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas]
-    exact memEq32_self ..
+    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas,
+      si, expectedCpiInfo, List.getElem?_cons_zero, List.any_cons, Bool.true_and, memEq32_self,
+      Bool.true_or]
   have w2 : cpiCalleeIsWritable pre.mem inv 2 di = true := by
     unfold cpiCalleeIsWritable
     rw [dw]
-    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas]
-    exact memEq32_self ..
+    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas,
+      di, expectedCpiInfo, List.getElem?_cons_succ, List.getElem?_cons_zero, List.any_cons,
+      Bool.true_and, memEq32_self, Bool.true_or, Bool.or_true]
   have s3 : cpiCalleeIsSigner pre.mem inv 3 ai = true := by
     unfold cpiCalleeIsSigner
     simp only [noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas, List.getElem?_cons_succ,
-      List.getElem?_cons_zero, ai, expectedCpiInfo, memEq32_self, Bool.and_self, Bool.true_and]
-    change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem ai).1 ||
+      List.getElem?_cons_zero, ai, expectedCpiInfo, memEq32_self, List.any_cons, Bool.true_and,
+      Bool.true_or, Bool.or_true, Bool.and_true]
+    change ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem ai).1 ||
       cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
     have hANW := authH.2
-    rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
-      rfl rfl authH.1 (by omega) above]
+    rw [show inv.callerSlotPrivileges = s.callerSlotPrivileges from prePriv,
+      SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
+        rfl rfl authH.1 (by omega) above]
     exact authOk
-  have seedsGuard : (inv.seedsLen > MAX_CPI_SIGNERS ||
-      (inv.seedsLen != 0 && inv.seedsPtr == 0)) = false := by
-    change (count > MAX_CPI_SIGNERS || (count != 0 && signers == 0)) = false
-    by_cases h : signers = 0
-    · simp [count, h]
-    · have hMax : ¬ ((1 : UInt64) > MAX_CPI_SIGNERS) := by decide
-      simp [count, h, hMax]
+  have hSeedsValid : cpiSignerSeedsValid pre.mem inv = true := by
+    by_cases hs : signers = 0
+    · apply cpiSignerSeedsValid_of_zero
+      change (if signers == 0 then (0 : UInt64) else 1) = 0
+      simp [hs]
+    · have hNz : (signers == 0) = false := beq_false_of_ne hs
+      have hS := sign pre bufFrame above pidPre
+      simp only [hNz, Bool.false_eq_true, ↓reduceIte] at hS
+      refine cpiSignerSeedsValid_of_signedOne pre.mem inv auth.keyPtr ?_ ?_
+      · change (if signers == 0 then (0 : UInt64) else 1) = 1
+        simp [hNz]
+      · change cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers
+          (if signers == 0 then 0 else 1) = true
+        simp [hNz, hS]
   have authFind : (([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr).map
       (fun i => (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem i).1 ||
         cpiSignedBySeeds pre.mem pre.callerProgramId i.keyPtr signers count)).getD false = true := by
@@ -1157,37 +1388,107 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     · exact matchAuth mint _ (by simp) eq
     · exact matchAuth dst _ (by simp) eq
     · exact matchAuth auth _ (by simp) eq
-  have mintFind : (([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr).map
-      (fun _ => true)).getD false = true :=
-    findPrivilege _ _ _ _ ⟨mi, by simp, rfl⟩ (fun _ _ _ => rfl)
+  have srcMint : memEq32 pre.mem src.keyPtr mint.keyPtr = false := by
+    apply Bool.eq_false_iff.mpr
+    intro h
+    have eq := input.canonical src (by simp) mint (by simp)
+      ((keyEq _ _ (hdr _ (by simp)) (hdr _ (by simp))).mp h)
+    have size := input.sourceSize
+    rw [eq, input.mintSize] at size
+    contradiction
+  have hSrcFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
+    rw [actualInfos]
+    simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
+  have hMintFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr) = some mi := by
+    rw [actualInfos]
+    simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+      srcMint, memEq32_self]
+  have hDstFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di := by
+    rw [actualInfos]
+    simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+      show di.keyPtr = dst.keyPtr from rfl, memEq32_self, srcDst, mintDst]
+  have hAuthInfoRes : ∃ ai',
+      (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr) = some ai' ∧
+      ai'.keyPtr = auth.keyPtr ∧
+      ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem ai').1 ||
+        cpiSignedBySeeds pre.mem inv.callerProgramId ai'.keyPtr inv.seedsPtr inv.seedsLen) = true := by
+    rw [actualInfos]
+    cases hEqS : memEq32 pre.mem src.keyPtr auth.keyPtr
+    · cases hEqM : memEq32 pre.mem mint.keyPtr auth.keyPtr
+      · cases hEqD : memEq32 pre.mem dst.keyPtr auth.keyPtr
+        · refine ⟨ai, by simp [si, mi, di, ai, expectedCpiInfo, hEqS, hEqM, hEqD, memEq32_self], rfl, ?_⟩
+          have hANW := authH.2
+          change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem ai).1 ||
+            cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
+          rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
+            rfl rfl authH.1 (by omega) above]
+          exact authOk
+        · have same := input.canonical dst (by simp) auth (by simp) ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqD)
+          subst same
+          refine ⟨di, by simp [si, mi, di, expectedCpiInfo, hEqS, hEqM, hEqD], rfl, ?_⟩
+          have hANW := authH.2
+          change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem di).1 ||
+            cpiSignedBySeeds pre.mem pre.callerProgramId dst.keyPtr signers count) = true
+          rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := dst)
+            rfl rfl authH.1 (by omega) above]
+          exact authOk
+      · have same := input.canonical mint (by simp) auth (by simp) ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqM)
+        subst same
+        refine ⟨mi, by simp [si, mi, expectedCpiInfo, hEqS, hEqM], rfl, ?_⟩
+        have hANW := authH.2
+        change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem mi).1 ||
+          cpiSignedBySeeds pre.mem pre.callerProgramId mint.keyPtr signers count) = true
+        rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := mint)
+          rfl rfl authH.1 (by omega) above]
+        exact authOk
+    · have same := input.canonical src (by simp) auth (by simp) ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqS)
+      subst same
+      refine ⟨si, by simp [si, expectedCpiInfo, hEqS], rfl, ?_⟩
+      have hANW := authH.2
+      change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem si).1 ||
+        cpiSignedBySeeds pre.mem pre.callerProgramId src.keyPtr signers count) = true
+      rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := src)
+        rfl rfl authH.1 (by omega) above]
+      exact authOk
+  obtain ⟨ai0, hAuthFind0, hAi0Key, hAi0Priv⟩ := hAuthInfoRes
   have priv : cpiPrivilegesValid pre.mem inv = true := by
     have guard : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = false := by
       simp [invCount, invMetas, metaPtr]
-    have findTest (key : Ptr) (test : CpiAccountInfo → Bool) :
-        (match ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr key) with
-          | none => false
-          | some i => test i) =
-        (([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr key).map test).getD false := by
-      cases hFind : List.find? (fun i => memEq32 pre.mem i.keyPtr key) [si, mi, di, ai]
-      · rfl
-      · rfl
-    unfold cpiPrivilegesValid
-    change _ = true
-    simp only [seedsGuard, guard, show (inv.metasLen == 0) = false by
+    have hMLenNz : (inv.metasLen == 0) = false := by
       rw [invCount]
-      decide,
-      Bool.false_eq_true, ↓reduceIte, actualMetas, actualInfos, List.all_cons, List.all_nil]
-    change (_ && (_ && (_ && (_ && true)))) = true
-    simp only [show inv.callerProgramId = pre.callerProgramId from rfl,
-      show inv.seedsPtr = signers from rfl, show inv.seedsLen = count from rfl, Bool.not_true,
-      Bool.not_false, Bool.false_or, Bool.true_or, Bool.true_and, Bool.and_true]
-    have srcFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
-      simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
-    have dstFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di := by
-      simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
-        show di.keyPtr = dst.keyPtr from rfl, memEq32_self, srcDst, mintDst]
-    simp only [srcFind, dstFind, sw, dw, Bool.true_and, Bool.and_eq_true]
-    exact ⟨(findTest mint.keyPtr (fun _ => true)).trans mintFind, (findTest auth.keyPtr _).trans authFind⟩
+      decide
+    have hInvFlags : cpiMetaFlagsValid pre.mem inv.metasPtr inv.metasLen.toNat = true := by
+      rw [invMetas, invCount]
+      exact metaFlags
+    refine transfer_priv_ok hSeedsValid guard hMLenNz hInvFlags actualMetas actualInfos rfl above
+      hSrcFind hMintFind hDstFind hAuthFind0 sw dw hAi0Priv
+      input.sourceSlotOk input.mintSlotOk input.destSlotOk input.authSlotOk
+      rfl rfl rfl rfl rfl rfl hAi0Key (fun cs hLookupCs hCsKey => ?_)
+    have hANW := authH.2
+    have hCpiCs : (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem cs.info).1 =
+        (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem ai).1 := by
+      rcases input.authSlotOk with ⟨_, hEmpFn⟩ | ⟨csA, _, _, hCsAKey, hCsALam, hFindA⟩
+      · have hEmp := hEmpFn pre.mem above
+        unfold cpiCallerSlotLookup at hLookupCs
+        change (decodeCpiCallerSlots pre.mem).find? _ = some cs at hLookupCs
+        rw [hEmp] at hLookupCs
+        cases hLookupCs
+      · have hEqCs : csA = cs := by
+          unfold cpiCallerSlotLookup at hLookupCs
+          change (decodeCpiCallerSlots pre.mem).find? _ = some cs at hLookupCs
+          rw [hFindA pre.mem above] at hLookupCs
+          exact Option.some.inj hLookupCs
+        subst hEqCs
+        unfold cpiCallerPrivileges
+        rw [hCsAKey, hCsALam]
+        rfl
+    rw [hCpiCs, hCsKey]
+    change ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem ai).1 ||
+      cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
+    rw [show inv.callerSlotPrivileges = s.callerSlotPrivileges from prePriv,
+      SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
+        rfl rfl authH.1 (by omega) above]
+    exact authOk
   have own (a : AccountView) (h : inAccMem a 88) (owner : accOwner s a = splTokenProgId) :
       memEq32 pre.mem a.ownerPtr inv.progKeyPtr = true := by
     rw [invKey, memEq32_iff_readPubkey, pk _ (inAccMem_hdr_owner h), sameKey _ input.tokenSpan]
@@ -1219,12 +1520,15 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
       refine ⟨rfl, ?_⟩
       unfold cpiCalleeIsSigner
       simp only [noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas, List.getElem?_cons_succ,
-        List.getElem?_cons_zero, expectedCpiInfo, memEq32_self, Bool.and_self, Bool.true_and]
-      change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem
-        (expectedCpiInfo s p auth)).1 || _) = true
+        List.getElem?_cons_zero, expectedCpiInfo, memEq32_self, List.any_cons, Bool.true_and,
+        Bool.true_or, Bool.or_true, Bool.and_true]
+      change ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem
+        (expectedCpiInfo s p auth)).1 ||
+        cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
       have hANW := authH.2
-      rw [prePriv, SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
-        rfl rfl authH.1 (by omega) above]
+      rw [show inv.callerSlotPrivileges = s.callerSlotPrivileges from prePriv,
+        SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := pre) (acc := auth)
+          rfl rfl authH.1 (by omega) above]
       exact authOk
     cases hEqS : memEq32 pre.mem src.keyPtr auth.keyPtr
     · cases hEqM : memEq32 pre.mem mint.keyPtr auth.keyPtr
@@ -1500,18 +1804,32 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     intro hCom
     rw [modeDirect] at hCom
     cases hCom
-  have layouts : expectedCpiInfosList s infos [src, mint, dst, auth] = [si, mi, di, ai] := by
-    simp only [expectedCpiInfosList, si, mi, di, ai, UInt64.add_assoc]
-    rfl
-  have pinned : cpiAccountInfosValid inv = true := expectedCpiInfosList_valid s inv infos
-    [src, mint, dst, auth] (actualInfos.trans layouts.symm) prePriv input.callerSlots
+  have pinned : cpiAccountInfosValid pre.mem inv = true := by
+    refine cpiAccountInfosValid_of_all pre.mem inv ?_ ?_
+    · rw [actualInfos]
+      simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true]
+      exact ⟨expectedCpiInfo_pinned s infos src (input.callerSlots src (by simp)),
+        expectedCpiInfo_pinned s (infos + 56) mint (input.callerSlots mint (by simp)),
+        expectedCpiInfo_pinned s (infos + 112) dst (input.callerSlots dst (by simp)),
+        expectedCpiInfo_pinned s (infos + 168) auth (input.callerSlots auth (by simp))⟩
+    · rw [actualInfos, show inv.callerSlotPrivileges = s.callerSlotPrivileges from prePriv]
+      simp only [si, mi, di, ai, expectedCpiInfo, List.all_cons, List.all_nil, Bool.and_true,
+        Bool.and_eq_true]
+      exact ⟨(input.callerSlots src (by simp)).2.2, (input.callerSlots mint (by simp)).2.2,
+        (input.callerSlots dst (by simp)).2.2, (input.callerSlots auth (by simp)).2.2⟩
+  have activeDL := cpiDataLensValid_active pre.mem proposed inv dataLens
+  have activeGrowth := cpiNoGrowth pre.mem proposed inv (cpiActiveInfos pre.mem inv)
+    (fun info hm => propInfoLen info (cpiActiveInfos_mem hm))
+  have invBudget :
+      pre.txDataAllocated ≤
+        pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv (cpiActiveInfos pre.mem inv) ∧
+      pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv (cpiActiveInfos pre.mem inv) ≤
+        MAX_TX_DATA_ALLOC := by
+    rw [activeGrowth, u64_add_0, usagePre, budget]
+    exact ⟨UInt64.le_refl _, input.budget⟩
   obtain ⟨post, run⟩ := AgaveAuto.invoke_ok (al := 4) (sp := signers) (sl := count)
     (nonzeroPtr (p := buf) (by omega)) (fun _ => nonzeroPtr (p := infos) (by omega)) (by decide)
-    priv pinned dataLens baseOk handler commitOk (by
-      change pre.txDataAllocated ≤ pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv inv.infos ∧
-        pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv inv.infos ≤ MAX_TX_DATA_ALLOC
-      rw [growth, u64_add_0, usagePre, budget]
-      exact ⟨UInt64.le_refl _, input.budget⟩)
+    priv pinned activeDL baseOk handler commitOk invBudget
   obtain ⟨_, _, _, mem, eq, postSp, _, _, postSlot, postMem, _, _⟩ :=
     sysInvokeSignedC_ok0_elim buf infos 4 signers count pre post run
   change pre.cpiHandler pre.mem inv = _ at eq
@@ -1524,15 +1842,15 @@ private theorem transferInvoke {s st : SvmState} {token src mint dst auth : Acco
     · have allow : cpiAddrWritable pre.mem proposed inv x = true := by
         rcases h with hs | hd
         · exact balanceWriteAllowed
-            (by
-              rw [actualInfos]
-              simp)
+            (mem_cpiActiveInfos_of_writable_head pre.mem inv si [mi, di, ai] actualInfos priv
+              (cpiMetaAllowsWrite_of_calleeWritable _ _ _ _ w0))
             w0 sourceOwn siSize
             ((inAccMem_data (len := 165) sourceH).add_toNat (by decide)) hs
-        · exact balanceWriteAllowed
-            (by
-              rw [actualInfos]
-              simp)
+        · have hDstF : (inv.infos.find? fun j => memEq32 pre.mem j.keyPtr di.keyPtr) = some di :=
+            hDstFind
+          exact balanceWriteAllowed
+            (mem_cpiActiveInfos_of_writable_find? pre.mem inv di priv
+              (cpiMetaAllowsWrite_of_calleeWritable _ _ _ _ w2) hDstF)
             w2 destOwn diSize
             ((inAccMem_data (len := 165) destH).add_toNat (by decide)) hd
       rw [show decodeCpiInvocation pre.mem buf infos 4 signers count pre.callerProgramId
@@ -1608,7 +1926,8 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     · exact authH
   obtain ⟨pre, runBuf, stackPre, slotPre, timePre, epochPre, handPre, pidPre, usagePre, privPre,
       preBase, preSlots, preLinked,
-      ixKey, ixMetas, ixCount, ixData, ixLen, opcode, amt, decimals, metaList, infoList, bufFrame⟩ :=
+      ixKey, ixMetas, ixCount, ixData, ixLen, opcode, amt, decimals, metaList, infoList,
+      metaFlags, bufFrame⟩ :=
     writeTransferCheckedBuf_spec st token src mint dst auth amount dec (by omega) hi
       sourceH.1
       (by
@@ -1691,6 +2010,14 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     intro h
     exact input.mintDistinct ((keyEq _ _ (hdr _ (by simp)) (hdr _ (by simp))).mp h)
   have authOk := sign pre bufFrame above pidPre
+  have hCountOne : count = 1 := by
+    by_cases hs : signers = 0
+    · have hC0 : (if signers == 0 then (0 : UInt64) else 1) = 0 := by simp [hs]
+      rw [hC0] at authOk
+      simp [cpiSignedBySeeds] at authOk
+    · have hNz : (signers == 0) = false := beq_false_of_ne hs
+      change (if signers == 0 then (0 : UInt64) else 1) = 1
+      simp [hNz]
   have authOkCount :
       cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count = true := by
     simpa [count] using authOk
@@ -1700,27 +2027,23 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
   have w0 : cpiCalleeIsWritable pre.mem inv 0 si = true := by
     unfold cpiCalleeIsWritable
     rw [sw]
-    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas]
-    exact memEq32_self ..
+    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas,
+      si, expectedCpiInfo, List.getElem?_cons_zero, List.any_cons, Bool.true_and, memEq32_self,
+      Bool.true_or]
   have w2 : cpiCalleeIsWritable pre.mem inv 2 di = true := by
     unfold cpiCalleeIsWritable
     rw [dw]
-    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas]
-    exact memEq32_self ..
+    simp only [Bool.not_true, Bool.false_or, noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas,
+      di, expectedCpiInfo, List.getElem?_cons_succ, List.getElem?_cons_zero, List.any_cons,
+      Bool.true_and, memEq32_self, Bool.true_or, Bool.or_true]
   have s3 : cpiCalleeIsSigner pre.mem inv 3 ai = true := by
     unfold cpiCalleeIsSigner
     simp only [noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas, List.getElem?_cons_succ,
-      List.getElem?_cons_zero, ai, expectedCpiInfo, memEq32_self, Bool.and_self, Bool.true_and]
-    change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem ai).1 ||
-      cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
-    simp [authOkCount]
-  have seedsGuard : (inv.seedsLen > MAX_CPI_SIGNERS ||
-      (inv.seedsLen != 0 && inv.seedsPtr == 0)) = false := by
-    change (count > MAX_CPI_SIGNERS || (count != 0 && signers == 0)) = false
-    by_cases h : signers = 0
-    · simp [count, h]
-    · have hMax : ¬ ((1 : UInt64) > MAX_CPI_SIGNERS) := by decide
-      simp [count, h, hMax]
+      List.getElem?_cons_zero, ai, expectedCpiInfo, memEq32_self, List.any_cons, Bool.true_and,
+      Bool.true_or, Bool.or_true, Bool.and_true]
+    exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
+  have hSeedsValid : cpiSignerSeedsValid pre.mem inv = true :=
+    cpiSignerSeedsValid_of_signedOne pre.mem inv auth.keyPtr hCountOne authOkCount
   have authFind : (([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr).map
       (fun i => (cpiCallerPrivileges inv.callerSlotPrivileges pre.mem i).1 ||
         cpiSignedBySeeds pre.mem pre.callerProgramId i.keyPtr signers count)).getD false = true := by
@@ -1741,37 +2064,59 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     · exact matchAuth mint _ (by simp) eq
     · exact matchAuth dst _ (by simp) eq
     · exact matchAuth auth _ (by simp) eq
-  have mintFind : (([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr).map
-      (fun _ => true)).getD false = true :=
-    findPrivilege _ _ _ _ ⟨mi, by simp, rfl⟩ (fun _ _ _ => rfl)
+  have srcMint : memEq32 pre.mem src.keyPtr mint.keyPtr = false :=
+    Bool.eq_false_iff.mpr fun h =>
+      input.srcMintDistinct ((keyEq _ _ (hdr _ (by simp)) (hdr _ (by simp))).mp h)
+  have hSrcFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
+    rw [actualInfos]
+    simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
+  have hMintFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr mint.keyPtr) = some mi := by
+    rw [actualInfos]
+    simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+      srcMint, memEq32_self]
+  have hDstFind : (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di := by
+    rw [actualInfos]
+    simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
+      show di.keyPtr = dst.keyPtr from rfl, memEq32_self, srcDst, mintDst]
+  have hAuthInfoRes : ∃ ai',
+      (inv.infos.find? fun i => memEq32 pre.mem i.keyPtr auth.keyPtr) = some ai' ∧
+      ai'.keyPtr = auth.keyPtr ∧
+      ((cpiCallerPrivileges inv.callerSlotPrivileges pre.mem ai').1 ||
+        cpiSignedBySeeds pre.mem inv.callerProgramId ai'.keyPtr inv.seedsPtr inv.seedsLen) = true := by
+    rw [actualInfos]
+    cases hEqS : memEq32 pre.mem src.keyPtr auth.keyPtr
+    · cases hEqM : memEq32 pre.mem mint.keyPtr auth.keyPtr
+      · cases hEqD : memEq32 pre.mem dst.keyPtr auth.keyPtr
+        · refine ⟨ai, by simp [si, mi, di, ai, expectedCpiInfo, hEqS, hEqM, hEqD, memEq32_self], rfl, ?_⟩
+          exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
+        · have same := input.authCanonical.2.1 ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqD).symm
+          subst same
+          refine ⟨di, by simp [si, mi, di, expectedCpiInfo, hEqS, hEqM, hEqD], rfl, ?_⟩
+          exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
+      · have same := input.authCanonical.2.2 ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqM).symm
+        subst same
+        refine ⟨mi, by simp [si, mi, expectedCpiInfo, hEqS, hEqM], rfl, ?_⟩
+        exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
+    · have same := input.authCanonical.1 ((keyEq _ _ (hdr _ (by simp)) authH).mp hEqS).symm
+      subst same
+      refine ⟨si, by simp [si, expectedCpiInfo, hEqS], rfl, ?_⟩
+      exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
+  obtain ⟨ai0, hAuthFind0, hAi0Key, hAi0Priv⟩ := hAuthInfoRes
   have priv : cpiPrivilegesValid pre.mem inv = true := by
     have guard : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = false := by
       simp [invCount, invMetas, metaPtr]
-    have findTest (key : Ptr) (test : CpiAccountInfo → Bool) :
-        (match ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr key) with
-          | none => false
-          | some i => test i) =
-        (([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr key).map test).getD false := by
-      cases hFind : List.find? (fun i => memEq32 pre.mem i.keyPtr key) [si, mi, di, ai]
-      · rfl
-      · rfl
-    unfold cpiPrivilegesValid
-    change _ = true
-    simp only [seedsGuard, guard, show (inv.metasLen == 0) = false by
+    have hMLenNz : (inv.metasLen == 0) = false := by
       rw [invCount]
-      decide,
-      Bool.false_eq_true, ↓reduceIte, actualMetas, actualInfos, List.all_cons, List.all_nil]
-    change (_ && (_ && (_ && (_ && true)))) = true
-    simp only [show inv.callerProgramId = pre.callerProgramId from rfl,
-      show inv.seedsPtr = signers from rfl, show inv.seedsLen = count from rfl, Bool.not_true,
-      Bool.not_false, Bool.false_or, Bool.true_or, Bool.true_and, Bool.and_true]
-    have srcFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr src.keyPtr) = some si := by
-      simp [show si.keyPtr = src.keyPtr from rfl, memEq32_self]
-    have dstFind : ([si, mi, di, ai].find? fun i => memEq32 pre.mem i.keyPtr dst.keyPtr) = some di := by
-      simp [show si.keyPtr = src.keyPtr from rfl, show mi.keyPtr = mint.keyPtr from rfl,
-        show di.keyPtr = dst.keyPtr from rfl, memEq32_self, srcDst, mintDst]
-    simp only [srcFind, dstFind, sw, dw, Bool.true_and, Bool.and_eq_true]
-    exact ⟨(findTest mint.keyPtr (fun _ => true)).trans mintFind, (findTest auth.keyPtr _).trans authFind⟩
+      decide
+    have hInvFlags : cpiMetaFlagsValid pre.mem inv.metasPtr inv.metasLen.toNat = true := by
+      rw [invMetas, invCount]
+      exact metaFlags
+    refine transfer_priv_ok hSeedsValid guard hMLenNz hInvFlags actualMetas actualInfos rfl above
+      hSrcFind hMintFind hDstFind hAuthFind0 sw dw hAi0Priv
+      input.sourceSlotOk input.mintSlotOk input.destSlotOk input.authSlotOk
+      rfl rfl rfl rfl rfl rfl hAi0Key (fun cs _ hCsKey => ?_)
+    rw [hCsKey]
+    exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
   have own (a : AccountView) (h : inAccMem a 88) (owner : accOwner s a = splTokenProgId) :
       memEq32 pre.mem a.ownerPtr inv.progKeyPtr = true := by
     rw [invKey, memEq32_iff_readPubkey, pk _ (inAccMem_hdr_owner h), sameKey _ input.tokenSpan]
@@ -1801,11 +2146,9 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
       refine ⟨rfl, ?_⟩
       unfold cpiCalleeIsSigner
       simp only [noMeta, Bool.false_eq_true, ↓reduceIte, actualMetas, List.getElem?_cons_succ,
-        List.getElem?_cons_zero, expectedCpiInfo, memEq32_self, Bool.and_self, Bool.true_and]
-      change ((cpiCallerPrivileges pre.callerSlotPrivileges pre.mem
-        (expectedCpiInfo s p auth)).1 ||
-        cpiSignedBySeeds pre.mem pre.callerProgramId auth.keyPtr signers count) = true
-      simp [authOkCount]
+        List.getElem?_cons_zero, expectedCpiInfo, memEq32_self, List.any_cons, Bool.true_and,
+        Bool.true_or, Bool.or_true, Bool.and_true]
+      exact (Bool.or_eq_true _ _).mpr (Or.inr authOkCount)
     cases hEqS : memEq32 pre.mem src.keyPtr auth.keyPtr
     · cases hEqM : memEq32 pre.mem mint.keyPtr auth.keyPtr
       · cases hEqD : memEq32 pre.mem dst.keyPtr auth.keyPtr
@@ -2074,18 +2417,32 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     intro hCom
     rw [modeDirect] at hCom
     cases hCom
-  have layouts : expectedCpiInfosList s infos [src, mint, dst, auth] = [si, mi, di, ai] := by
-    simp only [expectedCpiInfosList, si, mi, di, ai, UInt64.add_assoc]
-    rfl
-  have pinned : cpiAccountInfosValid inv = true := expectedCpiInfosList_valid s inv infos
-    [src, mint, dst, auth] (actualInfos.trans layouts.symm) prePriv input.callerSlots
+  have pinned : cpiAccountInfosValid pre.mem inv = true := by
+    refine cpiAccountInfosValid_of_all pre.mem inv ?_ ?_
+    · rw [actualInfos]
+      simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true]
+      exact ⟨expectedCpiInfo_pinned s infos src (input.callerSlots src (by simp)),
+        expectedCpiInfo_pinned s (infos + 56) mint (input.callerSlots mint (by simp)),
+        expectedCpiInfo_pinned s (infos + 112) dst (input.callerSlots dst (by simp)),
+        expectedCpiInfo_pinned s (infos + 168) auth (input.callerSlots auth (by simp))⟩
+    · rw [actualInfos, show inv.callerSlotPrivileges = s.callerSlotPrivileges from prePriv]
+      simp only [si, mi, di, ai, expectedCpiInfo, List.all_cons, List.all_nil, Bool.and_true,
+        Bool.and_eq_true]
+      exact ⟨(input.callerSlots src (by simp)).2.2, (input.callerSlots mint (by simp)).2.2,
+        (input.callerSlots dst (by simp)).2.2, (input.callerSlots auth (by simp)).2.2⟩
+  have activeDL := cpiDataLensValid_active pre.mem proposed inv dataLens
+  have activeGrowth := cpiNoGrowth pre.mem proposed inv (cpiActiveInfos pre.mem inv)
+    (fun info hm => propInfoLen info (cpiActiveInfos_mem hm))
+  have invBudget :
+      pre.txDataAllocated ≤
+        pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv (cpiActiveInfos pre.mem inv) ∧
+      pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv (cpiActiveInfos pre.mem inv) ≤
+        MAX_TX_DATA_ALLOC := by
+    rw [activeGrowth, u64_add_0, usagePre, budget]
+    exact ⟨UInt64.le_refl _, input.budget⟩
   obtain ⟨post, run⟩ := AgaveAuto.invoke_ok (al := 4) (sp := signers) (sl := count)
     (nonzeroPtr (p := buf) (by omega)) (fun _ => nonzeroPtr (p := infos) (by omega)) (by decide)
-    priv pinned dataLens baseOk handler commitOk (by
-      change pre.txDataAllocated ≤ pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv inv.infos ∧
-        pre.txDataAllocated + cpiTotalDataIncrease pre.mem proposed inv inv.infos ≤ MAX_TX_DATA_ALLOC
-      rw [growth, u64_add_0, usagePre, budget]
-      exact ⟨UInt64.le_refl _, input.budget⟩)
+    priv pinned activeDL baseOk handler commitOk invBudget
   obtain ⟨_, _, _, mem, eq, postSp, _, _, postSlot, postMem, _, _⟩ :=
     sysInvokeSignedC_ok0_elim buf infos 4 signers count pre post run
   change pre.cpiHandler pre.mem inv = _ at eq
@@ -2098,15 +2455,15 @@ private theorem transferInvokeSignedGeneral {s st : SvmState} {token src mint ds
     · have allow : cpiAddrWritable pre.mem proposed inv x = true := by
         rcases h with hs | hd
         · exact balanceWriteAllowed
-            (by
-              rw [actualInfos]
-              simp)
+            (mem_cpiActiveInfos_of_writable_head pre.mem inv si [mi, di, ai] actualInfos priv
+              (cpiMetaAllowsWrite_of_calleeWritable _ _ _ _ w0))
             w0 sourceOwn siSize
             ((inAccMem_data (len := 165) sourceH).add_toNat (by decide)) hs
-        · exact balanceWriteAllowed
-            (by
-              rw [actualInfos]
-              simp)
+        · have hDstF : (inv.infos.find? fun j => memEq32 pre.mem j.keyPtr di.keyPtr) = some di :=
+            hDstFind
+          exact balanceWriteAllowed
+            (mem_cpiActiveInfos_of_writable_find? pre.mem inv di priv
+              (cpiMetaAllowsWrite_of_calleeWritable _ _ _ _ w2) hDstF)
             w2 destOwn diSize
             ((inAccMem_data (len := 165) destH).add_toNat (by decide)) hd
       rw [show decodeCpiInvocation pre.mem buf infos 4 signers count pre.callerProgramId
@@ -2204,8 +2561,9 @@ theorem tokenTransferCheckedSigned_succeeds {s : SvmState} {token src mint dst a
     simp [nonzeroPtr (p := p + 88) (by omega)]
   obtain ⟨⟨⟩, post, exec, balances⟩ := transferInvoke (st := st) (signers := p + 88)
     input stRoom frame handler alloc privSt caller hBase hSlots hLinked fun pre out above pid => by
-      rw [count, signed pre out above pid]
-      exact Bool.or_true _
+      have hNz : (p + 88 == 0) = false := beq_false_of_ne (nonzeroPtr (p := p + 88) (by omega))
+      simp only [hNz, Bool.false_eq_true, ↓reduceIte]
+      exact signed pre out above pid
   have run := transferBodyRun h0 h1 h2 h3 exec.run
   refine ⟨(), post, ⟨?_, (frame.weaken (fun _ h => h.elim)).trans_same exec.mem, ?_, exec.slotEq.trans slot,
     exec.clockUnixTs.trans stamp, exec.clockEpoch.trans epoch⟩, balances⟩

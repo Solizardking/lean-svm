@@ -196,8 +196,8 @@ theorem cpiCalleeIsWritable_implies_cpiMetaAllowsWrite (mem : UInt64 → UInt8)
     cases hGet : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => simp [hGet] at h
     | some m =>
-      rw [hGet] at h
-      exact list_any_of_getElem? hGet h
+      simp only [Bool.false_eq_true, ↓reduceIte, hGet, Bool.and_eq_true] at h
+      exact h.2
   | true =>
     simp only [hBad, ↓reduceIte] at h
     cases h

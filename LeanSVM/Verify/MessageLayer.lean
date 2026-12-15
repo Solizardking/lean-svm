@@ -754,40 +754,72 @@ private theorem creditLamportsExtExec_sound (target : Pubkey) (delta : UInt64)
   · simp only [hZero, Bool.false_eq_true, ↓reduceIte] at hRun; cases hRun
 
 /-- **0-Hypothesis W3 Witness 1 (`agaveExternalIxStep_solTransfer_witness`)**:
-    System Program (`Pubkey.zero`) SOL transfer (`5000 → 4750` sender, `1000 → 1250` `progId`-owned
-    account, slot `0 → 1`) satisfies `AgaveExternalIxStep` and derives `ExtendedChainStep.externalTx`. -/
+    System Program (`Pubkey.zero`) SOL transfer (`1,000,000 → 999,750` 0-byte sender above
+    890,880 rent-exempt minimum, `1,000,000 → 1,000,250` 2-byte `progId`-owned account above
+    904,800 rent-exempt minimum, slot `0 → 1`) satisfies `AgaveExternalIxStep`,
+    `ExtendedChainStep.externalTx`, and Agave post-tx `RentStateTransitionValid`. -/
 theorem agaveExternalIxStep_solTransfer_witness :
-    let senderPre : ChainAcct := { key := demoSenderKey, owner := Pubkey.zero, lamports := 5000, data := ByteArray.empty }
-    let progPre : ChainAcct := { key := demoProgAcctKey, owner := demoProgId, lamports := 1000, data := ByteArray.mk #[7, 8] }
+    let senderPre : ChainAcct :=
+      { key := demoSenderKey, owner := Pubkey.zero, lamports := 1000000, data := ByteArray.empty }
+    let progPre : ChainAcct :=
+      { key := demoProgAcctKey, owner := demoProgId, lamports := 1000000, data := ByteArray.mk #[7, 8] }
+    let senderPost : ChainAcct := { senderPre with lamports := 999750 }
+    let progPost : ChainAcct := { progPre with lamports := 1000250 }
     let c0 := mkTwoAcctChain senderPre progPre 0
-    let c1 := mkTwoAcctChain { senderPre with lamports := 4750 } { progPre with lamports := 1250 } 1
+    let c1 := mkTwoAcctChain senderPost progPost 1
+    RentStateTransitionValid c0.rent senderPre senderPost ∧
+    RentStateTransitionValid c0.rent progPre progPost ∧
     AgaveExternalIxStep Pubkey.zero demoOffCurve demoOffCurve (fun k => k = demoSenderKey) c0 c1 ∧
     ExtendedChainStep demoProgId (fun _ => return ()) demoOffCurve demoOffCurve
       (fun k => k = demoSenderKey) (fun _ => False) c0 c1 := by
-  intro senderPre progPre c0 c1
+  intro senderPre progPre senderPost progPost c0 c1
   have hStep : AgaveExternalIxStep Pubkey.zero demoOffCurve demoOffCurve (fun k => k = demoSenderKey) c0 c1 := by
     refine ⟨by decide, ?_, ?_, fun hEq => absurd hEq (by decide)⟩
     · intro k a hGet hNotZero
-      dsimp only [c0, mkTwoAcctChain, senderPre, progPre] at hGet; simp only [beq_iff_eq] at hGet
+      dsimp only [c0, mkTwoAcctChain, senderPre, progPre] at hGet
+      simp only [beq_iff_eq] at hGet
       by_cases h1 : k = demoSenderKey
-      · simp only [h1, ↓reduceIte, Option.some.injEq] at hGet; subst hGet; exact absurd rfl hNotZero
+      · simp only [h1, ↓reduceIte, Option.some.injEq] at hGet
+        subst hGet
+        exact absurd rfl hNotZero
       · simp only [h1, ↓reduceIte] at hGet
         by_cases h2 : k = demoProgAcctKey
-        · simp only [h2, ↓reduceIte, Option.some.injEq] at hGet; subst hGet
-          exact ⟨1250, by decide, by simp [c1, mkTwoAcctChain, senderPre, progPre, h2]⟩
-        · simp only [h2, ↓reduceIte] at hGet; cases hGet
+        · simp only [h2, ↓reduceIte, Option.some.injEq] at hGet
+          subst hGet
+          have hNe : demoProgAcctKey ≠ demoSenderKey := by decide
+          exact ⟨1000250, by decide, by
+            simp [c1, mkTwoAcctChain, senderPost, progPost, senderPre, progPre, h2, hNe]⟩
+        · simp only [h2, ↓reduceIte] at hGet
+          cases hGet
     · intro targetProg k a' hTargetNe hWas hPost hOwn'
-      dsimp only [c1, mkTwoAcctChain, senderPre, progPre] at hPost; simp only [beq_iff_eq] at hPost
+      dsimp only [c1, mkTwoAcctChain, senderPost, progPost, senderPre, progPre] at hPost
+      simp only [beq_iff_eq] at hPost
       by_cases h1 : k = demoSenderKey
-      · simp only [h1, ↓reduceIte, Option.some.injEq] at hPost; subst hPost; exact absurd hOwn'.symm hTargetNe
+      · simp only [h1, ↓reduceIte, Option.some.injEq] at hPost
+        subst hPost
+        exact absurd hOwn'.symm hTargetNe
       · simp only [h1, ↓reduceIte] at hPost
         by_cases h2 : k = demoProgAcctKey
-        · simp only [h2, ↓reduceIte, Option.some.injEq] at hPost; subst hPost
+        · simp only [h2, ↓reduceIte, Option.some.injEq] at hPost
+          subst hPost
           rcases hWas with hNone | ⟨_, hGetOld, hOwnNe⟩
           · simp [c0, mkTwoAcctChain, senderPre, progPre, h2] at hNone
-          · simp [c0, mkTwoAcctChain, senderPre, progPre, h2] at hGetOld; subst hGetOld; exact absurd hOwn' hOwnNe
-        · simp only [h2, ↓reduceIte] at hPost; cases hPost
-  exact ⟨hStep, agaveExternalIxStep_implies_extendedChainStep (by decide) hStep⟩
+          · simp [c0, mkTwoAcctChain, senderPre, progPre, h2] at hGetOld
+            subst hGetOld
+            exact absurd hOwn' hOwnNe
+        · simp only [h2, ↓reduceIte] at hPost
+          cases hPost
+  have hSenderRent : RentStateTransitionValid c0.rent senderPre senderPost := by
+    unfold RentStateTransitionValid rentStateTransitionValid rentExemptMinBalance
+    dsimp only [c0, mkTwoAcctChain, senderPre, senderPost]
+    simp only [ByteArray.size_empty]
+    decide
+  have hProgRent : RentStateTransitionValid c0.rent progPre progPost := by
+    unfold RentStateTransitionValid rentStateTransitionValid rentExemptMinBalance
+    dsimp only [c0, mkTwoAcctChain, progPre, progPost]
+    simp only [ByteArray.size]
+    decide
+  exact ⟨hSenderRent, hProgRent, hStep, agaveExternalIxStep_implies_extendedChainStep (by decide) hStep⟩
 
 /-- **0-Hypothesis W3 Witness 2 (`agaveExternalIxStep_splDonation_witness`)**:
     SPL Token v1 permissionless donation (`100 → 150`, `signers = []`) to an off-curve `progId`

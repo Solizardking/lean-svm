@@ -25,13 +25,15 @@ structure HostMemoryContract (priv : Ptr → Prop) (env : Host) (a : Args) (m₁
   invEq : invocation m₁ env a = invocation m₂ env a
   inputsVisible : CpiInputsVisible priv m₁ m₂ (invocation m₁ env a)
   privValidEq : cpiPrivilegesValid m₁ (invocation m₁ env a) = cpiPrivilegesValid m₂ (invocation m₁ env a)
+  infosValidEq : cpiAccountInfosValid m₁ (invocation m₁ env a) = cpiAccountInfosValid m₂ (invocation m₁ env a)
   retDataEq : env.cpiReturnDataHandler m₁ (invocation m₁ env a) = env.cpiReturnDataHandler m₂ (invocation m₁ env a)
   committedEq : cpiCommittedWritebackOk m₁ (pOf env m₁ m₁ a) (invocation m₁ env a) =
     cpiCommittedWritebackOk m₂ (pOf env m₁ m₂ a) (invocation m₁ env a)
-  dataLensEq : cpiDataLensValid m₁ (pOf env m₁ m₁ a) (invocation m₁ env a) (invocation m₁ env a).infos =
-    cpiDataLensValid m₂ (pOf env m₁ m₂ a) (invocation m₁ env a) (invocation m₁ env a).infos
-  dataIncEq : cpiTotalDataIncrease m₁ (pOf env m₁ m₁ a) (invocation m₁ env a) (invocation m₁ env a).infos =
-    cpiTotalDataIncrease m₂ (pOf env m₁ m₂ a) (invocation m₁ env a) (invocation m₁ env a).infos
+  dataLensEq : cpiDataLensValid m₁ (pOf env m₁ m₁ a) (invocation m₁ env a) (cpiActiveInfos m₁ (invocation m₁ env a)) =
+    cpiDataLensValid m₂ (pOf env m₁ m₂ a) (invocation m₁ env a) (cpiActiveInfos m₂ (invocation m₁ env a))
+  dataIncEq : cpiTotalDataIncrease m₁ (pOf env m₁ m₁ a) (invocation m₁ env a)
+      (cpiActiveInfos m₁ (invocation m₁ env a)) =
+    cpiTotalDataIncrease m₂ (pOf env m₁ m₂ a) (invocation m₁ env a) (cpiActiveInfos m₂ (invocation m₁ env a))
   windowsEq : cpiWindows m₁ (pOf env m₁ m₁ a) env (invocation m₁ env a) =
     cpiWindows m₂ (pOf env m₁ m₂ a) env (invocation m₁ env a)
   windowsDisjoint : ∀ w ∈ cpiWindows m₂ (pOf env m₁ m₂ a) env (invocation m₁ env a),
@@ -256,7 +258,7 @@ theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (i
       by simpa [inv, invocation, p1, cpiProp] using hLen, by simpa [inv, invocation, p1, cpiProp] using hBud⟩
   have hR2 : CpiReady machMem p2 env a :=
     { pointers := hR1.pointers, privileges := hc.invEq ▸ hc.privValidEq ▸ hR1.privileges,
-      infos := hc.invEq ▸ hR1.infos, baseline := hc.baselineNone,
+      infos := hc.invEq ▸ hc.infosValidEq ▸ hR1.infos, baseline := hc.baselineNone,
       callee := hc.invEq ▸ Prod.ext (hRc.symm.trans (by simpa [inv] using congrArg Prod.fst hR1.callee)) rfl,
       committed := by rw [← hc.invEq]
                       have hPK : memReadBytes machMem inv.progKeyPtr 32 = memReadBytes irMem inv.progKeyPtr 32 :=
@@ -296,16 +298,21 @@ theorem arbitrary_cpi_not_private :
   refine ⟨invoke_does_not_respect_arbitrary_privacy, fun hResp => ?_⟩
   have hVis : CpiInputsVisible (fun a => a = 99) zeroMemory privateByteMemory
       (invocation zeroMemory inspectingHost emptyCpiArgs) := by
-    refine ⟨fun off ho h => ?_, fun _ ho _ => by
-      simp [invocation, decodeCpiInvocation, emptyCpiArgs, zeroMemory, memReadU64, memReadU32] at ho,
-      fun _ ho _ => by
-      simp [invocation, decodeCpiInvocation, emptyCpiArgs, zeroMemory, memReadU64, memReadU32] at ho,
-      fun _ hm => by
-      simp [invocation, decodeCpiInvocation, emptyCpiArgs, zeroMemory, memReadU64, memReadU32, decodeCpiMetas] at hm,
-      fun _ _ hi => by cases hi⟩
-    have : (0 + UInt64.ofNat off).toNat = 99 := congrArg UInt64.toNat h
-    simp at this
-    omega
+    refine ⟨fun off ho h => ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · have : (0 + UInt64.ofNat off).toNat = 99 := congrArg UInt64.toNat h
+      simp at this
+      omega
+    · intro _ ho _
+      simp [invocation, decodeCpiInvocation, emptyCpiArgs, zeroMemory, memReadU64, memReadU32] at ho
+    · intro _ ho _
+      simp [invocation, decodeCpiInvocation, emptyCpiArgs, zeroMemory, memReadU64, memReadU32] at ho
+    · intro _ hm
+      simp [invocation, decodeCpiInvocation, emptyCpiArgs, zeroMemory, memReadU64, memReadU32, decodeCpiMetas] at hm
+    · intro _ _ hi
+      cases hi
+    · intro _ hcs
+      simp [invocation, decodeCpiInvocation, emptyCpiArgs, decodeCpiCallerSlots,
+        zeroMemory, memReadU64, memReadU32] at hcs
   have hEq := (hResp zeroMemory privateByteMemory _ cpi_private_inputs_agree.1 hVis).1
   simp [inspectingHost, zeroMemory, privateByteMemory] at hEq
 def SyscallArgsSafe (priv : Ptr → Prop) (sym : String) (a : Args) (env : Host) (irMem machMem : Memory) : Prop :=
@@ -421,25 +428,39 @@ theorem hostWitness_hostSafe : HostSafe hostWitnessProg hostWitnessCert [] hostW
     omega
   rw [show evalCallArgs ir #[0] = (ACC_MEM_LO, 0, 0, 0, 0) by simp [evalCallArgs, hV0]]
   rw [hMem0] at hAg ⊢
+  have hAcc0 : memReadU64 machMem ACC_MEM_LO = 0 :=
+    (eqU64 hAg (vsh0 8 hAccVis)).symm.trans rfl
+  have hSlots0 : decodeCpiCallerSlots (fun _ => 0) = [] := rfl
+  have hSlotsM : decodeCpiCallerSlots machMem = [] := by
+    simp [decodeCpiCallerSlots, hAcc0]
   exact
     { handler := hEnv, baselineNone := (reach_host_handlers hr).2.2 rfl,
       invEq := by simp only [invocation, decodeCpiInvocation, eqU64 hAg (vsh0 8 hAccVis),
         eqU64 hAg (vsh 8 8 hAccVis), eqU64 hAg (vsh 16 8 hAccVis), eqU64 hAg (vsh 24 8 hAccVis),
-        eqU64 hAg (vsh 32 8 hAccVis), hZ, decodeCpiInfos],
+        eqU64 hAg (vsh 32 8 hAccVis), hZ, decodeCpiInfos, hSlots0, hSlotsM],
       inputsVisible := ⟨hLowVis, fun _ ho => by simp [invocation, decodeCpiInvocation, memReadU64, memReadU32] at ho,
         fun _ ho => by simp [invocation, decodeCpiInvocation, memReadU64, memReadU32] at ho,
         fun _ hm => by simp [invocation, decodeCpiInvocation, memReadU64, memReadU32, hZ, decodeCpiMetas] at hm,
-        fun _ _ hi => by simp [invocation, decodeCpiInvocation, hZ, decodeCpiInfos] at hi⟩,
+        fun _ _ hi => by simp [invocation, decodeCpiInvocation, hZ, decodeCpiInfos] at hi,
+        fun _ hcs => by simp [invocation, decodeCpiInvocation, hSlots0] at hcs⟩,
       privValidEq := by
-        simp [invocation, decodeCpiInvocation, cpiPrivilegesValid, memReadU64, memReadU32, hZ, decodeCpiInfos],
+        simp [invocation, decodeCpiInvocation, cpiPrivilegesValid, cpiSignerSeedsValid,
+          memReadU64, memReadU32, hZ, decodeCpiInfos, hSlots0],
+      infosValidEq := by
+        simp [invocation, decodeCpiInvocation, cpiAccountInfosValid, cpiActiveInfos, hZ, decodeCpiInfos],
       retDataEq := by rw [← (reach_host_handlers hr).2.1]
                       rfl,
       committedEq := by
-        simp [invocation, decodeCpiInvocation, cpiCommittedWritebackOk, cpiLamportsSumDedup, hZ, decodeCpiInfos],
-      dataLensEq := by simp [invocation, decodeCpiInvocation, cpiDataLensValid, hZ, decodeCpiInfos],
-      dataIncEq := by simp [invocation, decodeCpiInvocation, cpiTotalDataIncrease, hZ, decodeCpiInfos],
-      windowsEq := by simp [invocation, decodeCpiInvocation, cpiWindows, hZ, decodeCpiInfos],
-      windowsDisjoint := fun w hw => by simp [invocation, decodeCpiInvocation, cpiWindows, hZ, decodeCpiInfos] at hw }
+        simp [invocation, decodeCpiInvocation, cpiCommittedWritebackOk, cpiLamportsSumDedup,
+          cpiActiveInfos, hZ, decodeCpiInfos],
+      dataLensEq := by
+        simp [invocation, decodeCpiInvocation, cpiDataLensValid, cpiActiveInfos, hZ, decodeCpiInfos],
+      dataIncEq := by
+        simp [invocation, decodeCpiInvocation, cpiTotalDataIncrease, cpiActiveInfos, hZ, decodeCpiInfos],
+      windowsEq := by
+        simp [invocation, decodeCpiInvocation, cpiWindows, cpiActiveInfos, hZ, decodeCpiInfos],
+      windowsDisjoint := fun w hw => by
+        simp [invocation, decodeCpiInvocation, cpiWindows, cpiActiveInfos, hZ, decodeCpiInfos] at hw }
 end LeanSVM.Compiler.RuntimeHostSafety
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM do

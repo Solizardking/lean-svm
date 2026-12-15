@@ -1415,7 +1415,7 @@ private theorem transferGeometry_of_slot_agree {c : Chain} {metas : List TxAccMe
     (b : TxSlotBundle c metas signers ix progId n) {s : SvmState}
     (iTok iSrc iMint iDst iAuth : Fin n)
     (hNdT : b.nonDup iTok = true) (hNdS : b.nonDup iSrc = true) (hNdM : b.nonDup iMint = true)
-    (hNdD : b.nonDup iDst = true) (hNdA : b.nonDup iAuth = true)
+    (hNdD : b.nonDup iDst = true) (hNdA : b.nonDup iAuth = true) (hNeSD : iSrc ≠ iDst)
     (hTokId : b.key iTok = splTokenProgId)
     (hAgreeT : ∀ x, (b.slotPtr iTok.val).toNat ≤ x.toNat →
       x.toNat < (b.slotPtr iTok.val).toNat + 88 → s.mem x = b.sPre.mem x)
@@ -1462,7 +1462,22 @@ private theorem transferGeometry_of_slot_agree {c : Chain} {metas : List TxAccMe
         unfold inSpan at hx
         exact hAgreeD x (by omega) (by omega))
     exact hL.trans hD.2.2.2.2.2.2.1
-  refine ⟨hT.1, by omega, hTokKey, hS.1, ?_, hD.1, ?_, hM.1, by omega, hA.1, by omega⟩
+  have hNeKey : accKey s (b.slotPtr iSrc.val) ≠ accKey s (b.slotPtr iDst.val) := by
+    have hKPS := keyPtr_toNat_of_lt (a := b.slotPtr iSrc.val) (by omega)
+    have hKPD := keyPtr_toNat_of_lt (a := b.slotPtr iDst.val) (by omega)
+    have h32 : (32 : UInt64).toNat = 32 := rfl
+    have hKS := readPubkey_eq_of_memEqRange (s1 := s) (s2 := b.sPre)
+      (a := AccountView.keyPtr (b.slotPtr iSrc.val)) (by omega) (fun x hx => by
+        unfold inSpan at hx
+        exact hAgreeS x (by omega) (by omega))
+    have hKD := readPubkey_eq_of_memEqRange (s1 := s) (s2 := b.sPre)
+      (a := AccountView.keyPtr (b.slotPtr iDst.val)) (by omega) (fun x hx => by
+        unfold inSpan at hx
+        exact hAgreeD x (by omega) (by omega))
+    intro hEq
+    apply b.key_ne hNeSD hNdS hNdD
+    exact (hS.2.2.2.1.symm.trans hKS.symm).trans (hEq.trans (hKD.trans hD.2.2.2.1))
+  refine ⟨hT.1, by omega, hTokKey, hS.1, ?_, hD.1, ?_, hM.1, by omega, hA.1, by omega, fun h => absurd h hNeKey⟩
   · rw [hLenS, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega
   · rw [hLenD, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; omega
 
@@ -1496,7 +1511,7 @@ theorem entrypoint_repay_spl_v2
         t.readU64 (b.dataPtr 2 + oCol) = b.sPre.readU64 (b.dataPtr 2 + oCol) ∧
         SplTransferPostGen refreshed sCpi (b.slotPtr 5) (b.slotPtr 3) (b.slotPtr 4)
           (b.slotPtr 0) payAmt ∧
-        SplTransferPrivileges refreshed (b.slotPtr 5) (b.slotPtr 4) (b.slotPtr 0) ∧
+        SplTransferPrivileges refreshed (b.slotPtr 5) (b.slotPtr 3) (b.slotPtr 4) (b.slotPtr 0) ∧
         (splBalance sCpi (b.slotPtr 5)).toNat + (splBalance sCpi (b.slotPtr 4)).toNat =
           (splBalance refreshed (b.slotPtr 5)).toNat + (splBalance refreshed (b.slotPtr 4)).toNat ∧
         StepFrame (fun x =>
@@ -1652,7 +1667,7 @@ theorem entrypoint_repay_spl_v2
   have hGeo : TransferGeometry refreshed (b.slotPtr 6) (b.slotPtr 5) (b.slotPtr 3)
       (b.slotPtr 4) (b.slotPtr 0) :=
     transferGeometry_of_slot_agree b tokSlot userDebtSlot mintSlot vaultSlot userSlot
-      nd6 nd5 nd3 nd4 nd0 (hTok (by omega))
+      nd6 nd5 nd3 nd4 nd0 (Fin.ne_of_val_ne (show (5 : Nat) ≠ 4 from by decide)) (hTok (by omega))
       (fun x hx1 hx2 => slotAgree tokSlot nd6
         (Fin.ne_of_val_ne (show (6 : Nat) ≠ 1 from by decide))
         (Fin.ne_of_val_ne (show (6 : Nat) ≠ 2 from by decide)) x hx1 (by dsimp only [tokSlot] at hx2 ⊢; omega))

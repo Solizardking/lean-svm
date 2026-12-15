@@ -50,3 +50,5 @@ import LeanSVM.Compiler.ElfReplay
 import LeanSVM.Compiler.CertificateReify
 import LeanSVM.Compiler.CertificateExport
 import LeanSVM.Compiler.LowerReachSafety
+import LeanSVM.Compiler.SourceSimulation
+import LeanSVM.Compiler.SourceSimulationPrim

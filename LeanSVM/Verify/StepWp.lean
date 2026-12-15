@@ -65,11 +65,15 @@ private def prepLeafHyps (g : MVarId) : TacticM MVarId := do
               if !ld2.isImplementationDetail && ld2.fvarId != ld.fvarId then
                 let t2 ← instantiateMVars ld2.type
                 if t2.isApp && t2.getAppFn == dom.getAppFn then
-                  let cand := mkApp2 ld.toExpr t2.appArg! ld2.toExpr
+                  let arg := t2.appArg!
+                  let domInst := dom.instantiate1 arg
                   try
-                    let ty ← Meta.inferType cand
-                    if !(← Meta.hasAssignableMVar ty) && !(← Meta.hasAssignableMVar cand) then
-                      out := out.push cand
+                    if ← withReducible (isDefEq domInst t2) then
+                      let cand := mkApp2 ld.toExpr arg ld2.toExpr
+                      Meta.check cand
+                      let ty ← Meta.inferType cand
+                      if !(← Meta.hasAssignableMVar ty) && !(← Meta.hasAssignableMVar cand) then
+                        out := out.push cand
                   catch _ => pure ()
     return out
   for pf in proofs do
@@ -380,6 +384,11 @@ theorem test_waterfall_sibling_preserved (p q : Ptr) (v : UInt64) (s : SvmState)
   constructor
   · svm_waterfall
   · svm_waterfall
+
+set_option linter.unusedVariables false in
+theorem test_waterfall_illtyped_fwd_guard (P : SvmState → SvmState → Prop) (a b : SvmState)
+    (h : ∀ s : SvmState, P s s → False) (hab : P a b) (x : Nat) (hx : x < 10) : x < 20 := by
+  svm_waterfall
 
 example : True := by
   fail_if_success

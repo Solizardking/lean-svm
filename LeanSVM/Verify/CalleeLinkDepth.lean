@@ -493,13 +493,30 @@ private def w1Check : Bool :=
 theorem witness1_sysvar_forwarding : w1Check = true := by
   decide +kernel
 
+private def wProgDId : Pubkey := testPubkey 0xD4
+
+/-- Leaf program D: writes `42` at offset `0` of its single writable account. -/
+private def w2LeafD (input : Ptr) : SolanaM Unit := do
+  let (accD, _ix, _progId) ← Input.parseStrict1 input
+  AccountView.writeDataU64 accD 0 42
+
 /-- Program C (depth 2): reads `Clock`, writes `(slot, unixTimestamp)` into `acc`, and sets
     8-byte return data `0xCAFEBABE12345678` via `sysSetReturnData`. -/
 private def w2ProgC (input : Ptr) : SolanaM Unit := do
-  wClockCalleeProg input
-  let retPtr ← stackAlloc 8
-  storeU64 retPtr 0 0xCAFEBABE12345678
-  sysSetReturnData retPtr 8
+  let n ← Input.numAccounts input
+  if n == 2 then
+    let (accD, progD, _ix, _progId) ← Input.parseStrict2 input
+    let buf ← stackAlloc 128
+    CPI.writeMeta buf accD 1 0
+    CPI.writeAccountInfo (buf + 16) accD
+    CPI.writeInstruction (buf + 72) (AccountView.keyPtr progD) buf 1 (buf + 112) 0
+    let rc ← sysInvokeSignedC (buf + 72) (buf + 16) 1 0 0
+    SolanaM.require (rc == 0) Err.customBase
+  else
+    wClockCalleeProg input
+    let retPtr ← stackAlloc 8
+    storeU64 retPtr 0 0xCAFEBABE12345678
+    sysSetReturnData retPtr 8
 
 /-- Program B (depth 1): reads `Clock`, writes `(slot, unixTimestamp)` into `accB`, then
     invokes `targetProg` passing writable `targetAcc` (without overwriting return data). -/
@@ -519,8 +536,20 @@ private def w2ProgB (input : Ptr) : SolanaM Unit := do
   let rcCpi ← sysInvokeSignedC (buf + 72) (buf + 16) 1 0 0
   SolanaM.require (rcCpi == 0) Err.customBase
 
+/-- Minimal caller B invoking C with `[accD, progD]` (which invokes D with `[accD]`). -/
+private def w2RelayBToC (input : Ptr) : SolanaM Unit := do
+  let (progC, progD, accD, _ix, _progId) ← Input.parseStrict3 input
+  let buf ← stackAlloc 192
+  CPI.writeMeta buf accD 1 0
+  CPI.writeMeta (buf + 16) progD 0 0
+  CPI.writeAccountInfo (buf + 32) accD
+  CPI.writeAccountInfo (buf + 88) progD
+  CPI.writeInstruction (buf + 144) (AccountView.keyPtr progC) buf 2 buf 0
+  let rc ← sysInvokeSignedC (buf + 144) (buf + 32) 2 0 0
+  SolanaM.require (rc == 0) Err.customBase
+
 /-- Program A:
-    - On 1 account `[acc]` (callee mode for `A -> A`): runs `wClockCalleeProg`.
+    - On 1 account `[acc]` (callee mode for `A -> A`): runs `w2ProgC`.
     - On 2 accounts `[progA, accA]` (top-level self-recursion test): invokes `progA` on `[accA]`.
     - On 5 accounts `[progB, targetProg, accA, accB, targetAcc]` (top-level 2-hop test):
       invokes `progB` on `[accB, targetAcc, targetProg]`, then reads `sysGetReturnData` and
@@ -528,7 +557,7 @@ private def w2ProgB (input : Ptr) : SolanaM Unit := do
 private def w2ProgA (input : Ptr) : SolanaM Unit := do
   let n ← Input.numAccounts input
   if n == 1 then
-    wClockCalleeProg input
+    w2ProgC input
   else if n == 2 then
     let (progA, accA, _ix, _progId) ← Input.parseStrict2 input
     let buf ← stackAlloc 128
@@ -567,6 +596,7 @@ private def w2Registry : ProgramRegistry := fun pk =>
   if pk == wProgAId then some w2ProgA
   else if pk == wProgBId then some w2ProgB
   else if pk == wProgCId then some w2ProgC
+  else if pk == wProgDId then some w2LeafD
   else none
 
 private def w2AcyclicTx : HarnessTx :=
@@ -606,9 +636,64 @@ private def w2IndirectReentTx : HarnessTx :=
         { key := wAccCKey, owner := wProgAId, lamports := 1000,
           data := bytesOfList (u64LeBytes 0 ++ u64LeBytes 0), isWritable := true } ] }
 
+private def w2InnerBReentTx : HarnessTx :=
+  { programId := wProgBId
+    slot := 42
+    unixTimestamp := 1700000000
+    accounts :=
+      [ { key := wAccBKey, owner := wProgBId, lamports := 1000,
+          data := bytesOfList (u64LeBytes 0 ++ u64LeBytes 0), isWritable := true },
+        { key := wAccCKey, owner := wProgAId, lamports := 1000,
+          data := bytesOfList (u64LeBytes 0 ++ u64LeBytes 0), isWritable := true },
+        { key := wProgAId, executable := true } ] }
+
+private def w2NestedCommitTx : HarnessTx :=
+  { programId := wProgBId
+    slot := 42
+    unixTimestamp := 1700000000
+    accounts :=
+      [ { key := wProgCId, executable := true },
+        { key := wProgDId, executable := true },
+        { key := testPubkey 0xAD, owner := wProgDId, lamports := 1000,
+          data := bytesOfList (u64LeBytes 0), isWritable := true } ] }
+
 private def runW2 (tx : HarnessTx) (d : Nat) (linked : List Pubkey) : SvmStep Unit :=
   let (s0, input) := tx.build
   w2ProgA input (withDepthCpi s0 w2Registry d linked)
+
+private def runInnerB (stack : List Pubkey) : SvmStep Unit :=
+  let (s0, input) := w2InnerBReentTx.build
+  let s1 :=
+    { s0 with
+      linkedCalleeProgs := [wProgBId, wProgAId].map pubkeyToBytes
+      cpiHandler := depthCpiHandler w2Registry 1 defaultCpiHandler stack
+        ([wProgBId, wProgAId].map pubkeyToBytes) }
+  w2ProgB input s1
+
+private def w2ModeCheckFor (linked : List Pubkey) : Bool :=
+  let (s0, _) := w2InnerBReentTx.build
+  let progCPtr : Ptr := 0x200000000
+  let invAB : CpiInvocation :=
+    decodeCpiInvocation s0.mem 0 0 0 0 0 s0.callerProgramId s0.txDataAllocated
+      s0.callerSlotPrivileges s0.slot s0.epochStartTimestamp s0.epoch
+      s0.leaderScheduleEpoch s0.unixTimestamp s0.rent s0.callerSlotOrigDataLens
+  match marshalCpiCalleeStateWith wProgBId s0.mem invAB defaultCpiHandler
+      (linked.map pubkeyToBytes) with
+  | some csB =>
+    let memB := memWritePubkey csB.mem progCPtr wProgCId
+    let invBC : CpiInvocation :=
+      { decodeCpiInvocation memB 0 0 0 0 0 csB.callerProgramId csB.txDataAllocated
+          csB.callerSlotPrivileges csB.slot csB.epochStartTimestamp csB.epoch
+          csB.leaderScheduleEpoch csB.unixTimestamp csB.rent csB.callerSlotOrigDataLens with
+        progKeyPtr := progCPtr }
+    match marshalCpiCalleeStateWith wProgCId memB invBC defaultCpiHandler
+        csB.linkedCalleeProgs with
+    | some csC =>
+      csB.linkedCalleeProgs == linked.map pubkeyToBytes &&
+      csC.linkedCalleeProgs == linked.map pubkeyToBytes &&
+      (cpiModeOf { csB with mem := memB } invBC == .committed)
+    | none => false
+  | none => false
 
 private def w2AcyclicCheck : Bool :=
   match runW2 w2AcyclicTx 2 [wProgBId, wProgCId] with
@@ -621,6 +706,12 @@ private def w2AcyclicCheck : Bool :=
     readAccDataU64 s' pC 0 == 42 && readAccDataU64 s' pC 8 == 1700000000
   | .err _ _ => false
 
+private def w2NestedCommittedWriteVal (linked : List Pubkey) : Option UInt64 :=
+  let (s0, input) := w2NestedCommitTx.build
+  match w2RelayBToC input (withDepthCpi s0 w2Registry 2 linked) with
+  | .ok () s' => some (readAccDataU64 s' (accPtrAt w2NestedCommitTx 2) 0)
+  | .err _ _ => none
+
 private def w2DirectSelfCheck : Bool :=
   match runW2 w2DirectSelfTx 1 [wProgAId] with
   | .ok () s' =>
@@ -631,12 +722,28 @@ private def w2DirectSelfCheck : Bool :=
 private def isErrStep (st : SvmStep Unit) : Bool :=
   match st with | .err _ _ => true | .ok _ _ => false
 
+private def isOkStep (st : SvmStep Unit) : Bool :=
+  match st with | .ok _ _ => true | .err _ _ => false
+
 /-- **Witness 2a (Acyclic Depth-2 `A -> B -> C` + `linkedCalleeProgs` + Return Data)**:
     `A` invokes `B`, which invokes `C` at depth 2 via `withDepthCpi`:
     - `B` and `C` both observe forwarded sysvars (`slot = 42, unixTimestamp = 1700000000`).
-    - `C` inherits `linkedCalleeProgs` (`.committed` mode) and returns `0xCAFEBABE12345678`.
-    - `B` preserves `C`'s return data, and `A` receives `(0xCAFEBABE12345678, wProgCId)` via `sysGetReturnData`. -/
-theorem witness2_acyclic_depth2 : w2AcyclicCheck = true := by
+    - `B` preserves `C`'s return data, and `A` receives `(0xCAFEBABE12345678, wProgCId)` via `sysGetReturnData`.
+    - Marshaling propagates `linkedCalleeProgs` into nested callees (`w2ModeCheckFor`), putting
+      `C` into `.committed` mode iff `wProgCId ∈ linked`. -/
+theorem witness2_acyclic_depth2 :
+    w2AcyclicCheck = true ∧
+    w2ModeCheckFor [wProgBId, wProgCId] = true ∧
+    w2ModeCheckFor [wProgBId] = false := by
+  decide +kernel
+
+/-- **Witness 2a' (Nested `C` Runtime `.committed` vs `.direct` Writeback)**:
+    When `B -> C -> D` runs at depth 2 with `accD` owned by `D ≠ C`, `B -> C` commits `D`'s write
+    (`42`) into `accD` when `linked = [B, C]` (`.committed` mode), and leaves `accD = 0` when
+    `linked = [B]` (`.direct` mode for `C`). -/
+theorem witness2_nested_committed_writeback :
+    w2NestedCommittedWriteVal [wProgBId, wProgCId] = some 42 ∧
+    w2NestedCommittedWriteVal [wProgBId] = some 0 := by
   decide +kernel
 
 /-- **Witness 2b (Direct Self-Recursion `A -> A`)**:
@@ -645,9 +752,14 @@ theorem witness2_direct_self_recursion : w2DirectSelfCheck = true := by
   decide +kernel
 
 /-- **Witness 2c (Indirect Reentrancy Rejected `A -> B -> A`)**:
-    Agave strictly rejects indirect reentrancy (`calleeId ∈ stack ∧ calleeId ≠ currentProg`). -/
+    Agave strictly rejects indirect reentrancy (`calleeId ∈ stack ∧ calleeId ≠ currentProg`):
+    running the exact same inner `B -> A` invocation (`w2InnerBReentTx`) succeeds when `A` is absent
+    from the caller stack (`[wProgBId]`) and aborts solely when `A` is on the stack (`[wProgBId, wProgAId]`),
+    matching end-to-end `A -> B -> A` rejection. -/
 theorem witness2_indirect_reentrancy_rejected :
-    isErrStep (runW2 w2IndirectReentTx 2 [wProgBId, wProgAId]) = true := by
+    isErrStep (runW2 w2IndirectReentTx 2 [wProgBId, wProgAId]) = true ∧
+    isOkStep (runInnerB [wProgBId]) = true ∧
+    isErrStep (runInnerB [wProgBId, wProgAId]) = true := by
   decide +kernel
 
 /-- **Witness 2d (Depth Exhaustion Rejected)**:

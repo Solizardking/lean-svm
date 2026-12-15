@@ -2492,11 +2492,13 @@ theorem cpiCalleeAccSpecs_eq_of_subset_unique (mem : UInt64 → UInt8) (inv₁ i
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
-    (hEmp1 : inv₁.callerSlots = []) (hEmp2 : inv₂.callerSlots = [])
+    (hSlots : inv₂.callerSlots = inv₁.callerSlots)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey mem info ≠ cpiInfoKey mem cs)
     (hRes1 : resolveCpiInfos mem inv₁ = some resolved) :
     cpiCalleeAccSpecs mem inv₂ = cpiCalleeAccSpecs mem inv₁ := by
   have hRes2 := resolveCpiInfos_eq_of_subset_unique mem inv₁ inv₂ resolved
-    hMetasPtr hMetasLen hNd1 hNd2 hSub hEmp1 hEmp2 hRes1
+    hMetasPtr hMetasLen hNd1 hNd2 hSub hSlots hNoShadow hRes1
   unfold cpiCalleeAccSpecs cpiCalleeAccSpecsOf
   rw [hRes1, hRes2]
   exact cpiCalleeAccSpecsAux_congr mem inv₁ inv₂ hMetasPtr hMetasLen hSeedsPtr hSeedsLen
@@ -2516,14 +2518,16 @@ theorem marshalCpiCalleeStateWith_eq_of_subset_unique (calleeProgId : Pubkey)
     (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
-    (hEmp1 : inv₁.callerSlots = []) (hEmp2 : inv₂.callerSlots = [])
+    (hSlots : inv₂.callerSlots = inv₁.callerSlots)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey mem info ≠ cpiInfoKey mem cs)
     (hRes1 : resolveCpiInfos mem inv₁ = some resolved) :
     marshalCpiCalleeStateWith calleeProgId mem inv₂ innerCpi =
       marshalCpiCalleeStateWith calleeProgId mem inv₁ innerCpi := by
   have hRes2 := resolveCpiInfos_eq_of_subset_unique mem inv₁ inv₂ resolved
-    hMetasPtr hMetasLen hNd1 hNd2 hSub hEmp1 hEmp2 hRes1
+    hMetasPtr hMetasLen hNd1 hNd2 hSub hSlots hNoShadow hRes1
   have hSpecsEq := cpiCalleeAccSpecs_eq_of_subset_unique mem inv₁ inv₂
-    hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub hEmp1 hEmp2 hRes1
+    hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub hSlots hNoShadow hRes1
   have hB : cpiCalleeMarshalBoundsBool mem inv₂ = cpiCalleeMarshalBoundsBool mem inv₁ := by
     unfold cpiCalleeMarshalBoundsBool
     rw [hRes1, hRes2, hSpecsEq, hDataLen]
@@ -2543,11 +2547,13 @@ theorem commitCpiCalleeWritable_eq_of_subset_unique (origMem : UInt64 → UInt8)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hNd1 : (inv₁.infos.map (cpiInfoKey origMem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey origMem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
-    (hEmp1 : inv₁.callerSlots = []) (hEmp2 : inv₂.callerSlots = [])
+    (hSlots : inv₂.callerSlots = inv₁.callerSlots)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey origMem info ≠ cpiInfoKey origMem cs)
     (hRes1 : resolveCpiInfos origMem inv₁ = some resolved) :
     commitCpiCalleeWritable origMem inv₂ cs' = commitCpiCalleeWritable origMem inv₁ cs' := by
   have hRes2 := resolveCpiInfos_eq_of_subset_unique origMem inv₁ inv₂ resolved
-    hMetasPtr hMetasLen hNd1 hNd2 hSub hEmp1 hEmp2 hRes1
+    hMetasPtr hMetasLen hNd1 hNd2 hSub hSlots hNoShadow hRes1
   have hGo : ∀ (allSpecs : List SerializedAccSpec) (idx : Nat) (infos : List CpiAccountInfo)
       (specsTail : List SerializedAccSpec) (curMem : UInt64 → UInt8),
       commitCpiCalleeWritableGo origMem inv₂ allSpecs cs' idx infos specsTail curMem =
@@ -2586,8 +2592,8 @@ theorem commitCpiCalleeWritable_eq_of_subset_unique (origMem : UInt64 → UInt8)
 
 /-- **Extra-Unused-Info Invariance (`calleeLinkedCpiHandler_eq_of_subset_unique`)**:
     Whenever `inv₁` succeeds resolution with unique-key `inv₁.infos`, extending `inv₁.infos`
-    to any unique-key superset `inv₂.infos` (extra unused accounts!) yields IDENTICAL behavior
-    from `calleeLinkedCpiHandler`! -/
+    to any unique-key superset `inv₂.infos` (extra unused accounts that do not shadow executable
+    caller slots) yields IDENTICAL behavior from `calleeLinkedCpiHandler`! -/
 theorem calleeLinkedCpiHandler_eq_of_subset_unique
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv₁ inv₂ : CpiInvocation)
@@ -2597,7 +2603,7 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     (hSeedsPtr : inv₂.seedsPtr = inv₁.seedsPtr) (hSeedsLen : inv₂.seedsLen = inv₁.seedsLen)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
-    (hCallerSlotsEmpty : inv₁.callerSlots = []) (hCallerSlots : inv₂.callerSlots = [])
+    (hCallerSlots : inv₂.callerSlots = inv₁.callerSlots)
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
     (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
     (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
@@ -2606,6 +2612,8 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup)
     (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey mem info ≠ cpiInfoKey mem cs)
     (hOk1 : cpiMetasResolveOk mem inv₁ = true) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv₂ =
       calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv₁ := by
@@ -2615,18 +2623,12 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     exact hProg
   have hOk2 : cpiMetasResolveOk mem inv₂ = true :=
     cpiMetasResolveOk_of_subset_unique mem inv₁ inv₂ hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller
-      hCallerPriv (hCallerSlots.trans hCallerSlotsEmpty.symm) hNd1 hNd2 hSub hOk1
-  obtain ⟨resolved, hRes1⟩ : ∃ resolved, resolveCpiInfos mem inv₁ = some resolved := by
-    by_cases hZ : inv₁.metasLen = 0
-    · exact ⟨[], by simp [resolveCpiInfos, hZ, decodeCpiMetas, resolveKeys]⟩
-    · obtain ⟨_, _, _, hRest⟩ := (cpiMetasResolveOk_eq_true_iff mem inv₁).mp hOk1
-      have hBody := (hRest hZ).2
-      simp only [hCallerSlotsEmpty, List.isEmpty_nil, ↓reduceIte] at hBody
-      exact ⟨hBody.choose, hBody.choose_spec.1⟩
+      hCallerPriv hCallerSlots hNd1 hNd2 hSub hOk1
+  obtain ⟨resolved, hRes1⟩ := resolveCpiInfos_isSome_of_resolveOk mem inv₁ hOk1
   have hMar := marshalCpiCalleeStateWith_eq_of_subset_unique calleeProgId mem inv₁ inv₂
     defaultCpiHandler hMetasPtr hMetasLen hDataLen hDataPtr hSeedsPtr hSeedsLen hCaller hCallerPriv
     hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent hNd1 hNd2 hSub
-    hCallerSlotsEmpty hCallerSlots hRes1
+    hCallerSlots hNoShadow hRes1
   unfold calleeLinkedCpiHandler runCalleeLinkedCpi
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv₁).mpr hProg,
       (isProgInvBool_eq_true_iff calleeProgId mem inv₂).mpr hProg2,
@@ -2639,7 +2641,7 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
   | some cs =>
     have hSpecsEq := cpiCalleeAccSpecs_eq_of_subset_unique mem inv₁ inv₂
       hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub
-      hCallerSlotsEmpty hCallerSlots hRes1
+      hCallerSlots hNoShadow hRes1
     have hM2 : marshalCpiCalleeState calleeProgId mem inv₂ = some cs := hMar.trans hM1
     have hCs0_1 := marshalCpiCalleeState_cs0_eq hM1
     have hCs0_2 := marshalCpiCalleeState_cs0_eq hM2
@@ -2653,11 +2655,11 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
       dsimp only
       rw [commitCpiCalleeWritable_eq_of_subset_unique mem inv₁ inv₂ _
         hProgKey hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub
-        hCallerSlotsEmpty hCallerSlots hRes1]
+        hCallerSlots hNoShadow hRes1]
 
 /-- **Permutation Invariance (`calleeLinkedCpiHandler_eq_of_perm_unique`)**:
-    Reordering unique-key `inv.infos` yields IDENTICAL `calleeLinkedCpiHandler` results
-    (both on success and on fail-closed rejection)! -/
+    Reordering unique-key `inv.infos` with unchanged `inv.callerSlots` yields IDENTICAL
+    `calleeLinkedCpiHandler` results (both on success and on fail-closed rejection)! -/
 theorem calleeLinkedCpiHandler_eq_of_perm_unique
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv₁ inv₂ : CpiInvocation)
@@ -2667,7 +2669,7 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
     (hSeedsPtr : inv₂.seedsPtr = inv₁.seedsPtr) (hSeedsLen : inv₂.seedsLen = inv₁.seedsLen)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
-    (hCallerSlotsEmpty : inv₁.callerSlots = []) (hCallerSlots : inv₂.callerSlots = [])
+    (hCallerSlots : inv₂.callerSlots = inv₁.callerSlots)
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
     (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
     (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
@@ -2686,8 +2688,9 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
   | true =>
     exact calleeLinkedCpiHandler_eq_of_subset_unique calleeProgId calleeEntry fallback mem inv₁ inv₂
       hProgKey hMetasPtr hMetasLen hDataPtr hDataLen hSeedsPtr hSeedsLen hCaller hCallerPriv
-      hCallerSlotsEmpty hCallerSlots hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent
-      hProg hNd1 hNd2 (fun _ hx => hPerm.mem_iff.mp hx) hOk1
+      hCallerSlots hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent
+      hProg hNd1 hNd2 (fun _ hx => hPerm.mem_iff.mp hx)
+      (fun _ h2 h1 => absurd (hPerm.mem_iff.mpr h2) h1) hOk1
   | false =>
     have hOk2 : cpiMetasResolveOk mem inv₂ = false := by
       cases h2 : cpiMetasResolveOk mem inv₂ with
@@ -2696,7 +2699,7 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
         exfalso
         have h1 := cpiMetasResolveOk_of_perm_unique mem inv₂ inv₁ hMetasPtr.symm hMetasLen.symm
           hSeedsPtr.symm hSeedsLen.symm hCaller.symm hCallerPriv.symm
-          (hCallerSlotsEmpty.trans hCallerSlots.symm) hNd2 hPerm.symm h2
+          hCallerSlots.symm hNd2 hPerm.symm h2
         rw [hOk1] at h1
         cases h1
     rw [calleeLinkedCpiHandler_rejects_of_resolve_fail calleeProgId calleeEntry fallback mem inv₁ hProg hOk1,

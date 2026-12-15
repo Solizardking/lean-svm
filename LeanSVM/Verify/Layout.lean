@@ -285,8 +285,7 @@ theorem ValidSerializedInput.origDataLensOfSpecs_accPtr {s : SvmState} {input : 
     {accs : List SerializedAccSpec} {ixLen : UInt64}
     (hv : ValidSerializedInput s input accs ixLen) {k : Nat} (hk : k < accs.length)
     (hNd : (accs[k]'hk).isDup = false) :
-    (origDataLensOfSpecs input accs (accPtr input accs k)).getD (accs[k]'hk).dataLen =
-      (accs[k]'hk).dataLen := by
+    origDataLensOfSpecs input accs (accPtr input accs k) = some (accs[k]'hk).dataLen := by
   unfold origDataLensOfSpecs
   have hFind : (List.range accs.length).find? (fun i => accPtr input accs k == accPtr input accs i) =
       some k := by

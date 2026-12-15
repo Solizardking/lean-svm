@@ -844,7 +844,11 @@ theorem CallerSlotConsistent.of_txSlotBundle {c : Chain} {metas : List TxAccMeta
     rw [hEx0]
     exact hExec
   exact CallerSlotConsistent.of_validInput hv hLen (k := i.val) hiS hNdSpec hUniq hRun
-    (fun j hj hNdJ => hv.origDataLensOfSpecs_accPtr hj hNdJ)
+    (fun j hj hNdJ => by
+      change (origDataLensOfSpecs ACC_MEM_LO (txAccSpecs c metas signers)
+        (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j)).getD _ = _
+      rw [hv.origDataLensOfSpecs_accPtr hj hNdJ]
+      rfl)
 
 /-! ## Framed Agave trace composition -/
 

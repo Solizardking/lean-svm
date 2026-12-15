@@ -13,6 +13,7 @@ import LeanSVM.Token2022
 import LeanSVM.Verify
 import LeanSVM.SBPF.ISA
 import LeanSVM.SBPF.Peephole
+import LeanSVM.SBPF.LongBranch
 import LeanSVM.SBPF.ELF
 import LeanSVM.Compiler.IR
 import LeanSVM.Compiler.Lower

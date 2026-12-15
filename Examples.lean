@@ -34,3 +34,4 @@ import Examples.StrictDiagnostics
 import Examples.StrictFallibleReplay
 import Examples.StrictFallibleRuntime
 import Examples.Issue85Regression
+import Examples.Issue86Regression

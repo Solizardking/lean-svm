@@ -366,14 +366,15 @@ theorem compileEntrypoint_deterministic (env : Lean.Environment) (entryName : Le
             · rename_i v hLoop2
               rw [hLoop2] at h2
               dsimp only at h1 h2
-              cases hValS : validateSbpfProgram entryName.toString (peepholeOptimize v.fst) prog.rodata.size with
+              cases hValS : validateSbpfProgram entryName.toString
+                  (relaxLongBranches (peepholeOptimize v.fst)) prog.rodata.size with
               | error e =>
                 rw [hValS] at h1
                 cases h1
               | ok _ =>
                 rw [hValS] at h1 h2
                 dsimp only at h1 h2
-                cases hElf : emitElf (peepholeOptimize v.fst) prog.rodata with
+                cases hElf : emitElf (relaxLongBranches (peepholeOptimize v.fst)) prog.rodata with
                 | error e =>
                   rw [hElf] at h1
                   cases h1

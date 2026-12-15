@@ -1,21 +1,13 @@
 /-
-  LeanSVM.Verify.AutoCong
-  Composable read-footprint algebra (`SvmFootprint`, `AgreeOn`) over `SvmState`, bridge lemmas
-  from `WritesWithin` / `memWriteU8` / `memWriteU64` / `memPatchRange`, projection-congruence
-  lemmas for all SVM memory/account/clock readers, and `MetaM` tactic `svm_autocong` + command
-  `#autocong_check`.
+  LeanSVM.Verify.AutoCong - Footprint congruence algebra (`SvmFootprint`, `AgreeOn`),
+  disjoint-write bridges, projection congruence lemmas, `svm_autocong`, and `#autocong_check`.
 -/
 import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.Hygiene
-
 set_option autoImplicit false
-
 namespace LeanSVM.Verify.AutoCong
-
 open LeanSVM LeanSVM.Verify
-
 /-! ### 1. Composable `SvmFootprint` Algebra & `AgreeOn` -/
-
 /-- Read-footprint over `SvmState`: byte spans in `mem` plus metadata dependency flags. -/
 structure SvmFootprint where
   memSpans        : List (Ptr × Nat) := []
@@ -130,8 +122,7 @@ theorem AgreeOn_of_write_disjoint {F : SvmFootprint} {R : Ptr → Prop} {α : Ty
     (hCaller : F.readsCallerProg = true → s₁.callerProgramId = s₂.callerProgramId)
     (hSp : F.readsStackSp = true → s₁.stackSp = s₂.stackSp)
     (hCpi : F.readsCpiHandler = true → s₁.cpiHandler = s₂.cpiHandler)
-    (hLnk : F.readsLinked = true → s₁.linkedCalleeProgs = s₂.linkedCalleeProgs) :
-    AgreeOn F s₁ s₂ :=
+    (hLnk : F.readsLinked = true → s₁.linkedCalleeProgs = s₂.linkedCalleeProgs) : AgreeOn F s₁ s₂ :=
   ⟨fun x hx => (hw s₁ a s₂ hok x (hDisj x hx)).symm, hSlot, hCaller, hSp, hCpi, hLnk⟩
 
 theorem AgreeOn_of_writesWithin_meta {F : SvmFootprint} {R : Ptr → Prop} {α : Type}
@@ -181,15 +172,10 @@ theorem AgreeOn_memPatchRange {F : SvmFootprint} (s : SvmState) (srcMem : Ptr �
 
 /-! ### 3. Projection-Footprint Congruence Lemmas -/
 
-def accLamports (s : SvmState) (acc : AccountView) : UInt64 :=
-  s.readU64 (acc + ABI.accLamportsOffset)
-
-def accDataLen (s : SvmState) (acc : AccountView) : UInt64 :=
-  s.readU64 (acc + ABI.accDataLenOffset)
-
+def accLamports (s : SvmState) (acc : AccountView) : UInt64 := s.readU64 (acc + ABI.accLamportsOffset)
+def accDataLen (s : SvmState) (acc : AccountView) : UInt64 := s.readU64 (acc + ABI.accDataLenOffset)
 private theorem memEqRange_of_AgreeOn {F : SvmFootprint} {s₁ s₂ : SvmState} {p len : UInt64}
-    (hHas : HasSpan F p len.toNat) (hAg : AgreeOn F s₁ s₂) :
-    memEqRange s₁.mem s₂.mem p len :=
+    (hHas : HasSpan F p len.toNat) (hAg : AgreeOn F s₁ s₂) : memEqRange s₁.mem s₂.mem p len :=
   fun x hx => hAg.1 x (hHas x hx)
 
 theorem readU8_agree {F : SvmFootprint} {s₁ s₂ : SvmState} {p : Ptr}
@@ -230,14 +216,11 @@ theorem getClockSlot_agree {F : SvmFootprint} {s₁ s₂ s₁' s₂' : SvmState}
     (hSp₂ : 40 ≤ s₂.stackSp.toNat) (hNe₂ : s₂.stackSp - 40 ≠ 0)
     (hOk₁ : getClockSlot s₁ = .ok out₁ s₁') (hOk₂ : getClockSlot s₂ = .ok out₂ s₂') :
     out₁ = out₂ := by
-  have h1 := (getClockSlot_ok_spec out₁ s₁ s₁' hSp₁ hNe₁ hOk₁).1
-  have h2 := (getClockSlot_ok_spec out₂ s₂ s₂' hSp₂ hNe₂ hOk₂).1
-  rw [h1, h2, hAg.2.1 hFlag]
-
+  rw [(getClockSlot_ok_spec out₁ s₁ s₁' hSp₁ hNe₁ hOk₁).1,
+      (getClockSlot_ok_spec out₂ s₂ s₂' hSp₂ hNe₂ hOk₂).1, hAg.2.1 hFlag]
 /-- Pure reader combinator specification (`CongOn F f`: `f` depends only on footprint `F`). -/
 def CongOn (F : SvmFootprint) {α : Type} (f : SvmState → α) : Prop :=
   ∀ s₁ s₂ : SvmState, AgreeOn F s₁ s₂ → f s₁ = f s₂
-
 theorem CongOn.const {F : SvmFootprint} {α : Type} (a : α) : CongOn F (fun _ => a) := fun _ _ _ => rfl
 theorem CongOn.map₁ {F : SvmFootprint} {α β : Type} {f : SvmState → α} (g : α → β)
     (hf : CongOn F f) : CongOn F (fun s => g (f s)) := fun s₁ s₂ h => congrArg g (hf s₁ s₂ h)
@@ -248,8 +231,7 @@ theorem CongOn.map₂ {F₁ F₂ : SvmFootprint} {α β γ : Type}
   dsimp only
   have hu := AgreeOn_union.mp h
   rw [hf s₁ s₂ hu.1, hg s₁ s₂ hu.2]
-theorem CongOn.ite {F₁ F₂ F₃ : SvmFootprint} {α : Type}
-    {c : SvmState → Bool} {t e : SvmState → α}
+theorem CongOn.ite {F₁ F₂ F₃ : SvmFootprint} {α : Type} {c : SvmState → Bool} {t e : SvmState → α}
     (hc : CongOn F₁ c) (ht : CongOn F₂ t) (he : CongOn F₃ e) :
     CongOn (F₁.union (F₂.union F₃)) (fun s => if c s then t s else e s) := by
   intro s₁ s₂ h
@@ -260,11 +242,8 @@ theorem CongOn.ite {F₁ F₂ F₃ : SvmFootprint} {α : Type}
   cases c s₂ with | true => exact ht s₁ s₂ hu2.1 | false => exact he s₁ s₂ hu2.2
 theorem CongOn.mono {F₁ F₂ : SvmFootprint} {α : Type} {f : SvmState → α}
     (hSub : F₁.sub F₂) (hf : CongOn F₁ f) : CongOn F₂ f := fun s₁ s₂ h => hf s₁ s₂ (AgreeOn_mono hSub h)
-
 /-! ### 4. `MetaM` Congruence Tactic (`svm_autocong`) & Command (`#autocong_check`) -/
-
 open Lean Meta Elab Tactic Command
-
 private def agLemForFn? (fn : Expr) : Option Name :=
   [(``SvmState.readU8, ``readU8_agree), (``SvmState.readU16, ``readU16_agree),
    (``SvmState.readU32, ``readU32_agree), (``SvmState.readU64, ``readU64_agree),
@@ -272,20 +251,32 @@ private def agLemForFn? (fn : Expr) : Option Name :=
    (``accOwner, ``accOwner_agree), (``accLamports, ``accLamports_agree),
    (``accDataLen, ``accDataLen_agree)].findSome? fun (k, v) =>
      if fn.isConstOf k then some v else none
+private def agreeOnWriteLem? (s₂ : Expr) : Option Name :=
+  let s₂ := s₂.consumeMData
+  let fn := s₂.getAppFn
+  if fn.isConstOf ``SvmState.writeU8 then some ``AgreeOn_writeU8
+  else if fn.isConstOf ``SvmState.writeU64 then some ``AgreeOn_writeU64
+  else if fn.isConstOf ``SvmState.mk && s₂.getAppNumArgs > 0 then
+    let memFn := (s₂.getArg! 0).consumeMData.getAppFn
+    [(``memWriteU8, ``AgreeOn_memWriteU8), (``memWriteU64, ``AgreeOn_memWriteU64),
+     (``memPatchRange, ``AgreeOn_memPatchRange)].findSome? fun (k, v) =>
+       if memFn.isConstOf k then some v else none
+  else none
 
 private partial def tryCloseAutoCongGoal : Nat → MVarId → TacticM Bool
   | 0, _ => return false
   | depth + 1, g => do
     setGoals [g]
     g.withContext do
-      let tgt ← instantiateMVars (← g.getType)
+      let tgt := (← instantiateMVars (← g.getType)).consumeMData
       if tgt.isFalse || !(← Meta.isProp tgt) then return false
       if ← g.assumptionCore then return true
       let tryList (gs : List MVarId) : TacticM Bool := do
         let mut dataGoals : List MVarId := []
         for sub in gs do
           if !(← sub.isAssigned) then
-            if !(← Meta.isProp (← instantiateMVars (← sub.getType))) then
+            let st := (← instantiateMVars (← sub.getType)).consumeMData
+            if !(← Meta.isProp st) then
               dataGoals := dataGoals ++ [sub]
             else if !(← tryCloseAutoCongGoal depth sub) then
               return false
@@ -324,22 +315,34 @@ private partial def tryCloseAutoCongGoal : Nat → MVarId → TacticM Bool
       if tgt.isAppOfArity ``Ne 3 then
         if ← tryTac (evalTactic (← `(tactic| exact Ne.symm (by assumption)))) then return true
       if tgt.isAppOf ``AgreeOn then
-        if ← tryApply ``AgreeOn_symm true then return true
-        for lem in [``AgreeOn_writeU8, ``AgreeOn_memWriteU8, ``AgreeOn_writeU64,
-            ``AgreeOn_memWriteU64, ``AgreeOn_memPatchRange] do
-          if ← tryApply lem then return true
-        if ← tryApply ``AgreeOn_of_writesWithin_meta true then return true
+        let hasHyp (c : Name) : TacticM Bool := do
+          return (← getLCtx).any fun d => !d.isImplementationDetail && d.type.consumeMData.isAppOf c
+        if (← hasHyp ``AgreeOn) && (← tryApply ``AgreeOn_symm true) then return true
+        if let some s₂ := tgt.getAppArgs[2]? then
+          if let some wLem := agreeOnWriteLem? s₂ then
+            if ← tryApply wLem then return true
+        if (← hasHyp ``WritesWithin) && (← tryApply ``AgreeOn_of_writesWithin_meta true) then
+          return true
       if tgt.isAppOfArity ``LE.le 4 || tgt.isAppOfArity ``LT.lt 4 then
         if ← tryTac (evalTactic (← `(tactic| omega))) then return true
       if let some (_, lhs, rhs) := tgt.eq? then
-        if let some lem := agLemForFn? lhs.getAppFn then
+        let lhs := lhs.consumeMData
+        let rhs := rhs.consumeMData
+        let sR ← saveState
+        try
+          if ← withReducible (isDefEq lhs rhs) then
+            g.assign (← Meta.mkEqRefl rhs)
+            return true
+        catch _ => pure ()
+        restoreState sR
+        if let some lem := agLemForFn? lhs.headBeta.getAppFn then
           if ← tryApply lem true then return true
           if ← tryApply lem false then return true
           let sC ← saveState
           try
             let gs ← g.apply (mkConst lem)
             let spanOk ← gs.anyM fun sub => do
-              let st ← instantiateMVars (← sub.getType)
+              let st := (← instantiateMVars (← sub.getType)).consumeMData
               if st.isAppOf ``HasSpan then
                 try
                   let _ ← sub.apply (mkConst ``HasSpan.self)
@@ -349,19 +352,15 @@ private partial def tryCloseAutoCongGoal : Nat → MVarId → TacticM Bool
             if spanOk && (← tryList gs) then return true
           catch _ => pure ()
           restoreState sC
-        else
-          if lhs == rhs then
-            g.refl
-            return true
-          if !(← inferType lhs).isConstOf ``SvmState then
-            let sCon ← saveState
-            try
-              evalTactic (← `(tactic| congr 1))
-              let gs ← getGoals
-              if !gs.isEmpty && gs != [g] then
-                if ← tryList gs then return true
-            catch _ => pure ()
-            restoreState sCon
+        else if !(← inferType lhs).isConstOf ``SvmState then
+          let sCon ← saveState
+          try
+            evalTactic (← `(tactic| congr 1))
+            let gs ← getGoals
+            if !gs.isEmpty && gs != [g] then
+              if ← tryList gs then return true
+          catch _ => pure ()
+          restoreState sCon
       return false
 
 /-- Discharge `f s₁ = f s₂` goals from `AgreeOn F s₁ s₂` or disjoint write hypotheses,
@@ -425,21 +424,24 @@ theorem demo_writeU8_and_sibling_regression (F : SvmFootprint) (s t : SvmState)
     (p q r : Ptr) (v : UInt8) (hp : (p, 1) ∈ F.memSpans) (hne : p ≠ r)
     (hDisj : ¬ InFootprintMem F.memSpans q) (hAg : AgreeOn (SvmFootprint.span p 1) s t) :
     (s.readU8 p = t.readU8 p ∧ s.readU8 p = (s.writeU8 q v).readU8 p ∧
-     s.readU8 p = (s.writeU8 r v).readU8 p) ∧ True := by
+     s.readU8 p = (s.writeU8 r v).readU8 p ∧ (fun x => x) (s.readU8 p) = s.readU8 p) ∧ True := by
   have a : True := trivial
   constructor
   · constructor
     · svm_autocong
     · constructor
       · svm_autocong
-      · svm_autocong
+      · constructor
+        · svm_autocong
+        · svm_autocong
   · exact a
+example (s : SvmState) (p : Ptr) (v : UInt8) : True := by
+  fail_if_success (have _ : s.readU8 p = (s.writeU8 p v).readU8 p := by svm_autocong)
+  exact (fun _ _ _ => trivial) s p v
 #autocong_check demo_agreeOn_u64_and_pubkey
 #autocong_check demo_writeU64_disjoint_accFields
 #autocong_check demo_writeU8_and_sibling_regression
-
 end LeanSVM.Verify.AutoCong
-
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM
   (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Verify.AutoCong.")

@@ -31,12 +31,19 @@ def decodeAllV3 (bytes : ByteArray) (slot rem : Nat) :
       let rest ← decodeAllV3 bytes (slot + adv) rem'
       pure ((slot, insn, adv) :: rest)
 
-def checkRawRegs (bytes : ByteArray) (slot : Nat) : Except VerifyError Unit :=
+def allowsDstR10 : V3Insn → Bool
+  | .core (.stx _ _ _ _) | .core (.stImm _ _ _ _)
+  | .core (.jccReg _ _ _ _) | .core (.jccImm _ _ _ _)
+  | .jmp32Reg _ _ _ _ | .jmp32Imm _ _ _ _ => true
+  | _ => false
+
+def checkRawRegs (bytes : ByteArray) (slot : Nat) (insn : V3Insn) : Except VerifyError Unit :=
   match decodeWordAt bytes slot with
   | none => .error (.truncatedInstruction slot)
   | some w =>
     if w.dst > 10 then .error (.invalidRegister slot w.dst)
     else if w.src > 10 then .error (.invalidRegister slot w.src)
+    else if w.dst == 10 && !allowsDstR10 insn then .error (.cannotWriteR10 slot)
     else .ok ()
 
 def checkRegValid (slot : Nat) (r : Reg) : Except VerifyError Unit :=
@@ -131,7 +138,7 @@ def checkAllDecoded (bytes : ByteArray) (numSlots : Nat) (allDecoded : List (Nat
     List (Nat × V3Insn × Nat) → Except VerifyError Unit
   | [] => .ok ()
   | (slot, insn, adv) :: rest => do
-    checkRawRegs bytes slot
+    checkRawRegs bytes slot insn
     checkInsnOperands slot insn
     checkInsnJumpTarget numSlots allDecoded slot adv insn
     checkAllDecoded bytes numSlots allDecoded rest
@@ -266,10 +273,14 @@ theorem witness_verify_callReg_r10_shifts_and_unused_nibbles :
     let bSh64Neg := rawWordBytes (alu64ImmOpc .arsh) 1 0 0 (-1 : Int32).toUInt32 ++
       rawWordBytes 0x95 0 0 0 0
     let bUnusedNib := rawWordBytes 0x95 12 0 0 0
+    let bExitR10 := rawWordBytes 0x95 10 0 0 0
+    let bJaR10 := rawWordBytes 0x05 10 0 0 0 ++ rawWordBytes 0x95 0 0 0 0
     verifyProgram bCallR10 = .error (.cannotWriteR10 0) ∧
     verifyProgram bSh32Oob = .error (.invalidShiftImmediate 0 32) ∧
     verifyProgram bSh64Neg = .error (.invalidShiftImmediate 0 (-1)) ∧
-    verifyProgram bUnusedNib = .error (.invalidRegister 0 12) := by
+    verifyProgram bUnusedNib = .error (.invalidRegister 0 12) ∧
+    verifyProgram bExitR10 = .error (.cannotWriteR10 0) ∧
+    verifyProgram bJaR10 = .error (.cannotWriteR10 0) := by
   decide +kernel
 
 end LeanSVM.SBPF.RequisiteVerifier

@@ -1,0 +1,395 @@
+/-
+  LeanSVM.Verify.StepWp
+  Core `@[step_wp]` rules registered in the `DiscrTree`, portable `svm_waterfall`
+  multi-strategy portfolio (`assumption`, `rfl`, `svm_autocong`, read-over-write
+  framing, `SepHeap`, `omega`), `wp_run` tactic, and `SolanaM` regression benchmarks.
+-/
+import LeanSVM.Verify.StepWpRules
+import LeanSVM.Verify.AutoCong
+import LeanSVM.Verify.SepHeap
+
+set_option autoImplicit false
+
+namespace LeanSVM.Verify.StepWp
+
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.AutoCong LeanSVM.Verify.SepHeap Std.Do
+
+/-! ### 1. Core `@[step_wp]` `DiscrTree` Rules for `SolanaM` Primitives -/
+
+attribute [step_wp]
+  step_wp_require step_wp_loadU8 step_wp_loadU16 step_wp_loadU32 step_wp_loadU64
+  step_wp_storeU8 step_wp_storeU16 step_wp_storeU32 step_wp_storeU64
+  step_wp_checkedAdd64 step_wp_checkedSub64 step_wp_getClockSlot
+  step_wp_stackAlloc step_wp_readDataU64 step_wp_writeDataU64
+
+/-! ### 2. Portable `svm_waterfall` Portfolio & `wp_run` Tactic -/
+
+section TacticEngine
+open Lean Meta Elab Tactic
+
+private def tryTacBool (tac : TacticM Unit) (g : MVarId) : TacticM Bool := do
+  let st ← saveState
+  try
+    setGoals [g]
+    tac
+    if (← getGoals).isEmpty then return true
+  catch _ => pure ()
+  restoreState st
+  return false
+
+private partial def splitAndHyps (g : MVarId) : TacticM MVarId := do
+  let mut cur := g
+  for _ in List.range 16 do
+    let hit? ← cur.withContext do
+      let mut hit : Option FVarId := none
+      for ld in (← getLCtx) do
+        if !ld.isImplementationDetail && (← instantiateMVars ld.type).consumeMData.isAppOfArity ``And 2 then
+          hit := some ld.fvarId
+          break
+      return hit
+    let some fv := hit? | break
+    let #[sub] ← cur.cases fv | break
+    cur := sub.mvarId
+  return cur
+
+private def prepLeafHyps (g : MVarId) : TacticM MVarId := do
+  let mut cur := g
+  let proofs ← cur.withContext do
+    let lctx ← getLCtx
+    let mut out : Array Expr := #[]
+    for ld in lctx do
+      if !ld.isImplementationDetail then
+        if let .forallE _ domTy (.forallE _ dom _ _) _ := (← instantiateMVars ld.type).consumeMData then
+          if domTy.isConstOf ``SvmState then
+            for ld2 in lctx do
+              if !ld2.isImplementationDetail && ld2.fvarId != ld.fvarId then
+                let t2 ← instantiateMVars ld2.type
+                if t2.isApp && t2.getAppFn == dom.getAppFn then
+                  let cand := mkApp2 ld.toExpr t2.appArg! ld2.toExpr
+                  try
+                    let ty ← Meta.inferType cand
+                    if !(← Meta.hasAssignableMVar ty) && !(← Meta.hasAssignableMVar cand) then
+                      out := out.push cand
+                  catch _ => pure ()
+    return out
+  for pf in proofs do
+    let st ← saveState
+    try
+      let g1 ← cur.assert `hFwd (← cur.withContext (Meta.inferType pf)) pf
+      let (_, g2) ← g1.intro1P
+      cur := g2
+    catch _ => restoreState st
+  splitAndHyps cur
+
+private def solveSideTac (g : MVarId) : TacticM Bool :=
+  tryTacBool (do
+    if ← g.assumptionCore then return
+    evalTactic (← `(tactic|
+      try simp only [spansDisjoint, u64_add_0, UInt64.add_zero, UInt64.sub_zero,
+        decide_eq_false_iff_not, decide_eq_true_eq, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le,
+        UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat] at *))
+    if ← (← getMainGoal).assumptionCore then return
+    evalTactic (← `(tactic| omega))) g
+
+private def tryApplySameHead (g : MVarId) : TacticM Bool := do
+  let cands ← g.withContext do
+    let th := (← instantiateMVars (← g.getType)).consumeMData.getAppFn
+    return (← getLCtx).foldl (init := #[]) fun out ld =>
+      if !ld.isImplementationDetail && ld.type.consumeMData.isForall &&
+          ld.type.consumeMData.getForallBody.consumeMData.getAppFn == th then
+        out.push ld.fvarId
+      else out
+  for fv in cands do
+    let st ← saveState
+    try
+      setGoals [g]
+      let sub ← withReducible (g.apply (mkFVar fv))
+      let mut ok := true
+      for sg in sub do
+        if !(← sg.isAssigned) && !(← sg.assumptionCore) && !(← solveSideTac sg) &&
+           !(← withReducible (tryTacBool (evalTactic (← `(tactic| rfl))) sg)) then
+          ok := false
+          break
+      if ok then return true
+    catch _ => pure ()
+    restoreState st
+  return false
+
+private def tryRwOutsideSpan (cur : MVarId) : TacticM Bool := do
+  let memHyps ← cur.withContext do
+    let mut out : Array Expr := #[]
+    for ld in (← getLCtx) do
+      if !ld.isImplementationDetail then
+        let t := (← instantiateMVars ld.type).consumeMData
+        if t.isForall && (t.find? fun e => e.isConstOf ``inSpan).isSome then out := out.push ld.toExpr
+    return out
+  for hMem in memHyps do
+    let st ← saveState
+    try
+      let (g1, sides) ← cur.withContext do
+        let (mvs, _, _) ← forallMetaTelescope (← Meta.inferType (mkConst ``readU64_eq_of_outside_span))
+        if !(← isDefEq (← Meta.inferType mvs[6]!) (← Meta.inferType hMem)) then throwError "mismatch"
+        mvs[6]!.mvarId!.assign hMem
+        let lem ← instantiateMVars (mkAppN (mkConst ``readU64_eq_of_outside_span) mvs)
+        let res ← cur.rewrite (← instantiateMVars (← cur.getType)) lem
+        return (← cur.replaceTargetEq res.eNew res.eqProof, res.mvarIds)
+      setGoals (g1 :: sides)
+      return true
+    catch _ => restoreState st
+  return false
+
+private def tryRwStep (cur : MVarId) : TacticM (Option MVarId) := do
+  for tac in [
+    (evalTactic (← `(tactic| rw [readU64_writeU64_same']))),
+    (evalTactic (← `(tactic| rw [readU64_writeU64_disjoint_span]))),
+    (do if !(← tryRwOutsideSpan cur) then throwError "no hMem")
+  ] do
+    let st ← saveState
+    try
+      setGoals [cur]
+      tac
+      match ← getGoals with
+      | [] => return none
+      | main :: sides =>
+        let mut ok := true
+        for sg in sides do
+          if !(← sg.isAssigned) && !(← sg.assumptionCore) && !(← solveSideTac sg) then
+            ok := false
+            break
+        if ok then return some main
+    catch _ => pure ()
+    restoreState st
+  return some cur
+
+private def trySimpReadWrite (g : MVarId) : TacticM Bool :=
+  tryTacBool (do
+    setGoals [g]
+    evalTactic (← `(tactic| try simp only [u64_add_0, UInt64.add_zero, UInt64.sub_zero] at *))
+    for _ in List.range 8 do
+      match ← getGoals with
+      | [] => break
+      | [cur] =>
+        if (← cur.isAssigned) || (← cur.assumptionCore) || (← solveSideTac cur) ||
+           (← tryTacBool (evalTactic (← `(tactic| rfl))) cur) || (← tryApplySameHead cur) then
+          setGoals []
+          break
+        match ← tryRwStep cur with
+        | none =>
+          setGoals []
+          break
+        | some main => if main == cur then break else setGoals [main]
+      | _ => break) g
+
+private def introAndContinue (g : MVarId) (k : MVarId → TacticM Bool) : TacticM Bool := do
+  let st ← saveState
+  try
+    let (fv, g') ← g.intro1P
+    setGoals [g']
+    g'.withContext do
+      if let some (_, lhs, rhs) := (← instantiateMVars (← fv.getType)).consumeMData.eq? then
+        if lhs.isFVar || rhs.isFVar then
+          try evalTactic (← `(tactic| subst $(mkIdent (← fv.getUserName))))
+          catch _ => setGoals [g']
+    if ← (← getGoals).allM (fun s => do if ← s.isAssigned then return true else k s) then
+      return true
+  catch _ => pure ()
+  restoreState st
+  return false
+
+/-- Bounded `samth/waterfall`-style portfolio: splits `∀`/`→`/`∧`, forward-chains `SvmState`
+    invariants, then tries `assumption`, `rfl`, `contradiction`, `omega`, `SepHeap`, RW, `svm_autocong`. -/
+partial def tryWaterfallGoal : Nat → MVarId → TacticM Bool
+  | 0, _ => return false
+  | depth + 1, g => do
+    setGoals [g]
+    let tgt := (← g.withContext (do instantiateMVars (← g.getType))).consumeMData
+    if !(← g.withContext (Meta.isProp tgt)) then return false
+    if ← g.assumptionCore then return true
+    if tgt.isAppOfArity ``True 0 then
+      g.assign (mkConst ``True.intro)
+      return true
+    if tgt.isAppOfArity ``And 2 then
+      let st ← saveState
+      try
+        let gs ← g.apply (mkConst ``And.intro)
+        if ← gs.allM (fun s => do if ← s.isAssigned then return true else tryWaterfallGoal depth s) then
+          return true
+      catch _ => pure ()
+      restoreState st
+    if tgt.isForall then
+      if ← introAndContinue g (tryWaterfallGoal depth) then return true
+    let g ← prepLeafHyps g
+    setGoals [g]
+    if ← g.assumptionCore then return true
+    if tgt.isEq then
+      if ← withReducible (tryTacBool (evalTactic (← `(tactic| rfl))) g) then return true
+    if ← tryTacBool (evalTactic (← `(tactic| contradiction))) g then return true
+    if ← solveSideTac g then return true
+    if ← tryTacBool (evalTactic (← `(tactic| exact sep_ptsTo_lookup (by assumption)))) g then return true
+    if ← tryApplySameHead g then return true
+    if ← trySimpReadWrite g then return true
+    if tgt.isEq then return ← tryTacBool (evalTactic (← `(tactic| svm_autocong))) g
+    return false
+
+private partial def isStepWpGoal (e : Expr) : Bool :=
+  let b := e.consumeMData
+  if b.isAppOfArity ``StepWp 5 then true
+  else if let .forallE _ _ body _ := b then isStepWpGoal body
+  else false
+
+private def combRules : Array (Name × Nat × Name) :=
+  #[(``Bind.bind, 6, ``step_wp_bind), (``SolanaM.bind, 4, ``step_wp_solana_bind),
+    (``Pure.pure, 3, ``step_wp_pure_ret), (``SolanaM.pure, 2, ``step_wp_solana_pure),
+    (``SolanaM.fail, 2, ``step_wp_fail), (``ite, 5, ``step_wp_ite)]
+
+private partial def stepWpGoal : Nat → MVarId → TacticM Bool
+  | 0, g => tryWaterfallGoal 10 g
+  | fuel + 1, g => do
+    setGoals [g]
+    let tgt := (← g.withContext (do instantiateMVars (← g.getType))).consumeMData
+    if ← g.assumptionCore then return true
+    if !isStepWpGoal tgt then return ← tryWaterfallGoal 8 g
+    if tgt.isForall then
+      if ← introAndContinue g (stepWpGoal fuel) then return true
+    if tgt.isAppOfArity ``StepWp 5 then
+      let m := (tgt.getArg! 1).consumeMData.headBeta
+      if let .letE _ _ v b _ := m then
+        let st ← saveState
+        try
+          let g' ← g.replaceTargetDefEq (mkAppN tgt.getAppFn (tgt.getAppArgs.set! 1 (b.instantiate1 v)))
+          if ← stepWpGoal fuel g' then return true
+        catch _ => pure ()
+        restoreState st
+      let runRule (lem : Name) : TacticM Bool := do
+        let st ← saveState
+        try
+          setGoals [g]
+          let subGoals ← g.apply (mkConst lem)
+          if ← subGoals.allM (fun sg => do
+              if ← sg.isAssigned then return true else stepWpGoal fuel sg) then
+            return true
+        catch _ => pure ()
+        restoreState st
+        return false
+      for (fn, ar, lem) in combRules do
+        if m.isAppOfArity fn ar then
+          if ← runRule lem then return true
+      let cands ← g.withContext (getStepWpMatches (← getEnv) m)
+      for lem in cands.reverse do
+        if ← runRule lem then return true
+      if cands.isEmpty then
+        if let some mUnfolded ← g.withContext (unfoldDefinition? m) then
+          let st ← saveState
+          try
+            let g' ← g.replaceTargetDefEq (mkAppN tgt.getAppFn (tgt.getAppArgs.set! 1 mUnfolded))
+            if ← stepWpGoal fuel g' then return true
+          catch _ => pure ()
+          restoreState st
+    return false
+
+/-- Portable `samth/waterfall`-style portfolio tactic preserving sibling goals. -/
+elab "svm_waterfall" : tactic => do
+  let s0 ← saveState
+  match ← getGoals with
+  | [] => throwError "svm_waterfall: no goals"
+  | g :: rest =>
+    if !(← tryWaterfallGoal 10 g) then
+      restoreState s0
+      throwError "svm_waterfall: could not close goal"
+    setGoals rest
+
+/-- `DiscrTree`-indexed `StepWp` + `svm_waterfall` tactic stepping cleanly through `do`-blocks. -/
+elab "wp_run" : tactic => do
+  let s0 ← saveState
+  match ← getGoals with
+  | [] => throwError "wp_run: no goals"
+  | g :: rest =>
+    setGoals [g]
+    let tgt := (← g.withContext (do instantiateMVars (← g.getType))).consumeMData
+    if tgt.isAppOf ``Triple then evalTactic (← `(tactic| rw [← StepWp_iff_triple]))
+    if !(← stepWpGoal 64 (← getMainGoal)) then
+      restoreState s0
+      throwError "wp_run: could not discharge StepWp goal"
+    setGoals rest
+end TacticEngine
+/-! ### 3. Regression Tests, Custom `@[step_wp]` Rule & Heartbeat Check -/
+private def handlerFeeStamp (ptr val : UInt64) : SolanaM UInt64 := do
+  SolanaM.require (val > 0) Err.invalidArgument
+  let prev ← loadU64 ptr 0
+  let total ← checkedAdd64 prev val
+  let slot ← getClockSlot
+  storeU64 ptr 8 total
+  storeU64 ptr 16 slot
+  let unchanged ← loadU64 ptr 0
+  return unchanged
+
+/-- 1-line `wp_run` proof over a 7-step `do`-block (with `getClockSlot` stack + `storeU64` + frame). -/
+theorem test_wp_run_handlerFeeStamp (ptr val : UInt64) :
+    StepWp (handlerFeeStamp ptr val)
+      (fun s => val.toNat > 0 ∧ ptr.toNat + 24 ≤ 2 ^ 64 ∧
+        (s.readU64 ptr).toNat + val.toNat < 2 ^ 64 ∧
+        40 ≤ s.stackSp.toNat ∧ s.stackSp - 40 ≠ 0 ∧
+        s.stackSp.toNat < ACC_MEM_LO.toNat ∧ s.stackSp.toNat % 8 = 0 ∧
+        (ptr.toNat + 24 ≤ (s.stackSp - 40).toNat ∨ s.stackSp.toNat ≤ ptr.toNat))
+      (fun r s' => r = s'.readU64 ptr ∧ s'.readU64 (ptr + 8) = r + val)
+      (fun _ _ => False) := by
+  wp_run
+
+@[step_wp]
+theorem step_wp_handlerFeeStamp (ptr val : UInt64) (P : SvmState → Prop)
+    (Qok : UInt64 → SvmState → Prop) (Qerr : UInt64 → SvmState → Prop)
+    (hBound : ∀ s, P s → val.toNat > 0 ∧ ptr.toNat + 24 ≤ 2 ^ 64 ∧
+      (s.readU64 ptr).toNat + val.toNat < 2 ^ 64 ∧
+      40 ≤ s.stackSp.toNat ∧ s.stackSp - 40 ≠ 0 ∧
+      s.stackSp.toNat < ACC_MEM_LO.toNat ∧ s.stackSp.toNat % 8 = 0 ∧
+      (ptr.toNat + 24 ≤ (s.stackSp - 40).toNat ∨ s.stackSp.toNat ≤ ptr.toNat))
+    (hOk : ∀ (s s' : SvmState), P s → s'.slot = s.slot → s'.stackSp = s.stackSp - 40 →
+      (∀ x : UInt64, ¬ inSpan (s.stackSp - 40) 40 x → s'.mem x = s.mem x) →
+      Qok (s.readU64 ptr)
+        ((s'.writeU64 (ptr + 8) (s.readU64 ptr + val)).writeU64 (ptr + 16) s.slot)) :
+    StepWp (handlerFeeStamp ptr val) P Qok Qerr := by
+  wp_run
+
+theorem test_composed_custom_step_wp (ptr val : UInt64) :
+    StepWp (do
+        let _ ← handlerFeeStamp ptr val
+        loadU64 ptr 0)
+      (fun s => val.toNat > 0 ∧ ptr.toNat + 24 ≤ 2 ^ 64 ∧
+        (s.readU64 ptr).toNat + val.toNat < 2 ^ 64 ∧
+        40 ≤ s.stackSp.toNat ∧ s.stackSp - 40 ≠ 0 ∧
+        s.stackSp.toNat < ACC_MEM_LO.toNat ∧ s.stackSp.toNat % 8 = 0 ∧
+        (ptr.toNat + 24 ≤ (s.stackSp - 40).toNat ∨ s.stackSp.toNat ≤ ptr.toNat))
+      (fun r s' => r = s'.readU64 ptr ∧ s'.readU64 (ptr + 8) = r + val)
+      (fun _ _ => False) := by
+  wp_run
+
+theorem test_triple_wp_run (ptr : UInt64) :
+    ⦃fun s => ⌜ptr.toNat + 16 ≤ 2 ^ 64 ∧ (s.readU64 ptr).toNat + 5 < 2 ^ 64⌝⦄
+      (do
+        let a ← loadU64 ptr 0
+        let b ← checkedAdd64 a 5
+        storeU64 ptr 8 b
+        loadU64 ptr 0)
+    ⦃post⟨fun r s' => ⌜s'.readU64 (ptr + 8) = r + 5⌝, fun _ _ => ⌜False⌝⟩⦄ := by
+  wp_run
+
+theorem test_waterfall_sibling_preserved (p q : Ptr) (v : UInt64) (s : SvmState)
+    (hp : p.toNat + 8 ≤ 2 ^ 64) (hq : q.toNat + 8 ≤ 2 ^ 64)
+    (hDisj : q.toNat + 8 ≤ p.toNat ∨ p.toNat + 8 ≤ q.toNat) (a : Nat) (ha : a < 10) :
+    s.readU64 p = (s.writeU64 q v).readU64 p ∧ a < 20 := by
+  constructor
+  · svm_waterfall
+  · svm_waterfall
+
+example : True := by
+  fail_if_success
+    have : StepWp (SolanaM.require false 1) (fun _ => True) (fun _ _ => True) (fun _ _ => False) := by
+      wp_run
+    trivial
+  trivial
+
+end LeanSVM.Verify.StepWp
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM
+  (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Verify.StepWp.")

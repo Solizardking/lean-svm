@@ -7,6 +7,7 @@
 import Lean
 import LeanSVM.Compiler.CertifyBase
 import LeanSVM.Compiler.CertificateArtifact
+import LeanSVM.Verify.DiffOracle
 
 open Lean
 open LeanSVM.Compiler
@@ -16,12 +17,15 @@ private def usage : String :=
   "lean-svm: Native Lean 4 → Solana sBPF v3 Optimizing Compiler\n\n" ++
   "Usage:\n" ++
   "  lean-svm build <ModuleName> <EntrypointDecl> -o <output.so> [options]\n" ++
-  "  lean-svm certify <ModuleName> <EntrypointDecl>\n\n" ++
+  "  lean-svm certify <ModuleName> <EntrypointDecl>\n" ++
+  "  lean-svm --oracle [--self-test]\n\n" ++
   "Options:\n" ++
   "  -o <path>         Output Solana sBPF v3 ELF64 .so file path (required for build)\n" ++
   "  --certify         Emit certified pre-peephole ELF (spill-safety, source-bound lowering, .text)\n" ++
   "  --certify-strict  Alias for --certify (full strict certification)\n" ++
   "  --certify-artifact <path>  Write canonical SHA-256 certificate (implies --certify)\n" ++
+  "  --oracle          Run deterministic JSONL differential oracle over stdin/stdout\n" ++
+  "  --self-test       With --oracle, execute all built-in differential oracle vectors\n" ++
   "  --dump-ir         Print raw and optimized SbfIR to stdout\n" ++
   "  --dump-asm        Print generated sBPF v3 assembly to stdout\n" ++
   "  -h, --help        Show this help message\n\n" ++
@@ -31,11 +35,28 @@ private def usage : String :=
 private def parseName (s : String) : Name :=
   s.splitOn "." |>.foldl (fun acc part => Name.str acc part) Name.anonymous
 
+private partial def runOracleStdinLoop (stdin : IO.FS.Stream) : IO UInt32 := do
+  let line ← stdin.getLine
+  if line.isEmpty then return 0
+  let trimmed := line.trimAscii.toString
+  if !trimmed.isEmpty then
+    IO.println (LeanSVM.Verify.DiffOracle.runOracleJsonLine trimmed)
+    (← IO.getStdout).flush
+  runOracleStdinLoop stdin
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | [] | ["-h"] | ["--help"] =>
     IO.println usage
     return 0
+  | ["--oracle", "--self-test"] | ["oracle", "--self-test"] =>
+    let (allOk, res) := LeanSVM.Verify.DiffOracle.runSelfTestReport
+    for (name, ok) in res do
+      IO.println s!"{if ok then "PASS" else "FAIL"} {name}"
+    IO.println s!"oracle self-test: {res.length} vectors, allOk={allOk}"
+    return if allOk then 0 else 1
+  | ["--oracle"] | ["oracle"] =>
+    runOracleStdinLoop (← IO.getStdin)
   | "certify" :: modStr :: declStr :: ["--certify-strict"]
   | "certify" :: modStr :: declStr :: [] =>
     initSearchPath (← findSysroot)

@@ -71,3 +71,6 @@ import LeanSVM.SBPF.PeepholeBranchInv
 import LeanSVM.SBPF.PeepholePair
 import LeanSVM.SBPF.PeepholePairPass
 import LeanSVM.SBPF.PeepholeSound
+import LeanSVM.SBPF.V3Decode
+import LeanSVM.SBPF.RequisiteVerifier
+import LeanSVM.SBPF.V3Machine

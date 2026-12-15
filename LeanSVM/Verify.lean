@@ -92,3 +92,5 @@ import LeanSVM.Verify.CheckedProgramAuto
 import LeanSVM.Verify.MonoTransportTactic
 import LeanSVM.Verify.CpiResolveRuntimeTest
 import LeanSVM.Verify.CpiAgaveParity
+import LeanSVM.Verify.AutoCong
+import LeanSVM.Verify.SepHeap

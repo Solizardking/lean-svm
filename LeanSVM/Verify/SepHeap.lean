@@ -112,13 +112,11 @@ theorem HeapDisjoint_union_left {h₁ h₂ h₃ : PartialHeap} :
     | some _ => exact (h13 k).elim (fun hn => absurd h1 (by simp [hn])) Or.inr
 
 theorem HeapDisjoint_union_right {h₁ h₂ h₃ : PartialHeap} :
-    HeapDisjoint h₁ (HeapUnion h₂ h₃) ↔ HeapDisjoint h₁ h₂ ∧ HeapDisjoint h₁ h₃ := by
-  constructor
-  · intro h
-    have hL := HeapDisjoint_union_left.mp (HeapDisjoint_symm h)
-    exact ⟨HeapDisjoint_symm hL.1, HeapDisjoint_symm hL.2⟩
-  · rintro ⟨h12, h13⟩
-    exact HeapDisjoint_symm (HeapDisjoint_union_left.mpr ⟨HeapDisjoint_symm h12, HeapDisjoint_symm h13⟩)
+    HeapDisjoint h₁ (HeapUnion h₂ h₃) ↔ HeapDisjoint h₁ h₂ ∧ HeapDisjoint h₁ h₃ :=
+  ⟨fun h => have hL := HeapDisjoint_union_left.mp (HeapDisjoint_symm h)
+    ⟨HeapDisjoint_symm hL.1, HeapDisjoint_symm hL.2⟩,
+   fun ⟨h12, h13⟩ => HeapDisjoint_symm
+    (HeapDisjoint_union_left.mpr ⟨HeapDisjoint_symm h12, HeapDisjoint_symm h13⟩)⟩
 
 /-! ### 3. Complete BI / Separation Logic Algebra -/
 
@@ -152,13 +150,11 @@ theorem sep_assoc_iff (P Q R : HeapPred) (h : PartialHeap) :
 theorem sep_assoc (P Q R : HeapPred) : ((P ∗ Q) ∗ R) ⊢ₕ (P ∗ (Q ∗ R)) :=
   fun h hp => (sep_assoc_iff P Q R h).mp hp
 
-theorem sep_emp_left (P : HeapPred) (h : PartialHeap) : (emp ∗ P) h ↔ P h := by
-  constructor
-  · rintro ⟨h₁, h₂, _, rfl, hEmp, hp⟩
-    rw [hEmp, HeapUnion_empty_left]
-    exact hp
-  · intro hp
-    exact ⟨HeapEmpty, h, HeapDisjoint_empty_left h, (HeapUnion_empty_left h).symm, rfl, hp⟩
+theorem sep_emp_left (P : HeapPred) (h : PartialHeap) : (emp ∗ P) h ↔ P h :=
+  ⟨fun ⟨_, _, _, hEq, hEmp, hp⟩ => by
+    rw [hEq, hEmp, HeapUnion_empty_left]
+    exact hp,
+   fun hp => ⟨HeapEmpty, h, HeapDisjoint_empty_left h, rfl, rfl, hp⟩⟩
 
 theorem sep_emp_right (P : HeapPred) (h : PartialHeap) : (P ∗ emp) h ↔ P h := by
   rw [sep_comm_iff, sep_emp_left]
@@ -186,12 +182,10 @@ theorem wand_adj (P Q R : HeapPred) : ((R ∗ P) ⊢ₕ Q) ↔ (R ⊢ₕ (P -∗
 
 theorem sep_ptsTo_ne {k₁ k₂ : Pubkey} {a₁ a₂ : ChainAcct} {h : PartialHeap}
     (hSep : ((k₁ ↦ a₁) ∗ (k₂ ↦ a₂)) h) : k₁ ≠ k₂ := by
-  rcases hSep with ⟨h₁, h₂, hd, _, rfl, rfl⟩
+  rcases hSep with ⟨_, _, hd, _, rfl, rfl⟩
   intro hEq
   subst hEq
-  rcases hd k₁ with hL | hR
-  · simp [HeapSingleton] at hL
-  · simp [HeapSingleton] at hR
+  exact (hd k₁).elim (by simp [HeapSingleton]) (by simp [HeapSingleton])
 
 theorem sep_ptsToPred_ne {k₁ k₂ : Pubkey} {p₁ p₂ : ChainAcct → Prop} {h : PartialHeap}
     (hSep : (ptsToPred k₁ p₁ ∗ ptsToPred k₂ p₂) h) : k₁ ≠ k₂ := by
@@ -212,43 +206,19 @@ theorem sep_ptsTo_lookup {k : Pubkey} {a : ChainAcct} {R : HeapPred} {h : Partia
 theorem sep_ptsTo_update {k : Pubkey} {a a' : ChainAcct} {R : HeapPred} {h : PartialHeap}
     (hSep : ((k ↦ a) ∗ R) h) :
     ((k ↦ a') ∗ R) (fun k' => if k' == k then some a' else h k') := by
-  rcases hSep with ⟨h₁, h₂, hd, rfl, rfl, hr⟩
-  have hDisj' : HeapDisjoint (HeapSingleton k a') h₂ := by
-    intro k'
-    rcases hd k' with hL | hR
-    · left
-      by_cases hEq : k' = k
-      · subst hEq
-        simp [HeapSingleton] at hL
-      · simp [HeapSingleton, hEq]
-    · exact Or.inr hR
-  refine ⟨HeapSingleton k a', h₂, hDisj', ?_, rfl, hr⟩
-  funext k'
-  by_cases hEq : k' = k
-  · subst hEq
-    simp [HeapUnion, HeapSingleton]
-  · simp [HeapUnion, HeapSingleton, hEq]
+  rcases hSep with ⟨_, h₂, hd, rfl, rfl, hr⟩
+  refine ⟨HeapSingleton k a', h₂, fun k' => (hd k').elim (fun hL => Or.inl ?_) Or.inr, ?_, rfl, hr⟩
+  · by_cases hEq : k' = k
+    · subst hEq
+      simp [HeapSingleton] at hL
+    · simp [HeapSingleton, hEq]
+  · funext k'
+    by_cases hEq : k' = k
+    · subst hEq
+      simp [HeapUnion, HeapSingleton]
+    · simp [HeapUnion, HeapSingleton, hEq]
 
 /-! ### 4. Ownership-Transferring CPI Frame Rules (`cpi_sep_frame`) -/
-
-/-- Callee transition preserves keys outside the callee-owned sub-heap `hP` and satisfies `Q`
-    on the returned sub-heap `hP'`. -/
-def CpiSubHeapSpec (step : PartialHeap → PartialHeap → Prop) (P Q : HeapPred) : Prop :=
-  ∀ hP hR, HeapDisjoint hP hR → P hP →
-    ∃ hP', (∀ k, hP k = none → hP' k = none) ∧ Q hP' ∧ step (HeapUnion hP hR) (HeapUnion hP' hR)
-
-/-- **THEOREM (`cpi_sep_frame`)**: Ownership-transferring CPI frame rule.
-    Passing callee-owned resources `P` across a CPI boundary transforms `P` to `Q` while
-    automatically preserving any arbitrary disjoint caller frame `R` with zero `k₁ ≠ k₂` side lists. -/
-theorem cpi_sep_frame {step : PartialHeap → PartialHeap → Prop} {P Q R : HeapPred} {h : PartialHeap}
-    (hSpec : CpiSubHeapSpec step P Q) (hPR : (P ∗ R) h) :
-    ∃ h', step h h' ∧ (Q ∗ R) h' := by
-  rcases hPR with ⟨hP, hR, hd, rfl, hPsat, hRsat⟩
-  obtain ⟨hP', hDom, hQsat, hStep⟩ := hSpec hP hR hd hPsat
-  have hd' : HeapDisjoint hP' hR := fun k => match hd k with
-    | Or.inl hNone => Or.inl (hDom k hNone)
-    | Or.inr hRnone => Or.inr hRnone
-  exact ⟨HeapUnion hP' hR, hStep, ⟨hP', hR, hd', rfl, hQsat, hRsat⟩⟩
 
 /-- Restrict a global `PartialHeap` `h'` to keys currently in `dom(hP)`. -/
 def restrictToDom (h' hP : PartialHeap) : PartialHeap :=
@@ -284,6 +254,25 @@ private theorem HeapDisjoint_restrictToDom {hP hR h' : PartialHeap} (hd : HeapDi
       cases hN
     · exact Or.inr hRnone
 
+/-- Universal local-footprint CPI specification: for any callee-owned sub-heap `hP` satisfying `P`,
+    any disjoint frame `hR`, and ANY actual successor `h'` reached via `step (HeapUnion hP hR) h'`,
+    `step` preserves all keys outside `dom(hP)` and establishes `Q` on `restrictToDom h' hP`. -/
+def CpiSubHeapSpec (step : PartialHeap → PartialHeap → Prop) (P Q : HeapPred) : Prop :=
+  ∀ hP hR h', HeapDisjoint hP hR → P hP → step (HeapUnion hP hR) h' →
+    (∀ k, hP k = none → h' k = (HeapUnion hP hR) k) ∧ Q (restrictToDom h' hP)
+
+/-- **THEOREM (`cpi_sep_frame`)**: Universal ownership-transferring CPI frame rule.
+    For EVERY actual post-state `h'` satisfying `step h h'`, transforming `P` into `Q`
+    automatically preserves any arbitrary disjoint caller frame `R` with zero `k₁ ≠ k₂` side lists. -/
+theorem cpi_sep_frame {step : PartialHeap → PartialHeap → Prop} {P Q R : HeapPred}
+    {h h' : PartialHeap}
+    (hSpec : CpiSubHeapSpec step P Q) (hPR : (P ∗ R) h) (hStep : step h h') :
+    (Q ∗ R) h' := by
+  rcases hPR with ⟨hP, hR, hd, rfl, hPsat, hRsat⟩
+  obtain ⟨hPres, hQsat⟩ := hSpec hP hR h' hd hPsat hStep
+  exact ⟨restrictToDom h' hP, hR, HeapDisjoint_restrictToDom hd,
+    heapUnion_restrict_eq hd hPres, hQsat, hRsat⟩
+
 theorem metaIsWritable_false_of_none (metas : List TxAccMeta) (hP : PartialHeap)
     (hOwn : ∀ m ∈ metas, m.isWritable = true → (hP m.key).isSome)
     {k : Pubkey} (hNone : hP k = none) :
@@ -308,14 +297,13 @@ theorem cpi_sep_frame_commitTx (c : Chain) (metas : List TxAccMeta) (signers : L
       (∀ m ∈ metas, m.isWritable = true → (hP m.key).isSome) ∧
       Q (restrictToDom (commitTx c metas signers sPost).accts hP)) :
     (Q ∗ R) (commitTx c metas signers sPost).accts := by
-  rcases hPR with ⟨hP, hR, hd, hEq, hPsat, hRsat⟩
-  obtain ⟨hOwn, hQ⟩ := hPost hP hR hd hEq hPsat
-  have hPres : ∀ k, hP k = none → (commitTx c metas signers sPost).accts k = (HeapUnion hP hR) k := by
-    intro k hk
-    rw [← hEq]
-    exact commitTx_readOnly_eq c metas signers sPost (metaIsWritable_false_of_none metas hP hOwn hk)
-  exact ⟨restrictToDom (commitTx c metas signers sPost).accts hP, hR,
-    HeapDisjoint_restrictToDom hd, heapUnion_restrict_eq hd hPres, hQ, hRsat⟩
+  refine cpi_sep_frame
+    (step := fun h h' => h = c.accts ∧ h' = (commitTx c metas signers sPost).accts) ?_ hPR ⟨rfl, rfl⟩
+  rintro hP hR _ hd hPsat ⟨hEq, rfl⟩
+  obtain ⟨hOwn, hQ⟩ := hPost hP hR hd hEq.symm hPsat
+  exact ⟨fun k hk => by
+    rw [hEq]
+    exact commitTx_readOnly_eq c metas signers sPost (metaIsWritable_false_of_none metas hP hOwn hk), hQ⟩
 
 /-- **THEOREM (`cpi_sep_frame_executeChainTxnWithCpi`)**: Full CPI-enabled transaction frame rule.
     Covers both `.ok () sPost` (via `cpi_sep_frame_commitTx`) and `.err` (atomic revert). -/
@@ -429,12 +417,24 @@ theorem witness_3acct_sep_decide :
     let k1 : Pubkey := ⟨1, 0, 0, 0⟩
     let k2 : Pubkey := ⟨2, 0, 0, 0⟩
     let k3 : Pubkey := ⟨3, 0, 0, 0⟩
-    let metas : List TxAccMeta :=
-      [{ key := k1, isWritable := true },
-       { key := k2, isWritable := false }]
-    (k1 != k2 && k2 != k3 && k1 != k3 &&
-     !metaIsWritable metas k2 && !metaIsWritable metas k3 &&
-     metaIsWritable metas k1) = true := by
+    let a1 : ChainAcct := { key := k1, owner := Pubkey.zero, lamports := 100, data := ByteArray.empty }
+    let a2 : ChainAcct := { key := k2, owner := Pubkey.zero, lamports := 200, data := ByteArray.empty }
+    let a3 : ChainAcct := { key := k3, owner := Pubkey.zero, lamports := 300, data := ByteArray.empty }
+    let a1' : ChainAcct := { a1 with lamports := 900 }
+    let hP := HeapUnion (HeapSingleton k1 a1) (HeapSingleton k2 a2)
+    let hR := HeapSingleton k3 a3
+    let hAll := HeapUnion hP hR
+    let hNext : PartialHeap := fun k => if k == k1 then some a1' else hAll k
+    let hRecomp := HeapUnion (restrictToDom hNext hP) hR
+    let metas : List TxAccMeta := [{ key := k1, isWritable := true }, { key := k2, isWritable := false }]
+    ([k1, k2, k3].all (fun k =>
+      ((HeapSingleton k1 a1 k).isNone || (HeapSingleton k2 a2 k).isNone) &&
+      ((hP k).isNone || (hR k).isNone)) &&
+     !metaIsWritable metas k3 && metaIsWritable metas k1 &&
+     (hAll k1).map ChainAcct.lamports == some 100 &&
+     (hRecomp k1).map ChainAcct.lamports == some 900 &&
+     (hRecomp k2).map ChainAcct.lamports == some 200 &&
+     (hRecomp k3).map ChainAcct.lamports == some 300) = true := by
   decide +kernel
 
 end LeanSVM.Verify.SepHeap

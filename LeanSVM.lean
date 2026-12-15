@@ -55,3 +55,4 @@ import LeanSVM.Compiler.LowerReachClock
 import LeanSVM.Compiler.SourceSimulation
 import LeanSVM.Compiler.SourceSimulationPrim
 import LeanSVM.Compiler.SourceSimulationControl
+import LeanSVM.Compiler.SourceSimulationGen

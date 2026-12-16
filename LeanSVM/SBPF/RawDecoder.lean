@@ -99,10 +99,14 @@ theorem decodeDelta32_encodeDelta32 (d : Int32) : decodeDelta32 (encodeDelta32 d
     Int32.toInt32_toUInt32]
 
 def knownSyscalls : List String := [
-  "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_memcpy_", "sol_memset_", "sol_memcmp_",
-  "sol_sha256", "sol_keccak256", "sol_blake3", "sol_secp256k1_recover", "sol_get_clock_sysvar",
-  "sol_get_rent_sysvar", "sol_set_return_data", "sol_get_return_data",
-  "sol_create_program_address", "sol_try_find_program_address", "sol_invoke_signed_c"
+  "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_log_pubkey", "sol_log_data",
+  "sol_memcpy_", "sol_memmove_", "sol_memset_", "sol_memcmp_",
+  "sol_sha256", "sol_keccak256", "sol_blake3", "sol_secp256k1_recover",
+  "sol_get_clock_sysvar", "sol_get_rent_sysvar", "sol_get_epoch_schedule_sysvar",
+  "sol_get_fees_sysvar", "sol_get_last_restart_slot", "sol_get_epoch_rewards_sysvar",
+  "sol_set_return_data", "sol_get_return_data",
+  "sol_create_program_address", "sol_try_find_program_address",
+  "sol_invoke_signed_c", "sol_invoke_signed_rust", "sol_panic_", "abort"
 ]
 def syscallOfHash (h : UInt32) : Option String := knownSyscalls.find? (fun s => hashSyscallName s == h)
 def decodeSyscallTarget (h : UInt32) : String := (syscallOfHash h).getD s!"hash:{h}"
@@ -114,12 +118,11 @@ theorem decodeSyscallTarget_known {s : String} (hs : s ∈ knownSyscalls) :
     decodeSyscallTarget (hashSyscallName s) = s := by simp [decodeSyscallTarget, syscallOfHash_known hs]
 theorem hash_prefix_not_known (k : UInt32) : s!"hash:{k}" ∉ knownSyscalls := by
   intro h
-  have hS : knownSyscalls.all (fun s => s.toList.head? == some 's') = true := by decide +kernel
-  have hH := beq_iff_eq.mp (List.all_eq_true.mp hS _ h)
-  simp [String.toList_append] at hH
-  cases hH with
-  | inl h1 => cases h1
-  | inr h2 => exact absurd h2.1 (by decide)
+  have hS : knownSyscalls.all (fun s => s.toList.head? != some 'h') = true := by decide +kernel
+  have hH := bne_iff_ne.mp (List.all_eq_true.mp hS _ h)
+  exact hH (by
+    simp [String.toList_append]
+    exact Or.inl rfl)
 
 def readU16LE (b : ByteArray) (off : Nat) : UInt16 := (b[off]!).toUInt16 ||| ((b[off + 1]!).toUInt16 <<< 8)
 def readU32LE (b : ByteArray) (off : Nat) : UInt32 :=

@@ -109,6 +109,31 @@ def knownSyscalls : List String := [
   "sol_invoke_signed_c", "sol_invoke_signed_rust", "sol_panic_", "abort"
 ]
 def syscallOfHash (h : UInt32) : Option String := knownSyscalls.find? (fun s => hashSyscallName s == h)
+/-- Closed `(hashSyscallName s, s)` table over `knownSyscalls`, in `knownSyscalls` order. -/
+def knownSyscallHashes : List (UInt32 × String) := [
+  (0x207559bd, "sol_log_"), (0x5c2a3178, "sol_log_64_"), (0x52ba5096, "sol_log_compute_units_"),
+  (0x7ef088ca, "sol_log_pubkey"), (0x7317b434, "sol_log_data"),
+  (0x717cc4a3, "sol_memcpy_"), (0x434371f8, "sol_memmove_"), (0x3770fb22, "sol_memset_"),
+  (0x5fdcde31, "sol_memcmp_"),
+  (0x11f49d86, "sol_sha256"), (0xd7793abb, "sol_keccak256"), (0x174c5122, "sol_blake3"),
+  (0x17e40350, "sol_secp256k1_recover"),
+  (0xd56b5fe9, "sol_get_clock_sysvar"), (0xbf7188f6, "sol_get_rent_sysvar"),
+  (0x23a29a61, "sol_get_epoch_schedule_sysvar"),
+  (0x3b97b73c, "sol_get_fees_sysvar"), (0x188a0031, "sol_get_last_restart_slot"),
+  (0xfdba2b3b, "sol_get_epoch_rewards_sysvar"),
+  (0xa226d3eb, "sol_set_return_data"), (0x5d2245e4, "sol_get_return_data"),
+  (0x9377323c, "sol_create_program_address"), (0x48504a38, "sol_try_find_program_address"),
+  (0xa22b9c85, "sol_invoke_signed_c"), (0xd7449092, "sol_invoke_signed_rust"), (0x686093bb, "sol_panic_"),
+  (0xb6fc1a11, "abort")
+]
+theorem knownSyscallHashes_eq : knownSyscallHashes = knownSyscalls.map (fun s => (hashSyscallName s, s)) := by
+  decide +kernel
+/-- `syscallOfHash` against the precomputed table: no Murmur3 hashing per lookup. -/
+def syscallOfHashFast (h : UInt32) : Option String := (knownSyscallHashes.find? (·.1 == h)).map (·.2)
+@[csimp] theorem syscallOfHash_eq_fast : @syscallOfHash = @syscallOfHashFast := by
+  funext h
+  rw [syscallOfHashFast, knownSyscallHashes_eq, List.find?_map, Option.map_map]
+  exact Option.map_id'.symm
 def decodeSyscallTarget (h : UInt32) : String := (syscallOfHash h).getD s!"hash:{h}"
 theorem knownSyscalls_hash_injective :
     knownSyscalls.all (fun s => syscallOfHash (hashSyscallName s) == some s) = true := by decide +kernel

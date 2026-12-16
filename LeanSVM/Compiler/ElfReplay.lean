@@ -252,7 +252,7 @@ private theorem emitElf_decompose (insns : Array Insn) (rodata : ByteArray) (asm
     (hAsm : assemble insns (if rodata.size > 0 then 8 else 0) rodata.size = .ok asm) :
     emitElf insns rodata =
       .ok (elfHeaderPrefix rodata asm.bytes.size ++ asm.bytes ++ elfSectionSuffix rodata asm.bytes.size, asm) := by
-  simp only [emitElf, hAsm, bind, Except.bind, pure, Except.pure]
+  simp only [emitElf, emitElfCore, hAsm, bind, Except.bind, pure, Except.pure]
   by_cases hRo : rodata.size > 0
   · simp only [hRo, ↓reduceIte]
     apply congrArg (fun b => Except.ok (b, asm))

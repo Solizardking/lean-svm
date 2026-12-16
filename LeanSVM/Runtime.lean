@@ -68,6 +68,26 @@ def memReadBytes (mem : UInt64 → UInt8) (addr : UInt64) : Nat → List UInt8
   | 0 => []
   | k + 1 => mem addr :: memReadBytes mem (addr + 1) k
 
+/-- `(memReadBytes mem addr n).reverse ++ acc` in constant stack. -/
+def memReadBytesRev (mem : UInt64 → UInt8) : UInt64 → Nat → List UInt8 → List UInt8
+  | _, 0, acc => acc
+  | addr, k + 1, acc => memReadBytesRev mem (addr + 1) k (mem addr :: acc)
+
+theorem memReadBytesRev_eq (mem : UInt64 → UInt8) : ∀ (n : Nat) (addr : UInt64) (acc : List UInt8),
+    memReadBytesRev mem addr n acc = (memReadBytes mem addr n).reverse ++ acc
+  | 0, _, _ => rfl
+  | k + 1, addr, acc => by
+    rw [memReadBytesRev, memReadBytesRev_eq mem k, memReadBytes, List.reverse_cons, List.append_assoc]
+    rfl
+
+/-- Tail-recursive `memReadBytes`: accumulate in reverse, reverse once. -/
+def memReadBytesTR (mem : UInt64 → UInt8) (addr : UInt64) (n : Nat) : List UInt8 :=
+  (memReadBytesRev mem addr n []).reverse
+
+@[csimp] theorem memReadBytes_eq_TR : @memReadBytes = @memReadBytesTR := by
+  funext mem addr n
+  rw [memReadBytesTR, memReadBytesRev_eq, List.append_nil, List.reverse_reverse]
+
 /-- Returns `true` iff all 32 bytes at `ptr` are zero (canonical Solana System Program ID `1111...1111`). -/
 def memIsZero32 (mem : UInt64 → UInt8) (ptr : UInt64) : Bool :=
   (memReadU64 mem ptr ||| memReadU64 mem (ptr + 8) |||
@@ -1748,6 +1768,41 @@ def SvmState.readSliceVec (s : SvmState) (valsPtr : UInt64) : Nat → List UInt8
     let ptr := s.readU64 valsPtr
     let len := s.readU64 (valsPtr + 8)
     s.readBytes ptr len.toNat ++ s.readSliceVec (valsPtr + 16) k
+
+theorem SvmState.readBytes_eq_memReadBytes (s : SvmState) : ∀ (n : Nat) (addr : UInt64),
+    s.readBytes addr n = memReadBytes s.mem addr n
+  | 0, _ => rfl
+  | k + 1, addr => congrArg (s.mem addr :: ·) (readBytes_eq_memReadBytes s k (addr + 1))
+
+/-- Tail-recursive `SvmState.readBytes`: accumulate in reverse, reverse once. -/
+def SvmState.readBytesTR (s : SvmState) (addr : UInt64) (n : Nat) : List UInt8 :=
+  memReadBytesTR s.mem addr n
+
+@[csimp] theorem SvmState.readBytes_eq_TR : @SvmState.readBytes = @SvmState.readBytesTR := by
+  funext s addr n
+  rw [readBytesTR, ← memReadBytes_eq_TR, readBytes_eq_memReadBytes]
+
+/-- `(s.readSliceVec valsPtr n).reverse ++ acc` in constant stack, pushing every slice byte onto `acc`. -/
+def SvmState.readSliceVecRev (s : SvmState) : UInt64 → Nat → List UInt8 → List UInt8
+  | _, 0, acc => acc
+  | valsPtr, k + 1, acc =>
+    s.readSliceVecRev (valsPtr + 16) k
+      (memReadBytesRev s.mem (s.readU64 valsPtr) (s.readU64 (valsPtr + 8)).toNat acc)
+
+theorem SvmState.readSliceVecRev_eq (s : SvmState) : ∀ (n : Nat) (valsPtr : UInt64) (acc : List UInt8),
+    s.readSliceVecRev valsPtr n acc = (s.readSliceVec valsPtr n).reverse ++ acc
+  | 0, _, _ => rfl
+  | k + 1, valsPtr, acc => by
+    rw [readSliceVecRev, readSliceVecRev_eq s k, memReadBytesRev_eq, readSliceVec, readBytes_eq_memReadBytes,
+      List.reverse_append, List.append_assoc]
+
+/-- Tail-recursive `SvmState.readSliceVec`: accumulate in reverse, reverse once. -/
+def SvmState.readSliceVecTR (s : SvmState) (valsPtr : UInt64) (n : Nat) : List UInt8 :=
+  (s.readSliceVecRev valsPtr n []).reverse
+
+@[csimp] theorem SvmState.readSliceVec_eq_TR : @SvmState.readSliceVec = @SvmState.readSliceVecTR := by
+  funext s valsPtr n
+  rw [readSliceVecTR, readSliceVecRev_eq, List.append_nil, List.reverse_reverse]
 
 theorem SvmState.writeBytes_mem_outside (s : SvmState) (addr : UInt64) (bs : List UInt8) (x : UInt64)
     (hnoWrap : addr.toNat + bs.length ≤ 2 ^ 64)
@@ -4081,7 +4136,6 @@ theorem sysInvokeSignedC_system_transfer_agave_preconditions :
   ⟨sysTransfer_rejects_nonempty, sysTransfer_rejects_foreign_owner,
    sysTransfer_rejects_unsigned, sysTransfer_accepts_valid⟩
 
-set_option maxRecDepth 20000 in
 /-- **THEOREM (`sysInvokeSignedC_system_allocate_agave_preconditions`)** (Issue #9):
     Under `defaultCpiHandler`, `SystemProgram::Allocate` rejects:
     1. Non-signer (`isSigner = 0`, Agave `MissingRequiredSignature`),
@@ -4095,14 +4149,28 @@ theorem sysInvokeSignedC_system_allocate_agave_preconditions :
     let infosPtr  : UInt64 := 0x200000100
     let acc       : UInt64 := 0x400000200
     let mkAlloc (ownerW0 : UInt64) (sig : UInt8) (prevAlloc : UInt64) : SvmState :=
-      let s0 := { (SvmState.empty.writeU64 (acc + 40) ownerW0).writeU8 (acc + 1) sig with txDataAllocated := prevAlloc }
-      let s0 := s0.writeU8 (acc + 2) 1
-      let s1 := ((((((s0.writeU64 infosPtr (acc + 8)).writeU64 (infosPtr + 8) (acc + 72)).writeU64
-        (infosPtr + 16) 0).writeU64 (infosPtr + 24) (acc + 88)).writeU64
-        (infosPtr + 32) (acc + 40)).writeU8 (infosPtr + 48) sig).writeU8 (infosPtr + 49) 1
-      let s1m := ((s1.writeU64 metasPtr (acc + 8)).writeU8 (metasPtr + 8) 1).writeU8 (metasPtr + 9) sig
-      ((((((s1m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 1).writeU64
-        (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 8
+      let mem : UInt64 → UInt8 := fun a =>
+        let page := a >>> 8
+        let off  := a &&& 0xFF
+        if page == 0x2000000 then
+          if off >= 64 && off < 72 then readLeU64Byte sysKeyPtr (off - 64)
+          else if off >= 72 && off < 80 then readLeU64Byte metasPtr (off - 72)
+          else if off >= 80 && off < 88 then readLeU64Byte 1 (off - 80)
+          else if off >= 88 && off < 96 then readLeU64Byte dataPtr (off - 88)
+          else if off >= 96 && off < 104 then readLeU64Byte 12 (off - 96)
+          else if off >= 128 && off < 132 then readLeU64Byte 8 (off - 128)
+          else if off >= 132 && off < 140 then readLeU64Byte 8 (off - 132)
+          else if off >= 192 && off < 208 then readMetaByte (acc + 8) 1 sig (off - 192)
+          else 0
+        else if page == 0x2000001 then
+          if off < 56 then readInfoByte acc 0 sig 1 off else 0
+        else if page == 0x4000002 then
+          if off == 1 then sig
+          else if off == 2 then 1
+          else if off >= 40 && off < 48 then readLeU64Byte ownerW0 (off - 40)
+          else 0
+        else 0
+      { SvmState.empty with mem := mem, txDataAllocated := prevAlloc }
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 0 0 0) with
       | .err 1 _ => true | _ => false) = true ∧
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 7 1 0) with

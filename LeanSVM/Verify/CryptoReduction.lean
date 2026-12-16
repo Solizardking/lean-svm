@@ -25,8 +25,12 @@ def sha256Bytes (m : ByteArray) : ByteArray :=
   ByteArray.mk (sha256 m.data.toList).toArray
 
 /-- Exact Solana PDA SHA-256 preimage `seeds || pubkeyToBytes progId || "ProgramDerivedAddress"`. -/
+def pdaPreimageList (seeds : List UInt8) (progId : Pubkey) : List UInt8 :=
+  seeds ++ pubkeyToBytes progId ++ pdaMarkerBytes
+
+/-- `pdaPreimageList` as a `ByteArray`. -/
 def pdaPreimage (seeds : List UInt8) (progId : Pubkey) : ByteArray :=
-  ByteArray.mk (seeds ++ pubkeyToBytes progId ++ pdaMarkerBytes).toArray
+  ByteArray.mk (pdaPreimageList seeds progId).toArray
 
 /-- Concrete PDA derivation record `(seeds, progId)` recorded during trace execution. -/
 structure PdaDerivation where
@@ -36,6 +40,15 @@ structure PdaDerivation where
 
 def PdaDerivation.preimage (d : PdaDerivation) : ByteArray :=
   pdaPreimage d.seeds d.progId
+
+def PdaDerivation.preimageList (d : PdaDerivation) : List UInt8 :=
+  pdaPreimageList d.seeds d.progId
+
+private theorem PdaDerivation.preimage_toList (d : PdaDerivation) :
+    d.preimage.data.toList = d.preimageList := rfl
+
+private theorem PdaDerivation.sha256Bytes_preimage_toList (d : PdaDerivation) :
+    (sha256Bytes d.preimage).data.toList = sha256 d.preimageList := rfl
 
 /-- Trace-specific SHA-256 collision witness: two actual PDA derivations in `derivations`
     whose distinct preimages hash to the same 32-byte digest (not provable by pigeonhole on
@@ -50,6 +63,92 @@ def traceSha256CollisionB (derivations : List PdaDerivation) : Bool :=
       (d₁.preimage.data.toList != d₂.preimage.data.toList) &&
         ((sha256Bytes d₁.preimage).data.toList == (sha256Bytes d₂.preimage).data.toList)
 
+/-- `traceSha256CollisionB` scan: `seen` maps each digest to its first preimage, so every derivation is
+    hashed once and a collision is an unequal preimage at an already-seen digest. -/
+def traceSha256CollisionGo (seen : Std.HashMap (List UInt8) (List UInt8)) : List PdaDerivation → Bool
+  | [] => false
+  | d :: rest =>
+    let pre := d.preimageList
+    let dig := sha256 pre
+    match seen[dig]? with
+    | some first => first != pre || traceSha256CollisionGo seen rest
+    | none => traceSha256CollisionGo (seen.insert dig pre) rest
+
+/-- `traceSha256CollisionB` with `O(D)` SHA-256 evaluations (the list spec re-hashes per pair). -/
+def traceSha256CollisionBFast (derivations : List PdaDerivation) : Bool :=
+  traceSha256CollisionGo {} derivations
+
+private theorem traceSha256CollisionB_cons (d : PdaDerivation) (rest : List PdaDerivation) :
+    traceSha256CollisionB (d :: rest) = true ↔
+      (∃ d' ∈ rest, d.preimageList ≠ d'.preimageList ∧ sha256 d.preimageList = sha256 d'.preimageList) ∨
+      traceSha256CollisionB rest = true := by
+  simp only [traceSha256CollisionB, List.any_eq_true, Bool.and_eq_true, bne_iff_ne, beq_iff_eq,
+    PdaDerivation.preimage_toList, PdaDerivation.sha256Bytes_preimage_toList]
+  constructor
+  · rintro ⟨d₁, h1, d₂, h2, hNe, hEq⟩
+    rcases List.mem_cons.mp h1 with rfl | h1'
+    · rcases List.mem_cons.mp h2 with rfl | h2
+      · exact absurd rfl hNe
+      · exact .inl ⟨d₂, h2, hNe, hEq⟩
+    · rcases List.mem_cons.mp h2 with rfl | h2
+      · exact .inl ⟨d₁, h1', Ne.symm hNe, hEq.symm⟩
+      · exact .inr ⟨d₁, h1', d₂, h2, hNe, hEq⟩
+  · rintro (⟨d', h, hNe, hEq⟩ | ⟨d₁, h1, d₂, h2, hNe, hEq⟩)
+    · exact ⟨d, List.mem_cons_self, d', List.mem_cons_of_mem _ h, hNe, hEq⟩
+    · exact ⟨d₁, List.mem_cons_of_mem _ h1, d₂, List.mem_cons_of_mem _ h2, hNe, hEq⟩
+
+private theorem traceSha256CollisionGo_iff :
+    ∀ (ds : List PdaDerivation) (seen : Std.HashMap (List UInt8) (List UInt8)),
+      traceSha256CollisionGo seen ds = true ↔
+        (∃ d ∈ ds, ∃ p, seen[sha256 d.preimageList]? = some p ∧ p ≠ d.preimageList) ∨
+        traceSha256CollisionB ds = true
+  | [], _ => by simp [traceSha256CollisionGo, traceSha256CollisionB]
+  | d :: rest, seen => by
+    rw [traceSha256CollisionB_cons]
+    simp only [traceSha256CollisionGo]
+    split
+    next first hSeen =>
+      rw [Bool.or_eq_true, bne_iff_ne, traceSha256CollisionGo_iff rest]
+      constructor
+      · rintro (hNe | ⟨d', hd', p, hp, hpne⟩ | hC)
+        · exact .inl ⟨d, List.mem_cons_self, first, hSeen, hNe⟩
+        · exact .inl ⟨d', List.mem_cons_of_mem _ hd', p, hp, hpne⟩
+        · exact .inr (.inr hC)
+      · rintro (⟨d', hd', p, hp, hpne⟩ | ⟨d', hd', hNe, hEq⟩ | hC)
+        · rcases List.mem_cons.mp hd' with rfl | hd'
+          · exact .inl (Option.some.inj (hSeen.symm.trans hp) ▸ hpne)
+          · exact .inr (.inl ⟨d', hd', p, hp, hpne⟩)
+        · by_cases hF : first = d.preimageList
+          · exact .inr (.inl ⟨d', hd', first, hEq ▸ hSeen, hF ▸ hNe⟩)
+          · exact .inl hF
+        · exact .inr (.inr hC)
+    next hSeen =>
+      rw [traceSha256CollisionGo_iff rest]
+      constructor
+      · rintro (⟨d', hd', p, hp, hpne⟩ | hC)
+        · rw [Std.HashMap.getElem?_insert] at hp
+          split at hp
+          next hK => exact .inr (.inl ⟨d', hd', Option.some.inj hp ▸ hpne, eq_of_beq hK⟩)
+          next => exact .inl ⟨d', List.mem_cons_of_mem _ hd', p, hp, hpne⟩
+        · exact .inr (.inr hC)
+      · rintro (⟨d', hd', p, hp, hpne⟩ | ⟨d', hd', hNe, hEq⟩ | hC)
+        · rcases List.mem_cons.mp hd' with rfl | hd'
+          · cases hSeen.symm.trans hp
+          · refine .inl ⟨d', hd', p, ?_, hpne⟩
+            rw [Std.HashMap.getElem?_insert]
+            split
+            next hK =>
+              rw [← eq_of_beq hK, hSeen] at hp
+              cases hp
+            next => exact hp
+        · exact .inl ⟨d', hd', d.preimageList,
+            (congrArg ((seen.insert _ _)[·]?) hEq.symm).trans Std.HashMap.getElem?_insert_self, hNe⟩
+        · exact .inr hC
+
+@[csimp] theorem traceSha256CollisionB_eq_fast : @traceSha256CollisionB = @traceSha256CollisionBFast := by
+  funext ds
+  refine Bool.eq_iff_iff.mpr ((traceSha256CollisionGo_iff ds {}).trans ?_).symm
+  simp
 theorem traceSha256Collision_mono {ds₁ ds₂ : List PdaDerivation}
     (hSub : ∀ d ∈ ds₁, d ∈ ds₂) (hCol : TraceSha256Collision ds₁) :
     TraceSha256Collision ds₂ := by
@@ -84,7 +183,7 @@ private theorem list_append_right_inj {α : Type} {a b c d : List α}
 theorem sha256Bytes_pdaPreimage (seeds : List UInt8) (progId : Pubkey) :
     sha256Bytes (pdaPreimage seeds progId) =
       ByteArray.mk (pdaDerive seeds (pubkeyToBytes progId)).toArray := by
-  unfold sha256Bytes pdaPreimage
+  unfold sha256Bytes pdaPreimage pdaPreimageList
   rw [pdaDerive_eq_createProgramAddressBytes, createProgramAddressBytes]
 
 theorem pdaPreimage_injective {s₁ s₂ : List UInt8} {p₁ p₂ : Pubkey}

@@ -1,6 +1,6 @@
 /-
   Examples.Falcon512EntryRefine
-  Composition of the per-phase refinement proofs into the on-chain entrypoint (work in progress).
+  Composition of the per-phase refinement proofs into the entrypoint's segments.
 
   - `memcpy_spec`, `memset_spec`: byte-level effect of the two syscalls (non-overlapping copy).
   - `hashPhase_spec`: the entrypoint's HashToPoint segment (copy `nonce ‖ msg` into `BUF`, zero
@@ -17,7 +17,7 @@
     `s₁ = center(modq(c − mulNtt s₂ h))` exactly as in `Falcon512.verifyWith`. It writes only
     `H`/`S2`, the twiddle and power tables, and the accumulator.
 
-  Planned: the end-to-end entrypoint statement.
+  The end-to-end statement, `entrypoint_sound`, is in `Examples/Falcon512EndToEnd.lean`.
 -/
 import Examples.Falcon512SqueezeRefine
 

@@ -2,13 +2,16 @@
   LeanSVM.SBPF.V3Machine
   Complete sBPF v3 VM operational semantics with:
   - Region-bounded memory fault model (`MemoryRegion`, `AccessDir`, `V3Fault.accessViolation`)
-  - Independent compute-unit meter (`cuRemaining`, `V3Fault.exceededMaxInstructions`)
+  - Independent compute-unit meter (`cuRemaining`, `V3Fault.exceededMaxInstructions`): 1 CU per
+    instruction plus Agave's per-symbol syscall charge (`SyscallCost.syscallCuCost`, checked
+    before the syscall runs, `V3Fault.computationalBudgetExceeded` on shortfall)
   - Full execution for all `V3Insn` extensions (`JMP32`, `LE`/`BE`, `NEG32`, `CALL_REG`)
   - Universal single-step & multi-step agreement with `RawSbpfMachine` (`v3_agrees_with_raw`)
   - `decide +kernel` witnesses incl. real `emitElf` + `verifyProgram` + `v3MachineRun`.
 -/
 import LeanSVM.SBPF.RequisiteVerifier
 import LeanSVM.SBPF.AssembleSound
+import LeanSVM.SBPF.SyscallCost
 
 set_option autoImplicit false
 
@@ -17,13 +20,14 @@ namespace LeanSVM.SBPF.V3Machine
 open LeanSVM LeanSVM.SBPF LeanSVM.SBPF.RawBytes LeanSVM.SBPF.RawDecoder LeanSVM.SBPF.AssembleSound
 open LeanSVM.SBPF.V3Decode LeanSVM.SBPF.RequisiteVerifier LeanSVM.Compiler.Proofs
 open LeanSVM.Compiler.CompileProofs LeanSVM.Compiler.ProgramMachine LeanSVM.Compiler.LowerObservation
+open LeanSVM.SBPF.SyscallCost
 
 /-! ### 1. Memory Regions, Fault Model, and Compute-Unit Meter -/
 
 inductive AccessDir where | load | store deriving DecidableEq, Repr
 inductive V3Fault where
   | accessViolation (dir : AccessDir) (addr : UInt64) (size : Nat)
-  | exceededMaxInstructions | divideByZero | callDepthExceeded
+  | exceededMaxInstructions | computationalBudgetExceeded | divideByZero | callDepthExceeded
   | callOutsideTextSegment (addr : UInt64) | invalidJumpTarget
   | unknownSyscall (sym : String) | decodeError (err : VerifyError)
   deriving DecidableEq, Repr
@@ -45,7 +49,7 @@ def defaultRegions (roBase : UInt64) (roLen : Nat) (stackBase : UInt64) (stackLe
 structure V3MachineState where
   (pc cuRemaining : Nat) (regs : Reg → UInt64) (mem : Mem) (host : Host)
   (frames : List CallFrame) (rodataBase textBase : UInt64)
-  (regions : List MemoryRegion) (status : V3Status)
+  (regions : List MemoryRegion) (status : V3Status) (cpiCalleeCu : CalleeCuOracle := fun _ _ => 0)
 
 def V3Status.toStatus : V3Status → Status
   | .running => .running | .halted => .halted | .fault _ => .trapped
@@ -100,15 +104,27 @@ def v3PopFrame (vs : V3MachineState) (fr : CallFrame) (rest : List CallFrame) : 
             regs := fun r =>
               if r == Reg.r6 then fr.r6 else if r == Reg.r7 then fr.r7 else if r == Reg.r8 then fr.r8
               else if r == Reg.r9 then fr.r9 else if r == Reg.r10 then fr.r10 else vs.regs r }
+def v3SyscallArgs (vs : V3MachineState) : SyscallArgs :=
+  (vs.regs Reg.r1, vs.regs Reg.r2, vs.regs Reg.r3, vs.regs Reg.r4, vs.regs Reg.r5)
+/-- Agave syscall charge of `insn` in state `vs` (`0` for every non-syscall instruction). -/
+def insnSyscallCu (vs : V3MachineState) : SBPF.Insn → Nat
+  | .callSyscall sym => syscallCuCost vs.cpiCalleeCu sym (v3SyscallArgs vs) vs.mem vs.host
+  | _ => 0
+/-- Agave `consume_checked` precedes the syscall body: a shortfall zeroes the meter and faults,
+    otherwise the charge is deducted whether the syscall then succeeds or errors. -/
 def v3CallSyscall (vs : V3MachineState) (adv : Nat) (sym : String) : V3MachineState :=
-  let args := (vs.regs Reg.r1, vs.regs Reg.r2, vs.regs Reg.r3, vs.regs Reg.r4, vs.regs Reg.r5)
-  match solanaSyscallSem.call sym args vs.mem vs.host with
-  | none => { vs with status := .fault (.unknownSyscall sym) }
-  | some (rv, mem', host') =>
-    { vs with pc := vs.pc + adv
-              mem := mem'
-              host := host'
-              regs := fun r => if r == Reg.r0 then rv else vs.regs r }
+  if vs.cuRemaining < insnSyscallCu vs (.callSyscall sym) then
+    { vs with cuRemaining := 0, status := .fault .computationalBudgetExceeded }
+  else
+    match solanaSyscallSem.call sym (v3SyscallArgs vs) vs.mem vs.host with
+    | none => { vs with cuRemaining := vs.cuRemaining - insnSyscallCu vs (.callSyscall sym)
+                        status := .fault (.unknownSyscall sym) }
+    | some (rv, mem', host') =>
+      { vs with cuRemaining := vs.cuRemaining - insnSyscallCu vs (.callSyscall sym)
+                pc := vs.pc + adv
+                mem := mem'
+                host := host'
+                regs := fun r => if r == Reg.r0 then rv else vs.regs r }
 def v3SetReg (vs : V3MachineState) (adv : Nat) (r : Reg) (v : UInt64) : V3MachineState :=
   { vs with pc := vs.pc + adv
             regs := fun r' => if r' == r then v else vs.regs r' }
@@ -229,7 +245,8 @@ private theorem v3Jump_eq (vs : V3MachineState) (adv : Nat) (tgt : String) :
   | none => rfl | some _ => rfl
 
 private theorem v3StepCore_eq (vs : V3MachineState) (insn : SBPF.Insn) (adv : Nat)
-    (hRun : vs.status = .running) (hMem : memAccessOk vs insn = true) :
+    (hRun : vs.status = .running) (hMem : memAccessOk vs insn = true)
+    (hCu : insnSyscallCu vs insn ≤ vs.cuRemaining) :
     (v3StepCore vs insn adv).toMachineState = rawStepAt vs.toMachineState insn adv := by
   cases insn with
   | ja tgt => exact v3Jump_eq vs adv tgt
@@ -266,7 +283,8 @@ private theorem v3StepCore_eq (vs : V3MachineState) (insn : SBPF.Insn) (adv : Na
     · cases decodeDelta32 tgt >>= fun dlt => addSlotDelta vs.pc adv dlt.toInt with
       | none => rfl | some _ => rfl
   | callSyscall sym =>
-    simp only [v3StepCore, rawStepAt, v3CallSyscall, rawCallSyscall, V3MachineState.toMachineState]
+    simp only [v3StepCore, rawStepAt, v3CallSyscall, rawCallSyscall, V3MachineState.toMachineState,
+      Nat.not_lt.mpr hCu, ↓reduceIte, v3SyscallArgs]
     cases solanaSyscallSem.call sym (vs.regs Reg.r1, vs.regs Reg.r2, vs.regs Reg.r3,
       vs.regs Reg.r4, vs.regs Reg.r5) vs.mem vs.host with
     | none => rfl | some _ => rfl
@@ -277,53 +295,17 @@ private theorem v3StepCore_eq (vs : V3MachineState) (insn : SBPF.Insn) (adv : Na
   | neg64 _ | lddw _ _ | lddwRodata _ _ | ldx _ _ _ _ | stx _ _ _ _ | stImm _ _ _ _ =>
     exact v3ApplyCoreStraight_eq vs adv _ hRun hMem
 
-private theorem v3StepCore_cu (vs : V3MachineState) (insn : SBPF.Insn) (adv : Nat) :
-    (v3StepCore vs insn adv).cuRemaining = vs.cuRemaining := by
-  have hJ : ∀ t, (v3Jump vs adv t).cuRemaining = vs.cuRemaining := fun t => by
-    simp only [v3Jump]
-    cases decodeDelta16 t >>= fun off => addSlotDelta vs.pc adv off.toInt with | none => rfl | some _ => rfl
-  cases insn with
-  | ja t => exact hJ t
-  | jccReg _ _ _ t | jccImm _ _ _ t =>
-    simp only [v3StepCore]
-    split
-    · exact hJ t
-    · rfl
-  | callLocal t =>
-    simp only [v3StepCore]
-    split
-    · rfl
-    · cases decodeDelta32 t >>= fun dlt => addSlotDelta vs.pc adv dlt.toInt with
-      | none => rfl | some _ => rfl
-  | callSyscall sym =>
-    simp only [v3StepCore, v3CallSyscall]
-    cases solanaSyscallSem.call sym _ vs.mem vs.host with | none => rfl | some _ => rfl
-  | exit =>
-    simp only [v3StepCore]
-    cases vs.frames with | nil => rfl | cons _ _ => rfl
-  | ldx _ _ _ _ | stx _ _ _ _ | stImm _ _ _ _ =>
-    simp only [v3StepCore, v3ApplyCoreStraight]
-    split
-    · rfl
-    · rfl
-  | label _ | alu64Reg _ _ _ | alu64Imm _ _ _ | alu32Reg _ _ _ | alu32Imm _ _ _
-  | neg64 _ | lddw _ _ | lddwRodata _ _ =>
-    simp only [v3StepCore, v3ApplyCoreStraight]
-    cases execInsnChecked _ _ with
-    | error e =>
-      cases e
-      exact rfl
-    | ok _ => rfl
-
 /-- **THEOREM (`v3_agrees_with_raw_step`)**: Single-step agreement between `V3Machine` and
-    `RawSbpfMachine` whenever `cuRemaining > 0`, `decodeInsnAt` yields a core instruction, and all
+    `RawSbpfMachine` whenever the meter covers the instruction and its syscall charge
+    (`insnSyscallCu vs insn < cuRemaining`), `decodeInsnAt` yields a core instruction, and all
     memory accesses lie in mapped regions with matching write permissions. -/
 theorem v3_agrees_with_raw_step (bytes rodata : ByteArray) (vs : V3MachineState)
-    (insn : SBPF.Insn) (adv : Nat) (hRun : vs.status = .running) (hCu : vs.cuRemaining > 0)
+    (insn : SBPF.Insn) (adv : Nat) (hRun : vs.status = .running)
+    (hCu : insnSyscallCu vs insn < vs.cuRemaining)
     (hDec : decodeInsnAt bytes vs.pc = some (insn, adv)) (hMem : memAccessOk vs insn = true) :
     (v3MachineStep? bytes vs).map V3MachineState.toMachineState =
       rawMachineStep? bytes rodata vs.toMachineState := by
-  have hNe : (vs.cuRemaining == 0) = false := beq_false_of_ne (Nat.ne_of_gt hCu)
+  have hNe : (vs.cuRemaining == 0) = false := beq_false_of_ne (Nat.ne_of_gt (Nat.zero_lt_of_lt hCu))
   have hV3Dec := decodeV3InsnAt_extends_raw bytes vs.pc insn adv hDec
   have hSt : vs.toMachineState.status = .running := by simp [V3MachineState.toMachineState, hRun, V3Status.toStatus]
   have hPc : vs.toMachineState.pc = vs.pc := rfl
@@ -331,25 +313,28 @@ theorem v3_agrees_with_raw_step (bytes rodata : ByteArray) (vs : V3MachineState)
     hV3Dec, hDec, Option.map_some, v3StepAt]
   have hEq := v3StepCore_eq
     { vs with cuRemaining := vs.cuRemaining - 1
-              status := .running } insn adv rfl hMem
+              status := .running } insn adv rfl hMem (Nat.le_sub_one_of_lt hCu)
   have hTo : ({ vs with cuRemaining := vs.cuRemaining - 1
                         status := .running } : V3MachineState).toMachineState =
       vs.toMachineState := by simp [V3MachineState.toMachineState, hRun, V3Status.toStatus]
   rw [hTo] at hEq
   exact congrArg some hEq
 
+/-- A running state is core-step safe when it decodes a core instruction whose memory access is
+    mapped and whose CU charge (`1` plus `insnSyscallCu`) is covered by the meter. -/
 def v3CoreStepSafe (bytes : ByteArray) (vs : V3MachineState) : Prop :=
-  vs.status = .running → ∃ insn adv, decodeInsnAt bytes vs.pc = some (insn, adv) ∧ memAccessOk vs insn = true
+  vs.status = .running → ∃ insn adv, decodeInsnAt bytes vs.pc = some (insn, adv) ∧
+    memAccessOk vs insn = true ∧ insnSyscallCu vs insn < vs.cuRemaining
 
-private theorem v3_agrees_inv (bytes rodata : ByteArray) (vs : V3MachineState) :
-    ∀ k, k ≤ vs.cuRemaining →
-      (∀ j, j < k → v3CoreStepSafe bytes (v3MachineRun bytes j vs)) →
-      (v3MachineRun bytes k vs).toMachineState = rawMachineRun bytes rodata k vs.toMachineState ∧
-      vs.cuRemaining - k ≤ (v3MachineRun bytes k vs).cuRemaining
-  | 0, _, _ => ⟨rfl, Nat.le_refl _⟩
-  | k + 1, hCu, hSafe => by
-    obtain ⟨ihSt, ihCu⟩ := v3_agrees_inv bytes rodata vs k (Nat.le_of_succ_le hCu)
-      (fun j hj => hSafe j (Nat.lt_succ_of_lt hj))
+/-- **THEOREM (`v3_agrees_with_raw`)**: Multi-step agreement between `v3MachineRun` and
+    `rawMachineRun` over any safe core prefix. -/
+theorem v3_agrees_with_raw (bytes rodata : ByteArray) (n : Nat) (vs : V3MachineState)
+    (hSafe : ∀ k, k < n → v3CoreStepSafe bytes (v3MachineRun bytes k vs)) :
+    (v3MachineRun bytes n vs).toMachineState = rawMachineRun bytes rodata n vs.toMachineState := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    have ihSt := ih (fun j hj => hSafe j (Nat.lt_succ_of_lt hj))
     cases hS : (v3MachineRun bytes k vs).status with
     | halted | fault _ =>
       have hNoneV : v3MachineStep? bytes (v3MachineRun bytes k vs) = none := by simp [v3MachineStep?, hS]
@@ -357,31 +342,15 @@ private theorem v3_agrees_inv (bytes rodata : ByteArray) (vs : V3MachineState) :
         rw [← ihSt]
         simp [rawMachineStep?, V3MachineState.toMachineState, hS, V3Status.toStatus]
       rw [v3MachineRun, hNoneV, rawMachineRun, hNoneR]
-      exact ⟨ihSt, Nat.le_trans (Nat.sub_le_sub_left (Nat.le_succ k) _) ihCu⟩
+      exact ihSt
     | running =>
-      obtain ⟨insn, adv, hDec, hMem⟩ := hSafe k (Nat.lt_succ_self k) hS
-      have hCuK : (v3MachineRun bytes k vs).cuRemaining > 0 := by omega
-      have hStep := v3_agrees_with_raw_step bytes rodata (v3MachineRun bytes k vs) insn adv hS hCuK hDec hMem
-      have hNe : ((v3MachineRun bytes k vs).cuRemaining == 0) = false := beq_false_of_ne (Nat.ne_of_gt hCuK)
-      have hV3Dec := decodeV3InsnAt_extends_raw bytes (v3MachineRun bytes k vs).pc insn adv hDec
-      have hStV : v3MachineStep? bytes (v3MachineRun bytes k vs) =
-          some (v3StepCore { v3MachineRun bytes k vs with
-            cuRemaining := (v3MachineRun bytes k vs).cuRemaining - 1 } insn adv) := by
-        simp [v3MachineStep?, hS, hNe, hV3Dec, v3StepAt]
-      have hCuStep := v3StepCore_cu
-        { v3MachineRun bytes k vs with cuRemaining := (v3MachineRun bytes k vs).cuRemaining - 1 } insn adv
-      refine ⟨?_, ?_⟩
-      · rw [hStV, Option.map_some, ihSt] at hStep
-        rw [v3MachineRun, hStV, rawMachineRun, ← hStep]
-      · simp only [v3MachineRun, hStV, hCuStep]
-        omega
-
-/-- **THEOREM (`v3_agrees_with_raw`)**: Multi-step agreement between `v3MachineRun` and
-    `rawMachineRun` over any CU-budgeted safe core prefix. -/
-theorem v3_agrees_with_raw (bytes rodata : ByteArray) (n : Nat) (vs : V3MachineState)
-    (hCu : n ≤ vs.cuRemaining) (hSafe : ∀ k, k < n → v3CoreStepSafe bytes (v3MachineRun bytes k vs)) :
-    (v3MachineRun bytes n vs).toMachineState = rawMachineRun bytes rodata n vs.toMachineState :=
-  (v3_agrees_inv bytes rodata vs n hCu hSafe).1
+      obtain ⟨insn, adv, hDec, hMem, hCu⟩ := hSafe k (Nat.lt_succ_self k) hS
+      have hStep := v3_agrees_with_raw_step bytes rodata (v3MachineRun bytes k vs) insn adv hS hCu hDec hMem
+      rw [ihSt] at hStep
+      rw [v3MachineRun, rawMachineRun, ← hStep]
+      cases v3MachineStep? bytes (v3MachineRun bytes k vs) with
+      | none => exact ihSt
+      | some _ => rfl
 
 /-! ### 4. Kernel-Checked Concrete Witnesses (`decide +kernel`) -/
 
@@ -432,7 +401,7 @@ theorem witness_v3_elf_verify_and_run :
       let text := elf.extract 120 (120 + asm.bytes.size)
       let vs0 : V3MachineState :=
         { pc := 0, regs := (initState inp).regs, mem := (initState inp).mem, host := {}, frames := []
-          rodataBase := 0, textBase := 0, regions := regs, cuRemaining := 15, status := .running }
+          rodataBase := 0, textBase := 0, regions := regs, cuRemaining := 115, status := .running }
       let vEnd := v3MachineRun text 11 vs0
       let rEnd := rawMachineRun text ByteArray.empty 11 (initState inp)
       verifyOk text && vEnd.status == .halted && rEnd.status == .halted &&

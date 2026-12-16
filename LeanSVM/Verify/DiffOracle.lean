@@ -77,8 +77,8 @@ def accessDirTag : AccessDir → String
 def faultTag : V3Fault → String
   | .accessViolation dir addr sz => s!"AccessViolation({accessDirTag dir},{addr.toNat},{sz})"
   | .exceededMaxInstructions => "ExceededMaxInstructions"
-  | .divideByZero => "DivideByZero"
-  | .callDepthExceeded => "CallDepthExceeded"
+  | .computationalBudgetExceeded => "ComputationalBudgetExceeded"
+  | .divideByZero => "DivideByZero" | .callDepthExceeded => "CallDepthExceeded"
   | .callOutsideTextSegment va => s!"CallOutsideTextSegment({va.toNat})"
   | .invalidJumpTarget => "InvalidJumpTarget"
   | .unknownSyscall sym => s!"UnknownSyscall({sym})"

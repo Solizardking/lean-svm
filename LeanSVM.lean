@@ -74,4 +74,6 @@ import LeanSVM.SBPF.PeepholePairPass
 import LeanSVM.SBPF.PeepholeSound
 import LeanSVM.SBPF.V3Decode
 import LeanSVM.SBPF.RequisiteVerifier
+import LeanSVM.SBPF.SyscallCost
 import LeanSVM.SBPF.V3Machine
+import LeanSVM.SBPF.V3MachineCu

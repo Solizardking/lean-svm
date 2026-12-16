@@ -98,6 +98,7 @@ import LeanSVM.Verify.DepthRgCpi
 import LeanSVM.Verify.DepthRgCpiLayout
 import LeanSVM.Verify.DepthRgCpiWitness
 import LeanSVM.Verify.CostedLiveness
+import LeanSVM.Verify.CostedSyscallRegression
 import LeanSVM.Verify.Token2022Tlv
 import LeanSVM.Verify.CryptoReduction
 import LeanSVM.Verify.StepWpRules

@@ -286,7 +286,7 @@ private theorem memcpy_loop (dst src len : Ptr) (i : Nat) (s : SvmState) :
 @[svm_symexec_rule] theorem sysMemset_step {dst val len : Ptr} {s t : SvmState}
     (h : sysMemset dst val len s = .ok () t) :
     ByteEffect dst len s t (dst.toNat + len.toNat ≤ 2 ^ 64) (fun _ => val.toUInt8) := by
-  unfold sysMemset at h
+  rw [sysMemset_eq_loop] at h
   split at h
   · cases h
   rw [memset_loop] at h
@@ -310,7 +310,7 @@ private theorem memcpy_loop (dst src len : Ptr) (i : Nat) (s : SvmState) :
     (h : sysMemcpy dst src len s = .ok () t) :
     ByteEffect dst len s t (dst.toNat + len.toNat ≤ 2 ^ 64 ∧ src.toNat + len.toNat ≤ 2 ^ 64)
       (fun j => s.mem (src + UInt64.ofNat j)) := by
-  unfold sysMemcpy at h
+  rw [sysMemcpy_eq_loop] at h
   split at h
   · cases h
   next guard =>

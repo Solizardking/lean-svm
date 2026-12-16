@@ -154,7 +154,9 @@ private theorem wrU64 {priv : Ptr → Prop} {m₁ m₂ : Memory} (p v : UInt64) 
   wrU8 _ _ (wrU8 _ _ (wrU8 _ _ (wrU8 _ _ (wrU8 _ _ (wrU8 _ _ (wrU8 _ _ (wrU8 _ _ hm)))))))
 private theorem wrZero {priv : Ptr → Prop} {m₁ m₂ : Memory} (p : UInt64) (n : Nat) (hm : MemAgreeOutside priv m₁ m₂) :
     MemAgreeOutside priv (memZeroBytes m₁ p n) (memZeroBytes m₂ p n) :=
-  fun a ha => if h : (a - p).toNat < n then by simp [memZeroBytes, h] else by simp [memZeroBytes, h, hm a ha]
+  fun a ha =>
+    if h : (a - p).toNat < n then by simp [memZeroBytes, memFillBytes, h]
+    else by simp [memZeroBytes, memFillBytes, h, hm a ha]
 private theorem wrCopy {priv : Ptr → Prop} {m₁ m₂ : Memory} (dst src : UInt64) (n : Nat)
     (hm : MemAgreeOutside priv m₁ m₂) (hs : SpanVis priv src n) :
     MemAgreeOutside priv (memCopyBytes m₁ dst src n) (memCopyBytes m₂ dst src n) :=

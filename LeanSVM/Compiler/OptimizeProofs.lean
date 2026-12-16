@@ -156,7 +156,7 @@ theorem solanaSyscallSem_memsetSpec : MemsetSyscallSpec CompileProofs.solanaSysc
   intro dst val len r4 r5 mem env hLen
   have hZero : len = 0 := UInt64.toNat_inj.mp hLen
   subst len
-  simp [CompileProofs.solanaSyscallSem, sysMemset, sysMemset.loop,
+  simp [CompileProofs.solanaSyscallSem, sysMemset_eq_loop, sysMemset.loop,
     SvmState.toMeta_ofMemMeta]
   rfl
 

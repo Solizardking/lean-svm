@@ -299,11 +299,11 @@ theorem finAddResidue (a b n : Nat) (ha : a < n) (hb : b < n) :
 
 theorem memset_null_fails (val len : UInt64) (s : SvmState) (h : len ≠ 0) :
     sysMemset 0 val len s = .err Err.invalidInstructionData s := by
-  simp [sysMemset, bne_iff_ne.mpr h]
+  simp [sysMemset_eq_loop, bne_iff_ne.mpr h]
 
 theorem memset_empty_succeeds (dst val : UInt64) (s : SvmState) :
     sysMemset dst val 0 s = .ok () s := by
-  simp [sysMemset, sysMemset.loop]
+  simp [sysMemset_eq_loop, sysMemset.loop]
 
 theorem runEntry_fail (code : UInt64) (s : SvmState) :
     SolanaM.runEntry (SolanaM.fail code) s =

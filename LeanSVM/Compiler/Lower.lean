@@ -6618,10 +6618,10 @@ private def checkTrapErrArgs (decl : LetDecl .pure) : LowerM Unit := do
     if let .fvar a := args[i]! then
       if let some o := st.trapErrVars.get? a then
         seeds := seeds.insert d.params[i]!.fvarId
-        idxs := idxs ++ [i]
+        idxs := i :: idxs
         origin? := origin? <|> some o
   let some origin := origin? | return
-  let init : TrapTaintSt := { taint := seeds, visited := ({} : Std.HashSet _).insert (n, idxs) }
+  let init : TrapTaintSt := { taint := seeds, visited := ({} : Std.HashSet _).insert (n, idxs.reverse) }
   let (bad, _) := (trapTaintRecovers st.env body).run init
   if bad then
     throw (s!"unsupported recovery from a hardware syscall error: `{n}` recovers from `.err` of " ++

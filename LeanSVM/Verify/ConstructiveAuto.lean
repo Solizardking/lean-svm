@@ -2870,9 +2870,9 @@ theorem zeroBytes_exec (p len : Ptr) (s : SvmState) (nowrap : p.toNat + len.toNa
   let t := sysMemset.loop p 0 len len.toNat s
   have run : StructUpdateAuto.zeroBytes p len s = .ok () t := by
     rcases valid with hn | hz
-    · simp [StructUpdateAuto.zeroBytes, memset, sysMemset, beq_false_of_ne hn, t]
+    · simp [StructUpdateAuto.zeroBytes, memset, sysMemset_eq_loop, beq_false_of_ne hn, t]
     · subst len
-      simp [StructUpdateAuto.zeroBytes, memset, sysMemset, sysMemset.loop, t]
+      simp [StructUpdateAuto.zeroBytes, memset, sysMemset_eq_loop, sysMemset.loop, t]
   have clock := memsetClock p 0 len len.toNat s
   have writes := StructUpdateAuto.zeroBytes_writesWithin nowrap s () t run
   exact ⟨(), t, ⟨run, fun x h => writes x (fun hx => h (.inr hx)),

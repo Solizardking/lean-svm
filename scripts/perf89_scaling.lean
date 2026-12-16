@@ -1,15 +1,21 @@
 /-
   Runtime/scaling regression for the lean-svm#89 `@[csimp]` fast paths, driven through the
-  specification names only (`machineRun`, `rawMachineRun`, `v3MachineRun`, `assemble`, `verifyProgram`):
+  specification names only (`machineRun`, `rawMachineRun`, `v3MachineRun`, `assemble`, `verifyProgram`,
+  `sysMemcpy`, `sysMemset`, `txAccSpecs`):
   1. Runners: a 2-step halting program must return the full fuel-2 state for any spare fuel, and the
      1B-fuel run must stop early (`< 1000 ms`).
   2. Assembler / verifier: `L` labels + `L` jumps must assemble and verify in time linear in `L`
      (32K `< 5000 ms` and `t(32K) < 12 * t(4K) + 200 ms`, a quadratic path costs `64 * t(4K)`).
   3. Register file: `K` steps alternating a write of `r0` with a read of `r1` must run in time linear in
      `K` (`t(32K) < 12 * t(4K) + 200 ms`).
+  4. Bulk memory syscalls: `sysMemcpy` / `sysMemset` of `N` bytes plus a read-back of all `N` bytes must run
+     in time linear in `N` with the exact bytes (same budget).
+  5. Transaction slots: `txAccSpecs` on `N` metas over `N / 2` keys must run in time linear in `N` with the
+     exact duplicate indices and signer / writable bits (same budget).
   Run: `lake env lean --run scripts/perf89_scaling.lean` (exit code 1 on any mismatch or budget overrun).
 -/
 import LeanSVM.SBPF.V3Machine
+import LeanSVM.Verify.World
 
 open LeanSVM.SBPF LeanSVM.SBPF.AssembleSound LeanSVM.SBPF.V3Machine LeanSVM.SBPF.RequisiteVerifier
 open LeanSVM.Compiler.ProgramMachine LeanSVM.SBPF.RawBytes LeanSVM.SBPF.V3Decode
@@ -93,6 +99,30 @@ private def jumpInsns (labels : Nat) : Array Insn :=
 private def regLoopText : ByteArray :=
   rawWordBytes neg32Opc 0 0 0 0 ++ rawWordBytes (jmp32ImmOpc .ne) 1 0 (-2) 1
 
+private def memSrc : UInt64 := 0x100000000
+private def memDst : UInt64 := 0x300000000
+
+/-- Exact per-byte equality check on `[memDst, memDst + n)` plus the sentinel byte at `memDst + n`. -/
+private def dstBytesEq (n : Nat) (expected : Nat → UInt8) (r : LeanSVM.SvmStep Unit) : Bool :=
+  match r with
+  | .ok _ s =>
+    (List.range n).all (fun i => s.readU8 (memDst + i.toUInt64) == expected i) &&
+      s.readU8 (memDst + n.toUInt64) == ((memDst.toNat + n) % 251).toUInt8
+  | .err _ _ => false
+
+/-- Memory holding `a % 251` at every address `a`. -/
+private def memState : LeanSVM.SvmState := { mem := fun a => (a.toNat % 251).toUInt8 }
+
+/-- `n` metas cycling twice through `n / 2` keys (`n` a multiple of 4): slot `i` is writable iff `3 ∣ i`. -/
+private def slotMetas (n : Nat) : List LeanSVM.Verify.TxAccMeta :=
+  (List.range n).map fun i => { key := ⟨(i % (n / 2)).toUInt64, 1, 2, 3⟩, isWritable := i % 3 == 0 }
+
+/-- Expected `(isDup, dupIdx, isSigner, isWritable)` of slot `i` when the first `n / 4` keys sign. -/
+private def slotExpected (n i : Nat) : Bool × UInt8 × UInt8 × UInt8 :=
+  if i < n / 2 then
+    (false, 0xFF, if i < n / 4 then 1 else 0, if i % 3 == 0 || (i + n / 2) % 3 == 0 then 1 else 0)
+  else (true, UInt8.ofNat (i - n / 2), 0, 0)
+
 private def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
   let t0 ← IO.monoMsNow
   let a := f ()
@@ -140,6 +170,30 @@ def main : IO UInt32 := do
     regTimes := regTimes.push t
   ok := (← check s!"v3MachineRun register file not linear: t(32K)={regTimes[1]!}ms >= \
     12*t(4K)+200={linearBudgetMs regTimes[0]!}ms" (regTimes[1]! < linearBudgetMs regTimes[0]!)) && ok
+  let mut bulkTimes : Array (Nat × Nat × Nat) := #[]
+  for n in [4000, 32000] do
+    let (cpy, tc) ← timed fun _ =>
+      dstBytesEq n (fun i => ((memSrc.toNat + i) % 251).toUInt8)
+        (LeanSVM.sysMemcpy memDst memSrc n.toUInt64 memState)
+    let (set, ts) ← timed fun _ =>
+      dstBytesEq n (fun _ => 0xAB)
+        (LeanSVM.sysMemset memDst 0x1AB n.toUInt64 memState)
+    let (specs, tx) ← timed fun _ =>
+      (LeanSVM.Verify.txAccSpecs { accts := fun _ => none } (slotMetas n)
+        ((List.range (n / 4)).map fun i => ⟨i.toUInt64, 1, 2, 3⟩)).map fun sp =>
+          (sp.isDup, sp.dupIdx, sp.isSigner, sp.isWritable)
+    let good := cpy && set && specs == (List.range n).map (slotExpected n)
+    IO.println s!"bulk n={n} sysMemcpy={tc}ms sysMemset={ts}ms txAccSpecs={tx}ms ok={good}"
+    ok := (← check s!"bulk n={n} wrong copied / filled bytes or account slots" good) && ok
+    bulkTimes := bulkTimes.push (tc, ts, tx)
+  let (c4k, s4k, x4k) := bulkTimes[0]!
+  let (c32k, s32k, x32k) := bulkTimes[1]!
+  ok := (← check s!"sysMemcpy not linear: t(32K)={c32k}ms >= 12*t(4K)+200={linearBudgetMs c4k}ms"
+    (c32k < linearBudgetMs c4k)) && ok
+  ok := (← check s!"sysMemset not linear: t(32K)={s32k}ms >= 12*t(4K)+200={linearBudgetMs s4k}ms"
+    (s32k < linearBudgetMs s4k)) && ok
+  ok := (← check s!"txAccSpecs not linear: t(32K)={x32k}ms >= 12*t(4K)+200={linearBudgetMs x4k}ms"
+    (x32k < linearBudgetMs x4k)) && ok
   let mut times : Array (Nat × Nat) := #[]
   for labels in [4000, 8000, 16000, 32000] do
     let insns := jumpInsns labels

@@ -58,10 +58,14 @@ def memCopyBytes (mem : UInt64 → UInt8) (dst src : UInt64) (len : Nat) : UInt6
     let off := (a - dst).toNat
     if off < len then mem (src + UInt64.ofNat off) else mem a
 
+/-- Fill `len` bytes starting at `dst` with `v` inside a raw byte map `mem` (O(1) lookup). -/
+def memFillBytes (mem : UInt64 → UInt8) (dst : UInt64) (v : UInt8) (len : Nat) : UInt64 → UInt8 :=
+  fun a =>
+    if (a - dst).toNat < len then v else mem a
+
 /-- Zero `len` bytes starting at `dst` inside a raw byte map `mem` (O(1) lookup). -/
 def memZeroBytes (mem : UInt64 → UInt8) (dst : UInt64) (len : Nat) : UInt64 → UInt8 :=
-  fun a =>
-    if (a - dst).toNat < len then 0 else mem a
+  memFillBytes mem dst 0 len
 
 /-- Read `n` consecutive bytes starting at `addr` from a raw byte map `mem`. -/
 def memReadBytes (mem : UInt64 → UInt8) (addr : UInt64) : Nat → List UInt8
@@ -1630,9 +1634,19 @@ end SolanaM
 @[noinline] def sysLogComputeUnits (s : SvmState) : SvmStep Unit :=
   .ok () s
 
+/-- `a` is the byte `k` past `dst` exactly when its wrapping offset from `dst` is `k`. -/
+private theorem eq_add_ofNat_iff (a dst : UInt64) {k : Nat} (hk : k < 2 ^ 64) :
+    a = dst + UInt64.ofNat k ↔ (a - dst).toNat = k := by
+  have := a.toNat_lt
+  have := dst.toNat_lt
+  rw [← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat']
+  omega
+
 /-- Copy `len` bytes from `src` to `dst` via `sol_memcpy_(dst, src, len)`.
     Matches Agave `sol_memcpy_` (`SyscallError::CopyOverlapping`): traps/errors whenever
-    `len ≠ 0` and `[dst, dst + len)` overlaps `[src, src + len)`! -/
+    `len ≠ 0` and `[dst, dst + len)` overlaps `[src, src + len)`!
+    Ranges that do not wrap past `2^64` are copied as one `memCopyBytes` snapshot overlay (O(1) per
+    later read), a wrapping range keeps the byte-at-a-time `loop` (`sysMemcpy_eq_loop`). -/
 @[noinline] def sysMemcpy (dst src len : UInt64) (s : SvmState) : SvmStep Unit :=
   if len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat) then
     .err Err.invalidInstructionData s
@@ -1643,7 +1657,66 @@ end SolanaM
       | n + 1 =>
         let off := (len.toNat - (n + 1)).toUInt64
         loop n (st.writeU8 (dst + off) (st.readU8 (src + off)))
-    .ok () (loop len.toNat s)
+    if dst.toNat + len.toNat ≤ 2 ^ 64 && src.toNat + len.toNat ≤ 2 ^ 64 then
+      .ok () { s with mem := memCopyBytes s.mem dst src len.toNat }
+    else .ok () (loop len.toNat s)
+
+/-- On disjoint non-wrapping ranges the byte-at-a-time copy is the `memCopyBytes` snapshot overlay. -/
+private theorem sysMemcpy_loop_eq_overlay (dst src len : UInt64) (s : SvmState)
+    (hg : ¬(len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat)) = true)
+    (hDst : dst.toNat + len.toNat ≤ 2 ^ 64) (hSrc : src.toNat + len.toNat ≤ 2 ^ 64) :
+    sysMemcpy.loop dst src len len.toNat s = { s with mem := memCopyBytes s.mem dst src len.toNat } := by
+  have hd : len.toNat = 0 ∨ dst.toNat + len.toNat ≤ src.toNat ∨ src.toNat + len.toNat ≤ dst.toNat := by
+    by_cases hl : len = 0
+    · exact .inl (hl ▸ rfl)
+    · simp [hl] at hg
+      omega
+  have h : ∀ (n : Nat) (st : SvmState), n ≤ len.toNat → sysMemcpy.loop dst src len n st =
+      { st with mem := fun a => if len.toNat - n ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat
+          then st.mem (src + UInt64.ofNat (a - dst).toNat) else st.mem a } := by
+    intro n
+    induction n with
+    | zero =>
+      intro st _
+      have : ∀ a : UInt64, ¬ (len.toNat ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat) := by omega
+      simp [sysMemcpy.loop, this]
+    | succ n ih =>
+      intro st hn
+      rw [sysMemcpy.loop, ih _ (by omega)]
+      congr 1
+      funext a
+      have hk := eq_add_ofNat_iff a dst (k := len.toNat - (n + 1)) (Nat.lt_of_le_of_lt (Nat.sub_le ..) len.toNat_lt)
+      simp only [SvmState.writeU8, SvmState.readU8, beq_iff_eq, Nat.toUInt64, hk]
+      split
+      next hw =>
+        have hne : src + UInt64.ofNat (a - dst).toNat ≠ dst + UInt64.ofNat (len.toNat - (n + 1)) := by
+          rw [Ne, ← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_ofNat',
+            UInt64.toNat_ofNat']
+          omega
+        rw [ite_eq_right (fun h => absurd h hne), ite_eq_left (by omega)]
+      · split
+        next he => rw [ite_eq_left (by omega), he]
+        · rw [ite_eq_right (by omega)]
+  rw [h _ _ (Nat.le_refl _)]
+  unfold memCopyBytes
+  simp
+
+/-- **THEOREM (`sysMemcpy` = byte-at-a-time reference)**: the snapshot overlay never changes the
+    result of the original `sysMemcpy.loop` definition, for every `dst` / `src` / `len` / state. -/
+theorem sysMemcpy_eq_loop (dst src len : UInt64) (s : SvmState) :
+    sysMemcpy dst src len s =
+      if len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat) then
+        .err Err.invalidInstructionData s
+      else .ok () (sysMemcpy.loop dst src len len.toNat s) := by
+  unfold sysMemcpy
+  split
+  · rfl
+  next hg =>
+    split
+    next hw =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hw
+      rw [sysMemcpy_loop_eq_overlay dst src len s hg hw.1 hw.2]
+    · rfl
 
 /-- Overlapping ranges ALWAYS trap in `sysMemcpy`, matching Agave `sol_memcpy_` (`CopyOverlapping`). -/
 theorem sysMemcpy_overlap_traps (dst src len : UInt64) (s : SvmState)
@@ -1657,16 +1730,50 @@ theorem sysMemcpy_overlap_traps (dst src len : UInt64) (s : SvmState)
   have h2 : ¬(src.toNat + len.toNat ≤ dst.toNat) := by omega
   simp [hBne, h1, h2]
 
-/-- Fill `len` bytes at `dst` with `val` via `sol_memset_(dst, val, len)`. -/
+/-- Byte-at-a-time reference fill of `sol_memset_`: writes offsets `len - i .. len - 1` in order. -/
+def sysMemset.loop (dst val len : UInt64) (i : Nat) (st : SvmState) : SvmState :=
+  match i with
+  | 0 => st
+  | n + 1 =>
+    let off := (len.toNat - (n + 1)).toUInt64
+    sysMemset.loop dst val len n (st.writeU8 (dst + off) val.toUInt8)
+
+/-- Fill `len` bytes at `dst` with `val` via `sol_memset_(dst, val, len)`, as one `memFillBytes`
+    overlay (O(1) per later read, exact also when `[dst, dst + len)` wraps: `sysMemset_eq_loop`). -/
 @[noinline] def sysMemset (dst val len : UInt64) (s : SvmState) : SvmStep Unit :=
-  let rec loop (i : Nat) (st : SvmState) : SvmState :=
-    match i with
-    | 0 => st
-    | n + 1 =>
-      let off := (len.toNat - (n + 1)).toUInt64
-      loop n (st.writeU8 (dst + off) val.toUInt8)
   if dst == 0 && len != 0 then .err Err.invalidInstructionData s
-  else .ok () (loop len.toNat s)
+  else .ok () { s with mem := memFillBytes s.mem dst val.toUInt8 len.toNat }
+
+/-- **THEOREM (`sysMemset` = byte-at-a-time reference)**: the `memFillBytes` overlay is exactly the
+    result of the original `sysMemset.loop` definition, for every `dst` / `val` / `len` / state. -/
+theorem sysMemset_eq_loop (dst val len : UInt64) (s : SvmState) :
+    sysMemset dst val len s =
+      if dst == 0 && len != 0 then .err Err.invalidInstructionData s
+      else .ok () (sysMemset.loop dst val len len.toNat s) := by
+  have h : ∀ (n : Nat) (st : SvmState), n ≤ len.toNat → sysMemset.loop dst val len n st =
+      { st with mem := fun a => if len.toNat - n ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat
+          then val.toUInt8 else st.mem a } := by
+    intro n
+    induction n with
+    | zero =>
+      intro st _
+      have : ∀ a : UInt64, ¬ (len.toNat ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat) := by omega
+      simp [sysMemset.loop, this]
+    | succ n ih =>
+      intro st hn
+      rw [sysMemset.loop, ih _ (by omega)]
+      congr 1
+      funext a
+      have hk := eq_add_ofNat_iff a dst (k := len.toNat - (n + 1)) (Nat.lt_of_le_of_lt (Nat.sub_le ..) len.toNat_lt)
+      simp only [SvmState.writeU8, beq_iff_eq, Nat.toUInt64, hk]
+      split
+      · rw [ite_eq_left (by omega)]
+      · split
+        · rw [ite_eq_left (by omega)]
+        · rw [ite_eq_right (by omega)]
+  rw [h _ _ (Nat.le_refl _)]
+  unfold sysMemset memFillBytes
+  simp
 
 /-- Pure byte-wise lexicographic comparison matching Solana `sol_memcmp_`:
     scans `remaining` bytes starting at `offset`, returning `(lhs - rhs : UInt32)` (the exact

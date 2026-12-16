@@ -187,7 +187,7 @@ theorem memIsZero32_iff_readPubkey (s : SvmState) (p : UInt64) :
 theorem memZeroBytes_outside (mem : UInt64 → UInt8) (dst x : UInt64) (len : Nat)
     (hdst : dst.toNat + len ≤ 2 ^ 64) (hx : ¬ inSpanNat dst len x) :
     memZeroBytes mem dst len x = mem x := by
-  unfold memZeroBytes
+  unfold memZeroBytes memFillBytes
   have hge : ¬ (x - dst).toNat < len := by
     intro hlt
     apply hx
@@ -206,7 +206,7 @@ theorem memZeroBytes_outside (mem : UInt64 → UInt8) (dst x : UInt64) (len : Na
 theorem memZeroBytes_inside (mem : UInt64 → UInt8) (dst x : UInt64) (len : Nat)
     (hx : inSpanNat dst len x) :
     memZeroBytes mem dst len x = 0 := by
-  unfold memZeroBytes
+  unfold memZeroBytes memFillBytes
   unfold inSpanNat at hx
   have hlt : (x - dst).toNat < len := by
     rw [u64_sub_toNat_noWrap hx.1]; omega

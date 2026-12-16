@@ -741,8 +741,8 @@ theorem memset_call (dst val len a4 a5 : UInt64) (m : UInt64 → UInt8) (md : Sv
   have hM := memset_loop_meta dst val len len.toNat (SvmState.ofMemMeta m md)
   by_cases hc : (dst == 0 && len != 0) = true
   · have hp : dst = 0 ∧ ¬ len = 0 := by simpa using hc
-    simp [solanaSyscallSem, sysMemset, hp.1, hp.2]
-  · simp only [solanaSyscallSem, sysMemset, hc]
+    simp [solanaSyscallSem, sysMemset_eq_loop, hp.1, hp.2]
+  · simp only [solanaSyscallSem, sysMemset_eq_loop, hc]
     simp only [Bool.false_eq_true, ite_false]
     rw [hM]
     simp [SvmState.toMeta_ofMemMeta]

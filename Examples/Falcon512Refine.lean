@@ -34,10 +34,11 @@
   Public-key decoding is in `Examples/Falcon512DecodeRefine.lean` (`decodePk_refines`),
   signature decoding in `Examples/Falcon512SigRefine.lean` (`sigPhase_refines`), the
   Keccak-f[1600] permutation in `Examples/Falcon512KeccakRefine.lean` (`permute_spec`), and the
-  SHAKE256 absorb in `Examples/Falcon512ShakeRefine.lean` (`absorbPhase_spec`).
+  SHAKE256 absorb in `Examples/Falcon512ShakeRefine.lean` (`absorbPhase_spec`), and the
+  SHAKE256 squeeze behind HashToPoint in `Examples/Falcon512SqueezeRefine.lean`
+  (`squeeze_spec`).
 
-  Planned (not yet done): the SHAKE256 squeeze loop behind HashToPoint, and the final
-  composition for the entrypoint.
+  Planned (not yet done): the final composition for the entrypoint.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

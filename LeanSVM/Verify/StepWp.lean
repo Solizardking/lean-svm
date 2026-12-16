@@ -332,6 +332,128 @@ elab "wp_run" : tactic => do
       restoreState s0
       throwError "wp_run: could not discharge StepWp goal"
     setGoals rest
+/-! #### Opt-in progress-preserving tactics (issue #88, item 1)
+
+The strict tactics above retain their existing behavior. These tactics commit
+deterministic structural steps, then run the existing leaf solver transactionally.
+They leave residual goals for the caller rather than claiming success at closing
+them. The worklist has a shared visit budget; Lean's normal heartbeat limit
+still applies to individual elaboration operations.
+-/
+
+initialize registerTraceClass `svm.wp
+
+private def progressRule (g : MVarId) (lem : Name) : TacticM (Option (List MVarId)) := do
+  let st ← saveState
+  try
+    let gs ← g.apply (mkConst lem)
+    trace[svm.wp] "applied {lem}"
+    return some gs
+  catch _ =>
+    restoreState st
+    return none
+
+private def progressStep (wp : Bool) (g : MVarId) : TacticM (Option (List MVarId)) := do
+  let tgt ← g.withContext do return (← instantiateMVars (← g.getType)).consumeMData
+  -- A successful assumption may close the goal without producing children.
+  if ← g.assumptionCore then return some []
+  if tgt.isAppOfArity ``And 2 then
+    return ← progressRule g ``And.intro
+  if tgt.isForall then
+    let st ← saveState
+    try
+      let (fv, g') ← g.intro1P
+      let g' ← g'.withContext do
+        if let some (_, lhs, rhs) := (← instantiateMVars (← fv.getType)).consumeMData.eq? then
+          if lhs.isFVar || rhs.isFVar then
+            if let some g'' ← observing? (Meta.subst g' fv) then
+              return g''
+        return g'
+      trace[svm.wp] "introduced binder"
+      return some [g']
+    catch _ =>
+      restoreState st
+      return none
+  if wp && tgt.isAppOfArity ``StepWp 5 then
+    let m := (tgt.getArg! 1).consumeMData.headBeta
+    -- A syntactically identified combinator has a designated rule.
+    for (fn, ar, lem) in combRules do
+      if m.isAppOfArity fn ar then
+        return ← progressRule g lem
+    let cands ← g.withContext (getStepWpMatches (← getEnv) m)
+    -- Do not commit to an ambiguous registry match. Leave the whole VC.
+    if cands.size == 1 then return ← progressRule g cands[0]!
+    return none
+  -- The strict waterfall may assign metavariables before reporting failure.
+  -- Only retain the assignments if the entire leaf was closed.
+  let st ← saveState
+  try
+    if ← tryWaterfallGoal 8 g then return some []
+  catch _ => pure ()
+  restoreState st
+  return none
+
+private def progressWorklist (wp : Bool) :
+    Nat → List MVarId → Array MVarId → TacticM (List MVarId)
+  | 0, pending, stuck => return stuck.toList ++ pending
+  | _ + 1, [], stuck => return stuck.toList
+  | fuel + 1, g :: pending, stuck => do
+    if ← g.isAssigned then
+      progressWorklist wp fuel pending stuck
+    else
+      setGoals [g]
+      match ← progressStep wp g with
+      | some children => progressWorklist wp fuel (children ++ pending) stuck
+      | none =>
+        g.withContext do
+          trace[svm.wp] "residual goal: {← g.getType}"
+        progressWorklist wp fuel pending (stuck.push g)
+
+private def runProgress (wp : Bool) : TacticM Unit := do
+  match ← getGoals with
+  | [] => throwError "no goals"
+  | g :: rest =>
+    setGoals [g]
+    if wp then
+      let tgt ← g.withContext do return (← instantiateMVars (← g.getType)).consumeMData
+      if tgt.isAppOf ``Triple then
+        evalTactic (← `(tactic| rw [← StepWp_iff_triple]))
+    let pending ← getGoals
+    let residual ← progressWorklist wp 128 pending #[]
+    let goals ← (residual ++ rest).filterM fun sg => return !(← sg.isAssigned)
+    setGoals goals
+    trace[svm.wp] "{residual.length} residual worklist entries"
+
+ /-- Normalize and attempt leaf proofs while retaining unsolved VCs. -/
+elab "svm_waterfall_progress" : tactic => runProgress false
+
+/-- Step through unambiguous WP rules; retain unsolved VCs and sibling goals. -/
+elab "wp_run_progress" : tactic => runProgress true
+
+/-- The strict tactic cannot close the whole conjunction; the opt-in tactic
+    should discharge True and leave exactly the classical proposition. -/
+theorem test_waterfall_progress (p : Prop) : True ∧ (p ∨ ¬ p) := by
+  fail_if_success svm_waterfall
+  svm_waterfall_progress
+  exact Classical.em p
+
+/-- The opt-in tactic should retain the pure rule and the introduced binders
+    even when the remaining proposition needs a manual proof. -/
+theorem test_wp_run_progress (p : Prop) :
+    StepWp (SolanaM.pure ()) (fun _ => True) (fun _ _ => True ∧ (p ∨ ¬ p))
+      (fun _ _ => False) := by
+  fail_if_success wp_run
+  wp_run_progress
+  exact Classical.em p
+
+/-- Existing sibling goals must not be consumed by the progress tactic. -/
+theorem test_progress_sibling (p q : Prop) (hq : q) :
+    (True ∧ (p ∨ ¬ p)) ∧ q := by
+  constructor
+  · svm_waterfall_progress
+    exact Classical.em p
+  · exact hq
+
 end TacticEngine
 /-! ### 3. Regression Tests, Custom `@[step_wp]` Rule & Heartbeat Check -/
 private def handlerFeeStamp (ptr val : UInt64) : SolanaM UInt64 := do

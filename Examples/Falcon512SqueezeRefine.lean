@@ -58,7 +58,7 @@ def Cagree (s : SvmState) (scr : UInt64) (acc : List Nat) : Prop :=
 
 /-- Frame of the sampler: only `C` and the metadata words change. -/
 def SFrame (s s' : SvmState) (scr : UInt64) : Prop :=
-  ∀ x, ¬ inSpanNat (scr + C_OFF) 4096 x → ¬ inSpanNat (scr + META_OFF) 48 x → s'.mem x = s.mem x
+  ∀ x, ¬ inSpanNat (scr + C_OFF) 4096 x → ¬ inSpanNat (scr + (META_OFF + M_CNT)) 8 x → s'.mem x = s.mem x
 
 theorem app_get (acc r : List Nat) (i : Nat) (hi : i < acc.length) : (acc ++ r)[i]! = acc[i]! := by
   rw [getElem!_pos (acc ++ r) i (by simp; omega), getElem!_pos acc i hi, List.getElem_append_left hi]
@@ -86,8 +86,8 @@ theorem SFrame_RB (s s' : SvmState) (scr : UInt64) (hm : scr.toNat + 27904 ≤ 2
   have eC : (scr + C_OFF).toNat = scr.toNat + 8192 := by
     have h0 : C_OFF.toNat = 8192 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
-  have eM : (scr + META_OFF).toNat = scr.toNat + 21504 := by
-    have h0 : META_OFF.toNat = 21504 := rfl
+  have eM : (scr + (META_OFF + M_CNT)).toNat = scr.toNat + 21528 := by
+    have h0 : (META_OFF + M_CNT).toNat = 21528 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
   apply hf <;> unfold inSpanNat <;> simp only [ha, eC, eM] <;> omega
 
@@ -116,8 +116,8 @@ theorem sampleBlock_spec (scr : UInt64) (hm : scr.toNat + 27904 ≤ 2 ^ 64) :
   have eC : (scr + C_OFF).toNat = scr.toNat + 8192 := by
     have h0 : C_OFF.toNat = 8192 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
-  have eM : (scr + META_OFF).toNat = scr.toNat + 21504 := by
-    have h0 : META_OFF.toNat = 21504 := rfl
+  have eM : (scr + (META_OFF + M_CNT)).toNat = scr.toNat + 21528 := by
+    have h0 : (META_OFF + M_CNT).toNat = 21528 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
   have eMC : (scr + (META_OFF + M_CNT)).toNat = scr.toNat + 21528 := by
     have h0 : (META_OFF + M_CNT).toNat = 21528 := rfl
@@ -270,8 +270,8 @@ theorem stOf_SFrame (s s' : SvmState) (scr : UInt64) (hm : scr.toNat + 27904 ≤
   have eC : (scr + C_OFF).toNat = scr.toNat + 8192 := by
     have h0 : C_OFF.toNat = 8192 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
-  have eM : (scr + META_OFF).toNat = scr.toNat + 21504 := by
-    have h0 : META_OFF.toNat = 21504 := rfl
+  have eM : (scr + (META_OFF + M_CNT)).toNat = scr.toNat + 21528 := by
+    have h0 : (META_OFF + M_CNT).toNat = 21528 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
   have key : ∀ i, i < 25 → lane s' scr i = lane s scr i := fun i hi =>
     lane_frame s s' scr hm i hi (fun x hx => hf x (by unfold inSpanNat; rw [eC]; omega)
@@ -292,8 +292,8 @@ theorem RCHeld_SFrame (s s' : SvmState) (scr : UInt64) (hm : scr.toNat + 27904 �
   have eC : (scr + C_OFF).toNat = scr.toNat + 8192 := by
     have h0 : C_OFF.toNat = 8192 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
-  have eM : (scr + META_OFF).toNat = scr.toNat + 21504 := by
-    have h0 : META_OFF.toNat = 21504 := rfl
+  have eM : (scr + (META_OFF + M_CNT)).toNat = scr.toNat + 21528 := by
+    have h0 : (META_OFF + M_CNT).toNat = 21528 := rfl
     rw [UInt64.toNat_add, h0]; exact Nat.mod_eq_of_lt (by omega)
   rw [readU64_eq_of_memEqRange (s2 := s) (by rw [ha]; omega)]
   intro y hy; unfold inSpan at hy
@@ -334,7 +334,7 @@ theorem bind_ok {α : Type} (m : SolanaM Unit) (f : Unit → SolanaM α) (s s1 :
 
 /-- Frame of the whole squeeze: only `C`, the metadata words and the Keccak state block change. -/
 def SqFrame (s s' : SvmState) (scr : UInt64) : Prop :=
-  ∀ x, ¬ inSpanNat (scr + C_OFF) 4096 x → ¬ inSpanNat (scr + META_OFF) 48 x →
+  ∀ x, ¬ inSpanNat (scr + C_OFF) 4096 x → ¬ inSpanNat (scr + (META_OFF + M_CNT)) 8 x →
     ¬ inSpanNat (scr + ST_OFF) 456 x → s'.mem x = s.mem x
 
 theorem take_toArray_get (l : List Nat) (i : Nat) (hi : i < 512) (hl : 512 ≤ l.length) :

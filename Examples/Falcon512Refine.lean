@@ -1,7 +1,7 @@
 /-
   Examples.Falcon512Refine
   Refinement of the on-chain Falcon-512 verifier's memory-level loops against the pure
-  reference `LeanSVM.Falcon512` / `LeanSVM.NttCorrect` (work in progress).
+  reference `LeanSVM.Falcon512` / `LeanSVM.NttCorrect`.
 
   Done: `ctInner_spec` — running the program's Cooley–Tukey butterfly loop `ctInner` on any
   `SvmState` whose `u64` array (at scratch offset `base`, 512 words) holds reduced values
@@ -36,11 +36,10 @@
   Keccak-f[1600] permutation in `Examples/Falcon512KeccakRefine.lean` (`permute_spec`), and the
   SHAKE256 absorb in `Examples/Falcon512ShakeRefine.lean` (`absorbPhase_spec`), and the
   SHAKE256 squeeze behind HashToPoint in `Examples/Falcon512SqueezeRefine.lean`
-  (`squeeze_spec`). The entrypoint composition is under way in
+  (`squeeze_spec`). The entrypoint segments are composed in
   `Examples/Falcon512EntryRefine.lean` (`hashPhase_spec`: copy, zero, absorb and squeeze;
-  `arithPhase_spec`: tables, NTTs, product and `‖s₁‖²`).
-
-  Planned (not yet done): the end-to-end entrypoint statement.
+  `arithPhase_spec`: tables, NTTs, product and `‖s₁‖²`), and the end-to-end soundness theorem
+  is `entrypoint_sound` in `Examples/Falcon512EndToEnd.lean`.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

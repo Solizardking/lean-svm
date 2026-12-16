@@ -4,9 +4,12 @@
   top of `ConstructiveChainAuto` (`LocalTxSetup`, `LocalStepPost`, `ConstructiveLocalTrace`), for any `AgavePolicy`:
     1. `ExitStep`: a `LocalStepPost` with its successful run (a `LocalStepPost` alone cannot tell a commit from the
        rollback of a failed run). `exists_agave_step_of_run` is the one-shot bundle (`S.toLocal` for a `ChainTxSetup`).
-    2. `ExitTrace`: the inductive closure of `ExitStep`s and slot advances, which no rolled-back run extends.
+    2. `ExitTrace`: the inductive closure of `ExitStep`s, other policy-authorized (`P.Signed sg`) successful runs
+       (`commit`, e.g. the lamport-writing steps of `ConstructiveTokenOpsAuto`) and slot advances. Every base
+       transaction constructor enforces `P.Signed sg` and a successful `run` (no rolled-back run extends it).
        `toLocal` is its `ConstructiveLocalTrace`, `untouched` the unchanged view of every non-dirty key.
-    3. Tactics `svm_transport_local` and `svm_exit_chain [p₁, …, pₙ]` (stepping reuses `svm_fwd`/`svm_chain_fwd`).
+    3. Tactics `svm_transport_local` (also through any `T.exit` bridge to an `ExitTrace`) and
+       `svm_exit_chain [p₁, …, pₙ]` (stepping reuses `svm_fwd`/`svm_chain_fwd`).
     4. `delayed_exit`/`DelayedExit`: `request → advanceSlot → withdraw` as one `ProgramAgaveTrace`.
     5. `crank_chain`: an invariant-carrying fold over a `List CrankTx` threading every `LocalTxSetup`.
     6. Self-test on a mock clock-gated exit program, with the soundness and tactic regressions.
@@ -78,13 +81,20 @@ theorem exists_exit_step_of_txExecution (S : LocalTxSetup c ms sg ix pid) (signe
 
 /-! ### 2. Exit traces -/
 
-/-- Committed transactions (`dirty` and `touched` keys) and slot advances. Only `step` commits, from an `ExitStep`. -/
+/-- Committed transactions (`dirty` and `touched` keys) and slot advances. Only `step` (a data-only `ExitStep`) and
+    `commit` commit. `commit` is the same policy-checked step as `constructive_local_step` (`signed` and the
+    successful `run` of this very transaction) with a caller-proved footprint: `shape` and the clean `view`. -/
 inductive ExitTrace (P : AgavePolicy) (pid : Pubkey) (prog : SvmProgram) :
     (dirty touched : List Pubkey) → (c c' : Chain) → Prop where
   | refl {c : Chain} : ExitTrace P pid prog [] [] c c
   | step {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {S : LocalTxSetup c ms sg ix pid}
       {dirty : List (Fin ms.length)} {t : SvmState} (p : ExitStep P pid prog S dirty t) :
       ExitTrace P pid prog (metaKeys ms dirty) (ms.map TxAccMeta.key) c (commitTx c ms sg t)
+  | commit {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {S : LocalTxSetup c ms sg ix pid}
+      {ds : List Pubkey} {t : SvmState} (signed : P.Signed sg) (run : prog ACC_MEM_LO S.slots.sPre = .ok () t)
+      (shape : ∀ k, AcctShape (c.acctOrEmpty k) ((commitTx c ms sg t).acctOrEmpty k))
+      (view : ∀ k ∉ ds, (commitTx c ms sg t).acctOrEmpty k = c.acctOrEmpty k) :
+      ExitTrace P pid prog ds (ms.map TxAccMeta.key) c (commitTx c ms sg t)
   | wait {ds ks : List Pubkey} {c₀ c : Chain} {slot : UInt64} (h : ExitTrace P pid prog ds ks c₀ c)
       (hs : c.slot.toNat ≤ slot.toNat) : ExitTrace P pid prog ds ks c₀ (advanceSlot c slot)
   | trans {ds ds' ks ks' : List Pubkey} {c₀ c c₂ : Chain} (h : ExitTrace P pid prog ds ks c₀ c)
@@ -97,6 +107,8 @@ theorem ExitTrace.toLocal {ds ks : List Pubkey} {c c' : Chain} :
     ExitTrace P pid prog ds ks c c' → ConstructiveLocalTrace P pid prog ks c c'
   | .refl => .refl
   | .step p => p.chain
+  | .commit (S := S) signed run shape _ =>
+    ⟨.single (AgaveConstructiveStep.target_of_ok S.slots signed run), Nat.le_refl _, fun _ => lookup_of_not_meta, shape⟩
   | .wait h hs => have l := h.toLocal
     ⟨l.trace.trans (.single (.tick hs rfl)), Nat.le_trans l.slotLe hs, l.lookup, l.shape⟩
   | .trans h g => h.toLocal.trans g.toLocal
@@ -108,6 +120,7 @@ theorem ExitTrace.untouched {ds ks : List Pubkey} {c c' : Chain} :
     ExitTrace P pid prog ds ks c c' → ∀ k ∉ ds, c'.acctOrEmpty k = c.acctOrEmpty k
   | .refl, _, _ => rfl
   | .step p, k, n => p.view k n
+  | .commit _ _ _ view, k, n => view k n
   | .wait h _, k, n => h.untouched k n
   | .trans h g, k, n => (g.untouched k (n ∘ List.mem_append_right _)).trans (h.untouched k (n ∘ List.mem_append_left _))
   | .widen h dsub _, k, n => h.untouched k (n ∘ dsub k)
@@ -141,7 +154,9 @@ macro "svm_exit_chain" " [" ps:term,+ "]" : tactic => do
 
 open Lean Meta in
 /-- A proof of the `LocalTxSetup` proposition `goal`: a hypothesis, or a setup found behind a slot advance, step or
-    trace ending at the goal's chain. Chains are compared up to reducible unfolding, and `seen` holds the path. -/
+    trace ending at the goal's chain. A hypothesis of type `T ..` also counts through a bridge `T.exit` to an
+    `ExitTrace` (`DelayedExit.exit`, and downstream ones such as `ExitStepLamports.exit`, found by name at run time).
+    Chains are compared up to reducible unfolding, and `seen` holds the path. -/
 private partial def transportSetup (goal : Expr) (seen : List Expr) : MetaM Expr := do
   let goal := (← instantiateMVars goal).cleanupAnnotations
   let #[chain, ms, sg, ix, pid] := (if goal.isAppOf ``LocalTxSetup then goal.getAppArgs else #[])
@@ -154,7 +169,9 @@ private partial def transportSetup (goal : Expr) (seen : List Expr) : MetaM Expr
   if let some (c, slot) := chain.cleanupAnnotations.app2? ``advanceSlot then
     if let some S ← observing? (at_ c) then return ← mkAppM ``setup_tick #[S, slot]
   for h in hyps do
-    for path in [[], [``LocalStepPost.chain], [``ExitTrace.toLocal], [``ExitTrace.step, ``ExitTrace.toLocal]] do
+    let bridge := ((← whnfR (← inferType h)).getAppFn.constName?.map (· ++ `exit)).toList
+    for path in [[], [``LocalStepPost.chain], [``ExitTrace.toLocal], [``ExitTrace.step, ``ExitTrace.toLocal]] ++
+        bridge.map ([·, ``ExitTrace.toLocal]) do
       let some tr ← observing? (path.foldlM (fun e f => mkAppM f #[e]) h) | continue
       let ty ← whnfR (← inferType tr)
       let #[_, _, _, _, c₀, c₁] := (if ty.isAppOf ``ConstructiveLocalTrace then ty.getAppArgs else #[]) | continue
@@ -162,7 +179,8 @@ private partial def transportSetup (goal : Expr) (seen : List Expr) : MetaM Expr
       if let some S ← observing? (at_ c₀) then return ← mkAppM ``ConstructiveLocalTrace.setup #[tr, S]
   throwError "svm_transport_local: no setup, slot advance, step or trace in the context reaches{indentExpr goal}"
 
-/-- Close `LocalTxSetup c' ms sg ix pid` from a setup at an earlier chain, through slot advances, steps and traces. -/
+/-- Close `LocalTxSetup c' ms sg ix pid` from a setup at an earlier chain, through slot advances, steps, traces
+    and `T.exit` bridges. -/
 elab "svm_transport_local" : tactic => Lean.Elab.Tactic.withMainContext do
   Lean.Elab.Tactic.closeMainGoal `svm_transport_local (← transportSetup (← Lean.Elab.Tactic.getMainTarget) [])
 
@@ -365,6 +383,7 @@ example {ds ks : List Pubkey} (h : ExitTrace P pid (fun _ => SolanaM.fail 1) ds 
   induction h with
   | refl => rfl
   | step p => exact nomatch p.run
+  | commit _ run => exact nomatch run
   | wait _ _ ih => exact ih
   | trans _ _ ih₁ ih₂ => exact ih₂.trans ih₁
   | widen _ _ _ ih => exact ih
@@ -376,6 +395,12 @@ example (x : LocalTxSetup c ms sg ix pid) (_bad : ExitTrace P pid prog [] [] c�
   have h := x
   svm_transport_local
   trivial
+
+/-- `svm_transport_local` crosses a whole `DelayedExit` through its `DelayedExit.exit` bridge. -/
+example {S₁ : LocalTxSetup c ms₁ sg₁ ix₁ pid} (_D : DelayedExit P pid prog S₁ d₁ ms₂ sg₂ ix₂ d₂ slot t₁ t₂)
+    (_x : LocalTxSetup c ms sg ix pid) :
+    LocalTxSetup (commitTx (advanceSlot (commitTx c ms₁ sg₁ t₁) slot) ms₂ sg₂ t₂) ms sg ix pid := by
+  svm_transport_local
 
 /-- `svm_exit_chain` widens one real step from `[ticket]` to `[ticket, vault]`, also as a `ConstructiveLocalTrace`. -/
 example {foreign : Pubkey} {S : LocalTxSetup c M [user] ix pid} (p : ExitStep P pid exitProg S [⟨0, slot!⟩] t) :

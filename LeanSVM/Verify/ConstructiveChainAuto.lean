@@ -699,7 +699,17 @@ theorem constructive_local_step_of_txExecution (S : LocalTxSetup c metas signers
   obtain ⟨⟨⟩, t, cert, post⟩ := exec
   exact ⟨t, constructive_local_step S signed cert.run (cert.mem.weaken footprint) writable, post⟩
 
-private theorem shape_of_readbacks {n : Nat} {b : TxSlotBundle c metas signers ix progId n}
+/-- Preserve the exact database entry of any key absent from the meta list. -/
+theorem lookup_of_not_meta {key : Pubkey} (out : key ∉ metas.map TxAccMeta.key) :
+    (commitTx c metas signers t).accts key = c.accts key := by
+  apply commitTx_readOnly_eq
+  apply Bool.eq_false_iff.mpr
+  intro hw
+  obtain ⟨m, hm, h⟩ := List.any_eq_true.mp hw
+  exact out (List.mem_map.mpr ⟨m, hm, beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).1⟩)
+
+/-- Owner, executable bit and data length of every account survive a commit whose written slots read back. -/
+theorem shape_of_readbacks {n : Nat} {b : TxSlotBundle c metas signers ix progId n}
     {written : List (Fin n)} (view : CleanView b written t) (reads : ∀ i ∈ written, SlotReadback b t i)
     (key : Pubkey) : AcctShape (c.acctOrEmpty key) ((commitTx c metas signers t).acctOrEmpty key) := by
   by_cases hk : key ∈ dirtyKeys b written
@@ -727,12 +737,8 @@ theorem shape (key : Pubkey) : AcctShape (c.acctOrEmpty key) ((commitTx c metas 
 omit p in
 /-- Preserve the exact database entry of any key absent from the meta list. -/
 theorem lookup (_post : LocalStepPost P progId prog S dirty t) {key : Pubkey} (out : key ∉ metas.map TxAccMeta.key) :
-    (commitTx c metas signers t).accts key = c.accts key := by
-  apply commitTx_readOnly_eq
-  apply Bool.eq_false_iff.mpr
-  intro hw
-  obtain ⟨m, hm, h⟩ := List.any_eq_true.mp hw
-  exact out (List.mem_map.mpr ⟨m, hm, beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).1⟩)
+    (commitTx c metas signers t).accts key = c.accts key :=
+  lookup_of_not_meta out
 
 /-- A database witness and its exact decoded record. The slot can have been absent at input. -/
 theorem readStruct {i : Fin metas.length} (hw : metaIsWritable metas (S.slots.key i) = true)

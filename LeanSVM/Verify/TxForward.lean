@@ -1368,7 +1368,8 @@ private partial def placeSpan (hx : Expr) (span target : Expr) : TacticM Expr :=
   let h ← Term.exprToSyntax hx
   if ← trySolve g (← `(tactic| first
     | exact Or.inr $h
-    | exact Or.inl (by svm_wire_arith)
+    | (left
+       svm_wire_arith)
     | (right; first | svm_dirty_sub | solve_by_elim))) then
     return ← instantiateMVars proof
   if let some reduced ← unfoldDefinition? span then

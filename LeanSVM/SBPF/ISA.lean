@@ -340,14 +340,14 @@ def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : 
       let tPc ← findLabel target
       let delta : Int := (tPc : Int) - ((curPc + 1 : Nat) : Int)
       if delta < -32768 || delta > 32767 then
-        throw s!"jump offset out of Int16 range for label {target}: {delta}"
+        throw s!"jump offset out of Int16 range for label {target}: {delta} (at slot {curPc}, total slots {pc})"
       buf := pushRawInsn buf 0x05 0 0 (Int16.ofInt delta) 0
       curPc := curPc + 1
     | .jccReg cond dst src target =>
       let tPc ← findLabel target
       let delta : Int := (tPc : Int) - ((curPc + 1 : Nat) : Int)
       if delta < -32768 || delta > 32767 then
-        throw s!"branch offset out of Int16 range for label {target}: {delta}"
+        throw s!"branch offset out of Int16 range for label {target}: {delta} (at slot {curPc}, total slots {pc})"
       let opc := jmpBaseOpc cond ||| 0x0d -- BPF_JMP | BPF_X
       buf := pushRawInsn buf opc dst.idx src.idx (Int16.ofInt delta) 0
       curPc := curPc + 1
@@ -355,7 +355,7 @@ def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : 
       let tPc ← findLabel target
       let delta : Int := (tPc : Int) - ((curPc + 1 : Nat) : Int)
       if delta < -32768 || delta > 32767 then
-        throw s!"branch offset out of Int16 range for label {target}: {delta}"
+        throw s!"branch offset out of Int16 range for label {target}: {delta} (at slot {curPc}, total slots {pc})"
       let opc := jmpBaseOpc cond ||| 0x05 -- BPF_JMP | BPF_K
       buf := pushRawInsn buf opc dst.idx 0 (Int16.ofInt delta) imm.toUInt32
       curPc := curPc + 1

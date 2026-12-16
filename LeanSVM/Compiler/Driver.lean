@@ -15,6 +15,7 @@ import LeanSVM.Compiler.Validate
 import LeanSVM.Compiler.SpillSafe
 import LeanSVM.Compiler.ProgramRefinement
 import LeanSVM.SBPF.ISA
+import LeanSVM.SBPF.LongBranch
 import LeanSVM.SBPF.ELF
 
 namespace LeanSVM.Compiler
@@ -84,7 +85,7 @@ def compileEntrypoint (env : Environment) (entryName : Name) (opts : CompileOpti
     allInsns := allInsns ++ generateFuncCodeWithAlloc hf hc.alloc
     maxStack := max maxStack hc.alloc.totalStackBytes
     totalSpills := totalSpills + hc.alloc.spillCount
-  let insns := SBPF.peepholeOptimize allInsns
+  let insns := SBPF.relaxLongBranches (SBPF.peepholeOptimize allInsns)
   validateSbpfProgram entryName.toString insns prog.rodata.size
   let alloc : AllocResult := { entryAlloc with totalStackBytes := maxStack, spillCount := totalSpills }
   let helperCount := optProg.helpers.size

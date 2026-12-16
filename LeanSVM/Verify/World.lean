@@ -317,7 +317,8 @@ def serializeTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
       (idxs.find? fun i => p == accPtr ACC_MEM_LO specs i + ABI.accLamportsOffset).bind fun i =>
         match specs[i]? with
         | some spec => if spec.isDup then none else some (spec.isSigner != 0, spec.isWritable != 0)
-        | none => none }
+        | none => none
+    callerSlotOrigDataLens := origDataLensOfSpecs ACC_MEM_LO (txAccSpecs c metas signers) }
 
 /-! #### Soundness Theorems for `serializeTx`: `ValidSerializedInput` & Signer Unforgeability -/
 
@@ -957,12 +958,41 @@ private theorem commitAcctsGo_keysConsistent (allMetas : List TxAccMeta)
     over-approximation that propagates both `progId`-owned state and CPI-mutated writable
     accounts (SPL Token v1, System Program, external matchers), while `sysInvokeSignedC` enforces
     Agave's ownership/lamport rules on callees and programs establish `WritesWithin` their own
-    accounts + CPI targets. -/
+    accounts + CPI targets.
+
+    Note (Issue #81): Agave (`svm/src/transaction_processor.rs:1188-1199`) runs a post-transaction
+    rent-state verification (`InsufficientFundsForRent`) rejecting transactions that leave a writable
+    account rent-paying unless it was already rent-paying without growing data, losing lamports, or
+    changing owner. Omitting that check in `commitTx` is a model-loose over-approximation (preserving
+    universal commit-safety invariants) while `RentStateTransitionValid` captures the exact Agave rule. -/
 def commitTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (sPost : SvmState) : Chain :=
   let specs := txAccSpecs c metas signers
   { c with
     accts := commitAcctsGo metas specs sPost 0 metas specs c.accts
     keysConsistent := commitAcctsGo_keysConsistent metas specs sPost 0 metas specs c.accts c.keysConsistent }
+
+/-- Agave `Rent::minimum_balance(dataLen)` for standard `exemptionThreshold = 2.0`:
+    `(128 + dataLen) * lamportsPerByteYear * 2` (`890,880` for 0B, `904,800` for 2B,
+    `2,039,280` for 165B at mainnet `3480`). -/
+def rentExemptMinBalance (r : RentSysvar) (dataLen : Nat) : Nat :=
+  (128 + dataLen) * r.lamportsPerByteYear.toNat * 2
+
+/-- Executable Agave post-transaction rent-state transition check (`rent_calculator.rs:96-186`
+    and SIMD-392 `transaction_account_state_info.rs:75-89`).
+    Returns `true` iff `pre ↦ post` avoids `InsufficientFundsForRent`: `post.lamports = 0`,
+    `post` is rent-exempt (`post.lamports ≥ rentExemptMinBalance r post.data.size`), or `pre`
+    was already nonzero and neither shrunk lamports, grew data, nor changed owner. -/
+def rentStateTransitionValid (r : RentSysvar) (pre post : ChainAcct) : Bool :=
+  post.lamports == 0 ||
+  decide (rentExemptMinBalance r post.data.size ≤ post.lamports.toNat) ||
+  (pre.lamports > 0 &&
+   decide (post.data.size ≤ pre.data.size) &&
+   post.owner == pre.owner &&
+   post.lamports ≥ pre.lamports)
+
+/-- Prop-level Agave post-transaction rent-state transition validity. -/
+def RentStateTransitionValid (r : RentSysvar) (pre post : ChainAcct) : Prop :=
+  rentStateTransitionValid r pre post = true
 
 /-- Read-only accounts (and accounts absent from `metas`) are NEVER modified by `commitTx`. -/
 theorem commitTx_readOnly_eq (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
@@ -1093,10 +1123,12 @@ inductive ChainStep (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat)
       (hSlot : c.slot.toNat ≤ c'.slot.toNat) :
       ChainStep progId entrypoint isOffCurve isProgPda allowedSigners c c'
@@ -1112,25 +1144,29 @@ theorem externalTx_pda_vault_non_debit
       a.isInitSplTokenV1 →
       ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
       (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+      (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
       ∃ a', c'.accts k = some a' ∧
         a'.isInitSplTokenV1 ∧
         a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
         a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+        a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
         a.splAmount.toNat ≤ a'.splAmount.toNat)
     {vaultKey : Pubkey} {a : ChainAcct}
     (hVault : c.accts vaultKey = some a)
     (hInit : a.isInitSplTokenV1)
     (hOff : isOffCurve a.splOwner)
     (hPda : isProgPda a.splOwner)
-    (hNoDel : a.splDelegateOpt = 0) :
+    (hNoDel : a.splDelegateOpt = 0)
+    (hNoClose : a.splCloseAuthOpt = 0) :
     ∃ a', c'.accts vaultKey = some a' ∧
       a'.isInitSplTokenV1 ∧
       a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
       a'.splDelegateOpt = 0 ∧
+      a'.splCloseAuthOpt = 0 ∧
       a.splAmount.toNat ≤ a'.splAmount.toNat := by
-  rcases hSplAuth vaultKey a hVault hInit (Or.inl ⟨hOff, hPda⟩) (Or.inl hNoDel) with
-    ⟨a', hEq, hInit', hMint, hOwn, hDelOpt, _, hBal⟩
-  exact ⟨a', hEq, hInit', hMint, hOwn, by rw [hDelOpt, hNoDel], hBal⟩
+  rcases hSplAuth vaultKey a hVault hInit (Or.inl ⟨hOff, hPda⟩) (Or.inl hNoDel) (Or.inl hNoClose) with
+    ⟨a', hEq, hInit', hMint, hOwn, hDelOpt, _, hClsOpt, _, hBal⟩
+  exact ⟨a', hEq, hInit', hMint, hOwn, by rw [hDelOpt, hNoDel], by rw [hClsOpt, hNoClose], hBal⟩
 
 /-- Arbitrary finite multi-transaction trace over the persistent Account-Database `Chain`. -/
 inductive ChainTrace (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
@@ -1187,10 +1223,12 @@ theorem chainTrace_preserves {progId : Pubkey} {entrypoint : Ptr → SolanaM Uni
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat) →
       c.slot.toNat ≤ c'.slot.toNat →
       Inv c')
@@ -1278,7 +1316,7 @@ theorem vaultLedger_of_splTransferChecked_credit
     (hProg : isSplTokenV1Inv s.mem inv)
     (hLen : inv.dataLen ≥ 10)
     (hOp : s.mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos s.mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler s.mem inv = (0, s'.mem))
     (hDstVault : dst.dataPtr = AccountView.dataPtr vaultTok)
     (hNotSelf : memEq32 s.mem src.keyPtr dst.keyPtr = false)
@@ -1289,7 +1327,7 @@ theorem vaultLedger_of_splTransferChecked_credit
     (hRest : VaultLedgerTrace vaultTok s' s2 ts) :
     VaultLedgerTrace vaultTok s s2 (.credit (memReadU64 s.mem (inv.dataPtr + 1)) :: ts) := by
   have hSpec := defaultCpiHandler_splTransferChecked_ok s.mem s'.mem inv src mint dst auth rest
-    hProg hLen hOp hInfos hOk
+    hProg hLen hOp hResolved hOk
   have ⟨hNoOv, _, hDstUpd, _⟩ := hSpec.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
     hNotSelf hNonNat hDisj hSrcNW hDstNW
   refine VaultLedgerTrace.creditStep (s1 := s') ?_ ?_ hRest
@@ -1305,7 +1343,7 @@ theorem vaultLedger_of_splTransferChecked_debit
     (hProg : isSplTokenV1Inv s.mem inv)
     (hLen : inv.dataLen ≥ 10)
     (hOp : s.mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos s.mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler s.mem inv = (0, s'.mem))
     (hSrcVault : src.dataPtr = AccountView.dataPtr vaultTok)
     (hNotSelf : memEq32 s.mem src.keyPtr dst.keyPtr = false)
@@ -1316,7 +1354,7 @@ theorem vaultLedger_of_splTransferChecked_debit
     (hRest : VaultLedgerTrace vaultTok s' s2 ts) :
     VaultLedgerTrace vaultTok s s2 (.debit (memReadU64 s.mem (inv.dataPtr + 1)) :: ts) := by
   have hSpec := defaultCpiHandler_splTransferChecked_ok s.mem s'.mem inv src mint dst auth rest
-    hProg hLen hOp hInfos hOk
+    hProg hLen hOp hResolved hOk
   have hBal := hSpec.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
   have ⟨_, hSrcUpd, _, _⟩ := hSpec.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
     hNotSelf hNonNat hDisj hSrcNW hDstNW

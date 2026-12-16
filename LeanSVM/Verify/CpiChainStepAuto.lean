@@ -49,7 +49,7 @@ theorem CalleeContract.of_write_windows {C : CalleeContract} {caller : Pubkey} {
   refine ⟨contract _ _ _ success admitted, ?_⟩
   intro p mode high writable clean
   obtain ⟨info, member, allowed⟩ := List.any_eq_true.mp writable
-  exact (clean (cover _ _ _ admitted info member p mode high allowed)).elim
+  exact (clean (cover _ _ _ admitted info (cpiActiveInfos_mem member) p mode high allowed)).elim
 
 /-- The two projections interpret the caller and callee's joint persistent state at the transaction boundaries.
 The transition proof consumes the wire postcondition independently of any transaction or invariant. -/
@@ -152,6 +152,9 @@ structure Bindings (C : CalleeContract) (b : TxSlotBundle c ms sg ix caller n) (
   authority : ∀ u, q.Wire s u → ∀ info, cpiMetaInfo u.mem ((q.call s).inv u) C.authorityMeta = some info →
     cpiInfoKey u.mem info = C.authority ∧
       (cpiCallerPrivileges ((q.call s).inv u).callerSlotPrivileges u.mem info).1 = false
+  authoritySlot : ∀ u, q.Wire s u → ∃ info,
+    cpiMetaInfo u.mem ((q.call s).inv u) C.authorityMeta = some info ∧
+    AgaveAuto.CpiCallerSlotMatch u.mem ((q.call s).inv u) info.keyPtr info false
   pre : ∀ u, q.Wire s u → C.Pre u.mem ((q.call s).inv u)
 
 theorem Bindings.header {q : SignedInvoke} {s a} (site : q.Bindings C b s) (ha : a ∈ q.program :: q.views) :
@@ -166,7 +169,26 @@ theorem admitted {q : SignedInvoke} {s u t : SvmState} (site : q.Bindings C b s)
   have key := (wire.programKey (site.header List.mem_cons_self) layout.room.2).trans site.target
   obtain ⟨m, idx, signer⟩ := site.signer
   rw [← wire.metas] at idx
-  obtain ⟨info, resolved, rights⟩ := resolveMeta ok.privileges idx
+  obtain ⟨info0, resolved0, slot0⟩ := site.authoritySlot u wire
+  obtain ⟨info, resolved, rights⟩ := resolveMeta ok.privileges idx (Or.inr ⟨info0, resolved0⟩)
+    (fun info' hInfo' => by
+      rw [resolved0] at hInfo'
+      obtain rfl := Option.some.inj hInfo'
+      have hKeyEq : memReadPubkey u.mem info0.keyPtr = memReadPubkey u.mem m.pubkeyPtr := by
+        have hFound : resolveCpiInfo u.mem ((q.call s).inv u) m.pubkeyPtr = some info0 := by
+          simpa [cpiMetaInfo, idx] using resolved0
+        exact (cpi_find_some_mem_and_key _ _ _ _ hFound).2
+      have hFn : (fun (c : CpiCallerSlot) => memEq32 u.mem c.info.keyPtr m.pubkeyPtr) =
+          (fun c => memEq32 u.mem c.info.keyPtr info0.keyPtr) := by
+        funext c
+        exact Bool.eq_iff_iff.mpr ((memEq32_iff_memReadPubkey u.mem c.info.keyPtr m.pubkeyPtr).trans
+          (by rw [← hKeyEq, ← memEq32_iff_memReadPubkey u.mem c.info.keyPtr info0.keyPtr]))
+      rcases slot0 with hNil | ⟨cs, hCs, hEx, hPriv⟩
+      · exact Or.inl hNil
+      · refine Or.inr ⟨cs, ?_, hEx, hPriv⟩
+        unfold cpiCallerSlotLookup at hCs ⊢
+        rw [hFn]
+        exact hCs)
   obtain ⟨auth, outer⟩ := site.authority u wire info resolved
   have seeds := (rights.signer signer).resolve_left (by
     rw [outer]
@@ -418,7 +440,7 @@ private structure MarketLayout (mem : Memory) (inv : CpiInvocation) (info : CpiA
   fit : 0 < info.dataLen.toNat
   endPtr : info.dataPtr.toNat + info.dataLen.toNat ≤ 2 ^ 64
   separate : ¬ inSpan info.lamportsPtr 8 info.dataPtr
-  canonical : ∀ other ∈ inv.infos, cpiMetaAllowsWrite mem inv other = true → other = info
+  canonical : ∀ other ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv other = true → other = info
   spans : ∀ p, STACK_MEM_HI.toNat ≤ p.toNat →
     (inSpanNat info.ownerPtr 32 p ∨ inSpanNat (info.infoPtr + 16) 8 p ∨
       inSpanNat (info.lamportsPtr + 8) 8 p ∨ inSpanNat info.dataPtr info.dataLen.toNat p ∨
@@ -485,7 +507,7 @@ private theorem marketFaithful (core authority caller : Pubkey) :
     exact ((by simpa using byte : commitCpiCalleeWritable mem inv t info.dataPtr = _).trans
       (marketPublished marshal layout.payload ((calleeEntryOfProgram_ok0_iff ..).mp run))).symm
   · intro p _mode high _ clean
-    have outside (j : CpiAccountInfo) (hj : j ∈ inv.infos) (hw : cpiMetaAllowsWrite mem inv j = true) :
+    have outside (j : CpiAccountInfo) (hj : j ∈ cpiInfoPool inv) (hw : cpiMetaAllowsWrite mem inv j = true) :
         ¬ (inSpanNat j.ownerPtr 32 p ∨ inSpanNat (j.infoPtr + 16) 8 p ∨
           inSpanNat (j.lamportsPtr + 8) 8 p ∨ inSpanNat j.dataPtr j.dataLen.toNat p ∨
           inSpan j.lamportsPtr 8 p) := by

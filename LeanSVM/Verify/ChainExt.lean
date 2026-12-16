@@ -196,8 +196,8 @@ theorem cpiCalleeIsWritable_implies_cpiMetaAllowsWrite (mem : UInt64 → UInt8)
     cases hGet : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => simp [hGet] at h
     | some m =>
-      rw [hGet] at h
-      exact list_any_of_getElem? hGet h
+      simp only [Bool.false_eq_true, ↓reduceIte, hGet, Bool.and_eq_true] at h
+      exact h.2
   | true =>
     simp only [hBad, ↓reduceIte] at h
     cases h
@@ -478,8 +478,14 @@ theorem defaultCpiHandler_satisfies_cpiPolicy (progId : Pubkey) :
       memReadU64 mem (inv.progKeyPtr + 8) == 0xac79ebce46e1cbd9 &&
       memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
       memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = false := hTokF
-  simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hOk
-  cases hOk
+  cases hR : resolveDefaultCpiInfos mem inv with
+  | none =>
+    rw [hR] at hOk
+    cases hOk
+  | some resolved =>
+    rw [hR] at hOk
+    simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hOk
 
 /-- Lift SPL Token v1 `TransferChecked` directly to ANY `CpiPolicy progId h`! -/
 theorem cpiPolicy_splTransferChecked_ok {progId : Pubkey} {h : VerifyCpiHandler}
@@ -672,7 +678,14 @@ theorem defaultCpiHandler_satisfies_cpiPolicyAgaveStrict (progId : Pubkey) :
         memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
         memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = false :=
       splProgMatch_eq_false_of_not_spl hNotSpl
-    simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hRes; cases hRes
+    cases hR : resolveDefaultCpiInfos mem inv with
+    | none =>
+      rw [hR] at hRes
+      cases hRes
+    | some resolved =>
+      rw [hR] at hRes
+      simp only [hSysF', hTokF', Bool.false_eq_true, ↓reduceIte] at hRes
+      cases hRes
 
 /-- Lift SPL Token v1 or System Program calls directly from `CpiPolicyAgave progId h` to `defaultCpiHandler`. -/
 theorem cpiPolicyAgave_agree_default {progId : Pubkey} {h : VerifyCpiHandler}
@@ -820,9 +833,11 @@ def AgaveExternalEffects (progId : Pubkey) (isOffCurve : IsOffCurvePda)
   (∀ k a, c.accts k = some a → a.isInitSplTokenV1 →
     ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
     (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+    (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
     ∃ a', c'.accts k = some a' ∧ a'.isInitSplTokenV1 ∧
       a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
       a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+      a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
       a.splAmount.toNat ≤ a'.splAmount.toNat) ∧
   c.slot.toNat ≤ c'.slot.toNat
 
@@ -927,10 +942,12 @@ inductive ExtendedChainStep (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat)
       (hSlot : c.slot.toNat ≤ c'.slot.toNat) :
       ExtendedChainStep progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas c c'
@@ -1017,10 +1034,12 @@ theorem extendedChainTrace_preserves_of_handler
         a.isInitSplTokenV1 →
         ExternalCannotSign isOffCurve isProgPda allowedSigners a.splOwner →
         (a.splDelegateOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splDelegate) →
+        (a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth) →
         ∃ a', c'.accts k = some a' ∧
           a'.isInitSplTokenV1 ∧
           a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
           a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+          a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
           a.splAmount.toNat ≤ a'.splAmount.toNat) →
       c.slot.toNat ≤ c'.slot.toNat →
       Inv c')

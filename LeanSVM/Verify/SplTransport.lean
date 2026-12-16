@@ -15,20 +15,29 @@ def TailMeta (s t : SvmState) : Prop :=
   t.txDataAllocated = s.txDataAllocated ∧
   t.callerSlotPrivileges = s.callerSlotPrivileges ∧
   t.cpiBaselineMem = s.cpiBaselineMem ∧
-  t.linkedCalleeProgs = s.linkedCalleeProgs
+  t.linkedCalleeProgs = s.linkedCalleeProgs ∧
+  t.callerSlotOrigDataLens = s.callerSlotOrigDataLens ∧
+  ∀ acc mustBeNonExec,
+    AgaveAuto.CallerSlotConsistent s acc mustBeNonExec →
+      AgaveAuto.CallerSlotConsistent t acc mustBeNonExec
 
-theorem TailMeta.refl (s : SvmState) : TailMeta s s := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+theorem TailMeta.refl (s : SvmState) : TailMeta s s := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ h => h⟩
 
 theorem TailMeta.trans {s t u : SvmState} (h1 : TailMeta s t) (h2 : TailMeta t u) : TailMeta s u :=
   ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, h2.2.2.1.trans h1.2.2.1, h2.2.2.2.1.trans h1.2.2.2.1,
-    h2.2.2.2.2.1.trans h1.2.2.2.2.1, h2.2.2.2.2.2.trans h1.2.2.2.2.2⟩
+    h2.2.2.2.2.1.trans h1.2.2.2.2.1, h2.2.2.2.2.2.1.trans h1.2.2.2.2.2.1,
+    h2.2.2.2.2.2.2.1.trans h1.2.2.2.2.2.2.1,
+    fun acc m h => h2.2.2.2.2.2.2.2 acc m (h1.2.2.2.2.2.2.2 acc m h)⟩
 
 /-- A state differing only in memory and stack pointer keeps the CPI metadata. -/
-theorem TailMeta.of_plain {s t : SvmState} (h : ∃ m sp, t = { s with mem := m, stackSp := sp }) :
+theorem TailMeta.of_plain {s t : SvmState} (h : ∃ m sp, t = { s with mem := m, stackSp := sp })
+    (hSlots : ∀ acc mustBeNonExec,
+      AgaveAuto.CallerSlotConsistent s acc mustBeNonExec →
+        AgaveAuto.CallerSlotConsistent t acc mustBeNonExec) :
     TailMeta s t := by
   obtain ⟨m, sp, e⟩ := h
   subst e
-  exact TailMeta.refl _
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hSlots⟩
 
 /-- Account-window reads of `t` agree with `s` on the five SPL CPI accounts. -/
 theorem acct_reads {s t : SvmState} {tp qv qm dt au : AccountView}
@@ -139,9 +148,13 @@ theorem transfer_transport_core {s t : SvmState} {tp qv qm dt au : AccountView} 
       credit := bD.symm ▸ I.credit
       baseline := fun h => absurd h (by simp [hB])
       directMode := by
-        rw [M.2.2.2.2.2]
+        rw [M.2.2.2.2.2.1]
         exact I.directMode
-      callerSlots := fun a ha => ca a (I.callerSlots a ha) }
+      callerSlots := fun a ha => ca a (I.callerSlots a ha)
+      sourceSlotOk := M.2.2.2.2.2.2.2 qv true I.sourceSlotOk
+      mintSlotOk := M.2.2.2.2.2.2.2 qm false I.mintSlotOk
+      destSlotOk := M.2.2.2.2.2.2.2 dt true I.destSlotOk
+      authSlotOk := M.2.2.2.2.2.2.2 au false I.authSlotOk }
 
 /-- Transport the SPL transfer contract across a state that kept the five account windows and the
 CPI metadata, with no baseline snapshot and no linked callee (drop-in form, `hLinked` is redundant,
@@ -174,7 +187,8 @@ theorem reamount
     I.destInitialized, I.sourceMint, I.destMint, I.sourceNonNative, I.destNonNative,
     I.sourceAuthority, I.noMatchingDelegate, I.distinct, I.mintDistinct, I.srcMintDistinct,
     I.authCanonical, I.balanceDisjoint, I.srcDstDisjoint, I.srcMintDisjoint, I.dstMintDisjoint,
-    debit, credit, I.baseline, I.directMode, I.callerSlots⟩
+    debit, credit, I.baseline, I.directMode, I.callerSlots,
+    I.sourceSlotOk, I.mintSlotOk, I.destSlotOk, I.authSlotOk⟩
 
 end LeanSVM.Verify.SplTransport
 

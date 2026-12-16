@@ -1,5 +1,6 @@
 import LeanSVM.Compiler.CertificateEncoding
 import LeanSVM.Compiler.OptimizeEndToEnd
+import LeanSVM.Compiler.LowerCertificate
 
 /-!
 Version 1 canonical binary compiler artifacts. Record fields follow declaration order,
@@ -192,6 +193,133 @@ def encodeFuncCert (fc : FuncCert) : ByteArray := artifact 3 (funcCert fc)
 def encodeAllocCerts (entryCert : FuncCert) (helperCerts : List FuncCert) : ByteArray :=
   artifact 4 (funcCert entryCert ++ list funcCert helperCerts)
 
+open LowerSource LowerSemantics LowerCertificate
+
+private def name : Lean.Name → Bytes
+  | .anonymous => [0]
+  | .str p s => tagged 1 [name p, string s]
+  | .num p n => tagged 2 [name p, nat n]
+
+private def lit : MonoLit → Bytes
+  | .nat n => tagged 0 [nat n]
+  | .uint8 v => tagged 1 [[v]]
+  | .uint16 v => tagged 2 [fixed 2 v.toNat]
+  | .uint32 v => tagged 3 [u32 v]
+  | .uint64 v => tagged 4 [u64 v]
+  | .bool b => tagged 5 [boolean b]
+  | .unit => [6]
+
+private def atom : MonoAtom → Bytes
+  | .var v => tagged 0 [nat v]
+  | .lit v => tagged 1 [lit v]
+  | .erased => [2]
+
+private def rhs : MonoRhs → Bytes
+  | .atom a => tagged 0 [atom a]
+  | .ctor t args => tagged 1 [nat t, list atom args]
+  | .proj i v => tagged 2 [nat i, nat v]
+  | .app f args => tagged 3 [name f, list atom args]
+  | .externCall s args => tagged 4 [string s, list atom args]
+
+mutual
+private def code : MonoCode → Bytes
+  | .letBind v r b => tagged 0 [nat v, rhs r, code b]
+  | .jp j ps jb b => tagged 1 [nat j, list nat ps, code jb, code b]
+  | .jmp j args => tagged 2 [nat j, list atom args]
+  | .cases v alts d => tagged 3 [nat v, alternatives alts, defaultCode d]
+  | .ret v => tagged 4 [nat v]
+  | .unreach => [5]
+private def alternatives : List (Nat × List MonoVar × MonoCode) → Bytes
+  | [] => [0]
+  | (t, ps, b) :: rest => tagged 1 [nat t, list nat ps, code b, alternatives rest]
+private def defaultCode : Option MonoCode → Bytes
+  | none => [0]
+  | some b => tagged 1 [code b]
+end
+
+private def decl (d : MonoDecl) : Bytes := name d.name ++ list nat d.params ++ code d.body
+
+/-- Versioned structural source and immutable rodata, retaining declaration and table order. -/
+def encodeMonoSource (p : MonoProgram) (ro : MonoRodata) : ByteArray :=
+  artifact 5 (name p.entry ++ list decl p.decls ++ list (pair u64 blob) ro)
+
+mutual
+private def varRep : VarRep → Bytes
+  | .reg r => tagged 0 [nat r]
+  | .boolReg r => tagged 6 [nat r]
+  | .constScalar v => tagged 1 [u64 v]
+  | .constNat n => tagged 2 [nat n]
+  | .erased => [3]
+  | .ctorTag t fs => tagged 4 [nat t, varReps fs]
+  | .joinedStep t p => tagged 5 [nat t, nat p]
+  | .joinedPair t x y => tagged 7 [nat t, nat x, nat y]
+  | .joinedStruct t ok e => tagged 8 [nat t, varRep ok, nat e]
+  | .unitAny => tagged 9 []
+private def varReps : List VarRep → Bytes
+  | [] => [0]
+  | f :: fs => tagged 1 [varRep f, varReps fs]
+end
+
+private def decodeNat : Bytes → Nat
+  | [] => 0
+  | b :: bs => if b.toNat < 128 then b.toNat else b.toNat - 128 + 128 * decodeNat bs
+
+private theorem decodeNat_nat (n : Nat) : decodeNat (nat n) = n := by
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    rw [nat]
+    split
+    next hn =>
+      have hsmall : n < 256 := by omega
+      simp [decodeNat, Nat.mod_eq_of_lt hsmall, hn]
+    next hn =>
+      have hmod : n % 128 < 128 := Nat.mod_lt _ (by decide)
+      have hsmall : n % 128 + 128 < 256 := by omega
+      have hlarge : ¬n % 128 + 128 < 128 := by omega
+      have hdiv : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
+      simp only [decodeNat, UInt8.toNat_ofNat_of_lt' hsmall, ite_eq_right hlarge]
+      rw [ih (n / 128) hdiv]
+      omega
+
+/-- The Bool encoding retains the complete virtual register number. -/
+theorem boolReg_encoding_injective (r s : VReg) :
+    varRep (.boolReg r) = varRep (.boolReg s) ↔ r = s := by
+  constructor
+  · intro h
+    have he : nat r = nat s := by simpa [varRep, tagged] using h
+    have hd := congrArg decodeNat he
+    simpa only [decodeNat_nat] using hd
+  · intro h
+    rw [h]
+
+/-- Bool and scalar representations have distinct canonical constructor tags. -/
+theorem boolReg_encoding_ne_reg (r s : VReg) : varRep (.boolReg r) ≠ varRep (.reg s) := by
+  intro h
+  have hh := congrArg List.head? h
+  simp [varRep, tagged] at hh
+
+private def rule : LowerRule → Bytes
+  | .val => [0] | .layout => [1] | .scalar => [2] | .arith => [3]
+  | .mem => [4] | .syscall => [5] | .rodata => [6] | .control => [7] | .ret => [8]
+  | .zeroFold => [9] | .inline => [10] | .helperCall => [11] | .helperRet => [12]
+  | .argPack => [13] | .fallibleRet => [14] | .arithDiamond => [15]
+
+private def kont : KontMode → Bytes
+  | .direct site => tagged 0 [option (pair nat nat) site]
+  | .loop site dsts => tagged 1 [option (pair nat nat) site, list nat dsts]
+
+private def node (n : LowerNode) : Bytes :=
+  nat n.id ++ code n.srcCode ++ option string n.irLoc.helperLabel? ++
+    nat n.irLoc.blockId ++ nat n.irLoc.stmtIdx ++ list (pair nat varRep) n.varMap ++
+    list (pair nat nat) n.jpMap ++ option nat n.callDepth? ++ rule n.rule ++
+    list nat n.succs ++ kont n.kont
+
+private def helper (h : HelperBinding) : Bytes := name h.declName ++ string h.helperLabel ++ nat h.entryNode
+
+/-- Versioned structural lowering graph, including source code, representations and continuations. -/
+def encodeLowerCert (c : LowerCert) : ByteArray :=
+  artifact 6 (array node c.nodes ++ nat c.entry ++ array helper c.helpers)
+
 /-- SHA-256 of canonical instruction bytes. -/
 def hashInsns (insns : Array SBPF.Insn) : ByteArray := CertificateSHA256.sha256 (encodeInsns insns)
 
@@ -301,3 +429,6 @@ end LeanSVM.Compiler.CertificateCanonical
 open Lean Elab Command in
 #eval show CommandElabM Unit from
   liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertificateCanonical.")
+
+#print axioms LeanSVM.Compiler.CertificateCanonical.boolReg_encoding_injective
+#print axioms LeanSVM.Compiler.CertificateCanonical.boolReg_encoding_ne_reg

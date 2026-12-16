@@ -698,6 +698,8 @@ theorem sysInvokeSignedC_ok0_elim
     (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
     ixPtr ≠ 0 ∧ infosLen ≤ 255 ∧ cpiPrivilegesValid s.mem inv = true ∧
     ∃ proposedMem : UInt64 → UInt8,
       s.cpiHandler s.mem inv = (0, proposedMem) ∧
@@ -717,7 +719,9 @@ theorem sysInvokeSignedC_ok0_elim
     simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hBad
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h
       cases h
     · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h
@@ -771,13 +775,13 @@ theorem sysInvokeSignedC_ok0_elim
                       !cpiCommittedWritebackOk s.mem proposedMem inv) = true := by
                     simp [hMode, hOk]
                   exact hCom this
-              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv inv.infos) = true
+              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv (cpiActiveInfos s.mem inv)) = true
               · simp only [inv, hDL, ↓reduceIte] at h
                 cases h
               · simp only [inv, hDL, Bool.false_eq_true, ↓reduceIte] at h
                 by_cases hOv : (s.txDataAllocated +
-                    cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos >
+                    cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) < s.txDataAllocated ||
+                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) >
                       MAX_TX_DATA_ALLOC) = true
                 · simp only [inv, hOv, ↓reduceIte] at h
                   cases h
@@ -788,8 +792,8 @@ theorem sysInvokeSignedC_ok0_elim
                     hBaseOk⟩
                   rw [← hs']
                   dsimp only
-                  rw [filterMap_any_contains_eq_cpiAddrWritable s.mem proposedMem inv inv.infos a
-                    (cpiModeOf s inv)]
+                  rw [filterMap_any_contains_eq_cpiAddrWritable s.mem proposedMem inv
+                    (cpiActiveInfos s.mem inv) a (cpiModeOf s inv)]
                   rfl
 
 /-- Universal frame lift through `sysInvokeSignedC`: if `proposedMem x = s.mem x`, then `s'.mem x = s.mem x`. -/
@@ -799,7 +803,9 @@ theorem sysInvokeSignedC_mem_eq_of_proposed_eq
     {x : UInt64}
     (hProp : ∀ proposedMem,
       s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) = (0, proposedMem) →
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+        s.callerSlotOrigDataLens) = (0, proposedMem) →
       proposedMem x = s.mem x) :
     s'.mem x = s.mem x := by
   obtain ⟨_, _, _, proposedMem, hCall, _, _, _, _, hMem, _⟩ :=
@@ -815,10 +821,14 @@ theorem sysInvokeSignedC_swap_handler
     (h2 : VerifyCpiHandler)
     (hAgree : s.cpiHandler s.mem
         (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) =
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+          s.callerSlotOrigDataLens) =
       h2 s.mem
         (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges))
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+          s.callerSlotOrigDataLens))
     (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen { s with cpiHandler := h2 } =
       .ok rc { s' with cpiHandler := h2 } := by
@@ -829,7 +839,9 @@ theorem sysInvokeSignedC_swap_handler
   · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h ⊢
       cases h
     · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h ⊢
@@ -844,9 +856,13 @@ theorem sysInvokeSignedC_swap_handler
           have hCall2 : h2 s.mem inv = (rc0, proposedMem) := hAgree.symm.trans hCall
           have hModeEq : cpiModeOf { s with cpiHandler := h2 }
               (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) =
+                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+                s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+                s.unixTimestamp s.rent s.callerSlotOrigDataLens) =
               cpiModeOf s (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) := rfl
+                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+                s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+                s.unixTimestamp s.rent s.callerSlotOrigDataLens) := rfl
           simp only [inv, hCall, hCall2] at h ⊢
           by_cases hRcNe : (rc0 != 0) = true
           · simp only [hRcNe, ↓reduceIte] at h ⊢
@@ -857,13 +873,13 @@ theorem sysInvokeSignedC_swap_handler
             · simp only [inv, hModeEq, hCom, ↓reduceIte] at h ⊢
               cases h
             · simp only [inv, hModeEq, hCom, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv inv.infos) = true
+              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv (cpiActiveInfos s.mem inv)) = true
               · simp only [inv, hDL, ↓reduceIte] at h ⊢
                 cases h
               · simp only [inv, hDL, Bool.false_eq_true, ↓reduceIte] at h ⊢
                 by_cases hOv : (s.txDataAllocated +
-                    cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos >
+                    cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) < s.txDataAllocated ||
+                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) >
                       MAX_TX_DATA_ALLOC) = true
                 · simp only [inv, hOv, ↓reduceIte] at h ⊢
                   cases h
@@ -877,10 +893,14 @@ theorem sysInvokeSignedC_swap_returnDataHandler
     (hRet2 : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8))
     (hAgree : s.cpiReturnDataHandler s.mem
         (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) =
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+          s.callerSlotOrigDataLens) =
       hRet2 s.mem
         (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges))
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+          s.callerSlotOrigDataLens))
     (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen { s with cpiReturnDataHandler := hRet2 } =
       .ok rc { s' with cpiReturnDataHandler := hRet2 } := by
@@ -891,7 +911,9 @@ theorem sysInvokeSignedC_swap_returnDataHandler
   · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid inv) = true
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
     · simp only [inv, hPriv, ↓reduceIte] at h ⊢
       cases h
     · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h ⊢
@@ -905,9 +927,13 @@ theorem sysInvokeSignedC_swap_returnDataHandler
         | mk rc0 proposedMem =>
           have hModeEq : cpiModeOf { s with cpiReturnDataHandler := hRet2 }
               (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) =
+                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+                s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+                s.unixTimestamp s.rent s.callerSlotOrigDataLens) =
               cpiModeOf s (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges) := rfl
+                s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+                s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+                s.unixTimestamp s.rent s.callerSlotOrigDataLens) := rfl
           simp only [inv, hCall] at h ⊢
           by_cases hRcNe : (rc0 != 0) = true
           · simp only [hRcNe, ↓reduceIte] at h ⊢
@@ -918,13 +944,13 @@ theorem sysInvokeSignedC_swap_returnDataHandler
             · simp only [inv, hModeEq, hCom, ↓reduceIte] at h ⊢
               cases h
             · simp only [inv, hModeEq, hCom, Bool.false_eq_true, ↓reduceIte] at h ⊢
-              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv inv.infos) = true
+              by_cases hDL : (!cpiDataLensValid s.mem proposedMem inv (cpiActiveInfos s.mem inv)) = true
               · simp only [inv, hDL, ↓reduceIte] at h ⊢
                 cases h
               · simp only [inv, hDL, Bool.false_eq_true, ↓reduceIte] at h ⊢
                 by_cases hOv : (s.txDataAllocated +
-                    cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
-                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos >
+                    cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) < s.txDataAllocated ||
+                    s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv (cpiActiveInfos s.mem inv) >
                       MAX_TX_DATA_ALLOC) = true
                 · simp only [inv, hOv, ↓reduceIte] at h ⊢
                   cases h
@@ -952,11 +978,14 @@ theorem sysInvokeSignedC_ok0_returnData_from_callee
   rcases hFrom with hEmpty | hPid
   · exact Or.inl hEmpty
   · right
+    have hPid' : s'.returnDataProgramId = memReadBytes s.mem
+        (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).progKeyPtr 32 := hPid
     have hBytes : s'.returnDataProgramId =
         pubkeyToBytes (readPubkey s
           (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
             s.callerProgramId s.txDataAllocated s.callerSlotPrivileges).progKeyPtr) := by
-      simpa [memReadBytes_32_eq_pubkeyToBytes] using hPid
+      simpa [memReadBytes_32_eq_pubkeyToBytes] using hPid'
     exact ⟨hBytes, by rw [hBytes]; exact pad32_eq_self rfl⟩
 
 theorem cpiMetaAllowsWrite_of_calleeWritable (mem : UInt64 → UInt8) (inv : CpiInvocation)
@@ -967,13 +996,17 @@ theorem cpiMetaAllowsWrite_of_calleeWritable (mem : UInt64 → UInt8) (inv : Cpi
   split at h
   · cases h
   · rename_i hok; simp only [hok, Bool.false_eq_true, ↓reduceIte]
+    dsimp only at h
     cases hm : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => rw [hm] at h; cases h
-    | some m => rw [hm] at h; exact List.any_eq_true.mpr ⟨m, List.mem_of_getElem? hm, h⟩
+    | some m =>
+      rw [hm] at h
+      simp only [Bool.and_eq_true] at h
+      exact h.2
 
 theorem cpiAddrWritable_of_owned_data (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (info : CpiAccountInfo) (a : UInt64)
-    (hMem : info ∈ inv.infos) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
+    (hMem : info ∈ cpiActiveInfos origMem inv) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
     (hOwn : memEq32 origMem info.ownerPtr inv.progKeyPtr = true)
     (hNWLen : info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat < 2 ^ 64)
     (hLenMax : info.dataLen ≤ MAX_ACCOUNT_DATA_LEN)
@@ -1002,7 +1035,7 @@ theorem cpiAddrWritable_of_owned_data (origMem proposedMem : UInt64 → UInt8) (
 
 theorem cpiAddrWritable_of_owned_dataLen (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (info : CpiAccountInfo) (a : UInt64)
-    (hMem : info ∈ inv.infos) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
+    (hMem : info ∈ cpiActiveInfos origMem inv) (hWrt : cpiMetaAllowsWrite origMem inv info = true)
     (hOwn : memEq32 origMem info.ownerPtr inv.progKeyPtr = true)
     (hIn : a - (info.lamportsPtr + 8) < 8) :
     cpiAddrWritable origMem proposedMem inv a = true := by
@@ -1492,9 +1525,19 @@ theorem cpiCalleeIsSigner_eq_false_of_metas_no_signer (mem : UInt64 → UInt8) (
     ∀ idx info, cpiCalleeIsSigner mem inv idx info = false := by
   intro idx info; unfold cpiCalleeIsSigner; split
   · rfl
-  · cases hm : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
+  · dsimp only
+    cases hm : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | none => rfl
-    | some m => simp [hNoMetaSig m (List.mem_of_getElem? hm)]
+    | some m =>
+      have hAnyF : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).any fun m' =>
+          m'.isSigner && memEq32 mem info.keyPtr m'.pubkeyPtr) = false := by
+        cases hAny : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).any fun m' =>
+            m'.isSigner && memEq32 mem info.keyPtr m'.pubkeyPtr
+        · rfl
+        · obtain ⟨m', hm', hAnd⟩ := List.any_eq_true.mp hAny
+          rw [hNoMetaSig m' hm'] at hAnd
+          cases hAnd
+      simp [hAnyF]
 
 private theorem splTransferStep_fails_no_pda_auth
     {mem : UInt64 → UInt8} {inv : CpiInvocation}
@@ -1519,7 +1562,7 @@ private theorem splTransferStep_fails_no_pda_auth
 private theorem defaultCpiHandler_splTransfer_eq_step
     {mem : UInt64 → UInt8} {inv : CpiInvocation} {src dst auth : CpiAccountInfo} {rest : List CpiAccountInfo}
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 9) (hOp : mem inv.dataPtr = 3)
-    (hInfos : inv.infos = src :: dst :: auth :: rest) :
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: dst :: auth :: rest)) :
     defaultCpiHandler mem inv = splTransferStep mem inv src dst auth 0 1 2 (memReadU64 mem (inv.dataPtr + 1)) := by
   have ⟨hNotSys, hIsTok⟩ := isSplTokenV1Inv_flags hProg
   have hLen1 : ¬ (inv.dataLen < 1) := fun hlt => by
@@ -1528,14 +1571,14 @@ private theorem defaultCpiHandler_splTransfer_eq_step
   have hLen9 : ¬ (inv.dataLen < 9) := fun hlt => by
     have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler splTransferStep
-  simp only [hNotSys, hIsTok, hLen1, hLen9, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hLen1, hLen9, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((3 : UInt8) == 3) = true by decide]
 
 private theorem defaultCpiHandler_splTransferChecked_elim_step
     {mem mem' : UInt64 → UInt8} {inv : CpiInvocation}
     {src mint dst auth : CpiAccountInfo} {rest : List CpiAccountInfo}
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 10) (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     splTransferStep mem inv src dst auth 0 2 3 (memReadU64 mem (inv.dataPtr + 1)) = (0, mem') := by
   have ⟨hNotSys, hIsTok⟩ := isSplTokenV1Inv_flags hProg
@@ -1545,7 +1588,7 @@ private theorem defaultCpiHandler_splTransferChecked_elim_step
   have hLen10 : ¬ (inv.dataLen < 10) := fun hlt => by
     have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hNotSys, hIsTok, hLen1, hLen10, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hLen1, hLen10, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((12 : UInt8) == 3) = false by decide, show ((12 : UInt8) == 12) = true by decide] at hOk
   by_cases hMintBad : (!memEq32 mem mint.ownerPtr inv.progKeyPtr || !(mint.dataLen == 82) ||
       mem (mint.dataPtr + 45) != 1 || mem (mint.dataPtr + 44) != mem (inv.dataPtr + 9) ||
@@ -1562,7 +1605,7 @@ theorem defaultCpiHandler_splTransfer_ok
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (src dst auth : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 9) (hOp : mem inv.dataPtr = 3)
-    (hInfos : inv.infos = src :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: dst :: auth :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     let amt := memReadU64 mem (inv.dataPtr + 1)
     cpiCalleeIsWritable mem inv 0 src = true ∧ cpiCalleeIsWritable mem inv 1 dst = true ∧
@@ -1585,7 +1628,7 @@ theorem defaultCpiHandler_splTransfer_ok
       memReadU64 mem' (src.dataPtr + 64) = memReadU64 mem (src.dataPtr + 64) - amt ∧
       memReadU64 mem' (dst.dataPtr + 64) = memReadU64 mem (dst.dataPtr + 64) + amt ∧
       ∀ x : UInt64, ¬ inSpan (src.dataPtr + 64) 65 x → ¬ inSpan (dst.dataPtr + 64) 8 x → mem' x = mem x) := by
-  rw [defaultCpiHandler_splTransfer_eq_step hProg hLen hOp hInfos] at hOk
+  rw [defaultCpiHandler_splTransfer_eq_step hProg hLen hOp hResolved] at hOk
   rcases splTransferStep_ok hOk with
     ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, _, h11, h12, h13, _, h14, h15⟩
   exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15⟩
@@ -1595,7 +1638,7 @@ theorem defaultCpiHandler_splTransferChecked_delZero_frame
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (src mint dst auth : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 10) (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem'))
     (hDel0 : memReadU32 mem (src.dataPtr + 72) = 0)
     (hNonNat : memReadU32 mem (src.dataPtr + 109) = 0)
@@ -1603,7 +1646,7 @@ theorem defaultCpiHandler_splTransferChecked_delZero_frame
     (hDstNW : (dst.dataPtr + 64).toNat + 8 ≤ 2 ^ 64) :
     memEq32 mem (src.dataPtr + 32) auth.keyPtr = true ∧
     (∀ x : UInt64, ¬ inSpan (src.dataPtr + 64) 8 x → ¬ inSpan (dst.dataPtr + 64) 8 x → mem' x = mem x) :=
-  (splTransferStep_ok (defaultCpiHandler_splTransferChecked_elim_step hProg hLen hOp hInfos hOk)).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  (splTransferStep_ok (defaultCpiHandler_splTransferChecked_elim_step hProg hLen hOp hResolved hOk)).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
     hDel0 hNonNat hSrcNW hDstNW
 
 /-- **General Frame for SPL `TransferChecked` (op = 12)** (valid even for native wSOL & delegated transfers!). -/
@@ -1611,7 +1654,7 @@ theorem defaultCpiHandler_splTransferChecked_general_frame
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (src mint dst auth : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 10) (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem'))
     (hSrcDNW : (src.dataPtr + 64).toNat + 65 ≤ 2 ^ 64)
     (hDstDNW : (dst.dataPtr + 64).toNat + 8 ≤ 2 ^ 64)
@@ -1621,7 +1664,7 @@ theorem defaultCpiHandler_splTransferChecked_general_frame
     (memEq32 mem (src.dataPtr + 32) auth.keyPtr = true ∨ memReadU32 mem (src.dataPtr + 72) = 1) ∧
     (∀ x : UInt64, ¬ inSpan (src.dataPtr + 64) 65 x → ¬ inSpan (dst.dataPtr + 64) 8 x →
       ¬ inSpan src.lamportsPtr 8 x → ¬ inSpan dst.lamportsPtr 8 x → mem' x = mem x) := by
-  have hs := splTransferStep_ok (defaultCpiHandler_splTransferChecked_elim_step hProg hLen hOp hInfos hOk)
+  have hs := splTransferStep_ok (defaultCpiHandler_splTransferChecked_elim_step hProg hLen hOp hResolved hOk)
   exact ⟨hs.2.2.2.2.2.2.2.2.2.2.1, hs.2.2.2.2.2.2.2.2.2.2.2.1,
     hs.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hSrcDNW hDstDNW hSrcLNW hDstLNW⟩
 
@@ -1630,7 +1673,8 @@ theorem defaultCpiHandler_splInitializeAccount3_frame_ok
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (acc mint : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv mem inv) (hLen : inv.dataLen ≥ 33) (hOp : mem inv.dataPtr = 18)
-    (hInfos : inv.infos = acc :: mint :: rest) (hNW : acc.dataPtr.toNat + 165 ≤ 2 ^ 64)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: mint :: rest))
+    (hNW : acc.dataPtr.toNat + 165 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     cpiCalleeIsWritable mem inv 0 acc = true ∧
     memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧ memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
@@ -1638,7 +1682,7 @@ theorem defaultCpiHandler_splInitializeAccount3_frame_ok
     mem (acc.dataPtr + 108) = 0 ∧ mem (mint.dataPtr + 45) = 1 ∧ mem' (acc.dataPtr + 108) = 1 ∧
     memReadU64 mem' (acc.dataPtr + 64) = 0 ∧ memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
     memReadU32 mem' (acc.dataPtr + 109) = 0 ∧ memEqOutside mem' mem (inSpanNat acc.dataPtr 165) := by
-  rcases defaultCpiHandler_splInitializeAccount3_ok mem mem' inv acc mint rest hProg hLen hOp hInfos hOk with
+  rcases defaultCpiHandler_splInitializeAccount3_ok mem mem' inv acc mint rest hProg hLen hOp hResolved hOk with
     ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hRest⟩
   rcases hRest hNW with ⟨hAmt, hDel, hNat, _, _, _, hFr⟩
   exact ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hAmt, hDel, hNat, hFr⟩
@@ -1648,28 +1692,30 @@ theorem defaultCpiHandler_splTransfer_fails_no_pda_auth
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (src dst auth : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv mem inv) (hOp : mem inv.dataPtr = 3)
-    (hInfos : inv.infos = src :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: dst :: auth :: rest))
     (hDel0 : memReadU32 mem (src.dataPtr + 72) = 0)
     (hNoAuth : memEq32 mem (src.dataPtr + 32) auth.keyPtr = true →
       (cpiCallerPrivileges inv.callerSlotPrivileges mem auth).1 = false ∧
       (inv.seedsLen = 0 ∨ cpiSignedBySeeds mem inv.callerProgramId auth.keyPtr inv.seedsPtr inv.seedsLen = false)) :
     defaultCpiHandler mem inv = (1, mem) := by
   by_cases hL9 : inv.dataLen ≥ 9
-  · rw [defaultCpiHandler_splTransfer_eq_step hProg hL9 hOp hInfos]
+  · rw [defaultCpiHandler_splTransfer_eq_step hProg hL9 hOp hResolved]
     exact splTransferStep_fails_no_pda_auth hDel0 hNoAuth
   · have ⟨hNotSys, hIsTok⟩ := isSplTokenV1Inv_flags hProg
     have hLt9 : inv.dataLen < 9 := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_le fun h => hL9 (UInt64.le_iff_toNat_le.mpr h))
     unfold defaultCpiHandler
-    simp only [hNotSys, hIsTok, hOp, hLt9, Bool.false_eq_true, ↓reduceIte,
+    simp only [hNotSys, hIsTok, hOp, hLt9, hResolved, Bool.false_eq_true, ↓reduceIte,
       show ((3 : UInt8) == 3) = true by decide]
-    split <;> rfl
+    split
+    · rfl
+    · rfl
 
 /-- **Unauthorized / Unmatched-PDA Protection for SPL `TransferChecked` (op = 12)**. -/
 theorem defaultCpiHandler_splTransferChecked_fails_no_pda_auth
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (src mint dst auth : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv mem inv) (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hDel0 : memReadU32 mem (src.dataPtr + 72) = 0)
     (hNoAuth : memEq32 mem (src.dataPtr + 32) auth.keyPtr = true →
       (cpiCallerPrivileges inv.callerSlotPrivileges mem auth).1 = false ∧
@@ -1677,7 +1723,7 @@ theorem defaultCpiHandler_splTransferChecked_fails_no_pda_auth
     defaultCpiHandler mem inv = (1, mem) := by
   have ⟨hNotSys, hIsTok⟩ := isSplTokenV1Inv_flags hProg
   unfold defaultCpiHandler
-  simp only [hNotSys, hIsTok, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((12 : UInt8) == 3) = false by decide, show ((12 : UInt8) == 12) = true by decide]
   by_cases hL1 : inv.dataLen < 1
   · simp [hL1]
@@ -1699,7 +1745,7 @@ theorem defaultCpiHandler_splTransferChecked_fails_offCurve_no_seeds
     (isOffCurve : IsOffCurvePda) (s : SvmState) (inv : CpiInvocation)
     (src mint dst auth : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSplTokenV1Inv s.mem inv) (hOp : s.mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos s.mem inv = some (src :: mint :: dst :: auth :: rest))
     (hDel0 : memReadU32 s.mem (src.dataPtr + 72) = 0)
     (hOff : isOffCurve (readPubkey s (src.dataPtr + 32)))
     (hOnCurveSigners : (cpiCallerPrivileges inv.callerSlotPrivileges s.mem auth).1 = true →
@@ -1708,7 +1754,7 @@ theorem defaultCpiHandler_splTransferChecked_fails_offCurve_no_seeds
       cpiSignedBySeeds s.mem inv.callerProgramId auth.keyPtr inv.seedsPtr inv.seedsLen = false) :
     defaultCpiHandler s.mem inv = (1, s.mem) :=
   defaultCpiHandler_splTransferChecked_fails_no_pda_auth s.mem inv src mint dst auth rest
-    hProg hOp hInfos hDel0 fun hEq => by
+    hProg hOp hResolved hDel0 fun hEq => by
       have hPkEq := (memEq32_iff_readPubkey s (src.dataPtr + 32) auth.keyPtr).mp hEq
       have hNotSig : (cpiCallerPrivileges inv.callerSlotPrivileges s.mem auth).1 = false := by
         cases hs : (cpiCallerPrivileges inv.callerSlotPrivileges s.mem auth).1
@@ -1723,7 +1769,7 @@ theorem defaultCpiHandler_systemTransfer_frame_ok
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (src dst : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSystemProgInv mem inv) (hLen : inv.dataLen ≥ 12) (hOp : memReadU32 mem inv.dataPtr = 2)
-    (hInfos : inv.infos = src :: dst :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: dst :: rest))
     (hDisj : spansDisjoint src.lamportsPtr 8 dst.lamportsPtr 8)
     (hSrcNW : src.lamportsPtr.toNat + 8 ≤ 2 ^ 64) (hDstNW : dst.lamportsPtr.toNat + 8 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
@@ -1735,7 +1781,7 @@ theorem defaultCpiHandler_systemTransfer_frame_ok
     memReadU64 mem' src.lamportsPtr = memReadU64 mem src.lamportsPtr - amt ∧
     memReadU64 mem' dst.lamportsPtr = memReadU64 mem dst.lamportsPtr + amt ∧
     memEqOutside mem' mem (fun x => inSpan src.lamportsPtr 8 x ∨ inSpan dst.lamportsPtr 8 x) := by
-  rcases defaultCpiHandler_systemTransfer_ok mem mem' inv src dst rest hProg hLen hOp hInfos hOk with
+  rcases defaultCpiHandler_systemTransfer_ok mem mem' inv src dst rest hProg hLen hOp hResolved hOk with
     ⟨hS0, hW0, hW1, hDL, hOwn, hBal, hRest⟩
   rcases hRest hDisj hSrcNW hDstNW with ⟨hOv, hSrc', hDst', hFr⟩
   exact ⟨hS0, hW0, hW1, hDL, hOwn, hBal, hOv, hSrc', hDst', fun x hx =>
@@ -1746,7 +1792,7 @@ theorem defaultCpiHandler_systemAllocate_frame_ok
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (acc : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSystemProgInv mem inv) (hLen : inv.dataLen ≥ 12) (hOp : memReadU32 mem inv.dataPtr = 8)
-    (hInfos : inv.infos = acc :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: rest))
     (hInfoNW : (acc.infoPtr + 16).toNat + 8 ≤ 2 ^ 64)
     (hLamNW : (acc.lamportsPtr + 8).toNat + 8 ≤ 2 ^ 64)
     (hDataNW : acc.dataPtr.toNat + (memReadU64 mem (inv.dataPtr + 4)).toNat ≤ 2 ^ 64)
@@ -1767,7 +1813,7 @@ theorem defaultCpiHandler_systemAllocate_frame_ok
   have hLen12 : ¬ (inv.dataLen < 12) := fun hlt => by
     have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hSys, hLen4, hLen12, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hSys, hLen4, hLen12, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((8 : UInt32) == 2) = false by decide, show ((8 : UInt32) == 8) = true by decide] at hOk
   split at hOk
   · cases hOk
@@ -1790,7 +1836,8 @@ theorem defaultCpiHandler_systemAssign_exact_ok
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (acc : CpiAccountInfo) (rest : List CpiAccountInfo)
     (hProg : isSystemProgInv mem inv) (hLen : inv.dataLen ≥ 36) (hOp : memReadU32 mem inv.dataPtr = 1)
-    (hInfos : inv.infos = acc :: rest) (hOk : defaultCpiHandler mem inv = (0, mem')) :
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: rest))
+    (hOk : defaultCpiHandler mem inv = (0, mem')) :
     (memEq32 mem acc.ownerPtr (inv.dataPtr + 4) = true ∧ mem' = mem) ∨
     (cpiCalleeIsSigner mem inv 0 acc = true ∧ cpiCalleeIsWritable mem inv 0 acc = true ∧
      memIsZero32 mem acc.ownerPtr = true ∧ memAllZero mem acc.dataPtr acc.dataLen.toNat = true ∧
@@ -1803,7 +1850,7 @@ theorem defaultCpiHandler_systemAssign_exact_ok
   have hLen36 : ¬ (inv.dataLen < 36) := fun hlt => by
     have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hSys, hLen4, hLen36, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hSys, hLen4, hLen36, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((1 : UInt32) == 2) = false by decide, show ((1 : UInt32) == 8) = false by decide,
     show ((1 : UInt32) == 1) = true by decide] at hOk
   split at hOk
@@ -1836,106 +1883,112 @@ theorem defaultCpiHandler_fails_no_signer_non_assign
     have := congrArg UInt32.toUInt8 heq; rw [hByte0] at this; exact hNe1 this
   have hOpSplNe18 : (mem inv.dataPtr == 18) = false := beq_false_of_ne hNe18
   unfold defaultCpiHandler
-  extract_lets w0 w1 w2 w3 isSystem isSplTokenV1 validTokSize validMintSize execSplTransfer opSys _ _ opSpl
-  have hExecFail : ∀ src dst auth sI dI aI amt, execSplTransfer src dst auth sI dI aI amt = (1, mem) :=
-    fun src dst auth sI dI aI amt => by dsimp only [execSplTransfer]; simp [hNoSig aI auth]
-  cases isSystem
-  · simp -zeta only [Bool.false_eq_true, ↓reduceIte]
-    cases isSplTokenV1
+  cases resolveDefaultCpiInfos mem inv with
+  | none => rfl
+  | some resolved =>
+    extract_lets w0 w1 w2 w3 isSystem isSplTokenV1 validTokSize validMintSize execSplTransfer opSys _ _ opSpl
+    have hExecFail : ∀ src dst auth sI dI aI amt, execSplTransfer src dst auth sI dI aI amt = (1, mem) :=
+      fun src dst auth sI dI aI amt => by
+        dsimp only [execSplTransfer]
+        simp [hNoSig aI auth]
+    cases isSystem
     · simp -zeta only [Bool.false_eq_true, ↓reduceIte]
-    · simp -zeta only [↓reduceIte]
-      by_cases hLen : inv.dataLen < 1
-      · simp -zeta only [hLen, ↓reduceIte]
-      · simp -zeta only [hLen, ↓reduceIte]
-        by_cases h3 : (opSpl == 3) = true
-        · simp -zeta only [h3, ↓reduceIte]
-          split
-          · rfl
-          · cases inv.infos with
-            | nil => rfl
-            | cons s0 r0 => cases r0 with
-              | nil => rfl
-              | cons s1 r1 => cases r1 with
-                | nil => rfl
-                | cons s2 _ => exact hExecFail s0 s1 s2 0 1 2 _
-        · simp -zeta only [h3, Bool.false_eq_true, ↓reduceIte]
-          by_cases h12 : (opSpl == 12) = true
-          · simp -zeta only [h12, ↓reduceIte]
+      cases isSplTokenV1
+      · simp -zeta only [Bool.false_eq_true, ↓reduceIte]
+      · simp -zeta only [↓reduceIte]
+        by_cases hLen : inv.dataLen < 1
+        · simp -zeta only [hLen, ↓reduceIte]
+        · simp -zeta only [hLen, ↓reduceIte]
+          by_cases h3 : (opSpl == 3) = true
+          · simp -zeta only [h3, ↓reduceIte]
             split
             · rfl
-            · cases inv.infos with
+            · cases resolved with
               | nil => rfl
               | cons s0 r0 => cases r0 with
                 | nil => rfl
                 | cons s1 r1 => cases r1 with
                   | nil => rfl
-                  | cons s2 r2 => cases r2 with
-                    | nil => rfl
-                    | cons s3 _ =>
-                      dsimp only; split
-                      · rfl
-                      · exact hExecFail s0 s2 s3 0 2 3 _
-          · simp -zeta only [h12, Bool.false_eq_true, ↓reduceIte]
-            by_cases h7 : (opSpl == 7) = true
-            · simp -zeta only [h7, ↓reduceIte]
+                  | cons s2 _ => exact hExecFail s0 s1 s2 0 1 2 _
+          · simp -zeta only [h3, Bool.false_eq_true, ↓reduceIte]
+            by_cases h12 : (opSpl == 12) = true
+            · simp -zeta only [h12, ↓reduceIte]
               split
               · rfl
-              · cases inv.infos with
+              · cases resolved with
                 | nil => rfl
-                | cons _ r0 => cases r0 with
+                | cons s0 r0 => cases r0 with
                   | nil => rfl
-                  | cons _ r1 => cases r1 with
+                  | cons s1 r1 => cases r1 with
                     | nil => rfl
-                    | cons s2 _ => simp [hNoSig 2 s2]
-            · simp -zeta only [h7, Bool.false_eq_true, ↓reduceIte]
-              by_cases h8 : (opSpl == 8) = true
-              · simp -zeta only [h8, ↓reduceIte]
+                    | cons s2 r2 => cases r2 with
+                      | nil => rfl
+                      | cons s3 _ =>
+                        dsimp only
+                        split
+                        · rfl
+                        · exact hExecFail s0 s2 s3 0 2 3 _
+            · simp -zeta only [h12, Bool.false_eq_true, ↓reduceIte]
+              by_cases h7 : (opSpl == 7) = true
+              · simp -zeta only [h7, ↓reduceIte]
                 split
                 · rfl
-                · cases inv.infos with
+                · cases resolved with
                   | nil => rfl
                   | cons _ r0 => cases r0 with
                     | nil => rfl
                     | cons _ r1 => cases r1 with
                       | nil => rfl
                       | cons s2 _ => simp [hNoSig 2 s2]
-              · simp -zeta only [h8, Bool.false_eq_true, ↓reduceIte]
-                have h18 : (opSpl == 18) = false := hOpSplNe18
-                simp -zeta only [h18, Bool.false_eq_true, ↓reduceIte]
-                by_cases h6 : (opSpl == 6) = true
-                · simp -zeta only [h6, ↓reduceIte]
+              · simp -zeta only [h7, Bool.false_eq_true, ↓reduceIte]
+                by_cases h8 : (opSpl == 8) = true
+                · simp -zeta only [h8, ↓reduceIte]
                   split
                   · rfl
-                  · cases inv.infos with
+                  · cases resolved with
                     | nil => rfl
                     | cons _ r0 => cases r0 with
                       | nil => rfl
-                      | cons s1 _ => simp [hNoSig 1 s1]
-                · simp -zeta only [h6, Bool.false_eq_true, ↓reduceIte]
-  · simp -zeta only [↓reduceIte]
-    by_cases hLen : inv.dataLen < 4
-    · simp -zeta only [hLen, ↓reduceIte]
-    · simp -zeta only [hLen, ↓reduceIte]
-      by_cases h2 : (opSys == 2) = true
-      · simp -zeta only [h2, ↓reduceIte]
-        split
-        · rfl
-        · cases inv.infos with
-          | nil => rfl
-          | cons s0 r0 => cases r0 with
-            | nil => rfl
-            | cons _ _ => simp [hNoSig 0 s0]
-      · simp -zeta only [h2, Bool.false_eq_true, ↓reduceIte]
-        by_cases h8 : (opSys == 8) = true
-        · simp -zeta only [h8, ↓reduceIte]
+                      | cons _ r1 => cases r1 with
+                        | nil => rfl
+                        | cons s2 _ => simp [hNoSig 2 s2]
+                · simp -zeta only [h8, Bool.false_eq_true, ↓reduceIte]
+                  have h18 : (opSpl == 18) = false := hOpSplNe18
+                  simp -zeta only [h18, Bool.false_eq_true, ↓reduceIte]
+                  by_cases h6 : (opSpl == 6) = true
+                  · simp -zeta only [h6, ↓reduceIte]
+                    split
+                    · rfl
+                    · cases resolved with
+                      | nil => rfl
+                      | cons _ r0 => cases r0 with
+                        | nil => rfl
+                        | cons s1 _ => simp [hNoSig 1 s1]
+                  · simp -zeta only [h6, Bool.false_eq_true, ↓reduceIte]
+    · simp -zeta only [↓reduceIte]
+      by_cases hLen : inv.dataLen < 4
+      · simp -zeta only [hLen, ↓reduceIte]
+      · simp -zeta only [hLen, ↓reduceIte]
+        by_cases h2 : (opSys == 2) = true
+        · simp -zeta only [h2, ↓reduceIte]
           split
           · rfl
-          · cases inv.infos with
+          · cases resolved with
             | nil => rfl
-            | cons s0 _ => simp [hNoSig 0 s0]
-        · simp -zeta only [h8, Bool.false_eq_true, ↓reduceIte]
-          have h1 : (opSys == 1) = false := hOpSysNe1
-          simp -zeta only [h1, Bool.false_eq_true, ↓reduceIte]
+            | cons s0 r0 => cases r0 with
+              | nil => rfl
+              | cons _ _ => simp [hNoSig 0 s0]
+        · simp -zeta only [h2, Bool.false_eq_true, ↓reduceIte]
+          by_cases h8 : (opSys == 8) = true
+          · simp -zeta only [h8, ↓reduceIte]
+            split
+            · rfl
+            · cases resolved with
+              | nil => rfl
+              | cons s0 _ => simp [hNoSig 0 s0]
+          · simp -zeta only [h8, Bool.false_eq_true, ↓reduceIte]
+            have h1 : (opSys == 1) = false := hOpSysNe1
+            simp -zeta only [h1, Bool.false_eq_true, ↓reduceIte]
 
 /-- **MASTER REUSABLE THEOREM (`cpiPolicy_single_writable_no_signer_frame`, W2/W7)**:
     Combines `defaultCpiHandler_fails_no_signer_non_assign` + `cpiPolicy_single_writable_isolation`
@@ -1981,18 +2034,36 @@ theorem cpiPolicy_single_writable_no_signer_frame
       s'.mem a = sPre.mem a) := by
   let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
     sPre.callerProgramId sPre.txDataAllocated sPre.callerSlotPrivileges
+    sPre.slot sPre.epochStartTimestamp sPre.epoch sPre.leaderScheduleEpoch
+    sPre.unixTimestamp sPre.rent sPre.callerSlotOrigDataLens
   obtain ⟨_, _, _, proposedMem, hHandOk, hSpS', _, _, _, hMemS', _⟩ :=
     sysInvokeSignedC_ok0_elim ixPtr infosPtr infosLen seedsPtr seedsLen sPre s' hSys
   rw [hCpi] at hHandOk
+  have hNe1' : sPre.mem inv.dataPtr ≠ 1 := hNe1
+  have hNe18' : sPre.mem inv.dataPtr ≠ 18 := hNe18
+  have hNoSig' : ∀ idx info, cpiCalleeIsSigner sPre.mem inv idx info = false := hNoSig
   have hDefFail : defaultCpiHandler sPre.mem inv = (1, sPre.mem) :=
-    defaultCpiHandler_fails_no_signer_non_assign sPre.mem inv hNe1 hNe18 hNoSig
+    defaultCpiHandler_fails_no_signer_non_assign sPre.mem inv hNe1' hNe18' hNoSig'
   have hNotSpl : ¬ isSplTokenV1Inv sPre.mem inv := fun hSpl => by
-    have hEq := (hp.1 sPre.mem inv (Or.inl hSpl)).symm.trans hHandOk; rw [hDefFail] at hEq; cases hEq
+    have hEq := (hp.1 sPre.mem inv (Or.inl hSpl)).symm.trans hHandOk
+    rw [hDefFail] at hEq
+    cases hEq
   have hNotSys : ¬ isSystemProgInv sPre.mem inv := fun hSysInv => by
-    have hEq := (hp.1 sPre.mem inv (Or.inr hSysInv)).symm.trans hHandOk; rw [hDefFail] at hEq; cases hEq
+    have hEq := (hp.1 sPre.mem inv (Or.inr hSysInv)).symm.trans hHandOk
+    rw [hDefFail] at hEq
+    cases hEq
+  have hProgPtr' : inv.progKeyPtr = calleeProgKeyPtr := hProgPtr
   have hNotSelfInv : ¬ isProgInv progId sPre.mem inv := fun hSelf =>
-    hNotSelf (by rw [← hProgPtr]; exact (isProgInv_iff_readPubkey progId sPre inv).mp hSelf)
-  have hIso := cpiPolicy_single_writable_isolation hp hNotSpl hNotSys hNotSelfInv hOnlyWrt hHandOk
+    hNotSelf (by
+      rw [← hProgPtr']
+      exact (isProgInv_iff_readPubkey progId sPre inv).mp hSelf)
+  have hOnlyWrt' : ∀ info ∈ inv.infos, cpiMetaAllowsWrite sPre.mem inv info = true → info = info0 := by
+    intro info hmem hw
+    have hmem0 : info ∈ (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        sPre.callerProgramId sPre.txDataAllocated sPre.callerSlotPrivileges).infos := hmem
+    dsimp only [inv, cpiMetaAllowsWrite, decodeCpiInvocation] at hw
+    exact hOnlyWrt info hmem0 hw
+  have hIso := cpiPolicy_single_writable_isolation hp hNotSpl hNotSys hNotSelfInv hOnlyWrt' hHandOk
   have hEqOf : ∀ a : UInt64,
       ¬ inSpanNat info0.dataPtr (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) a →
       ¬ inSpan info0.lamportsPtr 8 a → ¬ inSpan (info0.lamportsPtr + 8) 8 a →
@@ -2012,8 +2083,12 @@ theorem cpiPolicy_single_writable_no_signer_frame
     have : ABI.accDataOffset.toNat = 88 := rfl; exact u64_add_toNat_noWrap (by omega)
   have hInfo16N : (info0.infoPtr + 16).toNat = info0.infoPtr.toNat + 16 := u64_add_toNat_noWrap (by omega)
   have hMaxInc : MAX_PERMITTED_DATA_INCREASE.toNat = 10240 := rfl
-  refine ⟨fun hEq => hNotSpl ((isSplTokenV1Inv_iff_readPubkey sPre inv).mpr (by rw [hProgPtr]; exact hEq)),
-    fun hEq => hNotSys ((isSystemProgInv_iff_readPubkey sPre inv).mpr (by rw [hProgPtr]; exact hEq)),
+  refine ⟨fun hEq => hNotSpl ((isSplTokenV1Inv_iff_readPubkey sPre inv).mpr (by
+      rw [hProgPtr']
+      exact hEq)),
+    fun hEq => hNotSys ((isSystemProgInv_iff_readPubkey sPre inv).mpr (by
+      rw [hProgPtr']
+      exact hEq)),
     hSpS', ?_, ?_⟩
   · intro a hLo hHi
     exact hEqOf a (fun hin => by unfold inSpanNat at hin; omega) (fun hin => by unfold inSpan at hin; omega)
@@ -2061,16 +2136,31 @@ theorem cpiPolicyAgave_single_writable_frame
       s'.mem a = sPre.mem a) := by
   let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
     sPre.callerProgramId sPre.txDataAllocated sPre.callerSlotPrivileges
+    sPre.slot sPre.epochStartTimestamp sPre.epoch sPre.leaderScheduleEpoch
+    sPre.unixTimestamp sPre.rent sPre.callerSlotOrigDataLens
   obtain ⟨_, _, _, proposedMem, hHandOk, hSpS', _, _, _, hMemS', _⟩ :=
     sysInvokeSignedC_ok0_elim ixPtr infosPtr infosLen seedsPtr seedsLen sPre s' hSys
   rw [hCpi] at hHandOk
+  have hProgPtr' : inv.progKeyPtr = calleeProgKeyPtr := hProgPtr
   have hNotSplInv : ¬ isSplTokenV1Inv sPre.mem inv := fun hSpl =>
-    hNotSpl (by rw [← hProgPtr]; exact (isSplTokenV1Inv_iff_readPubkey sPre inv).mp hSpl)
+    hNotSpl (by
+      rw [← hProgPtr']
+      exact (isSplTokenV1Inv_iff_readPubkey sPre inv).mp hSpl)
   have hNotSysInv : ¬ isSystemProgInv sPre.mem inv := fun hSysInv =>
-    hNotSys (by rw [← hProgPtr]; exact (isSystemProgInv_iff_readPubkey sPre inv).mp hSysInv)
+    hNotSys (by
+      rw [← hProgPtr']
+      exact (isSystemProgInv_iff_readPubkey sPre inv).mp hSysInv)
   have hNotSelfInv : ¬ isProgInv progId sPre.mem inv := fun hSelf =>
-    hNotSelf (by rw [← hProgPtr]; exact (isProgInv_iff_readPubkey progId sPre inv).mp hSelf)
-  have hIso := cpiPolicyAgave_single_writable_isolation hp hNotSplInv hNotSysInv hNotSelfInv hOnlyWrt hHandOk
+    hNotSelf (by
+      rw [← hProgPtr']
+      exact (isProgInv_iff_readPubkey progId sPre inv).mp hSelf)
+  have hOnlyWrt' : ∀ info ∈ inv.infos, cpiMetaAllowsWrite sPre.mem inv info = true → info = info0 := by
+    intro info hmem hw
+    have hmem0 : info ∈ (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        sPre.callerProgramId sPre.txDataAllocated sPre.callerSlotPrivileges).infos := hmem
+    dsimp only [inv, cpiMetaAllowsWrite, decodeCpiInvocation] at hw
+    exact hOnlyWrt info hmem0 hw
+  have hIso := cpiPolicyAgave_single_writable_isolation hp hNotSplInv hNotSysInv hNotSelfInv hOnlyWrt' hHandOk
   have hEqOf : ∀ a : UInt64,
       ¬ inSpanNat info0.dataPtr (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) a →
       ¬ inSpan info0.lamportsPtr 8 a → ¬ inSpan (info0.lamportsPtr + 8) 8 a →
@@ -2148,19 +2238,34 @@ theorem cpiPolicyAgave_single_writable_no_signer_frame
       s'.mem a = sPre.mem a) := by
   let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
     sPre.callerProgramId sPre.txDataAllocated sPre.callerSlotPrivileges
+    sPre.slot sPre.epochStartTimestamp sPre.epoch sPre.leaderScheduleEpoch
+    sPre.unixTimestamp sPre.rent sPre.callerSlotOrigDataLens
   obtain ⟨_, _, _, proposedMem, hHandOk, _, _, _, _, _⟩ :=
     sysInvokeSignedC_ok0_elim ixPtr infosPtr infosLen seedsPtr seedsLen sPre s' hSys
   rw [hCpi] at hHandOk
+  have hNe1' : sPre.mem inv.dataPtr ≠ 1 := hNe1
+  have hNe18' : sPre.mem inv.dataPtr ≠ 18 := hNe18
+  have hNoSig' : ∀ idx info, cpiCalleeIsSigner sPre.mem inv idx info = false := by
+    intro idx info
+    dsimp only [inv, cpiCalleeIsSigner, decodeCpiInvocation]
+    exact hNoSig idx info
+  have hProgPtr' : inv.progKeyPtr = calleeProgKeyPtr := hProgPtr
   have hDefFail : defaultCpiHandler sPre.mem inv = (1, sPre.mem) :=
-    defaultCpiHandler_fails_no_signer_non_assign sPre.mem inv hNe1 hNe18 hNoSig
+    defaultCpiHandler_fails_no_signer_non_assign sPre.mem inv hNe1' hNe18' hNoSig'
   have hNotSpl : readPubkey sPre calleeProgKeyPtr ≠ splTokenProgId := fun hEq => by
-    have hSpl := (isSplTokenV1Inv_iff_readPubkey sPre inv).mpr (by rw [hProgPtr]; exact hEq)
+    have hSpl := (isSplTokenV1Inv_iff_readPubkey sPre inv).mpr (by
+      rw [hProgPtr']
+      exact hEq)
     have hEq' := (hp.1 sPre.mem inv (Or.inl hSpl)).symm.trans hHandOk
-    rw [hDefFail] at hEq'; cases hEq'
+    rw [hDefFail] at hEq'
+    cases hEq'
   have hNotSys : readPubkey sPre calleeProgKeyPtr ≠ systemProgId := fun hEq => by
-    have hSysInv := (isSystemProgInv_iff_readPubkey sPre inv).mpr (by rw [hProgPtr]; exact hEq)
+    have hSysInv := (isSystemProgInv_iff_readPubkey sPre inv).mpr (by
+      rw [hProgPtr']
+      exact hEq)
     have hEq' := (hp.1 sPre.mem inv (Or.inr hSysInv)).symm.trans hHandOk
-    rw [hDefFail] at hEq'; cases hEq'
+    rw [hDefFail] at hEq'
+    cases hEq'
   exact ⟨hNotSpl, hNotSys,
     cpiPolicyAgave_single_writable_frame hp hCpi hSys hProgPtr hNotSpl hNotSys hNotSelf hOnlyWrt
       hInfo0Owner hInfo0Lam hInfo0Dlen hInfo0Data hInfo0Stack hStackLo hAcc0Lo hAcc0NW⟩

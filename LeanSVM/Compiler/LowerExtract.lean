@@ -3,7 +3,7 @@
   Reify monomorphic LCNF (`monoExt`, then `baseExt`) as a checked `MonoProgram`.
 -/
 import Lean
-import LeanSVM.Compiler.LowerSource
+import LeanSVM.Compiler.LowerSemantics
 import LeanSVM.Verify.Hygiene
 namespace LeanSVM.Compiler.LowerExtract
 open Lean Lean.Compiler.LCNF LeanSVM.Compiler.LowerSource
@@ -20,12 +20,25 @@ theorem witness_monoExt_precedence (env : Environment) (n : Name) (d1 : Decl .pu
   intro _baseResult _hBase
   unfold lookupMonoDecl?
   rw [hMono]
-/-- Constructor tag and number of erased type parameters, resolved from the source environment. -/
+/-- Encoded source constructor tag and number of erased type parameters. -/
 abbrev CtorLookup := Name → Option (Nat × Nat)
 def ctorInfoFromEnv (env : Environment) : CtorLookup := fun n =>
   match env.find? n with
-  | some (.ctorInfo ci) => some (ci.cidx, ci.numParams)
+  | some (.ctorInfo ci) => some (if n == ``Prod.mk then pairTag else ordinaryCtorTag ci.cidx, ci.numParams)
   | _ => none
+/-- Pair identity is independent of its ordinary constructor index (which is also zero). -/
+theorem ctorInfo_pair (env : Environment) (ci : ConstructorVal)
+    (h : env.find? ``Prod.mk = some (.ctorInfo ci)) :
+    ctorInfoFromEnv env ``Prod.mk = some (pairTag, ci.numParams) := by
+  simp [ctorInfoFromEnv, h]
+
+/-- Every other constructor is disjoint from the pair tag, including constructors indexed 2. -/
+theorem ctorInfo_nonpair (env : Environment) (fn : Name) (ci : ConstructorVal)
+    (h : env.find? fn = some (.ctorInfo ci)) (hne : fn ≠ ``Prod.mk) :
+    ctorInfoFromEnv env fn = some (ordinaryCtorTag ci.cidx, ci.numParams) ∧
+      ordinaryCtorTag ci.cidx ≠ pairTag := by
+  exact ⟨by simp [ctorInfoFromEnv, h, hne], ordinaryCtorTag_ne_pairTag _⟩
+
 abbrev VMap := List (FVarId × Nat)
 abbrev CSt := Nat × VMap
 private def bindFv (st : CSt) (fv : FVarId) : Nat × CSt :=
@@ -150,7 +163,8 @@ private theorem bound_of_ok (env : Environment) (n : Name) (src : Decl .pure)
   refine ⟨?_, ⟨hName.symm, hConv⟩⟩
   rw [hName, hEq]
   exact hLook
-private def closure (env : Environment) (fuel : Nat) (stack seen acc : List Name) :
+private def closure (env : Environment) (stop : Name → Bool)
+    (fuel : Nat) (stack seen acc : List Name) :
     Except String (List Name) :=
   match fuel with
   | 0 => if stack.isEmpty then .ok acc.reverse else .error "fuel exhausted"
@@ -158,16 +172,16 @@ private def closure (env : Environment) (fuel : Nat) (stack seen acc : List Name
     match stack with
     | [] => .ok acc.reverse
     | n :: rest =>
-      if seen.contains n then closure env fuel rest seen acc
+      if seen.contains n || stop n then closure env stop fuel rest seen acc
       else
         match lookupMonoDecl? env n with
-        | none => closure env fuel rest (n :: seen) acc
+        | none => closure env stop fuel rest (n :: seen) acc
         | some src =>
           match src.value with
-          | .extern _ => closure env fuel rest (n :: seen) acc
+          | .extern _ => closure env stop fuel rest (n :: seen) acc
           | .code body => do
             let refs ← refsCode codeFuel body
-            closure env fuel (refs ++ rest) (n :: seen) (n :: acc)
+            closure env stop fuel (refs ++ rest) (n :: seen) (n :: acc)
 private def materialize (env : Environment) : List Name → Except String (List MonoDecl)
   | [] => .ok []
   | n :: ns =>
@@ -220,10 +234,13 @@ private theorem materialize_spec (env : Environment) :
             | inr hmem =>
               exact ih ds heq d hmem
       · cases h
+/-- Default work budget for declaration closure extraction. -/
+def defaultClosureBudget : Nat := 8192
+
 /-- Entry plus transitively referenced local `.code` declarations.
     Missing entries, `.extern` entries, and programs `checkMonoProgram` rejects
-    return `.error`. `fuel` bounds the walk (default 256). -/
-def extractMono (env : Environment) (entry : Name) (fuel : Nat := 256) :
+    return `.error`. `fuel` bounds the walk (default `defaultClosureBudget`). -/
+def extractMono (env : Environment) (entry : Name) (fuel : Nat := defaultClosureBudget) :
     Except String MonoProgram :=
   match lookupMonoDecl? env entry with
   | none => .error "missing declaration"
@@ -232,7 +249,7 @@ def extractMono (env : Environment) (entry : Name) (fuel : Nat := 256) :
       match src.value with
       | .extern _ => .error "extern entry"
       | .code _ =>
-        match closure env fuel [entry] [] [] with
+        match closure env (fun _ => false) fuel [entry] [] [] with
         | .error msg => .error msg
         | .ok names =>
           match materialize env names with
@@ -290,7 +307,7 @@ theorem witness_missing_decl_rejected (env : Environment) (entry : Name) (fuel :
   exact ⟨"missing declaration", rfl⟩
 private def witnessCtorInfo : CtorLookup := fun n =>
   if n == ``Option.some then some (1, 1)
-  else if n == `E.third then some (2, 0)
+  else if n == `E.third then some (ordinaryCtorTag 2, 0)
   else none
 /-- A return computes in the kernel, independently of constructor metadata. -/
 theorem witness_lower_return_kernel (ctorInfo? : CtorLookup) :
@@ -305,7 +322,7 @@ private def ctorAndCasesCode : Code .pure :=
 theorem witness_lower_ctor_and_cases_kernel :
     lowerCode witnessCtorInfo 3 (1, [(⟨`x⟩, 0)]) ctorAndCasesCode =
       .ok (.letBind 1 (.ctor 1 [.var 0])
-        (.cases 0 [(2, [], .ret 1)] (some (.ret 0)))) := rfl
+        (.cases 0 [(ordinaryCtorTag 2, [], .ret 1)] (some (.ret 0)))) := rfl
 /-- Unknown alternative names fail rather than acquiring a fabricated tag. -/
 theorem witness_unknown_ctor_rejected_kernel :
     lowerCode (fun _ => none) 2 (1, [(⟨`x⟩, 0)])
@@ -322,5 +339,254 @@ theorem witness_code_fuel_rejected_kernel :
     refsCode 0 (.return ⟨`v⟩) = .error "reference traversal fuel exhausted" ∧
       lowerCode witnessCtorInfo 0 (1, [(⟨`v⟩, 0)]) (.return ⟨`v⟩) =
         .error "lowering fuel exhausted" := ⟨rfl, rfl⟩
+
+private def entryCtorInfo : CtorLookup := fun fn =>
+  if fn == ``Prod.mk then some (pairTag, 2)
+  else if fn == ``LeanSVM.SvmStep.ok then some (0, 1)
+  else if fn == ``LeanSVM.SvmStep.err then some (1, 1)
+  else none
+
+/-- The same zero-indexed LCNF constructors extract to distinct source identities.
+    Type parameters are dropped, while the exit code and state operands stay in order. -/
+theorem witness_pair_identity :
+    lowerRhs entryCtorInfo [(⟨`code⟩, 0), (⟨`state⟩, 1)]
+      (.const ``Prod.mk [] #[.erased, .erased, .fvar ⟨`code⟩, .fvar ⟨`state⟩]) =
+        .ok (.ctor pairTag [.var 0, .var 1]) ∧
+    lowerRhs entryCtorInfo [(⟨`code⟩, 0), (⟨`state⟩, 1)]
+      (.const ``LeanSVM.SvmStep.ok [] #[.erased, .fvar ⟨`code⟩, .fvar ⟨`state⟩]) =
+        .ok (.ctor 0 [.var 0, .var 1]) ∧
+    lowerRhs entryCtorInfo [(⟨`code⟩, 0), (⟨`state⟩, 1)]
+      (.const ``LeanSVM.SvmStep.err [] #[.erased, .fvar ⟨`code⟩, .fvar ⟨`state⟩]) =
+        .ok (.ctor 1 [.var 0, .var 1]) := ⟨rfl, rfl, rfl⟩
+
+/-- Pair case alternatives use exactly the same tag as pair construction. -/
+theorem witness_pair_alternative :
+    lowerCode entryCtorInfo 2 (1, [(⟨`pair⟩, 0)])
+      (.cases (.mk ``Prod (.const ``Nat []) ⟨`pair⟩
+        #[.alt ``Prod.mk #[] (.return ⟨`pair⟩)])) =
+      .ok (.cases 0 [(pairTag, [], .ret 0)] none) := rfl
+
+/-- Supported syscall boundary: symbol, runtime arity, and whether it returns a scalar. -/
+def syscallModel? (fn : Name) : Option (String × Nat × Bool) :=
+  if fn == `LeanSVM.sysLog64 then some ("sol_log_64_", 5, false)
+  else if fn == `LeanSVM.sysLogComputeUnits then some ("sol_log_compute_units_", 0, false)
+  else if fn == `LeanSVM.sysMemcpy then some ("sol_memcpy_", 3, false)
+  else if fn == `LeanSVM.sysMemset then some ("sol_memset_", 3, false)
+  else if fn == `LeanSVM.sysMemcmp then some ("sol_memcmp_", 4, false)
+  else if fn == `LeanSVM.sysSha256 then some ("sol_sha256", 3, true)
+  else if fn == `LeanSVM.sysKeccak256 then some ("sol_keccak256", 3, true)
+  else if fn == `LeanSVM.sysBlake3 then some ("sol_blake3", 3, true)
+  else if fn == `LeanSVM.sysGetClock then some ("sol_get_clock_sysvar", 1, true)
+  else if fn == `LeanSVM.sysGetRent then some ("sol_get_rent_sysvar", 1, true)
+  else if fn == `LeanSVM.sysSetReturnData then some ("sol_set_return_data", 2, false)
+  else if fn == `LeanSVM.sysGetReturnData then some ("sol_get_return_data", 3, true)
+  else if fn == `LeanSVM.sysInvokeSignedC then some ("sol_invoke_signed_c", 5, true)
+  else if fn == `LeanSVM.sysTryFindProgramAddress then some ("sol_try_find_program_address", 5, true)
+  else none
+
+/-- Implementations of modeled primitives must not enter the source declaration closure. -/
+def modeledPrimitive (fn : Name) : Bool :=
+  fn == `LeanSVM.rawStackAlloc ||
+  (LowerSemantics.loadOps.lookup fn).isSome ||
+  (LowerSemantics.storeOps.lookup fn).isSome ||
+  (LowerSemantics.scalarBinOps.lookup fn).isSome ||
+  (LowerSemantics.scalarUnOps.lookup fn).isSome ||
+  (syscallModel? fn).isSome
+
+/-- Expand a syscall into its scalar host action and erased `SvmStep.ok` layout.
+    The temporary shadows the destination only inside the immediately following constructor.
+    All original variable IDs, including the destination in `body`, are preserved. -/
+def syscallBinding (dst : MonoVar) (rhs : MonoRhs) (body : MonoCode) : Except String MonoCode := do
+  match rhs with
+  | .app fn args =>
+    match syscallModel? fn with
+    | none => return .letBind dst rhs body
+    | some (sym, arity, scalar) =>
+      if args.length != arity + 1 then throw "syscall requires runtime arguments and state"
+      return .letBind dst (.externCall sym (args.take arity))
+        (.letBind dst (.ctor 0 [if scalar then .var dst else .erased, .erased]) body)
+  | _ => return .letBind dst rhs body
+
+/-- Total syntax translation, rejecting exhaustion instead of truncating source code. -/
+def translateForLower : Nat → MonoCode → Except String MonoCode
+  | 0, _ => .error "production extraction fuel exhausted"
+  | fuel + 1, code => do
+    match code with
+    | .letBind v rhs body => syscallBinding v rhs (← translateForLower fuel body)
+    | .cases v alts dflt =>
+      let alts ← alts.mapM fun (tag, ps, body) => do
+        return (tag, ps, ← translateForLower fuel body)
+      let dflt ← dflt.mapM (translateForLower fuel)
+      return .cases v alts dflt
+    | .jp j ps jb body => return .jp j ps (← translateForLower fuel jb) (← translateForLower fuel body)
+    | .jmp j args => return .jmp j args
+    | .ret v => return .ret v
+    | .unreach => return .unreach
+
+/-- Normalize only a verified trailing state token at the production entrypoint. -/
+def normalizeForLower (entry : Name) (src : Decl .pure) (raw : MonoDecl) : Except String MonoDecl := do
+  let body ← translateForLower codeFuel raw.body
+  if raw.name == entry then
+    match raw.params with
+    | [0] => return { raw with body }
+    | [0, 1] =>
+      if src.params[1]?.any (fun p => p.type == .const `LeanSVM.SvmState []) then
+        return { raw with params := [0], body := .letBind 1 (.atom .erased) body }
+      else throw "entry trailing parameter is not SvmState"
+    | _ => throw "unsupported production entry parameters"
+  else return { raw with body }
+
+/-- Binding includes the actual LCNF conversion, normalization, and primitive boundary. -/
+def ForLowerDeclBound (env : Environment) (entry : Name) (d : MonoDecl) : Prop :=
+  ∃ src raw, lookupMonoDecl? env d.name = some src ∧
+    toMonoDecl (ctorInfoFromEnv env) src = .ok raw ∧
+    normalizeForLower entry src raw = .ok d ∧ modeledPrimitive d.name = false
+
+private def materializeForLower (env : Environment) (entry : Name) :
+    List Name → Except String (List MonoDecl)
+  | [] => .ok []
+  | n :: ns =>
+    if modeledPrimitive n then .error "primitive in declaration closure"
+    else match lookupMonoDecl? env n with
+    | none => .error "missing production declaration"
+    | some src =>
+      match toMonoDecl (ctorInfoFromEnv env) src with
+      | .error msg => .error msg
+      | .ok raw =>
+        match normalizeForLower entry src raw with
+        | .error msg => .error msg
+        | .ok d =>
+          if d.name == n then
+            match materializeForLower env entry ns with
+            | .error msg => .error msg
+            | .ok rest => .ok (d :: rest)
+          else .error "production declaration name mismatch"
+
+private theorem materializeForLower_bound (env : Environment) (entry : Name) :
+    ∀ names ds, materializeForLower env entry names = .ok ds →
+      ∀ d ∈ ds, ForLowerDeclBound env entry d := by
+  intro names
+  induction names with
+  | nil =>
+    intro ds h d hd
+    cases h
+    cases hd
+  | cons n ns ih =>
+    intro ds h d hd
+    unfold materializeForLower at h
+    split at h
+    · cases h
+    · rename_i hprim
+      split at h
+      · cases h
+      · rename_i src hl
+        split at h
+        · cases h
+        · rename_i raw hc
+          split at h
+          · cases h
+          · rename_i out hn
+            split at h
+            · rename_i he
+              have heq : out.name = n := by simpa using he
+              split at h
+              · cases h
+              · rename_i rest hr
+                cases h
+                rcases List.mem_cons.mp hd with hd | hd
+                · subst d
+                  exact ⟨src, raw, heq ▸ hl, hc, hn, heq ▸ Bool.eq_false_iff.mpr hprim⟩
+                · exact ih rest hr d hd
+            · cases h
+
+/-- Discover the production closure without converting declarations. -/
+def extractClosure (env : Environment) (entry : Name) (budget : Nat := defaultClosureBudget) :
+    Except String (List Name) := closure env modeledPrimitive budget [entry] [] []
+
+/-- Production extraction stops at modeled primitives, retains ordinary helpers, and erases
+    the verified entry state parameter without renumbering its source variables.
+    Rodata construction is currently unsupported, so this fragment has no source tables. -/
+def extractForLower (env : Environment) (entry : Name) :
+    Except String (MonoProgram × LowerSemantics.MonoRodata) :=
+  if modeledPrimitive entry then .error "primitive entry"
+  else match closure env modeledPrimitive defaultClosureBudget [entry] [] [] with
+  | .error msg => .error msg
+  | .ok names =>
+    match materializeForLower env entry names with
+    | .error msg => .error msg
+    | .ok ds =>
+      if checkMonoProgram ⟨entry, ds⟩ then .ok (⟨entry, ds⟩, [])
+      else .error "production source check failed"
+
+/-- The bound names the rewritten declarations and excludes modeled primitive implementations. -/
+theorem extractForLower_bound (env : Environment) (entry : Name)
+    (m : MonoProgram) (ro : LowerSemantics.MonoRodata)
+    (h : extractForLower env entry = .ok (m, ro)) :
+    m.entry = entry ∧ checkMonoProgram m = true ∧ ro = [] ∧
+      ∀ d ∈ m.decls, ForLowerDeclBound env entry d := by
+  unfold extractForLower at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · rename_i names hc
+      split at h
+      · cases h
+      · rename_i ds hm
+        split at h
+        · rename_i hcheck
+          cases h
+          exact ⟨rfl, hcheck, rfl, materializeForLower_bound env entry names ds hm⟩
+        · cases h
+
+/-- Both extraction entrypoints share the larger closure budget. -/
+theorem witness_default_closure_budget :
+    defaultClosureBudget = 8192 ∧ 256 < defaultClosureBudget := by
+  exact ⟨rfl, by decide⟩
+
+/-- Allocation uses the existing stack primitive semantics and retains its original binding. -/
+theorem witness_stack_alloc_binding (dst : MonoVar) (size state : MonoAtom) (body : MonoCode) :
+    modeledPrimitive `LeanSVM.rawStackAlloc = true ∧
+      syscallBinding dst (.app `LeanSVM.rawStackAlloc [size, state]) body =
+        .ok (.letBind dst (.app `LeanSVM.rawStackAlloc [size, state]) body) := by
+  exact ⟨rfl, rfl⟩
+
+/-- CPI and PDA search stop closure expansion at their scalar syscall boundary. -/
+theorem witness_descriptor_syscall_models :
+    syscallModel? `LeanSVM.sysInvokeSignedC = some ("sol_invoke_signed_c", 5, true) ∧
+      syscallModel? `LeanSVM.sysTryFindProgramAddress =
+        some ("sol_try_find_program_address", 5, true) ∧
+      modeledPrimitive `LeanSVM.sysInvokeSignedC = true ∧
+      modeledPrimitive `LeanSVM.sysTryFindProgramAddress = true := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Modeled implementations are excluded even when their LCNF declarations are available. -/
+theorem witness_primitive_closure_stops (env : Environment) (fn : Name)
+    (h : modeledPrimitive fn = true) :
+    closure env modeledPrimitive 1 [fn] [] [] = .ok [] := by
+  simp [closure, h]
+
+/-- CPI forwards all five runtime operands, erases state, and wraps the scalar result. -/
+theorem witness_invoke_signed_binding (dst : MonoVar) (a b c d e state : MonoAtom)
+    (body : MonoCode) :
+    syscallBinding dst (.app `LeanSVM.sysInvokeSignedC [a, b, c, d, e, state]) body =
+      .ok (.letBind dst (.externCall "sol_invoke_signed_c" [a, b, c, d, e])
+        (.letBind dst (.ctor 0 [.var dst, .erased]) body)) := rfl
+
+/-- PDA search preserves the seed, program, address and bump operands in ABI order. -/
+theorem witness_try_find_address_binding (dst : MonoVar) (a b c d e state : MonoAtom)
+    (body : MonoCode) :
+    syscallBinding dst (.app `LeanSVM.sysTryFindProgramAddress [a, b, c, d, e, state]) body =
+      .ok (.letBind dst (.externCall "sol_try_find_program_address" [a, b, c, d, e])
+        (.letBind dst (.ctor 0 [.var dst, .erased]) body)) := rfl
+
+/-- Missing runtime operands are rejected for both descriptor syscalls. -/
+theorem witness_descriptor_syscall_arity_rejected (dst : MonoVar) (body : MonoCode) :
+    syscallBinding dst (.app `LeanSVM.sysInvokeSignedC []) body =
+      .error "syscall requires runtime arguments and state" ∧
+    syscallBinding dst (.app `LeanSVM.sysTryFindProgramAddress []) body =
+      .error "syscall requires runtime arguments and state" := by
+  exact ⟨rfl, rfl⟩
+
 end LeanSVM.Compiler.LowerExtract
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerExtract."

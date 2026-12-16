@@ -14,6 +14,7 @@ import LeanSVM.Compiler.IR
 import LeanSVM.Compiler.RegAlloc
 import LeanSVM.SBPF.ISA
 import LeanSVM.SBPF.Peephole
+import LeanSVM.SBPF.LongBranch
 
 namespace LeanSVM.Compiler
 
@@ -478,7 +479,7 @@ def generateFuncCode (f : Func) : Array Insn × AllocResult :=
 /-- Backwards-compatible single-function wrapper. -/
 def generateCode (f : Func) : Array Insn × AllocResult :=
   let (insns, alloc) := generateFuncCode f
-  (peepholeOptimize insns, alloc)
+  (relaxLongBranches (peepholeOptimize insns), alloc)
 
 /-- Generate and peephole-optimize a complete multi-function `Program` (`entry` + outlined helpers). -/
 def generateProgramCode (prog : Program) : Array Insn × AllocResult × Nat := Id.run do
@@ -491,7 +492,7 @@ def generateProgramCode (prog : Program) : Array Insn × AllocResult × Nat := I
     allInsns := allInsns ++ hInsns
     maxStack := max maxStack hAlloc.totalStackBytes
     totalSpills := totalSpills + hAlloc.spillCount
-  let optimized := peepholeOptimize allInsns
+  let optimized := relaxLongBranches (peepholeOptimize allInsns)
   return (optimized, { entryAlloc with totalStackBytes := maxStack, spillCount := totalSpills }, prog.helpers.size)
 
 end LeanSVM.Compiler

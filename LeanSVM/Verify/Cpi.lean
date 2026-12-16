@@ -301,6 +301,305 @@ def isSplTokenV1Inv (mem : UInt64 → UInt8) (inv : CpiInvocation) : Prop :=
 def isSystemProgInv (mem : UInt64 → UInt8) (inv : CpiInvocation) : Prop :=
   memIsZero32 mem inv.progKeyPtr = true
 
+theorem memEq32_symm (mem : UInt64 → UInt8) (a b : UInt64)
+    (h : memEq32 mem a b = true) : memEq32 mem b a = true := by
+  unfold memEq32 at h ⊢
+  simp only [Bool.and_eq_true, beq_iff_eq] at h ⊢
+  exact ⟨⟨⟨h.1.1.1.symm, h.1.1.2.symm⟩, h.1.2.symm⟩, h.2.symm⟩
+
+theorem memEq32_trans (mem : UInt64 → UInt8) (a b c : UInt64)
+    (hab : memEq32 mem a b = true) (hbc : memEq32 mem b c = true) :
+    memEq32 mem a c = true := by
+  unfold memEq32 at hab hbc ⊢
+  simp only [Bool.and_eq_true, beq_iff_eq] at hab hbc ⊢
+  exact ⟨⟨⟨hab.1.1.1.trans hbc.1.1.1, hab.1.1.2.trans hbc.1.1.2⟩,
+    hab.1.2.trans hbc.1.2⟩, hab.2.trans hbc.2⟩
+
+theorem memEq32_congr_right (mem : UInt64 → UInt8) (a b c : UInt64)
+    (hbc : memEq32 mem b c = true) : memEq32 mem a b = memEq32 mem a c := by
+  cases hab : memEq32 mem a b
+  · cases hac : memEq32 mem a c
+    · rfl
+    · exfalso
+      have h1 := memEq32_trans mem a c b hac (memEq32_symm mem b c hbc)
+      rw [h1] at hab
+      cases hab
+  · exact (memEq32_trans mem a b c hab hbc).symm
+
+theorem resolveCpiMetaInfos_length (mem : UInt64 → UInt8) (infos : List CpiAccountInfo)
+    (callerSlots : List CpiCallerSlot := []) :
+    ∀ (ms : List CpiAccountMeta) (res : List CpiAccountInfo),
+      resolveCpiMetaInfos mem infos ms callerSlots = some res → res.length = ms.length
+  | [], res, h => by
+    simp only [resolveCpiMetaInfos, Option.some.injEq] at h
+    subst h
+    rfl
+  | m :: ms, res, h => by
+    unfold resolveCpiMetaInfos at h
+    dsimp only at h
+    split at h
+    · cases h
+    · rename_i info _
+      cases hr : resolveCpiMetaInfos mem infos ms callerSlots with
+      | none => simp [hr] at h
+      | some rest =>
+        simp only [hr, Option.some.injEq] at h
+        subst h
+        simp [resolveCpiMetaInfos_length mem infos callerSlots ms rest hr]
+
+theorem resolveCpiMetaInfos_mem (mem : UInt64 → UInt8) (infos : List CpiAccountInfo) :
+    ∀ (ms : List CpiAccountMeta) (res : List CpiAccountInfo),
+      resolveCpiMetaInfos mem infos ms = some res → ∀ a ∈ res, a ∈ infos
+  | [], res, h => by
+    simp only [resolveCpiMetaInfos, Option.some.injEq] at h
+    subst h
+    intro a ha
+    cases ha
+  | m :: ms, res, h => by
+    unfold resolveCpiMetaInfos at h
+    dsimp only at h
+    cases hf : infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+    | none => simp [hf] at h
+    | some info =>
+      cases hr : resolveCpiMetaInfos mem infos ms with
+      | none => simp [hf, hr] at h
+      | some rest =>
+        simp only [hf, hr, Option.some.injEq] at h
+        subst h
+        intro a ha
+        cases ha with
+        | head => exact List.mem_of_find?_eq_some hf
+        | tail _ hb => exact resolveCpiMetaInfos_mem mem infos ms rest hr a hb
+
+private theorem find?_eq_some_of_memEq32_unique (mem : UInt64 → UInt8)
+    (a : CpiAccountInfo) (pk : UInt64) :
+    ∀ (l : List CpiAccountInfo),
+      memEq32 mem a.keyPtr pk = true →
+      (∀ x ∈ l, memEq32 mem x.keyPtr a.keyPtr = true → x = a) →
+      a ∈ l →
+      l.find? (fun info => memEq32 mem info.keyPtr pk) = some a
+  | [], _, _, ha => by cases ha
+  | x :: xs, hap, hU, ha => by
+    rw [List.find?_cons]
+    cases hx : memEq32 mem x.keyPtr pk with
+    | true =>
+      have hxa : memEq32 mem x.keyPtr a.keyPtr = true :=
+        memEq32_trans mem x.keyPtr pk a.keyPtr hx (memEq32_symm mem a.keyPtr pk hap)
+      rw [hU x List.mem_cons_self hxa]
+    | false =>
+      have ha' : a ∈ xs := by
+        cases List.mem_cons.mp ha with
+        | inl h =>
+          subst h
+          rw [hap] at hx
+          cases hx
+        | inr h => exact h
+      exact find?_eq_some_of_memEq32_unique mem a pk xs hap
+        (fun y hy hya => hU y (List.mem_cons_of_mem x hy) hya) ha'
+
+private theorem pairwise_memEq32_unique (mem : UInt64 → UInt8) :
+    ∀ (l : List CpiAccountInfo),
+      l.Pairwise (fun x y => memEq32 mem x.keyPtr y.keyPtr = false) →
+      ∀ a ∈ l, ∀ x ∈ l, memEq32 mem x.keyPtr a.keyPtr = true → x = a
+  | [], _, _, ha, _, _, _ => by cases ha
+  | z :: zs, hP, a, ha, x, hx, hxa => by
+    rw [List.pairwise_cons] at hP
+    cases List.mem_cons.mp ha with
+    | inl ha' =>
+      subst ha'
+      cases List.mem_cons.mp hx with
+      | inl hx' => exact hx'
+      | inr hx' =>
+        have hF := hP.1 x hx'
+        have hT := memEq32_symm mem x.keyPtr a.keyPtr hxa
+        rw [hT] at hF
+        cases hF
+    | inr ha' =>
+      cases List.mem_cons.mp hx with
+      | inl hx' =>
+        subst hx'
+        have hF := hP.1 a ha'
+        rw [hxa] at hF
+        cases hF
+      | inr hx' => exact pairwise_memEq32_unique mem zs hP.2 a ha' x hx' hxa
+
+/-- Bridge lemma: when `inv.infos` has pairwise distinct pubkeys and `inv`'s decoded metas
+    align 1-to-1 with `inv.infos`, `resolveDefaultCpiInfos mem inv = some inv.infos`. -/
+theorem resolveDefaultCpiInfos_aligned (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hPtr : inv.metasLen ≠ 0 → inv.metasPtr ≠ 0)
+    (hLenBound : inv.metasLen ≤ 255)
+    (hPairwise : inv.infos.Pairwise (fun a b => memEq32 mem a.keyPtr b.keyPtr = false))
+    (hLen : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length = inv.infos.length)
+    (hAlign : ∀ (i : Nat) (hi : i < inv.infos.length)
+      (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length),
+      memEq32 mem inv.infos[i].keyPtr
+        (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i].pubkeyPtr = true) :
+    resolveDefaultCpiInfos mem inv = some inv.infos := by
+  have hAux : ∀ (sub : List CpiAccountInfo) (ms : List CpiAccountMeta),
+      (∀ a ∈ sub, a ∈ inv.infos) →
+      ms.length = sub.length →
+      (∀ (i : Nat) (hi : i < sub.length) (hm : i < ms.length),
+        memEq32 mem sub[i].keyPtr ms[i].pubkeyPtr = true) →
+      resolveCpiMetaInfos mem inv.infos ms inv.callerSlots = some sub := by
+    intro sub
+    induction sub with
+    | nil =>
+      intro ms _ hL _
+      cases ms with
+      | nil => rfl
+      | cons _ _ => simp at hL
+    | cons a sub' ih =>
+      intro ms hSub hL hAl
+      cases ms with
+      | nil => simp at hL
+      | cons m ms' =>
+        have haMem := hSub a List.mem_cons_self
+        have hHead : memEq32 mem a.keyPtr m.pubkeyPtr = true :=
+          hAl 0 (Nat.zero_lt_succ _) (Nat.zero_lt_succ _)
+        have hFind := find?_eq_some_of_memEq32_unique mem a m.pubkeyPtr inv.infos hHead
+          (pairwise_memEq32_unique mem inv.infos hPairwise a haMem) haMem
+        have hTail := ih ms' (fun x hx => hSub x (List.mem_cons_of_mem a hx))
+          (Nat.succ.inj hL)
+          (fun i hi hm => hAl (i + 1) (Nat.succ_lt_succ hi) (Nat.succ_lt_succ hm))
+        unfold resolveCpiMetaInfos
+        simp only [hFind, hTail]
+  unfold resolveDefaultCpiInfos
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
+    have hNotGt : decide (inv.metasLen > 255) = false := by
+      rw [decide_eq_false_iff_not]
+      change ¬ (255 < inv.metasLen.toNat)
+      have hLe : inv.metasLen.toNat ≤ 255 := hLenBound
+      omega
+    rw [hNotGt, Bool.or_false]
+    cases hL : (inv.metasLen != 0)
+    · rfl
+    · simp only [Bool.true_and, beq_eq_false_iff_ne]
+      exact hPtr (bne_iff_ne.mp hL)
+  rw [hCond]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  exact hAux inv.infos (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+    (fun _ hx => hx) hLen hAlign
+
+/-- Single-account aligned resolution (`metasLen = 1`, `infos = a :: rest`):
+    requires no distinctness hypothesis. -/
+theorem resolveDefaultCpiInfos_metas1 (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (a : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hInfos : inv.infos = a :: rest)
+    (hMLen : inv.metasLen = 1) (hMPtr : inv.metasPtr ≠ 0)
+    (hM0 : memEq32 mem a.keyPtr (memReadU64 mem inv.metasPtr) = true) :
+    resolveDefaultCpiInfos mem inv = some [a] := by
+  unfold resolveDefaultCpiInfos
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
+    simp [hMLen, hMPtr]
+  rw [hCond, hMLen, hInfos]
+  simp [decodeCpiMetas, resolveCpiMetaInfos, hM0]
+
+/-- Two-account aligned resolution without distinctness: `m0` resolves to `a` and `m1`
+    resolves to either `a` or `b` (matching `b.keyPtr`). -/
+theorem resolveDefaultCpiInfos_metas2_any (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (a b : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hInfos : inv.infos = a :: b :: rest)
+    (hMLen : inv.metasLen = 2) (hMPtr : inv.metasPtr ≠ 0)
+    (hM0 : memEq32 mem a.keyPtr (memReadU64 mem inv.metasPtr) = true)
+    (hM1 : memEq32 mem b.keyPtr (memReadU64 mem (inv.metasPtr + 16)) = true) :
+    ∃ b', (b' = a ∨ b' = b) ∧ memEq32 mem b'.keyPtr b.keyPtr = true ∧
+      resolveDefaultCpiInfos mem inv = some [a, b'] := by
+  unfold resolveDefaultCpiInfos
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
+    simp [hMLen, hMPtr]
+  rw [hCond, hMLen, hInfos]
+  cases ha1 : memEq32 mem a.keyPtr (memReadU64 mem (inv.metasPtr + 16)) with
+  | true =>
+    refine ⟨a, Or.inl rfl,
+      memEq32_trans mem a.keyPtr (memReadU64 mem (inv.metasPtr + 16)) b.keyPtr ha1
+        (memEq32_symm mem b.keyPtr _ hM1), ?_⟩
+    simp [decodeCpiMetas, resolveCpiMetaInfos, hM0, ha1]
+  | false =>
+    refine ⟨b, Or.inr rfl, memEq32_self mem b.keyPtr, ?_⟩
+    simp [decodeCpiMetas, resolveCpiMetaInfos, hM0, ha1, hM1]
+
+/-- Four-account aligned resolution without distinctness: `m0` resolves to `a` and `m1..m3`
+    resolve to elements of `[a, b, c, d]` matching `b..d`'s pubkeys. -/
+theorem resolveDefaultCpiInfos_metas4_any (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (a b c d : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hInfos : inv.infos = a :: b :: c :: d :: rest)
+    (hMLen : inv.metasLen = 4) (hMPtr : inv.metasPtr ≠ 0)
+    (hM0 : memEq32 mem a.keyPtr (memReadU64 mem inv.metasPtr) = true)
+    (hM1 : memEq32 mem b.keyPtr (memReadU64 mem (inv.metasPtr + 16)) = true)
+    (hM2 : memEq32 mem c.keyPtr (memReadU64 mem (inv.metasPtr + 16 + 16)) = true)
+    (hM3 : memEq32 mem d.keyPtr (memReadU64 mem (inv.metasPtr + 16 + 16 + 16)) = true) :
+    ∃ b' c' d',
+      (b' = a ∨ b' = b) ∧
+      (c' = a ∨ c' = b ∨ c' = c) ∧
+      (d' = a ∨ d' = b ∨ d' = c ∨ d' = d) ∧
+      memEq32 mem b'.keyPtr b.keyPtr = true ∧
+      memEq32 mem c'.keyPtr c.keyPtr = true ∧
+      memEq32 mem d'.keyPtr d.keyPtr = true ∧
+      resolveDefaultCpiInfos mem inv = some [a, b', c', d'] := by
+  have hFind : ∀ (xs : List CpiAccountInfo) (t : CpiAccountInfo) (pk : UInt64),
+      t ∈ xs → memEq32 mem t.keyPtr pk = true →
+      ∃ r, xs.find? (fun info => memEq32 mem info.keyPtr pk) = some r ∧
+        r ∈ xs ∧ memEq32 mem r.keyPtr t.keyPtr = true := by
+    intro xs t pk ht htpk
+    induction xs with
+    | nil => cases ht
+    | cons x xs ih =>
+      rw [List.find?_cons]
+      cases hx : memEq32 mem x.keyPtr pk with
+      | true =>
+        exact ⟨x, rfl, List.mem_cons_self,
+          memEq32_trans mem x.keyPtr pk t.keyPtr hx (memEq32_symm mem t.keyPtr pk htpk)⟩
+      | false =>
+        have ht' : t ∈ xs := by
+          cases List.mem_cons.mp ht with
+          | inl h =>
+            subst h
+            rw [htpk] at hx
+            cases hx
+          | inr h => exact h
+        obtain ⟨r, hrF, hrM, hrEq⟩ := ih ht'
+        exact ⟨r, hrF, List.mem_cons_of_mem x hrM, hrEq⟩
+  obtain ⟨b', hbFind, hbMem, hbEq⟩ := hFind [a, b] b (memReadU64 mem (inv.metasPtr + 16))
+    (by simp) hM1
+  obtain ⟨c', hcFind, hcMem, hcEq⟩ := hFind [a, b, c] c (memReadU64 mem (inv.metasPtr + 16 + 16))
+    (by simp) hM2
+  obtain ⟨d', hdFind, hdMem, hdEq⟩ := hFind [a, b, c, d] d (memReadU64 mem (inv.metasPtr + 16 + 16 + 16))
+    (by simp) hM3
+  have hFindPrefix : ∀ (p : CpiAccountInfo → Bool) (l1 l2 : List CpiAccountInfo) (r : CpiAccountInfo),
+      l1.find? p = some r → (l1 ++ l2).find? p = some r := by
+    intro p l1 l2 r h
+    induction l1 with
+    | nil => cases h
+    | cons x xs ih =>
+      rw [List.cons_append, List.find?_cons]
+      rw [List.find?_cons] at h
+      cases hx : p x with
+      | true => simpa [hx] using h
+      | false =>
+        simp only [hx] at h
+        exact ih h
+  have hbFull : (a :: b :: c :: d :: rest).find?
+      (fun info => memEq32 mem info.keyPtr (memReadU64 mem (inv.metasPtr + 16))) = some b' :=
+    hFindPrefix _ [a, b] (c :: d :: rest) b' hbFind
+  have hcFull : (a :: b :: c :: d :: rest).find?
+      (fun info => memEq32 mem info.keyPtr (memReadU64 mem (inv.metasPtr + 16 + 16))) = some c' :=
+    hFindPrefix _ [a, b, c] (d :: rest) c' hcFind
+  have hdFull : (a :: b :: c :: d :: rest).find?
+      (fun info => memEq32 mem info.keyPtr (memReadU64 mem (inv.metasPtr + 16 + 16 + 16))) = some d' :=
+    hFindPrefix _ [a, b, c, d] rest d' hdFind
+  have haFull : (a :: b :: c :: d :: rest).find?
+      (fun info => memEq32 mem info.keyPtr (memReadU64 mem inv.metasPtr)) = some a := by
+    rw [List.find?_cons, hM0]
+  refine ⟨b', c', d', by simpa using hbMem, by simpa using hcMem, by simpa using hdMem,
+    hbEq, hcEq, hdEq, ?_⟩
+  unfold resolveDefaultCpiInfos
+  have hCond : ((inv.metasLen != 0 && inv.metasPtr == 0) || inv.metasLen > 255) = false := by
+    simp [hMLen, hMPtr]
+  have h4 : (4 : UInt64).toNat = 4 := rfl
+  rw [hCond, hMLen, h4, hInfos]
+  simp only [Bool.false_eq_true, ↓reduceIte, decodeCpiMetas, resolveCpiMetaInfos,
+    haFull, hbFull, hcFull, hdFull]
+
 /-- **THEOREM (`defaultCpiHandler_splTransferChecked_ok`, A1/C9)**:
     General safety & exact state-transition theorem for SPL Token v1 `TransferChecked` (op 12)
     under `defaultCpiHandler`:
@@ -324,7 +623,7 @@ theorem defaultCpiHandler_splTransferChecked_ok
     (hProg : isSplTokenV1Inv mem inv)
     (hLen : inv.dataLen ≥ 10)
     (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     let amt := memReadU64 mem (inv.dataPtr + 1)
     let dec := mem (inv.dataPtr + 9)
@@ -366,7 +665,7 @@ theorem defaultCpiHandler_splTransferChecked_ok
   have hLen10 : ¬ (inv.dataLen < 10) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hNotSys, hIsTok, hLen1, hLen10, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hLen1, hLen10, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((12 : UInt8) == 3) = false by decide, show ((12 : UInt8) == 12) = true by decide] at hOk
   -- Unpack mint & execSplTransfer guards without `split` simp blowup
   by_cases hMintBad : (!memEq32 mem mint.ownerPtr inv.progKeyPtr ||
@@ -577,7 +876,7 @@ theorem defaultCpiHandler_splTransferChecked_succeeds
     (hProg : isSplTokenV1Inv mem inv)
     (hLen : inv.dataLen ≥ 10)
     (hOp : mem inv.dataPtr = 12)
-    (hInfos : inv.infos = src :: mint :: dst :: auth :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: mint :: dst :: auth :: rest))
     (hW0 : cpiCalleeIsWritable mem inv 0 src = true)
     (hW2 : cpiCalleeIsWritable mem inv 2 dst = true)
     (hS3 : cpiCalleeIsSigner mem inv 3 auth = true)
@@ -634,7 +933,7 @@ theorem defaultCpiHandler_splTransferChecked_succeeds
     exact UInt64.not_lt.mpr hge hlt
   refine ⟨?_, ?_, ?_⟩
   · unfold defaultCpiHandler
-    simp only [hNotSys, hIsTok, hLen1, hLen10, hOp, hInfos, hW0, hW2, hS3, hSrcOwn, hMintOwn,
+    simp only [hNotSys, hIsTok, hLen1, hLen10, hOp, hResolved, hW0, hW2, hS3, hSrcOwn, hMintOwn,
       hDstOwn, hSrcSz, hDstSz, hMintSz, hMintInit, hMintDec, hSrcSt, hDstSt, hSrcMint, hSrcDstMint,
       hSrcNonNat, hDstNonNat, hAuthOwner, noMatchingDelegate, hNotSelf, hNotLtBal, hDstRead, hNotOv,
       Bool.false_eq_true, Bool.not_true, Bool.false_and, Bool.and_true, Bool.false_or,
@@ -654,7 +953,7 @@ theorem defaultCpiHandler_systemTransfer_ok
     (hProg : isSystemProgInv mem inv)
     (hLen : inv.dataLen ≥ 12)
     (hOp : memReadU32 mem inv.dataPtr = 2)
-    (hInfos : inv.infos = src :: dst :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: dst :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     let amt := memReadU64 mem (inv.dataPtr + 4)
     cpiCalleeIsSigner mem inv 0 src = true ∧
@@ -679,7 +978,7 @@ theorem defaultCpiHandler_systemTransfer_ok
   have hLen12 : ¬ (inv.dataLen < 12) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hSys, hLen4, hLen12, hOp, hInfos, ↓reduceIte, beq_self_eq_true] at hOk
+  simp only [hSys, hLen4, hLen12, hOp, hResolved, ↓reduceIte, beq_self_eq_true] at hOk
   split at hOk
   · cases hOk
   · rename_i hPre
@@ -718,7 +1017,7 @@ theorem defaultCpiHandler_systemTransfer_succeeds
     (hProg : isSystemProgInv mem inv)
     (hLen : inv.dataLen ≥ 12)
     (hOp : memReadU32 mem inv.dataPtr = 2)
-    (hInfos : inv.infos = src :: dst :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (src :: dst :: rest))
     (hS0 : cpiCalleeIsSigner mem inv 0 src = true)
     (hW0 : cpiCalleeIsWritable mem inv 0 src = true)
     (hW1 : cpiCalleeIsWritable mem inv 1 dst = true)
@@ -751,7 +1050,7 @@ theorem defaultCpiHandler_systemTransfer_succeeds
     intro hlt
     exact UInt64.not_lt.mpr ((u64_add_ge_self_iff _ _).mpr hNoOv) hlt
   unfold defaultCpiHandler
-  simp only [hSys, hLen4, hLen12, hOp, hInfos, hS0, hW0, hW1, hDlen, hOwn, hNotLtBal, hDstEq, hNotOv,
+  simp only [hSys, hLen4, hLen12, hOp, hResolved, hS0, hW0, hW1, hDlen, hOwn, hNotLtBal, hDstEq, hNotOv,
     Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte]
 
 /-- **THEOREM (`defaultCpiHandler_systemAllocate_ok`, A1/C9)**:
@@ -762,7 +1061,7 @@ theorem defaultCpiHandler_systemAllocate_ok
     (hProg : isSystemProgInv mem inv)
     (hLen : inv.dataLen ≥ 12)
     (hOp : memReadU32 mem inv.dataPtr = 8)
-    (hInfos : inv.infos = acc :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     let space := memReadU64 mem (inv.dataPtr + 4)
     cpiCalleeIsSigner mem inv 0 acc = true ∧
@@ -780,7 +1079,7 @@ theorem defaultCpiHandler_systemAllocate_ok
   have hLen12 : ¬ (inv.dataLen < 12) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hSys, hLen4, hLen12, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hSys, hLen4, hLen12, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((8 : UInt32) == 2) = false by decide, show ((8 : UInt32) == 8) = true by decide] at hOk
   split at hOk
   · cases hOk
@@ -809,7 +1108,7 @@ theorem defaultCpiHandler_systemAssign_ok
     (hProg : isSystemProgInv mem inv)
     (hLen : inv.dataLen ≥ 36)
     (hOp : memReadU32 mem inv.dataPtr = 1)
-    (hInfos : inv.infos = acc :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     (memEq32 mem acc.ownerPtr (inv.dataPtr + 4) = true ∧ mem' = mem) ∨
     (cpiCalleeIsSigner mem inv 0 acc = true ∧
@@ -826,7 +1125,7 @@ theorem defaultCpiHandler_systemAssign_ok
   have hLen36 : ¬ (inv.dataLen < 36) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hSys, hLen4, hLen36, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hSys, hLen4, hLen36, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((1 : UInt32) == 2) = false by decide,
     show ((1 : UInt32) == 8) = false by decide,
     show ((1 : UInt32) == 1) = true by decide] at hOk
@@ -895,7 +1194,7 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     (hProg : isSplTokenV1Inv mem inv)
     (hLen : inv.dataLen ≥ 33)
     (hOp : mem inv.dataPtr = 18)
-    (hInfos : inv.infos = acc :: mint :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: mint :: rest))
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     cpiCalleeIsWritable mem inv 0 acc = true ∧
     memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧
@@ -931,7 +1230,7 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
   have hLen33 : ¬ (inv.dataLen < 33) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler at hOk
-  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, Bool.false_eq_true, ↓reduceIte,
     show ((18 : UInt8) == 3) = false by decide,
     show ((18 : UInt8) == 12) = false by decide,
     show ((18 : UInt8) == 7) = false by decide,
@@ -1078,7 +1377,7 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     (hProg : isSplTokenV1Inv mem inv)
     (hLen : inv.dataLen ≥ 33)
     (hOp : mem inv.dataPtr = 18)
-    (hInfos : inv.infos = acc :: mint :: rest)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: mint :: rest))
     (hW0 : cpiCalleeIsWritable mem inv 0 acc = true)
     (hAccOwn : memEq32 mem acc.ownerPtr inv.progKeyPtr = true)
     (hMintOwn : memEq32 mem mint.ownerPtr inv.progKeyPtr = true)
@@ -1106,7 +1405,7 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
   have hLen33 : ¬ (inv.dataLen < 33) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler
-  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hInfos, hW0, hAccOwn, hMintOwn,
+  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, hW0, hAccOwn, hMintOwn,
     hAccSz, hMintSz, hAccSt, hMintInit,
     Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte,
     show ((18 : UInt8) == 3) = false by decide,
@@ -1509,5 +1808,206 @@ theorem memReadBytes_32_eq_pubkeyToBytes_mem (mem : UInt64 → UInt8) (p : UInt6
 theorem memReadBytes_32_eq_pubkeyToBytes (s : SvmState) (p : UInt64) :
     memReadBytes s.mem p 32 = pubkeyToBytes (readPubkey s p) :=
   memReadBytes_32_eq_pubkeyToBytes_mem s.mem p
+
+/-! ### Active CPI Info Membership Bridges (`#68` / `#80`) -/
+
+private theorem mem_zipIdx_of_getElem? {α : Type} :
+    ∀ (idx k : Nat) (l : List α) {a : α}, l[idx]? = some a → (a, k + idx) ∈ l.zipIdx k
+  | 0, k, [], _, h => by cases h
+  | 0, k, _ :: _, _, h => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h
+    simp only [Nat.add_zero, List.zipIdx_cons, List.mem_cons, true_or]
+  | idx + 1, k, [], _, h => by cases h
+  | idx + 1, k, _ :: xs, _, h => by
+    simp only [List.getElem?_cons_succ] at h
+    simp only [List.zipIdx_cons, List.mem_cons]
+    right
+    rw [show k + (idx + 1) = (k + 1) + idx by omega]
+    exact mem_zipIdx_of_getElem? idx (k + 1) xs h
+
+private theorem find?_eq_some_iff_findIdx?_go {α : Type} (p : α → Bool) :
+    ∀ (l : List α) (k : Nat) {a : α},
+      l.find? p = some a → ∃ idx, List.findIdx?.go p l k = some (k + idx) ∧ l[idx]? = some a
+  | [], _, _, h => by cases h
+  | x :: xs, k, a, h => by
+    simp only [List.find?_cons] at h
+    cases hpx : p x with
+    | true =>
+      simp only [hpx] at h
+      cases h
+      exact ⟨0, by simp [List.findIdx?.go, hpx], rfl⟩
+    | false =>
+      simp only [hpx] at h
+      obtain ⟨idx, hIdx, hGet⟩ := find?_eq_some_iff_findIdx?_go p xs (k + 1) h
+      refine ⟨idx + 1, ?_, hGet⟩
+      simp only [List.findIdx?.go, hpx, Bool.false_eq_true, ↓reduceIte]
+      rw [show k + (idx + 1) = k + 1 + idx by omega]
+      exact hIdx
+
+private theorem find?_eq_some_iff_findIdx? {α : Type} (p : α → Bool) (l : List α) {a : α}
+    (h : l.find? p = some a) : ∃ idx, l.findIdx? p = some idx ∧ l[idx]? = some a := by
+  simpa [List.findIdx?] using find?_eq_some_iff_findIdx?_go p l 0 h
+
+/-- Any first `SolAccountInfo` matching a non-executable `SolAccountMeta` belongs to `cpiActiveInfos`. -/
+theorem mem_cpiActiveInfos_of_findIdx (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    {m : CpiAccountMeta} {idx : Nat} {info : CpiAccountInfo}
+    (hNonExec : inv.metasLen ≠ 0 ∧ inv.metasPtr ≠ 0 ∧ inv.metasLen ≤ 255)
+    (hM : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+    (hNotEx : cpiIsExecutableKey mem inv m.pubkeyPtr = false)
+    (hIdx : inv.infos.findIdx? (fun j => memEq32 mem j.keyPtr m.pubkeyPtr) = some idx)
+    (hGet : inv.infos[idx]? = some info) :
+    info ∈ cpiActiveInfos mem inv := by
+  have hCond : (inv.metasLen == 0 || inv.metasPtr == 0 || inv.metasLen > 255) = false := by
+    simp only [Bool.or_eq_false_iff, beq_false_of_ne hNonExec.1, beq_false_of_ne hNonExec.2.1,
+      true_and]
+    exact decide_eq_false (fun hgt => absurd hgt (UInt64.not_lt.mpr hNonExec.2.2))
+  have hMemNonExec : m ∈ cpiNonExecMetas mem inv := by
+    unfold cpiNonExecMetas
+    simp only [hCond, Bool.false_eq_true, ↓reduceIte, List.mem_filter, hM, hNotEx, Bool.not_false,
+      and_self]
+  have hZip : (info, idx) ∈ inv.infos.zipIdx := by
+    simpa only [Nat.zero_add] using mem_zipIdx_of_getElem? idx 0 inv.infos hGet
+  have hAny : (cpiNonExecMetas mem inv).any (fun m' =>
+      inv.infos.findIdx? (fun j => memEq32 mem j.keyPtr m'.pubkeyPtr) == some idx) = true :=
+    List.any_eq_true.mpr ⟨m, hMemNonExec, by simp [hIdx]⟩
+  unfold cpiActiveInfos
+  exact List.mem_filterMap.mpr ⟨(info, idx), hZip, by simp [hAny]⟩
+
+private theorem cpiIsExecutableKey_eq_false_of_writable (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (m : CpiAccountMeta) (hMLenNe : inv.metasLen ≠ 0)
+    (hPriv : cpiPrivilegesValid mem inv = true)
+    (hM : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+    (hMWrt : m.isWritable = true) :
+    cpiIsExecutableKey mem inv m.pubkeyPtr = false := by
+  unfold cpiPrivilegesValid at hPriv
+  split at hPriv
+  · cases hPriv
+  · split at hPriv
+    · cases hPriv
+    · split at hPriv
+      · rename_i hLen0
+        exact absurd (beq_iff_eq.mp hLen0) hMLenNe
+      · split at hPriv
+        · cases hPriv
+        · have hMetaPriv := List.all_eq_true.mp hPriv m hM
+          unfold cpiIsExecutableKey
+          cases hEmp : inv.callerSlots.isEmpty
+          · simp only [hEmp, Bool.false_eq_true, ↓reduceIte] at hMetaPriv
+            cases hLk : cpiCallerSlotLookup mem inv m.pubkeyPtr with
+            | none =>
+              simp only [hLk] at hMetaPriv
+              cases hMetaPriv
+            | some cs =>
+              simp only [hLk, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hMetaPriv ⊢
+              rcases hMetaPriv.1.2 with hBad | hGood
+              · exact absurd hBad (by simp [hMWrt])
+              · exact hGood.2
+          · have hNil : inv.callerSlots = [] := List.isEmpty_iff.mp hEmp
+            unfold cpiCallerSlotLookup
+            rw [hNil]
+            rfl
+
+/-- When `cpiPrivilegesValid` and `cpiMetaAllowsWrite` hold, the first `SolAccountInfo` matching
+    `info.keyPtr` in `inv.infos` is guaranteed to belong to `cpiActiveInfos`. -/
+theorem mem_cpiActiveInfos_of_writable_find? (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (info : CpiAccountInfo)
+    (hPriv : cpiPrivilegesValid mem inv = true)
+    (hWrt : cpiMetaAllowsWrite mem inv info = true)
+    (hFind : inv.infos.find? (fun j => memEq32 mem j.keyPtr info.keyPtr) = some info) :
+    info ∈ cpiActiveInfos mem inv := by
+  have hPriv0 := hPriv
+  unfold cpiMetaAllowsWrite at hWrt
+  split at hWrt
+  · cases hWrt
+  · rename_i hMCond
+    simp only [Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq, not_or] at hMCond
+    have hMLenNe : inv.metasLen ≠ 0 := hMCond.1.2
+    have hMPtrNe : inv.metasPtr ≠ 0 := hMCond.2
+    rcases List.any_eq_true.mp hWrt with ⟨m, hM, hMW⟩
+    rcases (Bool.and_eq_true _ _).mp hMW with ⟨hMWrt, hMEq⟩
+    have hMLenLe : inv.metasLen ≤ 255 := by
+      unfold cpiPrivilegesValid at hPriv0
+      split at hPriv0
+      · cases hPriv0
+      · split at hPriv0
+        · cases hPriv0
+        · rename_i hBnd
+          simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+            not_or] at hBnd
+          exact UInt64.not_lt.mp (by simpa [GT.gt] using hBnd.1)
+    have hNotEx : cpiIsExecutableKey mem inv m.pubkeyPtr = false :=
+      cpiIsExecutableKey_eq_false_of_writable mem inv m hMLenNe hPriv hM hMWrt
+    have hFindM : inv.infos.find? (fun j => memEq32 mem j.keyPtr m.pubkeyPtr) = some info := by
+      have hFun : (fun j : CpiAccountInfo => memEq32 mem j.keyPtr m.pubkeyPtr) =
+          (fun j : CpiAccountInfo => memEq32 mem j.keyPtr info.keyPtr) := by
+        funext j
+        exact (memEq32_congr_right mem j.keyPtr info.keyPtr m.pubkeyPtr hMEq).symm
+      rw [hFun]
+      exact hFind
+    obtain ⟨idx, hIdx, hGet⟩ := find?_eq_some_iff_findIdx? _ _ hFindM
+    exact mem_cpiActiveInfos_of_findIdx mem inv
+      (And.intro hMLenNe (And.intro hMPtrNe hMLenLe)) hM hNotEx hIdx hGet
+
+/-- Head-element specialization of `mem_cpiActiveInfos_of_writable_find?`. -/
+theorem mem_cpiActiveInfos_of_writable_head (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (info : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hInfos : inv.infos = info :: rest)
+    (hPriv : cpiPrivilegesValid mem inv = true)
+    (hWrt : cpiMetaAllowsWrite mem inv info = true) :
+    info ∈ cpiActiveInfos mem inv :=
+  mem_cpiActiveInfos_of_writable_find? mem inv info hPriv hWrt (by
+    rw [hInfos, List.find?_cons, memEq32_self mem info.keyPtr])
+
+/-- Restricting `cpiDataLensValid` from `inv.infos` to `cpiActiveInfos mem inv` preserves validity. -/
+theorem cpiDataLensValid_active (origMem propMem : UInt64 → UInt8) (inv : CpiInvocation)
+    (h : cpiDataLensValid origMem propMem inv inv.infos = true) :
+    cpiDataLensValid origMem propMem inv (cpiActiveInfos origMem inv) = true :=
+  List.all_eq_true.mpr fun info hi =>
+    List.all_eq_true.mp h info (cpiActiveInfos_mem hi)
+
+/-- An empty signer-seed list satisfies `cpiSignerSeedsValid`. -/
+theorem cpiSignerSeedsValid_of_zero (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hz : inv.seedsLen = 0) : cpiSignerSeedsValid mem inv = true := by
+  unfold cpiSignerSeedsValid
+  simp [hz]
+
+/-- A single-group `cpiSignedBySeeds` witness proves `cpiSignerSeedsValid` when `seedsLen = 1`. -/
+theorem cpiSignerSeedsValid_of_signedOne (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (keyPtr : UInt64) (hLen : inv.seedsLen = 1)
+    (hSigned : cpiSignedBySeeds mem inv.callerProgramId keyPtr inv.seedsPtr inv.seedsLen = true) :
+    cpiSignerSeedsValid mem inv = true := by
+  have hMax : ¬ (1 : UInt64) > MAX_CPI_SIGNERS := by decide
+  have h10 : ((1 : UInt64) == 0) = false := rfl
+  have h1Nat : (1 : UInt64).toNat = 1 := rfl
+  unfold cpiSignedBySeeds at hSigned
+  simp only [hLen, h10, hMax, decide_false, Bool.or_self] at hSigned
+  cases hPtr : inv.seedsPtr == 0 with
+  | true =>
+    simp [hPtr] at hSigned
+  | false =>
+    simp only [hPtr, Bool.false_eq_true, ↓reduceIte, h1Nat, cpiSignedBySeedsLoop,
+      Bool.or_false] at hSigned
+    cases hNum : decide (memReadU64 mem (inv.seedsPtr + 8) > MAX_PDA_SEEDS) ||
+        (memReadU64 mem (inv.seedsPtr + 8) != 0 && memReadU64 mem inv.seedsPtr == 0) ||
+        inv.callerProgramId.length != 32 with
+    | true =>
+      simp only [hNum, ↓reduceIte] at hSigned
+      cases hSigned
+    | false =>
+      simp only [hNum, Bool.false_eq_true, ↓reduceIte] at hSigned
+      cases hDec : decodeSignerSeedGroup mem (memReadU64 mem inv.seedsPtr)
+          (memReadU64 mem (inv.seedsPtr + 8)).toNat with
+      | none =>
+        rw [hDec] at hSigned
+        cases hSigned
+      | some bs =>
+        rw [hDec] at hSigned
+        simp only [Bool.and_eq_true] at hSigned
+        unfold cpiSignerSeedsValid
+        simp only [hLen, h10, hMax, decide_false, Bool.or_self, hPtr, Bool.false_eq_true, ↓reduceIte, h1Nat]
+        unfold cpiSignerSeedsValidLoop
+        simp only [hNum, Bool.false_eq_true, ↓reduceIte, hDec, hSigned.2, Bool.true_and]
+        rfl
 
 end LeanSVM.Verify

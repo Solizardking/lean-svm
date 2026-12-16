@@ -547,7 +547,21 @@ theorem entrypoint_cancel_commit_wire
       intro hT
       exact hNotSig ((SplTokenSpecs.accCallerSigner_iff_mem_signers c metas signers ix progId b.hB rfl
         (Nat.lt_of_lt_of_le pdaSlot.isLt b.hLen) (b.hNonDup pdaSlot nd2)).mp hT)
-    have hPda0 := hPdaOk hNotIn
+    have hPda0 := hPdaOk fun a ha hEq => by
+      rcases List.mem_cons.mp ha with rfl | ha
+      · have hK : b.key ⟨4, by omega⟩ = b.key ⟨2, by omega⟩ :=
+          hInf4.2.2.2.1.symm.trans (hEq.trans hInf2.2.2.2.1)
+        exact absurd hK (b.key_ne (Fin.ne_of_val_ne (show (4 : Nat) ≠ 2 from by decide)) nd4 nd2)
+      · rcases List.mem_cons.mp ha with rfl | ha
+        · have hK : b.key ⟨3, by omega⟩ = b.key ⟨2, by omega⟩ :=
+            hInf3.2.2.2.1.symm.trans (hEq.trans hInf2.2.2.2.1)
+          exact absurd hK (b.key_ne (Fin.ne_of_val_ne (show (3 : Nat) ≠ 2 from by decide)) nd3 nd2)
+        · rcases List.mem_cons.mp ha with rfl | ha
+          · have hK : b.key ⟨5, by omega⟩ = b.key ⟨2, by omega⟩ :=
+              hInf5.2.2.2.1.symm.trans (hEq.trans hInf2.2.2.2.1)
+            exact absurd hK (b.key_ne (Fin.ne_of_val_ne (show (5 : Nat) ≠ 2 from by decide)) nd5 nd2)
+          · rw [List.mem_singleton.mp ha]
+            exact hNotIn
     have hBumpPre : b.sPre.readU8 (AccountView.dataPtr (b.slotPtr 1) + aBump) =
         byteArrayRead (b.acct auctionSlot).data 1 := by
       have : aBump.toNat = 1 := rfl

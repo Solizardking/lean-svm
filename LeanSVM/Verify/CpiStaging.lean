@@ -113,7 +113,7 @@ theorem stageWord
       ∀ x, ¬ inSpanNat buf kd.toNat x → u.mem x = s2.mem x := by
   subst ixEq
   have sc0 : CpiScratchFrame L.ixPtr s.stackSp s { s with stackSp := L.ixPtr } :=
-    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl⟩
   have wins : ∀ a ∈ L.views, AccWindow a := fun a ha => AccWindow.of_inAccMem88 (mems a ha)
   obtain ⟨s2, hOp, sc2, brIx2, -⟩ := bg.op_u64_seq sc0 kd op amount hd
   obtain ⟨sM, hM⟩ := writeMetasList_ok L.entries L.metasPtr s2

@@ -1,0 +1,449 @@
+/-
+  LeanSVM.Compiler.LowerReachSafety
+  Milestone M13a (`#169` / `lean-svm#73`): ABI scratch reachability and lower-private observation
+  safety (`lowerPrivate_sub_observation`, `reachable_abiScratch`) backed by M10 `FrameLayoutCert`.
+  Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
+-/
+import LeanSVM.Compiler.LowerABIEndToEnd
+import LeanSVM.Compiler.RuntimeFrameSafety
+import LeanSVM.Verify.Hygiene
+
+set_option autoImplicit false
+
+namespace LeanSVM.Compiler.LowerReachSafety
+
+open LeanSVM LeanSVM.Verify LeanSVM.Compiler
+open Proofs LowerObservation LowerProofs LowerSource LowerSemantics LowerCertificate
+open LowerHelperABI LowerScratchObs LowerABIEndToEnd
+open ProgramRefinement ProgramMachine ProgramBlockRefinement ProgramCallRefinement
+open CertifiedAdmissibility RuntimeFrameSafety
+
+/-! ### 1. Frame-Slot Geometry & `lowerPrivate_sub_observation` -/
+/-- Exact byte-level IR stack-slot region `[sp - allocBytes, sp)` for a single sBPF frame. -/
+def inFrameSlot (sp : Ptr) (allocBytes : Nat) (a : Ptr) : Prop :=
+  ∃ (off : Int16) (k : Nat),
+    -(allocBytes : Int) ≤ off.toInt ∧ off.toInt ≤ -8 ∧ k < 8 ∧ a = sp + signExt16 off + UInt64.ofNat k
+/-- Lowering-private stack region covering all frame slots up to `cert.maxDepth`. -/
+def lowerPrivate (cert : FrameLayoutCert) (x : Input) (a : Ptr) : Prop :=
+  ∃ d ≤ cert.maxDepth, inFrameSlot (x.initStackSp + UInt64.ofNat (4096 * d)) cert.maxFrameBytes a
+private theorem sp_negOff_byte_toNat {sp : Ptr} {off : Int16} {k bound : Nat}
+    (hLo : STACK_MEM_LO.toNat + bound ≤ sp.toNat) (hB : bound ≤ 4096)
+    (hoLo : -(bound : Int) ≤ off.toInt) (hoHi : off.toInt ≤ -8) (hk : k < 8) :
+    (sp + signExt16 off + UInt64.ofNat k).toNat = sp.toNat - (-off.toInt).toNat + k := by
+  have hSE : (signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
+    rw [signExt16_ofInt]
+    change (off.toInt % (2 ^ 64 : Int)).toNat % 2 ^ 64 = 2 ^ 64 - (-off.toInt).toNat
+    have hE : off.toInt % (2 ^ 64 : Int) = off.toInt + (2 ^ 64 : Int) := by
+      rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]
+    rw [hE]
+    omega
+  let d := (-off.toInt).toNat
+  have hSpLt : sp.toNat < 2 ^ 64 := sp.toNat_lt
+  have hMid : (sp + signExt16 off).toNat = sp.toNat - d := by
+    rw [UInt64.toNat_add, hSE]
+    change (sp.toNat + (2 ^ 64 - d)) % 2 ^ 64 = sp.toNat - d
+    have hEq : sp.toNat + (2 ^ 64 - d) = (sp.toNat - d) + 2 ^ 64 := by omega
+    rw [hEq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+  have hkMod : k % 2 ^ 64 = k := Nat.mod_eq_of_lt (by omega)
+  rw [UInt64.toNat_add, hMid, UInt64.toNat_ofNat', hkMod]
+  exact Nat.mod_eq_of_lt (by omega)
+private theorem mul_4096_eq (d : Nat) :
+    (4096 : UInt64) * UInt64.ofNat d = UInt64.ofNat (4096 * d) :=
+  UInt64.toNat_inj.mp (by
+    rw [UInt64.toNat_mul, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+    change (4096 * (d % 2 ^ 64)) % 2 ^ 64 = (4096 * d) % 2 ^ 64
+    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod])
+private theorem sp_step_4096 (sp0 : Ptr) (d : Nat) :
+    sp0 + UInt64.ofNat (4096 * d) + 4096 = sp0 + UInt64.ofNat (4096 * (d + 1)) :=
+  UInt64.toNat_inj.mp (by
+    simp only [UInt64.toNat_add, UInt64.toNat_ofNat']
+    change ((sp0.toNat + 4096 * d % 2 ^ 64) % 2 ^ 64 + 4096) % 2 ^ 64 =
+      (sp0.toNat + 4096 * (d + 1) % 2 ^ 64) % 2 ^ 64
+    omega)
+private theorem frame_sp_toNat {x : Input} {cert : FrameLayoutCert} {d : Nat}
+    (hSpHi : x.initStackSp.toNat + 4096 * cert.maxDepth ≤ STACK_MEM_HI.toNat) (hd : d ≤ cert.maxDepth) :
+    (x.initStackSp + UInt64.ofNat (4096 * d)).toNat = x.initStackSp.toNat + 4096 * d := by
+  have hStackHiLt : STACK_MEM_HI.toNat < 2 ^ 64 := by decide
+  have hmMod : (4096 * d) % 2 ^ 64 = 4096 * d := Nat.mod_eq_of_lt (by omega)
+  rw [UInt64.toNat_add, UInt64.toNat_ofNat', hmMod]
+  exact Nat.mod_eq_of_lt (by omega)
+
+/-- Every byte in `inFrameSlot sp allocBytes` lies in `[sp - allocBytes, sp)` without wrapping. -/
+theorem inFrameSlot_bounds {sp : Ptr} {allocBytes : Nat} {a : Ptr}
+    (hLo : STACK_MEM_LO.toNat + allocBytes ≤ sp.toNat) (hMax : allocBytes ≤ 4096)
+    (hSlot : inFrameSlot sp allocBytes a) : sp.toNat - allocBytes ≤ a.toNat ∧ a.toNat < sp.toNat := by
+  obtain ⟨off, k, hoLo, hoHi, hk, rfl⟩ := hSlot
+  have := sp_negOff_byte_toNat hLo hMax hoLo hoHi hk
+  omega
+/-- Every byte in `inFrameSpill sp base total` lies in `[sp - total, sp - base)`. -/
+theorem inFrameSpill_bounds {sp : Ptr} {base total : Nat} {a : Ptr}
+    (hLo : STACK_MEM_LO.toNat + total ≤ sp.toNat) (hTot : total ≤ 4096)
+    (hSpill : inFrameSpill sp base total a) :
+    sp.toNat - total ≤ a.toNat ∧ a.toNat < sp.toNat - base := by
+  obtain ⟨off, k, hoLo, hoHi, hk, rfl⟩ := hSpill
+  have := sp_negOff_byte_toNat hLo hTot hoLo (by omega) hk
+  omega
+/-- Frame slots `[sp - allocBytes, sp)` are disjoint from own-frame backend spills. -/
+theorem inFrameSlot_disjoint_own_spill {sp : Ptr} {allocBytes base total : Nat} {a : Ptr}
+    (hLo : STACK_MEM_LO.toNat + total ≤ sp.toNat) (hAlloc : allocBytes ≤ base)
+    (hBase : base ≤ total) (hTot : total ≤ 4096) (hSlot : inFrameSlot sp allocBytes a) :
+    ¬ inFrameSpill sp base total a := fun hSpill => by
+  have := inFrameSlot_bounds (by omega) (by omega) hSlot
+  have := inFrameSpill_bounds hLo hTot hSpill
+  omega
+/-- M13a core theorem 1 (`lowerPrivate_sub_observation`):
+    Lowering-private ABI scratch slots lie strictly inside M10's `backendPrivate` stack region,
+    disjoint from observable account/input memory (`ACC_MEM_LO`), preserve exact account-memory
+    observations under `ObsEqOutside`, and never alias active caller frames. -/
+theorem lowerPrivate_sub_observation {cert : FrameLayoutCert} {x : Input}
+    (hMaxF : cert.maxFrameBytes ≤ 4096)
+    (hSpLo : STACK_MEM_LO.toNat + cert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * cert.maxDepth ≤ STACK_MEM_HI.toNat) :
+    (∀ a, lowerPrivate cert x a → backendPrivate a) ∧
+    (∀ a, lowerPrivate cert x a → a.toNat < ACC_MEM_LO.toNat) ∧
+    (∀ a, ACC_MEM_LO.toNat ≤ a.toNat → ¬ lowerPrivate cert x a) ∧
+    (∀ {y z : Output}, ObsEqOutside (lowerPrivate cert) x y z →
+      ∀ a, ACC_MEM_LO.toNat ≤ a.toNat → y.finalMem a = z.finalMem a) ∧
+    (∀ {d' d alloc alloc' base' total'}, d' < d → d ≤ cert.maxDepth →
+      alloc ≤ cert.maxFrameBytes → alloc' ≤ cert.maxFrameBytes → total' ≤ cert.maxFrameBytes →
+      ∀ a, inFrameSlot (x.initStackSp + UInt64.ofNat (4096 * d)) alloc a →
+        ¬ inFrameSlot (x.initStackSp + UInt64.ofNat (4096 * d')) alloc' a ∧
+        ¬ inFrameSpill (x.initStackSp + UInt64.ofNat (4096 * d')) base' total' a) := by
+  have hSub : ∀ a, lowerPrivate cert x a → backendPrivate a := fun a ⟨d, hd, hSlot⟩ => by
+    have := frame_sp_toNat hSpHi hd
+    have := inFrameSlot_bounds (by omega) hMaxF hSlot
+    exact ⟨by omega, by omega⟩
+  have hAcc : ∀ a, lowerPrivate cert x a → a.toNat < ACC_MEM_LO.toNat := fun a ha => by
+    have := (hSub a ha).2
+    have : STACK_MEM_HI.toNat < ACC_MEM_LO.toNat := by decide
+    omega
+  have hVis : ∀ a, ACC_MEM_LO.toNat ≤ a.toNat → ¬ lowerPrivate cert x a :=
+    fun a hGe ha => backendPrivate_account_visible a hGe (hSub a ha)
+  refine ⟨hSub, hAcc, hVis, fun hObs a hGe => hObs.2.2 a (hVis a hGe), ?_⟩
+  intro d' d alloc alloc' base' total' hd' hd hA hA' hT' a hSlot
+  have := frame_sp_toNat hSpHi hd
+  have := frame_sp_toNat hSpHi (Nat.le_of_lt (Nat.lt_of_lt_of_le hd' hd))
+  have := inFrameSlot_bounds (by omega) (by omega) hSlot
+  exact ⟨fun h => by have := inFrameSlot_bounds (by omega) (by omega) h
+                     omega,
+         fun h => by have := inFrameSpill_bounds (by omega) (by omega) h
+                     omega⟩
+
+/-! ### 2. Static Layout & `reachable_abiScratch` (IR Reachability + Mono `ABIScratch`) -/
+
+private theorem checkFuncLayout_bounds {cert : FrameLayoutCert} {r : Nat} {f : Func}
+    (h : checkFuncLayout cert r f = true) :
+    r ≤ cert.maxDepth ∧ f.stackAllocBytes ≤ cert.maxFrameBytes := by
+  simp only [checkFuncLayout, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1
+private theorem checkFrameLayout_parts {cert : FrameLayoutCert} {p : Program}
+    (h : checkFrameLayout cert p = true) :
+    cert.maxDepth < maxCallDepth ∧ cert.maxFrameBytes ≤ 4096 ∧
+    checkFuncLayout cert cert.entryRank p.entry = true ∧
+    ∀ hf ∈ p.helpers.toList, ∃ r, lookupRank cert.helperRanks hf.labelPrefix = some r ∧
+      checkFuncLayout cert r hf = true := by
+  simp only [checkFrameLayout, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  refine ⟨h.1.1.1, h.1.1.2, h.1.2, fun hf hMem => ?_⟩
+  cases hLook : lookupRank cert.helperRanks hf.labelPrefix with
+  | none => simpa [hLook] using h.2 hf hMem
+  | some r => exact ⟨r, rfl, by simpa [hLook] using h.2 hf hMem⟩
+private theorem checkFuncLayout_call {cert : FrameLayoutCert} {r : Nat} {f : Func} {b : Block}
+    {dst : Option VReg} {fnLabel : String} {args : Array VReg}
+    (hFunc : checkFuncLayout cert r f = true) (hb : b ∈ f.blocks.toList)
+    (hs : Stmt.call dst fnLabel args ∈ b.stmts.toList) :
+    ∃ r', lookupRank cert.helperRanks fnLabel = some r' ∧ r' < r := by
+  simp only [checkFuncLayout, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hFunc
+  have hStmt := List.all_eq_true.mp (hFunc.2 b hb) (.call dst fnLabel args) hs
+  cases hLook : lookupRank cert.helperRanks fnLabel with
+  | none => simp [hLook] at hStmt
+  | some r' => exact ⟨r', rfl, by simpa [hLook] using hStmt⟩
+private theorem signExt16_shift_4096 (off0 : Int16) (hLo : -(4096 : Int) ≤ off0.toInt)
+    (hHi : off0.toInt ≤ -8) :
+    signExt16 (Int16.ofInt (4096 + off0.toInt)) = (4096 : UInt64) + signExt16 off0 := by
+  rw [signExt16_ofInt, signExt16_ofInt]
+  have hSz : (Int16.size : Int) = 65536 := by decide
+  have hExact : (Int16.ofInt (4096 + off0.toInt)).toInt = 4096 + off0.toInt := by
+    rw [Int16.toInt_ofInt]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  rw [hExact, UInt64.ofInt_add]
+  rfl
+private theorem bufferOffsets_inFrameSlot {cert : FrameLayoutCert} {ctx : LowerCtx} {n : LowerNode}
+    {call : CallSyntax} {m : Mode} {off : Int16} (hLay : checkFrameLayout cert ctx.target = true)
+    (hb : bufferSafe ctx n call m = true) (hoff : off ∈ bufferOffsets call m)
+    (sp : Ptr) (i : Nat) (hi : i < 8) :
+    inFrameSlot sp cert.maxFrameBytes (sp + signExt16 off + UInt64.ofNat i) := by
+  obtain ⟨_, _, hEntry, hHelpers⟩ := checkFrameLayout_parts hLay
+  unfold bufferSafe at hb
+  cases hf : n.irLoc.func? ctx.target with
+  | none => simp [hf] at hb
+  | some f =>
+    cases hp : call.pack with
+    | none => simp [bufferOffsets, hp] at hoff
+    | some pk =>
+      simp only [hf, hp, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hb
+      have hSlot := hb.1.2 off hoff
+      unfold slotInFrame at hSlot
+      have hAlloc : f.stackAllocBytes ≤ cert.maxFrameBytes := by
+        unfold IRLoc.func? at hf
+        cases hLbl : n.irLoc.helperLabel? with
+        | none =>
+          simp only [hLbl, Option.some.injEq] at hf
+          exact hf ▸ (checkFuncLayout_bounds hEntry).2
+        | some lbl =>
+          rw [hLbl] at hf
+          unfold findHelper? at hf
+          exact (checkFuncLayout_bounds (hHelpers f (List.mem_of_find?_eq_some hf)).choose_spec.2).2
+      have : -(f.stackAllocBytes : Int) ≤ off.toInt := hSlot.2.1
+      exact ⟨off, i, by omega, by omega, hi, rfl⟩
+private theorem zeroReservations_inFrameSlot {cert : FrameLayoutCert} {ctx : LowerCtx}
+    {lbl : String} {off : Int16} (hLay : checkFrameLayout cert ctx.target = true)
+    (hoff : off ∈ zeroReservations ctx lbl) (sp : Ptr) (i : Nat) (hi : i < 8) :
+    inFrameSlot (sp + 4096) cert.maxFrameBytes (sp + signExt16 off + UInt64.ofNat i) := by
+  obtain ⟨_, _, _, hHelpers⟩ := checkFrameLayout_parts hLay
+  unfold zeroReservations at hoff
+  cases hf : findHelper? ctx.target.helpers.toList lbl with
+  | none => simp [hf] at hoff
+  | some hfFunc =>
+    cases hb : findBlock? hfFunc.blocks.toList 0 with
+    | none => simp [hf, hb] at hoff
+    | some blk =>
+      cases hz : zeroPrefix? hfFunc blk.stmts.toList with
+      | none => simp [hf, hb, hz] at hoff
+      | some offsets =>
+        simp only [hf, hb, hz, Bind.bind, Option.bind, Option.getD_some, List.mem_map] at hoff
+        obtain ⟨off0, hMem0, rfl⟩ := hoff
+        have hZero := (zeroPrefix_shape hz).2 off0 hMem0
+        unfold zeroSlot at hZero
+        unfold findHelper? at hf
+        have := (checkFuncLayout_bounds (hHelpers hfFunc (List.mem_of_find?_eq_some hf)).choose_spec.2).2
+        have : -(hfFunc.stackAllocBytes : Int) ≤ off0.toInt := hZero.2.1
+        have hShift := signExt16_shift_4096 off0 hZero.2.2.1 (by omega)
+        exact ⟨off0, i, by omega, by omega, hi, by simp only [hShift, UInt64.add_assoc]⟩
+private theorem callSyntax_has_call_stmt {ctx : LowerCtx} {n : LowerNode} {call : CallSyntax}
+    (hc : callSyntax? ctx n = some call) :
+    ∃ f b, n.irLoc.func? ctx.target = some f ∧ b ∈ f.blocks.toList ∧
+      Stmt.call call.dst call.label call.args ∈ b.stmts.toList := by
+  unfold callSyntax? at hc
+  cases hf : n.irLoc.func? ctx.target with
+  | none => simp [hf] at hc
+  | some f =>
+    cases hb : findBlock? f.blocks.toList n.irLoc.blockId with
+    | none => simp [hf, hb] at hc
+    | some b =>
+      simp only [hf, hb, Bind.bind, Option.bind] at hc
+      have hbMem := List.mem_of_find?_eq_some hb
+      split at hc
+      next dst lbl args rest hDrop =>
+        cases hc
+        exact ⟨f, b, rfl, hbMem, List.mem_of_mem_drop (hDrop.symm ▸ List.mem_cons_self)⟩
+      next ptr base rest hDrop =>
+        cases hs : storesCall? rest with
+        | none => simp [hs] at hc
+        | some pair =>
+          simp only [hs, Pure.pure, Option.some.injEq] at hc
+          subst call
+          obtain ⟨_, _, hRest⟩ := storesCall_shape hs
+          exact ⟨f, b, rfl, hbMem, List.mem_of_mem_drop (hDrop.symm ▸
+            List.mem_cons_of_mem _ (hRest.symm ▸ List.mem_append_right _ List.mem_cons_self))⟩
+      next => contradiction
+private def LocInFunc (f : Func) : Location → Prop
+  | .block _ => True
+  | .stmts ss => ∀ s ∈ ss, ∃ b ∈ f.blocks.toList, s ∈ b.stmts.toList
+private theorem reach_rank_and_saved {cert : FrameLayoutCert} {p : Program} {ec : FuncCert}
+    {hs : List FuncCert} {x : Input} {f : Func} {fc : FuncCert} {d : Nat}
+    {saved : List (UInt64 × Nat × Nat)} {loc : Location} {ir : IRState} {env : Host}
+    (hLay : checkFrameLayout cert p = true) (hCert : checkCertFrames cert ec hs = true)
+    (hr : Reach p ec hs x f fc d saved loc ir env) :
+    (∃ r, d + r ≤ cert.maxDepth ∧ checkFuncLayout cert r f = true) ∧ LocInFunc f loc ∧
+    fcTotal fc ≤ cert.maxFrameBytes ∧ (∀ fr ∈ saved, ∃ d' < d,
+      fr.1 = x.initStackSp + UInt64.ofNat (4096 * d') ∧ fr.2.2 ≤ cert.maxFrameBytes) := by
+  obtain ⟨_, _, hEntry, hHelpers⟩ := checkFrameLayout_parts hLay
+  have hER := (checkFuncLayout_bounds hEntry).1
+  simp only [checkCertFrames, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hCert
+  induction hr with
+  | entry => exact ⟨⟨cert.entryRank, by omega, hEntry⟩, trivial, hCert.1, fun _ hM => nomatch hM⟩
+  | body _ hb ih => exact ⟨ih.1, fun _ hs => ⟨_, List.mem_of_find?_eq_some hb, hs⟩, ih.2.2⟩
+  | plain _ _ ih => exact ⟨ih.1, fun s hs => ih.2.1 s (List.mem_cons_of_mem _ hs), ih.2.2⟩
+  | syscall _ _ ih => exact ⟨ih.1, fun s hs => ih.2.1 s (List.mem_cons_of_mem _ hs), ih.2.2⟩
+  | callee hrCaller hFind _ hcMem _ ih =>
+    obtain ⟨⟨r, hDepth, hFunc⟩, hLoc, hFcTot, hSaved⟩ := ih
+    obtain ⟨b, hbMem, hsMem⟩ := hLoc _ List.mem_cons_self
+    obtain ⟨r', hLook, hLt⟩ := checkFuncLayout_call hFunc hbMem hsMem
+    unfold findHelper? at hFind
+    have hBeq := List.find?_some hFind
+    obtain ⟨rH, hLookH, hFuncH⟩ := hHelpers _ (List.mem_of_find?_eq_some hFind)
+    rw [beq_iff_eq.mp hBeq, hLook] at hLookH
+    cases hLookH
+    refine ⟨⟨r', by omega, hFuncH⟩, trivial, hCert.2 _ hcMem, fun fr hMem => ?_⟩
+    cases hMem with
+    | head => exact ⟨_, Nat.lt_succ_self _, by rw [reach_stackPtr hrCaller, mul_4096_eq], hFcTot⟩
+    | tail _ hTail =>
+      obtain ⟨d', hd', hSp, hTot⟩ := hSaved fr hTail
+      exact ⟨d', Nat.lt_succ_of_lt hd', hSp, hTot⟩
+  | resume _ _ _ _ ih => exact ⟨ih.1, fun s hs => ih.2.1 s (List.mem_cons_of_mem _ hs), ih.2.2⟩
+  | jump _ _ _ _ _ _ ih => exact ⟨ih.1, trivial, ih.2.2⟩
+
+/-- M13a core theorem 2 (`reachable_abiScratch`):
+    For any reachable IR state under a statically checked `FrameLayoutCert` and `FuncCert` bounds,
+    every reserved ABI scratch word at a call site in the active function is private in both
+    `lowerPrivate cert x` and `x.privateRegion`, lies strictly below `ACC_MEM_LO`, and never
+    aliases any active caller frame's spill or slot region. -/
+theorem reachable_abiScratch {cert : FrameLayoutCert} {ctx : LowerCtx} {ec : FuncCert}
+    {hs : List FuncCert} {x : Input} {f : Func} {fc : FuncCert} {d : Nat}
+    {saved : List (UInt64 × Nat × Nat)} {loc : Location} {ir : IRState} {env : Host}
+    (hLay : checkFrameLayout cert ctx.target = true) (hCert : checkCertFrames cert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + cert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * cert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hPriv : ∀ a, backendPrivate a → x.privateRegion a)
+    (hr : Reach ctx.target ec hs x f fc d saved loc ir env)
+    {n : LowerNode} {call : CallSyntax} {m : Mode} {off : Int16}
+    (hFn : n.irLoc.func? ctx.target = some f) (hc : callSyntax? ctx n = some call)
+    (_hm : siteMode? ctx n = some m) (hb : bufferSafe ctx n call m = true)
+    (hoff : off ∈ reservedOffsets call m) :
+    PrivateWord { x with privateRegion := lowerPrivate cert x } ir.stackPtr off ∧
+    PrivateWord x ir.stackPtr off ∧
+    (∀ i < 8, (ir.stackPtr + signExt16 off + UInt64.ofNat i).toNat < ACC_MEM_LO.toNat) ∧
+    (∀ fr ∈ saved, ∀ i < 8,
+      ¬ inFrameSpill fr.1 fr.2.1 fr.2.2 (ir.stackPtr + signExt16 off + UInt64.ofNat i) ∧
+      ¬ inFrameSlot fr.1 cert.maxFrameBytes (ir.stackPtr + signExt16 off + UInt64.ofNat i)) := by
+  have hMaxF : cert.maxFrameBytes ≤ 4096 := (checkFrameLayout_parts hLay).2.1
+  obtain ⟨⟨r, hDR, hFunc⟩, _, _, hSaved⟩ := reach_rank_and_saved hLay hCert hr
+  have hSp : ir.stackPtr = x.initStackSp + UInt64.ofNat (4096 * d) := by rw [reach_stackPtr hr, mul_4096_eq]
+  have hObs := lowerPrivate_sub_observation hMaxF hSpLo hSpHi
+  obtain ⟨f', b, hFn', hbMem, hCallStmt⟩ := callSyntax_has_call_stmt hc
+  rw [hFn] at hFn'
+  cases hFn'
+  obtain ⟨_, _, hLt⟩ := checkFuncLayout_call hFunc hbMem hCallStmt
+  have hSlotAt : ∃ dSlot, d ≤ dSlot ∧ dSlot ≤ cert.maxDepth ∧ ∀ i < 8,
+      inFrameSlot (x.initStackSp + UInt64.ofNat (4096 * dSlot)) cert.maxFrameBytes
+        (ir.stackPtr + signExt16 off + UInt64.ofNat i) := by
+    rcases List.mem_append.mp hoff with hBuf | hZero
+    · exact ⟨d, Nat.le_refl d, by omega, fun i hi => hSp ▸ bufferOffsets_inFrameSlot hLay hb hBuf _ i hi⟩
+    · rw [callSyntax_zeros hc] at hZero
+      exact ⟨d + 1, Nat.le_succ d, by omega, fun i hi => by
+        rw [hSp, ← sp_step_4096]
+        exact zeroReservations_inFrameSlot hLay hZero _ i hi⟩
+  obtain ⟨dSlot, hLeSlot, hSlotMax, hInSlot⟩ := hSlotAt
+  have hLP : PrivateWord { x with privateRegion := lowerPrivate cert x } ir.stackPtr off :=
+    fun i hi => ⟨dSlot, hSlotMax, hInSlot i hi⟩
+  refine ⟨hLP, fun i hi => hPriv _ (hObs.1 _ (hLP i hi)), fun i hi => hObs.2.1 _ (hLP i hi),
+    fun fr hFr i hi => ?_⟩
+  obtain ⟨d', hd', hFrSp, hFrTot⟩ := hSaved fr hFr
+  rw [hFrSp]
+  have hDisj := hObs.2.2.2.2 (base' := fr.2.1) (Nat.lt_of_lt_of_le hd' hLeSlot) hSlotMax
+    (Nat.le_refl _) (Nat.le_refl _) hFrTot _ (hInSlot i hi)
+  exact ⟨hDisj.2, hDisj.1⟩
+
+/-- Computable checker verifying that call sites with ABI scratch carry static `callDepth?`. -/
+def checkCertCallDepths (cert : FrameLayoutCert) (ctx : LowerCtx) : Bool :=
+  ctx.cert.nodes.toList.all fun n =>
+    match callSyntax? ctx n, siteMode? ctx n with
+    | some call, some mode =>
+      if (reservedOffsets call mode).isEmpty then true
+      else match n.callDepth? with
+        | some d => decide (if call.zeros.isEmpty then d ≤ cert.maxDepth else d + 1 ≤ cert.maxDepth)
+        | none => false
+    | _, _ => true
+
+/-- Universal discharge of `LowerHelperABI.ABIScratch` and `ReachableScratchAt`. -/
+theorem reachableScratchAt_of_layout {cert : FrameLayoutCert} {ctx : LowerCtx}
+    (hLay : checkFrameLayout cert ctx.target = true) (hD : checkCertCallDepths cert ctx = true)
+    (x : Input) : ReachableScratchAt (lowerPrivate cert) ctx x := by
+  intro _ _ code env k mc _ n hn _ depth hdepth _ call m hc hm hb off hoff
+  have hNode := List.all_eq_true.mp hD n hn
+  have hNE : (reservedOffsets call m).isEmpty = false := by
+    cases hEq : reservedOffsets call m with
+    | nil => simp [hEq] at hoff
+    | cons _ _ => rfl
+  simp only [hc, hm, hNE, Bool.false_eq_true, ↓reduceIte] at hNode
+  cases hCD : n.callDepth? with
+  | none => simp [hCD] at hNode
+  | some d =>
+    simp only [hCD, decide_eq_true_eq] at hNode
+    have hEqD := hdepth d hCD
+    subst hEqD
+    intro i hi
+    rcases List.mem_append.mp hoff with hBuf | hZero
+    · cases hZ : call.zeros.isEmpty with
+      | true => exact ⟨depth, by simpa [hZ] using hNode, bufferOffsets_inFrameSlot hLay hb hBuf _ i hi⟩
+      | false =>
+        have : depth + 1 ≤ cert.maxDepth := by simpa [hZ] using hNode
+        exact ⟨depth, by omega, bufferOffsets_inFrameSlot hLay hb hBuf _ i hi⟩
+    · have hZNE : call.zeros.isEmpty = false := by
+        cases hZ : call.zeros with
+        | nil => simp [hZ] at hZero
+        | cons _ _ => rfl
+      simp only [hZNE, Bool.false_eq_true, ↓reduceIte] at hNode
+      rw [callSyntax_zeros hc] at hZero
+      exact ⟨depth + 1, hNode, by
+        rw [← sp_step_4096]
+        exact zeroReservations_inFrameSlot hLay hZero _ i hi⟩
+
+/-! ### 3. Concrete Non-Vacuous Depth-2 Regression Witness (Helper Depth 1 → Depth 2) -/
+private def mkWCert (f : Func) (tot : Nat) : FuncCert :=
+  { func := f, alloc := (⟨∅, f.blocks, tot, 0, false⟩ : AllocResult), inCert := [], outCert := [] }
+def witnessHelper2 : Func :=
+  { name := "helper2", labelPrefix := "helper2", isEntry := false, params := #[0], stackAllocBytes := 16,
+    nextVReg := 2, blocks := #[{ id := 0, stmts := #[.storeStackImm .b8 (-8) 0, .constImm 1 42], term := .ret 1 }] }
+def witnessHelper1 : Func :=
+  { name := "helper1", labelPrefix := "helper1", isEntry := false, params := #[], stackAllocBytes := 24,
+    nextVReg := 3, blocks := #[{ id := 0, stmts := #[.stackAddr 0 (-16), .storeStack .b8 (-16) 1,
+      .call (some 2) "helper2" #[0]], term := .ret 2 }] }
+def witnessEntry : Func :=
+  { name := "entry", labelPrefix := "", isEntry := true, params := #[0], stackAllocBytes := 32,
+    nextVReg := 2, blocks := #[{ id := 0, stmts := #[.call (some 1) "helper1" #[]], term := .ret 1 }] }
+def witnessProg : Program :=
+  { entry := witnessEntry, helpers := #[witnessHelper1, witnessHelper2], rodata := ByteArray.empty }
+def witnessLayout : FrameLayoutCert :=
+  { maxDepth := 2, maxFrameBytes := 64, entryRank := 2, helperRanks := [("helper1", 1), ("helper2", 0)] }
+def witnessCallNode : LowerNode :=
+  { id := 0, srcCode := .ret 0, irLoc := { helperLabel? := some "helper1", blockId := 0, stmtIdx := 0 },
+    varMap := [], jpMap := [], rule := .argPack, succs := [0, 0], callDepth? := some 1 }
+def witnessCtx : LowerCtx :=
+  { source := { entry := `entry, decls := [] }, rodata := [], target := witnessProg,
+    cert := { nodes := #[witnessCallNode], entry := 0, helpers := #[] } }
+def witnessInput (mem : UInt64 → UInt8) (host : Host) : Input :=
+  { ptr := ACC_MEM_LO, initMem := mem, initStackSp := STACK_MEM_LO + 4096,
+    hostState := host, rodataBase := 0, privateRegion := backendPrivate }
+/-- Non-vacuous depth-1 witness (`entry → helper1 → helper2`): proves `Reach` at depth 1,
+    `lowerPrivate_sub_observation`, `reachable_abiScratch` on BOTH caller buffer (`-16`) and
+    callee zero (`4088`) non-aliasing with `entry`, and `ReachableScratchAt`. -/
+theorem witness_m13a_depth1 (mem : UInt64 → UInt8) (host : Host)
+    (off : Int16) (hoff : off = -16 ∨ off = 4088) :
+    let x := witnessInput mem host
+    let sp1 := (STACK_MEM_LO + 4096 : UInt64) + 4096
+    let ec := mkWCert witnessEntry 48
+    (∀ a, lowerPrivate witnessLayout x a → backendPrivate a ∧ a.toNat < ACC_MEM_LO.toNat) ∧
+    PrivateWord { x with privateRegion := lowerPrivate witnessLayout x } sp1 off ∧
+    PrivateWord x sp1 off ∧
+    (∀ i < 8, (sp1 + signExt16 off + UInt64.ofNat i).toNat < ACC_MEM_LO.toNat) ∧
+    (∀ i < 8,
+      ¬ inFrameSpill (STACK_MEM_LO + 4096) (fcBase ec) (fcTotal ec) (sp1 + signExt16 off + UInt64.ofNat i) ∧
+      ¬ inFrameSlot (STACK_MEM_LO + 4096) witnessLayout.maxFrameBytes (sp1 + signExt16 off + UInt64.ofNat i)) ∧
+    ReachableScratchAt (lowerPrivate witnessLayout) witnessCtx x := by
+  let ec := mkWCert witnessEntry 48
+  let hc1 := mkWCert witnessHelper1 40
+  let hc2 := mkWCert witnessHelper2 32
+  let ir0 := initFuncIRState witnessEntry [ACC_MEM_LO] mem (STACK_MEM_LO + 4096) 0 ByteArray.empty
+  let ir1 := initFuncIRState witnessHelper1 [] ir0.mem (ir0.stackPtr + 4096) ir0.rodataBase ir0.rodataBytes
+  let call : CallSyntax := ⟨some 2, "helper2", #[0], some ⟨0, -16, [(-16, 1)]⟩, [4088]⟩
+  have hReach : Reach witnessProg ec [hc1, hc2] (witnessInput mem host) witnessHelper1 hc1 1
+      [(STACK_MEM_LO + 4096, fcBase ec, fcTotal ec)] (.stmts witnessHelper1.blocks[0]!.stmts.toList) ir1 host :=
+    Reach.body (Reach.callee (Reach.body Reach.entry (b := witnessEntry.blocks[0]!) rfl)
+      (hf := witnessHelper1) (hc := hc1) rfl rfl List.mem_cons_self rfl) (b := witnessHelper1.blocks[0]!) rfl
+  have hLo : STACK_MEM_LO.toNat + 64 ≤ (STACK_MEM_LO + 4096).toNat := by decide
+  have hHi : (STACK_MEM_LO + 4096).toNat + 4096 * 2 ≤ STACK_MEM_HI.toNat := by decide
+  have hObs := lowerPrivate_sub_observation (cert := witnessLayout) (x := witnessInput mem host) (by decide) hLo hHi
+  have hOff : off ∈ reservedOffsets call none := by
+    rcases hoff with rfl | rfl
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ List.mem_cons_self
+  have hRes := reachable_abiScratch (cert := witnessLayout) (ctx := witnessCtx) (ec := ec) (hs := [hc1, hc2])
+    (x := witnessInput mem host) (by decide) (by decide) hLo hHi (fun _ h => h) hReach rfl
+    (show callSyntax? witnessCtx witnessCallNode = some call from rfl)
+    (show siteMode? witnessCtx witnessCallNode = some none from rfl)
+    (show bufferSafe witnessCtx witnessCallNode call none = true from rfl) hOff
+  exact ⟨fun a ha => ⟨hObs.1 a ha, hObs.2.1 a ha⟩, hRes.1, hRes.2.1, hRes.2.2.1,
+    hRes.2.2.2 _ List.mem_cons_self, reachableScratchAt_of_layout (by decide) (by decide) (witnessInput mem host)⟩
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerReachSafety."
+end LeanSVM.Compiler.LowerReachSafety

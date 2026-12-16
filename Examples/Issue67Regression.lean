@@ -344,7 +344,7 @@ theorem defaultCpiHandler_setAuthority_mintTokens_none_ok
     (hOp : mem inv.dataPtr = 6)
     (hAuthType : mem (inv.dataPtr + 1) = 0)
     (hNewOpt : mem (inv.dataPtr + 2) = 0)
-    (hInfos : inv.infos = tgt :: auth :: rest)
+    (hInfos : resolveDefaultCpiInfos mem inv = some (tgt :: auth :: rest))
     (hNW : tgt.dataPtr.toNat + 36 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     (∀ x, inSpanNat tgt.dataPtr 4 x → mem' x = 0) ∧
@@ -399,7 +399,7 @@ theorem defaultCpiHandler_setAuthority_freezeAccount_none_ok
     (hOp : mem inv.dataPtr = 6)
     (hAuthType : mem (inv.dataPtr + 1) = 1)
     (hNewOpt : mem (inv.dataPtr + 2) = 0)
-    (hInfos : inv.infos = tgt :: auth :: rest)
+    (hInfos : resolveDefaultCpiInfos mem inv = some (tgt :: auth :: rest))
     (hNW : tgt.dataPtr.toNat + 82 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     (∀ x, inSpanNat (tgt.dataPtr + 46) 4 x → mem' x = 0) ∧
@@ -480,7 +480,7 @@ theorem defaultCpiHandler_setAuthority_closeAccount_none_ok
     (hOp : mem inv.dataPtr = 6)
     (hAuthType : mem (inv.dataPtr + 1) = 3)
     (hNewOpt : mem (inv.dataPtr + 2) = 0)
-    (hInfos : inv.infos = tgt :: auth :: rest)
+    (hInfos : resolveDefaultCpiInfos mem inv = some (tgt :: auth :: rest))
     (hNW : tgt.dataPtr.toNat + 165 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     (∀ x, inSpanNat (tgt.dataPtr + 129) 4 x → mem' x = 0) ∧
@@ -539,7 +539,7 @@ theorem defaultCpiHandler_setAuthority_accountOwner_ok
     (hOp : mem inv.dataPtr = 6)
     (hAuthType : mem (inv.dataPtr + 1) = 2)
     (hNewOpt : mem (inv.dataPtr + 2) = 1)
-    (hInfos : inv.infos = tgt :: auth :: rest)
+    (hInfos : resolveDefaultCpiInfos mem inv = some (tgt :: auth :: rest))
     (hNW : tgt.dataPtr.toNat + 165 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     (∀ x, inSpanNat (tgt.dataPtr + 72) 4 x → mem' x = 0) ∧

@@ -13,7 +13,7 @@ namespace LeanSVM.Verify.CpiCommitted
 
 /-- Committed mode copies every byte of a writable account's original data window, whatever its owner. -/
 theorem committed_addr_writable {mem prop : Ptr → UInt8} {inv : CpiInvocation} {info : CpiAccountInfo}
-    {x : Ptr} (hMem : info ∈ inv.infos) (hWrt : cpiMetaAllowsWrite mem inv info = true)
+    {x : Ptr} (hMem : info ∈ cpiActiveInfos mem inv) (hWrt : cpiMetaAllowsWrite mem inv info = true)
     (hLenMax : info.dataLen ≤ MAX_ACCOUNT_DATA_LEN) (hIn : x - info.dataPtr < info.dataLen) :
     cpiAddrWritable mem prop inv x .committed = true := by
   have nw : info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat < 2 ^ 64 :=
@@ -92,16 +92,42 @@ theorem committed_view_u64 {s u t : SvmState} {call : CpiCallArgs} {program b : 
     (idx : (expectedCpiMetasList entries)[i]? = some (expectedCpiMeta b w sg))
     (found : resolveKey (cpiInfoKey s.mem) (expectedCpiInfosList s call.infosPtr views) (accKey s b) =
       some (expectedCpiInfo s infoPtr b))
-    (wnz : w ≠ 0) (com : cpiModeOf u (call.inv u) = .committed)
+    (wnz : w ≠ 0) (wrtCaller : SplTokenSpecs.accCallerWritable s b = true)
+    (com : cpiModeOf u (call.inv u) = .committed)
     (lenMax : s.readU64 (b + ABI.accDataLenOffset) ≤ MAX_ACCOUNT_DATA_LEN)
     (fit : off.toNat + 8 ≤ (s.readU64 (b + ABI.accDataLenOffset)).toNat) :
     t.readU64 (b.dataPtr + off) = memReadU64 (proposal call u) (b.dataPtr + off) := by
   have idxDec : (decodeCpiMetas u.mem (call.inv u).metasPtr (call.inv u).metasLen.toNat)[i]? =
       some (expectedCpiMeta b w sg) := by rw [spec.wire.metas, idx]
-  obtain ⟨info, hFound, rights⟩ := resolveMeta spec.ok.privileges idxDec
-  have lk := spec.wire.lookup_window hi wb windows idx
-  rw [found, hFound] at lk
-  obtain rfl := Option.some.inj lk
+  obtain ⟨_, _, nonnull, _⟩ := (cpiMetasResolveOk_eq_true_iff u.mem (call.inv u)).mp spec.ok.privileges
+  have hLenNz : (call.inv u).metasLen ≠ 0 := by
+    intro hz
+    have hLe := (List.getElem?_eq_some_iff.mp idxDec).1
+    rw [decodeCpiMetas_length, hz] at hLe
+    exact Nat.not_lt_zero _ hLe
+  have hWNW := wb.2
+  have hCpiPriv := SplTokenSpecs.cpiCallerPrivileges_eq_accCaller_hi (s0 := s) (sPrep := u)
+    (acc := b) (info := expectedCpiInfo s infoPtr b) rfl rfl wb.1 (by omega)
+    fun x hx => spec.wire.above x (Nat.le_trans hi hx)
+  have hCallerW : (cpiCallerPrivileges (call.inv u).callerSlotPrivileges u.mem
+      (expectedCpiInfo s infoPtr b)).2 = true := by
+    change (cpiCallerPrivileges u.callerSlotPrivileges u.mem (expectedCpiInfo s infoPtr b)).2 = true
+    rw [spec.wire.privileges, hCpiPriv, wrtCaller]
+  have hBad : (!(cpiCallerPrivileges (call.inv u).callerSlotPrivileges u.mem
+      (expectedCpiInfo s infoPtr b)).2 || (call.inv u).metasLen == 0 ||
+      (call.inv u).metasPtr == 0) = false := by
+    simp [hCallerW, beq_false_of_ne hLenNz, beq_false_of_ne (nonnull hLenNz)]
+  have hWrt : cpiMetaAllowsWrite u.mem (call.inv u) (expectedCpiInfo s infoPtr b) = true := by
+    unfold cpiMetaAllowsWrite
+    simp only [hBad, Bool.false_eq_true, ↓reduceIte, List.any_eq_true]
+    refine ⟨expectedCpiMeta b w sg, List.mem_of_getElem? idxDec, ?_⟩
+    simp [expectedCpiMeta, expectedCpiInfo, bne_iff_ne.mpr wnz, memEq32_self]
+  have hFind : ((call.inv u).infos.find? fun j =>
+      memEq32 u.mem j.keyPtr (expectedCpiInfo s infoPtr b).keyPtr) =
+      some (expectedCpiInfo s infoPtr b) :=
+    spec.wire.find_infos_of_resolve hi wb windows found
+  have hActive := mem_cpiActiveInfos_of_writable_find? u.mem (call.inv u)
+    (expectedCpiInfo s infoPtr b) spec.ok.privileges hWrt hFind
   have byteEq : ∀ k : UInt64, k.toNat < 8 →
       t.mem (b.dataPtr + off + k) = proposal call u (b.dataPtr + off + k) := fun k hk => by
     rw [spec.ok.writeback (b.dataPtr + off + k)]
@@ -113,7 +139,7 @@ theorem committed_view_u64 {s u t : SvmState} {call : CpiCallArgs} {program b : 
       have lm : (expectedCpiInfo s infoPtr b).dataLen ≤ MAX_ACCOUNT_DATA_LEN := by
         rw [hl]
         exact lenMax
-      refine committed_addr_writable rights.member (rights.writeAllowed (bne_iff_ne.mpr wnz)) lm ?_
+      refine committed_addr_writable hActive hWrt lm ?_
       have hSub : b.dataPtr + off + k - b.dataPtr = off + k := by
         apply UInt64.toBitVec_inj.mp
         rw [UInt64.toBitVec_sub, UInt64.toBitVec_add, UInt64.toBitVec_add,
@@ -155,13 +181,14 @@ theorem read64
     (hb : b ∈ L.views)
     (idx : (expectedCpiMetasList L.entries)[i]? = some (expectedCpiMeta b w sg))
     (wnz : w ≠ 0)
+    (wrtCaller : SplTokenSpecs.accCallerWritable s b = true)
     (com : cpiModeOf u (L.call.inv u) = .committed)
     (lenMax : s.readU64 (b + ABI.accDataLenOffset) ≤ MAX_ACCOUNT_DATA_LEN)
     (fit : off.toNat + 8 ≤ (s.readU64 (b + ABI.accDataLenOffset)).toNat) :
     t.readU64 (b.dataPtr + off) = memReadU64 (proposal L.call u) (b.dataPtr + off) := by
   obtain ⟨q, found⟩ := resolve_mem L.views L.call.infosPtr nd hb
   exact committed_view_u64 spec hi (AccWindow.of_inAccMem88 (mems b hb))
-    (fun v hv => AccWindow.of_inAccMem88 (mems v hv)) idx found wnz com lenMax fit
+    (fun v hv => AccWindow.of_inAccMem88 (mems v hv)) idx found wnz wrtCaller com lenMax fit
 
 /-- `CpiInvokeSpec.preserve_account_span` where a view may also be excluded because its CPI meta is
     read-only. -/

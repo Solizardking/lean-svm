@@ -602,6 +602,37 @@ private theorem transfer_commit (slots : TransferSlots b) {sMid sAfter : SvmStat
     · apply congrArg ChainAcct.lamports (frame.acct_unchanged _)
       simpa only [dirtyKeys, List.map_cons, List.mem_cons, not_or] using ⟨hSrc, hDst, hMem⟩
 
+private theorem transfer_slot_key_eq_authority (slots : TransferSlots b)
+    {sMid : SvmState} (hPrefix : MemStackOr b.sPre sMid (dirtyData b dirty))
+    {a : AccountView}
+    (hMem : a ∈ [b.slotPtr slots.source.val, b.slotPtr slots.mint.val,
+      b.slotPtr slots.destination.val, b.slotPtr slots.authority.val])
+    (hKeyEq : accKey sMid a = accKey sMid (b.slotPtr slots.authority.val)) :
+    a = b.slotPtr slots.authority.val := by
+  have hAuth := b.slot_hdr_info_of_unchanged slots.authority_nonDup
+    (b.hdr_unchanged_of_inDirtyDataSlots hPrefix slots.authority_nonDup)
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+  rcases hMem with rfl | rfl | rfl | rfl
+  · have hSrc := b.slot_hdr_info_of_unchanged slots.source_nonDup
+      (b.hdr_unchanged_of_inDirtyDataSlots hPrefix slots.source_nonDup)
+    have hIdx : slots.source = slots.authority := Classical.byContradiction fun hNe => by
+      rw [hSrc.1, hAuth.1] at hKeyEq
+      exact b.key_ne hNe slots.source_nonDup slots.authority_nonDup hKeyEq
+    rw [hIdx]
+  · have hMint := b.slot_hdr_info_of_unchanged slots.mint_nonDup
+      (b.hdr_unchanged_of_inDirtyDataSlots hPrefix slots.mint_nonDup)
+    have hIdx : slots.mint = slots.authority := Classical.byContradiction fun hNe => by
+      rw [hMint.1, hAuth.1] at hKeyEq
+      exact b.key_ne hNe slots.mint_nonDup slots.authority_nonDup hKeyEq
+    rw [hIdx]
+  · have hDst := b.slot_hdr_info_of_unchanged slots.destination_nonDup
+      (b.hdr_unchanged_of_inDirtyDataSlots hPrefix slots.destination_nonDup)
+    have hIdx : slots.destination = slots.authority := Classical.byContradiction fun hNe => by
+      rw [hDst.1, hAuth.1] at hKeyEq
+      exact b.key_ne hNe slots.destination_nonDup slots.authority_nonDup hKeyEq
+    rw [hIdx]
+  · rfl
+
 /-- Lift a real successful `CPI.tokenTransferChecked` between two handler phases.
     The phases can write stack and dirty core data. The policy supplies the SPL
     semantics, including delegated and native transfers. -/
@@ -635,9 +666,11 @@ theorem splTransfer_of_memStackOr (slots : TransferSlots b)
     (transfer_readback slots.destination_nonDup hCleanDst hPriv hPrefix hTail dstWritable
       dstOwnerMid dstOwnerAfter dstLenMid dstLenAfter)
     debit credit srcAmount dstAmount, ?_⟩
+  rcases signed with ⟨a, hMem, hKeyEq, hSigA⟩
+  rw [transfer_slot_key_eq_authority slots hPrefix hMem hKeyEq] at hSigA
   exact (SplTokenSpecs.accCallerSigner_iff_mem_signers c metas signers ix progId b.hB hPriv
     (Nat.lt_of_lt_of_le slots.authority.isLt b.hLen)
-    (b.hNonDup slots.authority slots.authority_nonDup)).mp signed
+    (b.hNonDup slots.authority slots.authority_nonDup)).mp hSigA
 
 
 /-- Lift a whole handler's successful run using its phase spec. The first and last
@@ -702,6 +735,8 @@ theorem splTransferSigned_of_memStackOr (slots : TransferSlots b)
   have hHeader := b.hdr_unchanged_of_inDirtyDataSlots hPrefix hnd
   rw [← (b.slot_hdr_info_of_unchanged hnd hHeader).1]
   apply signed
+  intro a hMem hKeyEq
+  rw [transfer_slot_key_eq_authority slots hPrefix hMem hKeyEq]
   apply Bool.eq_false_iff.mpr
   intro hSig
   apply hNotSign

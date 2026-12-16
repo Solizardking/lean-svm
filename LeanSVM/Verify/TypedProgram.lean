@@ -1279,7 +1279,27 @@ theorem splTransfer_bundle_preserves_slot
     have h88 : (88 : UInt64).toNat = 88 := rfl
     change AccMemUnchanged s s' (b.slotPtr iTarget.val + 88) (UInt64.ofNat (b.acct iTarget).data.size)
     exact hSlotU.subspan hSv (by rw [h88, hSD, hS88]; omega)
-  exact ⟨hDataU, hSlotU, hBalLe, hNoOv, hSB, hDB, hSig⟩
+  have hSigAuth : SplTokenSpecs.accCallerSigner s (b.slotPtr iAuth.val) = true := by
+    rcases hSig with ⟨a, hMem, hKeyEq, hSigA⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with rfl | rfl | rfl | rfl
+    · have hIdx : iSrc = iAuth := Classical.byContradiction fun hNe => by
+        rw [hSrc.1, hAuth.1] at hKeyEq
+        exact b.key_ne hNe hNdSrc hNdAuth hKeyEq
+      subst hIdx
+      exact hSigA
+    · have hIdx : iMint = iAuth := Classical.byContradiction fun hNe => by
+        rw [hMint.1, hAuth.1] at hKeyEq
+        exact b.key_ne hNe hNdMint hNdAuth hKeyEq
+      subst hIdx
+      exact hSigA
+    · have hIdx : iDst = iAuth := Classical.byContradiction fun hNe => by
+        rw [hDst.1, hAuth.1] at hKeyEq
+        exact b.key_ne hNe hNdDst hNdAuth hKeyEq
+      subst hIdx
+      exact hSigA
+    · exact hSigA
+  exact ⟨hDataU, hSlotU, hBalLe, hNoOv, hSB, hDB, hSigAuth⟩
 
 /-- Preserve ANY `svm_struct` `<Struct>.read` across user-signed `CPI.tokenTransferChecked`
     in a `TxSlotBundle`. -/

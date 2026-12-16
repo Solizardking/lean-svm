@@ -17,6 +17,32 @@ Write **succinct, non-circular, fast-checking, pure-kernel Lean 4 proofs** direc
 
 ---
 
+## 0. Mandatory Standard: Four Battle-Tested PL / Formal-Verification Frameworks (Zero-Slop Architecture)
+
+Every new protocol verification, bug-fix proof, or Strangler-Fig replacement MUST be structured around these **four battle-tested frameworks** (CompCert, Iris/VST/Bedrock2, seL4, UC / Rely-Guarantee) so proofs stay ~10× smaller, composable across N programs, and immune to hand-rolled byte-framing slop:
+
+1. **CompCert — Two-Tier Refinement (`CompiledStep ⊑ AbstractStep`):**
+   - **NEVER** prove multi-transaction safety, conservation, solvency, or liveness directly over raw `SvmState`/`ByteArray`/`AccountDb` traces!
+   - **Layer 1 (Refinement, proved ONCE per opcode):** Define a pure, typed `AbstractWorld` (e.g., `Pubkey → Option Struct`) and a faithful relational abstraction `AbsRel progId c w` (NEVER an `abstractOf` stub or ghost parameter — every field must read real committed account bytes). For each compiled handler, prove `CompiledStep c c' → AbsRel c w → ∃ w', AbstractStep w w' ∧ AbsRel c' w'`.
+   - **Layer 2 (Protocol Math, pure & fast):** Prove ALL protocol invariants (custody/conservation, frozen rules, outflow characterization, shortfall accounting, liveness) purely on `AbstractStep` / `AbstractTrace` in `< 300`-LOC leaves, then lift to arbitrary compiled `AccountDb` traces in 1 line via `refinement_lifts_trace`!
+   - **Zero-Strength-Loss Rule:** Every opcode, mode (e.g., mode-0 ADL vs mode-1 takeover), step-indexed event provenance, and multi-step `Frozen`/`PflMmExact` postcondition must be preserved at equal or stronger tier — never drop opcodes or existentially quantify unlinked event lists.
+
+2. **Iris / VST / Bedrock2 — Separation Logic & Reflective Frame Rule (`LeanSVM.Verify.SeparationFrameTactic`):**
+   - **NEVER** write per-account `a ≠ b` / `inSpan` / `MemStackOr` boilerplate walls!
+   - Use `AcctPred`, `owns`/`ownsSome`/`ownsNone`/`ownsOpt`, `ModifiesOnly`, `FrameOn`, and the 1-line `acct_frame_rule` (`svm_acct_frame`), plus reflective sorted-interval disjointness (`checkSortedDisjoint_sound` / `svm_layout_disjoint`: 12 fields = all 132 pairs in **40 heartbeats** via `rfl`) and `SymExec` (`svm_symexec` + `svm_frame_close`).
+
+3. **seL4 — Monotonicity, Frozen-Field & Read-Only Transport (`LeanSVM.Verify.MonoTransportTactic`):**
+   - **NEVER** re-prove frozen-authority, monotonic-counter, or persistent-status lemmas hop-by-hop across multi-tx chains!
+   - Express them as `TracePreorder` / `ReflTransGen` / `FrozenAcross` / `MonoNatAcross` / `PersistentAcross` and discharge multi-hop conjunctive transport in 1 line with `svm_mono_bfs` (**~66 heartbeats** for 6-hop transport).
+
+4. **UC / Rely-Guarantee — Compositional Multi-Program CPI Security:**
+   - Model each program `P_i` as an `RGModule` with its own compiled `Step_i`, invariant `Inv_i`, purely operational `Rely_i` (what other programs may do — NEVER circularly mentioning `Inv_i`), and `Guar_i` (what `P_i` does), with pairwise compatibility `∀ i ≠ j, Guar_j ⊆ Rely_i`.
+   - Compose N programs with `rg_n_compose` + `rg_lifts_compiled` so arbitrary interleaved N-program traces preserve `⋂_i Inv_i` with **zero Core-direct bypasses** and **zero tautological invariant conjuncts**.
+
+**Leaf Budget & Strangler-Fig Rule:** Keep every new consumer proof leaf `< 300 LOC` (`< 450 LOC` in `lean-svm`), `≤ 120` chars/line, `0` `;`/`<;>` anywhere (including comments), `0` warnings under `--wfail`, `#eval LeanSVM.Verify.Hygiene.auditNamespace` in every leaf, and delete legacy slop one verified, Astra-audited promise at a time with ZERO loss of proof strength.
+
+---
+
 ## 1. Non-Negotiable Anti-Circularity & Proof-Hygiene Rules
 
 Apply these rules at **every** verification step:
@@ -38,8 +64,13 @@ Apply these rules at **every** verification step:
 
 9. **Hardened hygiene gate (`LeanSVM.Verify.Hygiene`):**
    - Run `Hygiene.auditNamespace "MyProtocol."` in CI: it fails on any **unconstrained / unused existential** (`∃ x, …` where `x` is never bound by an equation/relation) and on any axiom outside `[propext, Classical.choice, Quot.sound]`.
-   - **NEVER use `decide +kernel` (or `native_decide`) on `SolanaM` / `dispatch` execution.** Concrete-execution `decide` is not a proof about the handler; prove universal symbolic statements (`mvcgen`, `svm_peel_all`, `handler_lift_*`) over arbitrary states/inputs. (`decide` stays fine for tiny closed facts: `FieldSpan` disjointness, constants.)
+   - **NEVER use `decide +kernel` (or `native_decide`) on universal `SolanaM` / `dispatch` proofs.** Concrete-execution `decide` is not a proof about arbitrary states/inputs; prove universal symbolic statements (`mvcgen`, `svm_peel_all`, `handler_lift_*`). (`decide` / `decide +kernel` is permitted for tiny closed facts — `FieldSpan` disjointness, constants — and concrete non-vacuity *witness* certificates via `WitnessExecTactic`.)
    - Zero warnings with `lake build --wfail` or `lake env lean -DwarningAsError=true <file>` for a single file.
+
+10. **Default to `LeanSVM.Verify.*` abstractions for ALL issue & protocol proofs:**
+    - Whenever writing a new proof — including **bug-fix / proof-gap issue proofs**, exploit refutations, multi-tx witnesses, and security extensions — **check and reuse the `LeanSVM.Verify.*` kits & tactics first** instead of hand-rolling byte-readback, framing, dispatch-peeling, CPI/token-transfer, share-pool, certified-ELF, or multi-tx witness boilerplate.
+    - Prefer high-leverage SDK layers: `WitnessExecTactic` (`svm_witness_step`/`svm_witness_chain`), `DispatchFrameTactic` (`svm_disjoint_ptrs`/`svm_dispatch_frame`), `CertifiedProgramAuto`, `MultiAccountFrameAuto`, `TokenTransferAuto`, `SlotFrameAuto`, `CpiCommitAuto`, `OwnerNiAuto`, `SharePoolAuto`, `QueueDrainAuto`, `ConstructiveChainAuto`, `HandlerWireAuto`, `TxWitness`, `ChainTrace`, and `VaultLedgerTrace`.
+    - If a boilerplate pattern repeats across ≥2 consumer proofs and no `LeanSVM.Verify.*` helper covers it yet, **lift the generic abstraction upstream into `lean-svm`** (0 consumer-specific identifiers) before duplicating it downstream.
 
 ### Proof-Driven Development (PDD) for ALL Smart Contract Bug Fixes
 
@@ -328,6 +359,72 @@ See [§31. AccountFrameAuto](references/account-frame-auto.md) for checked examp
 `executeChainTxn`, then lift a data-only frame to typed record, byte, SPL and account database
 observations with `svm_commit_wire`. See [§33. TxCommitAuto](references/tx-commit-auto.md) for checked examples.
 
+**C18. Concrete witness serialization & step extractors (`LeanSVM.Verify.WitnessAuto`; standalone import).**
+Provides `BufPiece`/`baOfPieces`, linear-scan `O(accounts + pieces)` `fastSerializeMem`/`fastSerializeTxWithCpi` (avoiding deep `writeBytes` closure chains) with kernel equality to `serializeTx`/`serializeTxWithCpi`, `mkChain` (with `keysConsistent` proved once), `find?_key_{hit,miss}`, and `stepOk`/`stepErrCode`/`stepOkU64`/`stepOkPred` + `of_*` extractors.
+
+**C19. Linked-CPI swap combinators & serialized-skeleton framing (`LeanSVM.Verify.LinkedCpiAuto`; standalone import).**
+Provides `serializeTxWithLinkedCpi`/`swapCpi` and `SwapCpiFree` combinators for CPI-free `SolanaM` primitives, plus `WallFrame` helpers (`data_slot_disjoint_hdr`, `data_slot_outside_pt`, `nextCursor_of_hdr_agree`, `readPubkey_progId_of_outside_slots`, `wallFrame_preserves_serialized_skeleton`) preserving headers, cursors, `numAccs`, `ixLen`, and `progId`.
+
+**C20. Loss-budgeted share-pool NAV-ratio & payout bounds (`LeanSVM.Verify.SharePoolAuto`; standalone import).**
+Provides `LossBudget` (`.zero`/`.add`/`.addStep`/`.scale`/`.le`), `LossBoundedRatio` (reflexivity, transitivity, non-dilutive invariance, same-share loss accumulation), exact queued-withdrawal lower bounds (`proratedClaimPayout_loss_bound`, `request_cap_loss_bound`), and `MathAuto`-compatible floor-mint/ceil-burn non-dilution lemmas.
+
+**C21. Exact compiled multi-tx trace & snapshot continuity (`LeanSVM.Verify.ExactTrace`; standalone import).**
+Provides `CompiledTxStep`, `CompiledTickStep`, and `CompiledTxSeq` (`.single`/`.append`/`.snoc`/`.length`/`.toProgramAgaveTrace*`) parameterized by any `(progId, prog, hCpi)`, plus `SnapLogContinuous`/`SnapLogBounded` and `snapLogContinuous_of_compiledTxSeq`.
+
+**C22. Linked-CPI writeback & Agave commit-check automation (`LeanSVM.Verify.CpiCommitAuto`; standalone import).**
+Provides `InfoSlotShape`/`CpiSlotsGeom`, `commitCpiCalleeWritable` readbacks (`commitCpiCalleeWritable_{slot_readback,slot_data_u64,ro_slot,outside_views}`), `cpiLamportsSumDedup_eq_of_{pointwise,transfer}`, `cpiTotalDataIncrease_{eq_zero_of_pointwise,toNat_le}`, and runtime-bound post-CPI commit checks (`agave_commit_checks_ok`, `agave_commit_checks_ok_general` bound to `s.txDataAllocated` and `MAX_TX_DATA_ALLOC`).
+
+**C23. Generic `TxSlotBundle` slot frames & `ExecFrame` combinators (`LeanSVM.Verify.SlotFrameAuto`; standalone import).**
+Provides arbitrary-arity `StateSlot` (`.readPre`/`.keep`/`.keep_many`), `StandardSplTransfer` (non-dup & key distinctness), `ExecFrame` (`.refl`/`.mono`/`.trans`/`.toMemStackOr`/`.w*`/`.rd*`/`.readStruct`), constructive `getClockSlot_succeeds`, and `inAccMem`/`Avoids` sub-span algebra.
+
+**C24. Owner-scoped non-interference & `OwnerScopedAgaveHistory` (`LeanSVM.Verify.OwnerNiAuto`; standalone import).**
+Provides `DataOwnerEq`, `LamportCreditOnly` (preserving data, owner, executable, and key), `AcctDelta`/`AcctDeltaTrace`, `AcctAt` discrimination, read-only chain framing (`executeChainTxn*_readOnly_eq`, `externalTx_lamportCreditOnly`), `Type`-valued `OwnerScopedAgaveStep`/`OwnerScopedAgaveHistory` lifters, and `FieldSpan`/`TxSlotBundle` multi-field preservation combinators.
+
+**C25. Delayed-withdrawal queues, sequential drain traces & multi-leg `UInt64` algebra (`LeanSVM.Verify.QueueDrainAuto`; standalone import).**
+Provides `QueueMaturity`, `QueueState` (`Covers`, `OtherQueueStep`/`OtherQueueTrace` non-interference, `cancel_requeue_conserves`, `partial_withdraw_pending_split`, `prorated_cap_*`, `queued_vs_liquid_solvency`), `DrainTrace` (`.preserves_inv`, `.measure_exact`, `.measure_zero_of_full`, `.exists_of_step`), `seqProRataPayouts`/`seqCappedPayouts`, and multi-leg `UInt64` waterfall/rebalance algebra (`satAddRoom_no_wrap`, `three_tier_shortfall_toNat`, `senior_credit_u64_conservation`, `lock_rebalance_dichotomy`).
+
+**C26. Environment-independent Certified-ELF discharge & source simulation (`LeanSVM.Verify.CheckedProgramAuto`, `LeanSVM.Compiler.StrictElfDischarge`, `LeanSVM.Compiler.StrictElfDischargeCursor`, `LeanSVM.Compiler.LowerReachEndToEnd`, `LeanSVM.Compiler.SourceSimulationGen`).**
+Prefer the **zero-`Lean.Environment`**, **zero-`StrictElfArtifact`** replay-certificate stack for all certified-ELF proofs:
+- `CheckedArtifact expectedSize expectedSha256Hex` + `DirectRuntimeObligations` / `CheckedCursorRuntimeObligations` (`LowerReachEndToEnd.checkedCursorRuntimeObligations_of_replay`).
+- `FullReplayCertificate` / `fullReplay_to_checkedArtifact` (`.direct` ABI) and `FullCursorReplayCertificate` / `fullCursorReplay_to_checkedArtifact` (`.cursorScratch` + per-frame `frameSpillPrivate` + `.rodataLoad` + M10–M13d) + 1-line `svm_source_sim` (`SourceSimulationGen`) discharging `SourceCorrespondenceOn RuntimeInputContract` directly to `CheckedArtifact`, `ArtifactBinding`, `RuntimeAdmissibility`, `CheckedCursorRuntimeObligations`, and `SolanaM → MachineHalts` refinement.
+- *(Legacy `LeanSVM.Verify.CertifiedProgramAuto` `StrictElfArtifact` / `CursorScratchRuntimeObligations` is superseded — do NOT introduce new `StrictElfArtifact` or `Lean.Environment` dependencies.)*
+
+**C27. N-account range framing & multi-slot `commitTx` readback (`LeanSVM.Verify.MultiAccountFrameAuto`; `import LeanSVM.Verify`).**
+Provides `InAnyRange`/`SpanDisjointRanges`/`WritesOnlyRanges` (reflexivity, transitivity, monotonicity, `MemStackOr`/`ExecFrame` bridges, primitive `writeU*`/`store*` constructors, disjoint `readU8`/`U16`/`U32`/`U64`/`Pubkey`/`ByteArray`/`TypedStructCodec` readback), plus arbitrary-`List TxAccMeta` multi-slot commit combinators (`dirtyDataRanges`, `dirtyKeysOfMetas`, `ModifiedSlotReadback`, `MultiSlotCommitFrame`, `commitTx_multiSlot_frame`, `commitTx_multiSlot_frame_ranges`, `modifiedSlot_unchanged_{u64,pubkey}`).
+
+**C28. Multi-tx witness execution tactic (`LeanSVM.Verify.WitnessExecTactic`; `import LeanSVM.Verify`).**
+Provides `WitnessStepCert`, `commitTx_step_exec`, `WitnessChain` (`.nil`/`.cons`/`.toChainTrace`), `readChainAcctFromSlot_splAmount`, and tactics `svm_witness_step` + `svm_witness_chain [c1, c2, ...]` (3-tx Init→Deposit→Withdraw lifecycle in ~2.2k heartbeats).
+
+**C29. Multi-opcode dispatch & pointer-disjointness framing tactic (`LeanSVM.Verify.DispatchFrameTactic`; `import LeanSVM.Verify`).**
+Provides `DisjointIntervals`, `memEqOutside_read{U8,U32,U64,Pubkey,ByteArray}`, `memEqOutside_of_writesWithin`, `commitTx_slot_readback_of_writesWithin`, `dispatch_opcode_peel`, and tactics `svm_disjoint_ptrs` + `svm_dispatch_frame` (multi-opcode 4-field framing in ~5.5k heartbeats).
+
+**C30. Generic CPI staging & post-CPI commit tactic (`LeanSVM.Verify.CpiStageTactic`; `import LeanSVM.Verify`).**
+Provides `ScratchConfined`, `CpiStagePlan`/`CpiStageFrame`/`CpiInvokeOutcome` (`stage_spec`, `stage_metasFirst_spec`, `stageAndInvoke_spec`, `stageAndInvoke_metasFirst_spec`), `cpi_commitTx_{multiSlot_frame,singleSlot_frame,dirty_unchanged_u64,dirty_unchanged_pubkey}`, and tactics `svm_stage_cpi` (~1.1k hb) + `svm_cpi_commit` (~8.2k hb).
+
+**C31. Chain-trace invariant & non-interference tactic (`LeanSVM.Verify.ChainInvTactic`; `import LeanSVM.Verify`).**
+Provides `ChainInvBundle`, `VaultSolvencyInv`, `TraceInvCert` (auto-discharging `tick` and `externalTx` for owner-scoped NI & PDA vault solvency), `twoProg_trace_preserves`, and tactics `svm_chain_inv` (5–95 hb) + `svm_trace_step` (51 hb).
+
+**C32. Share-pool & directed-rounding tactic (`LeanSVM.Verify.SharePoolTactic`; `import LeanSVM.Verify`).**
+Provides `UInt64`↔`Nat` ERC-4626 mint/redeem/burn, non-dilution, round-trip, donation-lock, and delayed-exit `minU64` bridges plus pure `TacticM` tactics `svm_share_round` (48 hb) and `svm_share_math` (1.7k–2.9k hb).
+
+**C33. Oracle, BPS & `K`-slot clamp-bound tactic (`LeanSVM.Verify.OracleBoundsTactic`; `import LeanSVM.Verify`).**
+Provides BPS floor/ceil/complement, `im ≥ mm + move`, `clampMove` `K`-slot compounding, staleness/confidence monotonicity, worst-of-two reference-price bounds, and `UInt64` bridges (`clampMove64_nat`, `bpsFloor64_nat`, `bpsCeil64_nat`) plus pure `TacticM` tactics `svm_bps_bound` (45 hb) and `svm_oracle_bound` (1.1k–3.1k hb).
+
+**C34. Account-header framing & binding tactic (`LeanSVM.Verify.AccountHeaderTactic`; `import LeanSVM.Verify`).**
+Provides `HdrEq`, `AllHeadersPreserved` (header vs any data-region disjointness, including own-slot data), `TxSlotBundle`/`ValidSerializedInput` header extractors, and pure `TacticM` tactics `svm_hdr_frame` (88–646 hb) and `svm_acct_bind` (40–7.3k hb).
+
+**C35. ByteArray readback & framing tactic (`LeanSVM.Verify.ByteArrayReadbackTactic`; `import LeanSVM.Verify`).**
+Provides `byteArrayRead{,U8,U16,U32,U64,Pubkey}` ↔ `SvmState` readback, pointwise agreement, `readByteArray` memory framing, `SlotReadback` bridges, and pure `TacticM` tactics `svm_bytes_read` (185–324 hb) and `svm_bytes_frame` (86–691 hb).
+
+**C36. CPI invocation decode & writeback tactic (`LeanSVM.Verify.CpiDecodeTactic`; `import LeanSVM.Verify`).**
+Provides `CpiDecodedInv` (`decodeCpiInvocation`/`CpiInvokeSpec` → `progId`, `metas`, `ixData`, `signers`, non-duplicate `resolveCpiInfos`), `CpiWritebackBundle` (`CpiSlotsGeom` + `marshalCpiCalleeStateWith` + `commitCpiCalleeWritable` → `ValidSerializedInput`, RO/writable data readback, outside-slot framing, `cpiLamportsSumDedup` conservation), and pure `TacticM` tactics `svm_cpi_decode` (397–1.6k hb) and `svm_cpi_writeback` (801–3.1k hb).
+
+**C37. First-order AccountDb Frame & reflective layout disjointness (`LeanSVM.Verify.SeparationFrameTactic`; `import LeanSVM.Verify`).**
+Provides `AcctPred`, `owns`/`ownsSome`/`ownsNone`/`ownsOpt`, `ModifiesOnly`, `FrameOn`, the 1-line `acct_frame_rule` over `commitTx`/`executeChainTxn`/`MultiSlotCommitFrame`, verified reflective sorted-interval layout disjointness (`checkSortedDisjoint_sound`: 12-field all 132 pairs in **40 hb** via `rfl`), and pure `TacticM` tactics `svm_acct_frame` (643–1.8k hb) and `svm_layout_disjoint` (791–892 hb).
+
+**C38. Preorder & monotone BFS trace transport (`LeanSVM.Verify.MonoTransportTactic`; `import LeanSVM.Verify`).**
+Provides `TracePreorder`, `ReflTransGen`, `FrozenAcross`, `MonoNatAcross`, `PersistentAcross` across `Eq`/`Nat.le`/`UInt64.le`/`ModifiesOnly`/`ChainTrace`/`ProgramAgaveTrace`/`Star`, and pure `TacticM` tactic `svm_mono_bfs` (**66–72 hb** for 6-hop conjunctive frozen + mono + persistent transport).
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -335,7 +432,7 @@ open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "MyProtocol.")
 ```
 
-Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.sound]` axioms. For witness records, also `Hygiene.auditRecordLinkage` / `auditRecordLinkageMulti` / `auditWitnessStructures` (every non-exempt field of a witness structure must be projected/constrained). See `LeanSVM/Verify/HygieneCheck.lean` for the SDK's own run. Rules: no `decide +kernel` on `SolanaM`/dispatch execution, no heartbeat bumps, `-DwarningAsError=true`.
+Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.sound]` axioms. For witness records, also `Hygiene.auditRecordLinkage` / `auditRecordLinkageMulti` / `auditWitnessStructures` (every non-exempt field of a witness structure must be projected/constrained). See `LeanSVM/Verify/HygieneCheck.lean` for the SDK's own run. Rules: no `decide +kernel` on universal `SolanaM`/dispatch proofs (permitted only for concrete non-vacuity witness certificates via `WitnessExecTactic` and closed constant/disjointness facts), no heartbeat bumps, `-DwarningAsError=true`.
 
 ### 3.5 Module Map & Full API Reference
 
@@ -398,3 +495,71 @@ lake exe lean-svm build MyProtocol MyProtocol.entrypoint -o target/my_protocol.s
 - **§39 Checked `UInt64`/`Int64` Refinement Normalizer (`LeanSVM.Verify.UInt64ArithAuto`):** [references/u64-arith-auto.md](references/u64-arith-auto.md) — `svm_u64_norm`, `svm_u64_arith`, `BiasedU64`, and exact `Nat`/`Int` checked-op + floor/ceil division bridges (437–1,353 hb).
 - **§41 Generic Agave multi-account handler wiring** covers checked slot descriptors, typed pre/post reads,
   signed SPL writeback and finite ledger sums. [HandlerWireAuto](references/handler-wire-auto.md)
+
+---
+
+## 5. How to Prove Fast at Scale (Modular Architecture, Build Reuse & Small-Model Throughput)
+
+Full copy-pasteable guide: [references/scale-proving.md](references/scale-proving.md) · Bundled SDK tools: `scripts/verify_gate.py` (`<1s` CI/pre-review gate) & `scripts/lean_prover.py` (parallel small-model Lean prover).
+
+Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-active MoE). Small-model sizing forces clean module boundaries, minimal import cones, fast incremental builds, and high review velocity.
+
+### 5.1 Strict Unit Sizing & DAG Layering (No Monoliths)
+- **Leaf file budget:** **200–500 lines**, **`<15s`** `lean` check. Hard split trigger: any file crossing **1,000 lines** or **60s** compile time MUST be split before further iteration — never eat repeated 4–5 min monolithic rebuilds.
+- **Declaration budget:** keep every `private theorem` / helper **<60–80 lines** so nothing approaches Lean's default 200k heartbeat cap.
+- **Wide, shallow import DAG (never deep chains):**
+  - Separate tiny frozen **interface/spec files** (`Defs` / `Types` / `Layout`, `<150` lines) from **proof leaf files** (`OpGroupA`, `OpGroupB`, `OpGroupC`, each importing ONLY the interface + primitives it actually needs) and a **thin glue file** (`Composition`, `<200` lines).
+  - Never add new proofs to a heavily-imported upstream module (`TypedToken2022Vault`, `LowerABIEndToEnd`, etc.) when a leaf sibling module can prove the extension with **0 downstream recompiles**.
+  - Minimize transitive imports per leaf: avoid pulling in umbrella modules (`MyProtocol.lean`, `TypedHygieneCheck.lean`) from leaf proofs.
+
+### 5.2 Build & `.olean` Reuse Across Worktrees and Pushes
+- **Copy warm `.lake/build` into worktrees with `cp -a` (NEVER `cp -al`):** hardlinked `.olean`s corrupt concurrent `lake build`s; `cp -a` gives each isolated worktree a warm cache in seconds with zero cross-talk.
+- **Preserve `.olean`s on landing:** when merging a worktree rooted at `HEAD` back into the main checkout, copy the newly built `.olean`/`.ilean`/`.c`/`.o` artifacts alongside the `.lean` files so final `--wfail` push verification reuses warm builds instead of recompiling 30–50 downstream modules.
+- **Cache `LEAN_PATH` once for prover harnesses:** run `lake env printenv LEAN_PATH` / `LEAN_SRC_PATH` / `which lean` **once** at harness startup and invoke `lean -DwarningAsError=true` directly (~1–2s per check vs spawning `lake env` repeatedly).
+- **Slice-iterate before full build:** while editing a medium file, check individual lemmas in ~2–3s via `lake env lean --stdin` on a minimal prefix + target slice; run full `lake build --wfail` ONCE at the end of a round.
+- **Defer whole-repo gates to release:** run `<1s` style + namespace-registration + doc-anchor checks and targeted module `lake build --wfail` per commit; run full-repo aggregate audits (using single-pass `Hygiene.auditNamespaces`, seconds instead of looping `auditNamespace` N times) and full ELF/LiteSVM suites once at milestone/release time.
+
+### 5.3 Architect / Prover / Reviewer Split (Max Throughput)
+- **Frontier architect:** design definitions, invariants, shared `LeanSVM.Verify` abstractions, and slice work into **non-overlapping** leaf modules or frozen theorem statements (`sorry`-prechecked in parallel before spending GPU tokens).
+- **Small-model prover fleet (parallel fan-out, e.g. 8–16 concurrent Qwen4 workers):**
+  - Enforce the full gate inside `check` (`0 sorry`, `0 admit`, `0 warnings`, `0 ;`/`<;>`, lines `<=120`, trailing whitespace, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`).
+  - Use bounded thinking (`--think-tokens 3000 --max-tokens 12000` or `--act-first` with 1 think burst on stagnation), early-stop after ~8 stagnant checks, and `--min-proof-chars 0` (never penalize short micro-proofs).
+  - Give workers read-only `#check`/`#print`/`#eval` (`eval_lean`) so they inspect exact signatures instead of guessing.
+- **Dual read-only commit review:** review every final diff for soundness, non-circularity, edge cases, and isolated negative regressions before pushing.
+
+### 5.4 Empirical High-Throughput Pipeline Rules (Zero-Stall Parallelism)
+- **Persistent hot worktrees (1 per worker):** Reuse long-lived detached worktrees (`git worktree add --detach` + `cp -a --reflink=auto .lake`, ~2s) and refresh them with `git fetch <main> main && git reset --hard FETCH_HEAD && git clean -fd <src>/` — **never** delete `.lake/build` between tasks.
+- **Incremental leaf builds ONLY (no per-push full rebuilds):** Verify each commit with `lake build --wfail <ChangedLeaves>` + direct importers (plus `<1s` static style/doc gates). Skip whole-repo rebuilds and global hygiene sweeps per push; batch global registration once at milestone time.
+- **Surgical `edit_file` only (never full-file rewrites):** On any file >100 lines, patch only the target lines/lemma. Full-file `write_file` rewrites dominate model output latency on iterative proof repair.
+- **Never run `#eval` on full `serializeTx` / `serializeTxWithCpi`:** Interpreting full Agave serialization in `#eval` can spin 15–20+ min at 100% CPU. Always use `LeanSVM.Verify.WitnessAuto.fastSerializeMem` + `by decide +kernel` (or algebraic proofs) and wrap every CLI probe / build in `timeout 30` / `timeout 90`.
+- **Tiered model routing for max throughput:**
+  - **Medium reasoning** (`inherit` at Medium): sweet spot for open-ended protocol proof gaps, compiler soundness proofs, and reusable `LeanSVM.Verify.*` library kits (~1.5–2× faster per turn than High without losing multi-step Lean planning).
+  - **Fast/Flash tier**: strong for well-scoped, fixed-signature intra-file or cross-tower LOC compression (`-300` to `-600` LOC/file in 15–30 min); avoid ultra-light tiers (`flash_lite`) for autonomous Lean editing.
+  - **Async post-push read-only High-effort audit:** Push once the incremental kernel build (`--wfail`, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`) passes, then run an async read-only High-effort audit on the **clean, idle** main repo (never collide a `lake build` with a concurrent read-only audit in the same directory).
+- **Upstream-first LOC compression & issue-proof reuse:** Default to `LeanSVM.Verify.*` kits and Tier-2 tactics (`WitnessExecTactic`, `DispatchFrameTactic`, `CertifiedProgramAuto`, `MultiAccountFrameAuto`, `TokenTransferAuto`, `WitnessAuto`, `LinkedCpiAuto`, `SharePoolAuto`, `ExactTrace`, `CpiCommitAuto`, `SlotFrameAuto`, `OwnerNiAuto`, `QueueDrainAuto`) for both **new issue/protocol proofs** and refactoring. Before hand-golfing consumer proofs, lift repeated patterns into `LeanSVM.Verify.*`, then collapse consumer proof towers onto those kits.
+
+### 5.5 Avoiding Bottlenecks & Token Hogs (Empirical Guardrails)
+- **Hard worker-scope cap (1–3 files / ~3k–6k LOC max per subagent):** Never hand a single agent a 15–25 file (15k–27k LOC) proof tower or a 40-file feature in one conversation. Long sessions hit 900–3,500 steps where every tool call resends 100k–225k cached context tokens (**quadratic token burn**) and trigger API `429 RESOURCE_EXHAUSTED` bursts. Splitting the exact same work into 1–3 file workers cuts total token spend **4–6×** and finishes faster.
+- **No symlinked `.lake/packages` across worktrees:** Every worktree MUST own an isolated `.lake/packages` copy (`cp -a --reflink=auto .lake`). Symlinking `.lake/packages` into the main repo causes concurrent `lake build`s at different dependency pins to clobber each other's checkout.
+- **Separate read-only audit worktree from the push queue:** Run async post-push High-effort read-only audits in a dedicated clean detached worktree synced to the pushed commit so audits run immediately in parallel on a separate quota pool without blocking on or colliding with the main repo's serial `lake build` push queue.
+- **Match concurrency to API quota, not CPU cores:** On a 64-core box, Lean builds rarely saturate CPU; the real ceiling is API rate limits (`429`). Hold active Medium workers around **6–8 concurrent** (plus separate-pool High auditors) and resume any transient `429` immediately rather than spawning duplicates.
+- **Deterministic doc-anchor updates on batched LOC merges:** When landing multiple LOC-compression commits sequentially, update shifted `file.lean#L<old>` anchors in `README.md`/`AUDIT_CORE.md` via exact unique string-replacement + `scripts/check_docs.py` instead of `git apply` patches (which break on adjacent hunk context drift).
+- **Check worker `last_act` & transcript size periodically:** A 5-line transcript telemetry check (`full_KB`, `turns`, `last_act`) catches silent zombie `#eval` spins (`last_act > 15m` with no active `lake build`) and runaway context hogs (`>5 MB` / `>1,500` turns) early so stalled workers are killed and replaced with bounded 1–3 file replacements.
+- **Pin-match `.lake/build` across worktrees on dependency bumps:** When bumping an upstream dependency pin (e.g., `lean-svm`), build ONCE in the primary repo and refresh worker worktrees from that warm `.lake/build` (`cp -a --reflink=auto`) — or keep LOC workers pinned at their existing warm rev for untouched files — to avoid 15–20 min cold dependency rebuilds per worker.
+- **1-file cap & 2–3-pass stop rule for `flash` high-ROI kit adoption:** Once upstream `LeanSVM.Verify.*` kits are built, `flash` delivers strong $/LOC ROI on **single-file (1.5k–4k LOC)** mechanical kit adoption (`SlotFrameAuto`/`OwnerNiAuto`/`CpiCommitAuto`/`QueueDrainAuto`/`SharePoolAuto`/`CertifiedProgramAuto`/`MultiAccountFrameAuto`/`DispatchFrameTactic`/`WitnessExecTactic`/`CpiStageTactic`/`ChainInvTactic`) on a separate quota pool, whereas Medium remains superior for multi-file architectural abstractions and open-ended proofs. Stop after **2–3 `flash` passes** (~250 steps) per file: diminishing returns and context bloat dominate past pass 3 — land the achieved compression or lift remaining repeated patterns into an upstream `LeanSVM.Verify.*` kit instead of looping.
+- **Exclude umbrella modules from incremental importer builds:** When verifying a leaf file plus its direct importers with `lake build --wfail`, ALWAYS exclude repo-wide umbrella files (e.g. `TypedHygieneCheck`, `MyProtocol.lean`, `Examples.lean`) — accidentally including an umbrella module triggers a 15-minute full-repo rebuild (`10+ GB` RAM) per worker.
+- **Kill and swap context hogs past ~1,000 steps:** If an iterative worker crosses ~1,000 steps (>3 MB / >150k cached tokens per turn), kill it and spawn a fresh 0-context finisher over the edits already on disk; it finishes the last 1–2 errors in <100 steps at 1/10th the token cost.
+- **Land multi-finding audit fixes incrementally:** When a post-push audit flags 3+ independent P0/P1 findings spanning >10 files, commit and push each independent verified fix as its own strict-improvement commit rather than bundling all findings into one long-running mega-worker (prevents a hard tail witness from holding up already-proved P0/P1 fixes).
+- **Never use `elab` hacks to access `private` symbols (and grep `Fact%` before deleting `private` lemmas):** Accessing another module's `private` declarations via raw `Environment` lookup breaks refactoring safety and hides transitive dependencies. Export cross-module helpers cleanly; during LOC compression, grep for `Fact%` / metaprogramming references before deleting any `private` lemma.
+- **Strip both `Expr.mdata` and `Expr.letE` in exported `TacticM` target classifiers:** Lean's `have` tactic wraps subsequent goals in `Expr.mdata`, and `let` wraps in `Expr.letE`. Always strip both before inspecting target heads or splitting `And`, and add external-import regression tests with `have` + `let` + `LEAN_ABORT_ON_PANIC=1`.
+- **Memoize `TacticM` classifiers over shared `let`-DAGs & backtrack across local hypotheses:** Never expand `Expr.letE` by naive `b.instantiate1 v` (exponential blowup on nested `let`s) and never greedily commit to the first `assumptionCore` bundle when multiple bundles exist in context.
+
+### 5.6 Anti-Rebloat, Two-Tier Refinement & Incremental Milestone Discipline
+- **Two-Tier Refinement (`Compiled ⊑ AbstractSpec`) over raw-`SvmState` scenario towers:** Never write another 5–15 file `SvmState`/`serializeTx`/`commitTx` tower for a new economic or liveness property when an `AbstractWorld` + per-opcode refinement (`Core.dispatch ⊑ AbstractCoreStep`) can lift a 30–80 line pure typed proof to `AccountDb` in one line (`sim_lifts_inv` / `sim_lifts_trace`).
+- **First-order `AccountDb` Frame Rule + Reflective Layout Disjointness:** Use `FrameOn` / `svm_acct_frame` for untouched-account / `QueueNi` preservation and sorted-interval reflective `checkSortedDisjoint` (`rfl` / `decide`) for struct-field disjointness instead of per-file `omega` / `WritesWithin` boilerplate.
+- **Zero-orphan module discipline:** Every new proof leaf MUST be wired into the repo's root module (`MyProtocol.lean`), aggregate hygiene module (`TypedHygieneCheck.lean`), and verified by `scripts/check_orphans.py` so no proof silently drifts out of CI/hygiene.
+- **Small, independently shippable milestones (never stall in big heavy work streams):** Decompose architectural upgrades (Two-Tier Refinement, Rely-Guarantee CPI, universal compiler passes) into 1–3 leaf commits (`< 300` LOC/leaf, 15–45 min each) that each pass `--wfail` and strictly improve the repo; post the milestone plan and every landed commit SHA directly on the tracking GitHub issue.
+- **Structural compression supersedes micro-golfing:** Once Two-Tier Refinement + Separation/Reflective framing are active, prioritize migrating proof towers onto those abstractions (5×–10× reduction) over single-file micro-golfing.
+
+
+

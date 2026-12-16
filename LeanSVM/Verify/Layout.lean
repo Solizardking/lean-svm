@@ -135,6 +135,15 @@ def accPtr (input : Ptr) (accs : List SerializedAccSpec) (k : Nat) : Ptr :=
 def afterAccsPtr (input : Ptr) (accs : List SerializedAccSpec) : Ptr :=
   accPtr input accs accs.length
 
+/-- Authoritative original serialized data length lookup (`slotPtr ↦ some spec.dataLen`)
+    for non-duplicate slots in `accs` at `input`, preserving exact strides after `realloc`. -/
+def origDataLensOfSpecs (input : Ptr) (accs : List SerializedAccSpec) : UInt64 → Option UInt64 :=
+  fun p =>
+    (List.range accs.length).find? (fun i => p == accPtr input accs i) |>.bind fun i =>
+      match accs[i]? with
+      | some spec => if spec.isDup then none else some spec.dataLen
+      | none => none
+
 theorem accOffsetNat_succ {accs : List SerializedAccSpec} {k : Nat} (hk : k < accs.length) :
     accOffsetNat accs (k + 1) = accOffsetNat accs k + (accs[k]'hk).stride.toNat := by
   induction accs generalizing k with
@@ -217,6 +226,75 @@ theorem ValidSerializedInput.accPtr_toNat {s : SvmState} {input : Ptr}
   have hi8 : (input + 8).toNat = input.toNat + 8 := by
     rw [u64_add_toNat_noWrap (by omega), h8]
   rw [u64_add_ofNat_toNat_noWrap (by rw [hi8]; omega), hi8]
+
+private theorem stride_pos_of_valid {s : SvmState} {p : Ptr} {spec : SerializedAccSpec}
+    (hslot : ValidAccSlot s p spec) : 0 < spec.stride.toNat := by
+  unfold SerializedAccSpec.stride
+  cases hdup : spec.isDup with
+  | true => simp
+  | false =>
+    unfold ValidAccSlot at hslot
+    simp only [hdup, Bool.false_eq_true, ↓reduceIte] at hslot ⊢
+    have hb := (accStride_bounds spec.dataLen hslot.2.2.2.2.2.2.2.2).1
+    omega
+
+theorem ValidSerializedInput.accPtr_inj {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) {i j : Nat}
+    (hi : i < accs.length) (hj : j < accs.length)
+    (heq : accPtr input accs i = accPtr input accs j) : i = j := by
+  rcases Nat.lt_trichotomy i j with hlt | rfl | hgt
+  · exfalso
+    have hltOff : accOffsetNat accs i < accOffsetNat accs j := by
+      have hsucc := accOffsetNat_succ hi
+      have hmono := accOffsetNat_mono (i := i + 1) (j := j) hlt (Nat.le_of_lt hj)
+      have hpos := stride_pos_of_valid (hv.slotsValid i hi)
+      omega
+    have hpi := hv.accPtr_toNat (Nat.le_of_lt hi)
+    have hpj := hv.accPtr_toNat (Nat.le_of_lt hj)
+    have heqNat := congrArg UInt64.toNat heq
+    omega
+  · rfl
+  · exfalso
+    have hltOff : accOffsetNat accs j < accOffsetNat accs i := by
+      have hsucc := accOffsetNat_succ hj
+      have hmono := accOffsetNat_mono (i := j + 1) (j := i) hgt (Nat.le_of_lt hi)
+      have hpos := stride_pos_of_valid (hv.slotsValid j hj)
+      omega
+    have hpi := hv.accPtr_toNat (Nat.le_of_lt hi)
+    have hpj := hv.accPtr_toNat (Nat.le_of_lt hj)
+    have heqNat := congrArg UInt64.toNat heq
+    omega
+
+private theorem range_find?_eq_some_of_inj {n : Nat} {p : Nat → Bool} {k : Nat}
+    (hk : k < n) (hp : p k = true) (huniq : ∀ i, i < n → p i = true → i = k) :
+    (List.range n).find? p = some k := by
+  cases hf : (List.range n).find? p with
+  | none =>
+    exfalso
+    have hfalse := (List.find?_eq_none.mp hf) k (List.mem_range.mpr hk)
+    exact Bool.eq_false_iff.mp (by simpa using hfalse) hp
+  | some i =>
+    have hi : i < n ∧ p i = true := by
+      have hpair := List.find?_some hf
+      have hmem := List.mem_range.mp (List.mem_of_find?_eq_some hf)
+      exact ⟨hmem, hpair⟩
+    rw [huniq i hi.1 hi.2]
+
+theorem ValidSerializedInput.origDataLensOfSpecs_accPtr {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) {k : Nat} (hk : k < accs.length)
+    (hNd : (accs[k]'hk).isDup = false) :
+    origDataLensOfSpecs input accs (accPtr input accs k) = some (accs[k]'hk).dataLen := by
+  unfold origDataLensOfSpecs
+  have hFind : (List.range accs.length).find? (fun i => accPtr input accs k == accPtr input accs i) =
+      some k := by
+    apply range_find?_eq_some_of_inj (p := fun i => accPtr input accs k == accPtr input accs i)
+      hk (beq_self_eq_true _)
+    intro i hi hbeq
+    exact (hv.accPtr_inj hk hi (beq_iff_eq.mp hbeq)).symm
+  rw [hFind, Option.bind_some, List.getElem?_eq_getElem hk]
+  simp [hNd]
 
 /-- Stepping `nextCursor` from account `k` lands at `accPtr input accs (k + 1)` with unchanged state! -/
 theorem ValidSerializedInput.nextCursor_at {s : SvmState} {input : Ptr}

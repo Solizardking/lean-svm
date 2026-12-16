@@ -186,6 +186,7 @@ for a non-transaction-signer validation account certifies the exact mint-specifi
 theorem validation_allocate_cpi {s t : SvmState} {system validation mint : AccountView} {seeds tag bump : Ptr}
     (room : StackRoom s 144) (header : AccountHeader validation)
     (ns : SplTokenSpecs.accCallerSigner s validation = false)
+    (slotOk : AgaveAuto.CallerSlotConsistent s validation true)
     (table : SeedTable s seeds [⟨tag, 19⟩, ⟨mint.keyPtr, 32⟩, ⟨bump, 1⟩])
     (label : s.readBytes tag 19 = "extra-account-metas".toUTF8.data.toList)
     (run : systemAllocateWithSeeds system validation HookConfig.size seeds 3 s = .ok () t) :
@@ -195,7 +196,7 @@ theorem validation_allocate_cpi {s t : SvmState} {system validation mint : Accou
       s.callerProgramId = pubkeyToBytes (accKey s validation) ∧
       ∃ u, t.cpiTrace = s.cpiTrace ++ [call.inv u] ∧ u.readU32 (call.inv u).dataPtr = 8 ∧
         u.readU64 ((call.inv u).dataPtr + 4) = HookConfig.size := by
-  obtain ⟨pda, u, trace, _, _, op, size⟩ := allocateWithSeeds_pda_spec room header ns table rfl run
+  obtain ⟨pda, u, trace, _, _, op, size⟩ := allocateWithSeeds_pda_spec room header ns slotOk table rfl run
   change pdaDerive (s.readBytes tag 19 ++ seedBytes s [⟨mint.keyPtr, 32⟩, ⟨bump, 1⟩]) _ = _ at pda
   rw [label, seedBytes_key_bump, ← List.append_assoc] at pda
   exact ⟨pda, u, trace, op, size⟩

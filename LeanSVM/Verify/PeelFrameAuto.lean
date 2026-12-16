@@ -465,6 +465,8 @@ elab "svm_peel_step_ext " h:ident : tactic => Lean.Elab.Tactic.withMainContext d
   let fvar ← Lean.Elab.Tactic.getFVarId h
   let ty ← Lean.instantiateMVars (← Lean.Meta.inferType (Lean.mkFVar fvar))
   let some (_, lhs, _) := ty.eq? | throwError "svm_peel_step_ext: {h} is not an equation"
+  unless lhs.isApp do
+    throwError "svm_peel_step_ext: {h} LHS is not a monadic application"
   let fn := lhs.appFn!
   let hd := fn.getAppFn
   let args := fn.getAppArgs

@@ -541,7 +541,9 @@ private theorem systemAllocateSigned_prep_and_frame
   have hPrepSlot : sPrep.slot = s0.slot := by
     rw [hPSl, writeInstruction_slot hIx, writeAccountInfo_slot hI, writeMeta_slot hM, hsA]; rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + 128 + 56) 1
-    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges sPrep.slot
+    sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch sPrep.unixTimestamp
+    sPrep.rent sPrep.callerSlotOrigDataLens
   have hIxEq : ∀ c : UInt64, c.toNat + 8 ≤ 40 → memReadU64 sPrep.mem (b + c) = sIx.readU64 (b + c) := fun c hc => by
     have hbc := u64_add_toNat_noWrap (a := b) (b := c) (by omega); rw [memReadU64_eq_readU64]
     exact readU64_eq_of_memEqRange (by omega) fun x hx =>
@@ -556,20 +558,48 @@ private theorem systemAllocateSigned_prep_and_frame
         ownerPtr := AccountView.ownerPtr pdaAcc,
         isSigner := s0.mem (pdaAcc + ABI.accIsSignerOffset) != 0,
         isWritable := s0.mem (pdaAcc + ABI.accIsWritableOffset) != 0 }] := by
-    show decodeCpiInfos sPrep.mem (b + 56) 1 = _; unfold decodeCpiInfos; rw [hInfo0]; rfl
+    show decodeCpiInfos sPrep.mem (b + 56) 1 = _
+    unfold decodeCpiInfos
+    rw [hInfo0]
+    rfl
+  have hInvMPtr : inv.metasPtr = b + 40 := (hIxEq 8 (by decide)).trans hS_Ix.2.2.2.2.2.1
+  have hInvMLen : inv.metasLen = 1 := (hIxEq 16 (by decide)).trans hS_Ix.2.2.2.2.2.2.1
+  have hMPtrNe0 : inv.metasPtr ≠ 0 := by
+    rw [hInvMPtr]
+    intro h0
+    have := congrArg UInt64.toNat h0
+    have h0n : (0 : UInt64).toNat = 0 := rfl
+    omega
+  have hMeta0 : memReadU64 sPrep.mem inv.metasPtr = AccountView.keyPtr pdaAcc := by
+    rw [hInvMPtr, memReadU64_eq_readU64]
+    refine (readU64_eq_of_memEqRange (s1 := sPrep) (s2 := sM) (by omega) fun x hx => ?_).trans hS_M.2.2.2.2.1
+    unfold inSpan at hx
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    rw [hPdaOut x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_Ix.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_I.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
+  have hInvRes : resolveDefaultCpiInfos sPrep.mem inv = some [
+      { infoPtr := b + 56, keyPtr := AccountView.keyPtr pdaAcc, lamportsPtr := pdaAcc + ABI.accLamportsOffset,
+        dataLen := s0.readU64 (pdaAcc + ABI.accDataLenOffset), dataPtr := AccountView.dataPtr pdaAcc,
+        ownerPtr := AccountView.ownerPtr pdaAcc,
+        isSigner := s0.mem (pdaAcc + ABI.accIsSignerOffset) != 0,
+        isWritable := s0.mem (pdaAcc + ABI.accIsWritableOffset) != 0 }] :=
+    resolveDefaultCpiInfos_metas1 sPrep.mem inv _ [] hInvInfos hInvMLen hMPtrNe0
+      (by rw [hMeta0]; exact memEq32_self sPrep.mem (AccountView.keyPtr pdaAcc))
   have hProgSys : isSystemProgInv sPrep.mem inv := by
     rw [isSystemProgInv_iff_readPubkey sPrep inv, hInvProg]
     have hKP := keyPtr_toNat_of_lt (a := sysProg) (by omega)
     rw [readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s0) (by omega) (fun x hx => hAbv x (by unfold inSpan at hx; omega))]
     exact hSysId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
-    rw [hPrepHand] at hHandCall; exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
+    rw [hPrepHand] at hHandCall
+    exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
   have hSpaceLe : space.toNat ≤ 10240 := by
     have hDefCopy := hDefOk
     have hSysB : ((memReadU64 sPrep.mem inv.progKeyPtr ||| memReadU64 sPrep.mem (inv.progKeyPtr + 8) |||
         memReadU64 sPrep.mem (inv.progKeyPtr + 16) ||| memReadU64 sPrep.mem (inv.progKeyPtr + 24)) == 0) = true := hProgSys
     unfold defaultCpiHandler at hDefCopy
-    simp only [hSysB, hInvDL, hInvDP, hOp8, hInvInfos, hSpace, Bool.false_eq_true, ↓reduceIte,
+    simp only [hSysB, hInvDL, hInvDP, hOp8, hInvRes, hSpace, Bool.false_eq_true, ↓reduceIte,
       show ¬ ((12 : UInt64) < 4) by decide, show ¬ ((12 : UInt64) < 12) by decide,
       show ((8 : UInt32) == 2) = false by decide, show ((8 : UInt32) == 8) = true by decide] at hDefCopy
     split at hDefCopy
@@ -589,7 +619,7 @@ private theorem systemAllocateSigned_prep_and_frame
   have h80 := ptr_add (b := pdaAcc) ABI.accDataLenOffset 80 rfl (by omega)
   have h56_16 := ptr_add (b := b + 56) 16 16 rfl (by omega)
   rcases defaultCpiHandler_systemAllocate_frame_ok sPrep.mem proposedMem inv _ [] hProgSys
-      (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp8) hInvInfos
+      (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp8) hInvRes
       (by dsimp only; omega) (by dsimp only; rw [hLam8]; omega)
       (by dsimp only; rw [hInvDP, hSpace]; omega) hDefOk with
     ⟨_, _, _, _, _, _, _, hFr⟩
@@ -770,7 +800,9 @@ private theorem systemAssignSigned_slot_and_memStackOr
     rw [hPSl, writeInstruction_slot hIx, writeAccountInfo_slot hI, writeMeta_slot hM]
     change sD1.slot = s0.slot; rw [hsD1, hsD0, hsA]; rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 56) 1 (b + 152 + 56) 1
-    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges sPrep.slot
+    sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch sPrep.unixTimestamp
+    sPrep.rent sPrep.callerSlotOrigDataLens
   have hIxEq : ∀ c : UInt64, c.toNat + 8 ≤ 40 → memReadU64 sPrep.mem (b + c) = sIx.readU64 (b + c) := fun c hc => by
     have hbc := u64_add_toNat_noWrap (a := b) (b := c) (by omega); rw [memReadU64_eq_readU64]
     exact readU64_eq_of_memEqRange (by omega) fun x hx =>
@@ -785,18 +817,46 @@ private theorem systemAssignSigned_slot_and_memStackOr
         ownerPtr := AccountView.ownerPtr pdaAcc,
         isSigner := s0.mem (pdaAcc + ABI.accIsSignerOffset) != 0,
         isWritable := s0.mem (pdaAcc + ABI.accIsWritableOffset) != 0 }] := by
-    show decodeCpiInfos sPrep.mem (b + 56) 1 = _; unfold decodeCpiInfos; rw [hInfo0]; rfl
+    show decodeCpiInfos sPrep.mem (b + 56) 1 = _
+    unfold decodeCpiInfos
+    rw [hInfo0]
+    rfl
+  have hInvMPtr : inv.metasPtr = b + 40 := (hIxEq 8 (by decide)).trans hS_Ix.2.2.2.2.2.1
+  have hInvMLen : inv.metasLen = 1 := (hIxEq 16 (by decide)).trans hS_Ix.2.2.2.2.2.2.1
+  have hMPtrNe0 : inv.metasPtr ≠ 0 := by
+    rw [hInvMPtr]
+    intro h0
+    have := congrArg UInt64.toNat h0
+    have h0n : (0 : UInt64).toNat = 0 := rfl
+    omega
+  have hMeta0 : memReadU64 sPrep.mem inv.metasPtr = AccountView.keyPtr pdaAcc := by
+    rw [hInvMPtr, memReadU64_eq_readU64]
+    refine (readU64_eq_of_memEqRange (s1 := sPrep) (s2 := sM) (by omega) fun x hx => ?_).trans hS_M.2.2.2.2.1
+    unfold inSpan at hx
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    rw [hPdaOut x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_Ix.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_I.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
+  have hInvRes : resolveDefaultCpiInfos sPrep.mem inv = some [
+      { infoPtr := b + 56, keyPtr := AccountView.keyPtr pdaAcc, lamportsPtr := pdaAcc + ABI.accLamportsOffset,
+        dataLen := s0.readU64 (pdaAcc + ABI.accDataLenOffset), dataPtr := AccountView.dataPtr pdaAcc,
+        ownerPtr := AccountView.ownerPtr pdaAcc,
+        isSigner := s0.mem (pdaAcc + ABI.accIsSignerOffset) != 0,
+        isWritable := s0.mem (pdaAcc + ABI.accIsWritableOffset) != 0 }] :=
+    resolveDefaultCpiInfos_metas1 sPrep.mem inv _ [] hInvInfos hInvMLen hMPtrNe0
+      (by rw [hMeta0]; exact memEq32_self sPrep.mem (AccountView.keyPtr pdaAcc))
   have hProgSys : isSystemProgInv sPrep.mem inv := by
     rw [isSystemProgInv_iff_readPubkey sPrep inv, hInvProg]
     have hKP := keyPtr_toNat_of_lt (a := sysProg) (by omega)
     rw [readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s0) (by omega) (fun x hx => hAbv x (by unfold inSpan at hx; omega))]
     exact hSysId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
-    rw [hPrepHand] at hHandCall; exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
+    rw [hPrepHand] at hHandCall
+    exact (hPol.1 sPrep.mem inv (Or.inr hProgSys)).symm.trans hHandCall
   have hOwnN := ownerPtr_toNat_of_lt (a := pdaAcc) (by omega)
   refine ⟨hSl1.trans hPrepSlot, ?_⟩
   rcases defaultCpiHandler_systemAssign_exact_ok sPrep.mem proposedMem inv _ [] hProgSys
-      (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp1) hInvInfos hDefOk with
+      (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp1) hInvRes hDefOk with
     ⟨_, hPropSame⟩ | ⟨_, _, _, _, hFr⟩
   · subst hPropSame
     exact memStackOr_of_cpi_proposed hMemPre hMem1 (fun _ _ => rfl) (fun _ _ h => False.elim h)
@@ -976,7 +1036,9 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
         writeMeta_slot hM1, writeMeta_slot hM0]
     change sD1.slot = s0.slot; rw [hsD1, hsD0, hsA]; rfl
   let inv := decodeCpiInvocation sPrep.mem b (b + 72) 2 0 0
-    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges
+    sPrep.callerProgramId sPrep.txDataAllocated sPrep.callerSlotPrivileges sPrep.slot
+    sPrep.epochStartTimestamp sPrep.epoch sPrep.leaderScheduleEpoch sPrep.unixTimestamp
+    sPrep.rent sPrep.callerSlotOrigDataLens
   have hInvProg : inv.progKeyPtr = AccountView.keyPtr tokProg := hS_Ix.2.2.2.2.1
   have hInvDP : inv.dataPtr = b + 184 := hS_Ix.2.2.2.2.2.2.2.1
   have hInvDL : inv.dataLen = 33 := hS_Ix.2.2.2.2.2.2.2.2.1
@@ -994,10 +1056,40 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
     rw [readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s0) (by omega) (fun x hx => hAbv x (by unfold inSpan at hx; omega))]
     exact hTokId
   have hDefOk : defaultCpiHandler sPrep.mem inv = (0, proposedMem) := by
-    rw [hPrepHand] at hHandCall; exact (hPol.1 sPrep.mem inv (Or.inl hProgSpl)).symm.trans hHandCall
+    rw [hPrepHand] at hHandCall
+    exact (hPol.1 sPrep.mem inv (Or.inl hProgSpl)).symm.trans hHandCall
+  have hInvMPtr : inv.metasPtr = b + 40 := hS_Ix.2.2.2.2.2.1
+  have hInvMLen : inv.metasLen = 2 := hS_Ix.2.2.2.2.2.2.1
+  have hMPtrNe0 : inv.metasPtr ≠ 0 := by
+    rw [hInvMPtr]
+    intro h0
+    have := congrArg UInt64.toNat h0
+    have h0n : (0 : UInt64).toNat = 0 := rfl
+    omega
+  have hMeta0 : memReadU64 sPrep.mem inv.metasPtr = AccountView.keyPtr acc := by
+    rw [hInvMPtr, memReadU64_eq_readU64]
+    refine (readU64_eq_of_memEqRange (s1 := sPrep) (s2 := sM0) (by omega) fun x hx => ?_).trans hS_M0.2.2.2.2.1
+    unfold inSpan at hx
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    rw [hS_Ix.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_I1.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_I0.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_M1.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
+  have hMeta1 : memReadU64 sPrep.mem (inv.metasPtr + 16) = AccountView.keyPtr mint := by
+    rw [hInvMPtr, memReadU64_eq_readU64]
+    refine (readU64_eq_of_memEqRange (s1 := sPrep) (s2 := sM1) (by omega) fun x hx => ?_).trans hS_M1.2.2.2.2.1
+    unfold inSpan at hx
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    rw [hS_Ix.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_I1.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega),
+        hS_I0.2.2.2.2.2.2.2.2.2.2.2 x (fun hin => by unfold inSpanNat at hin; omega)]
+  obtain ⟨mint', _, _, hInvRes⟩ :=
+    resolveDefaultCpiInfos_metas2_any sPrep.mem inv _ _ [] hInvInfos hInvMLen hMPtrNe0
+      (by rw [hMeta0]; exact memEq32_self sPrep.mem (AccountView.keyPtr acc))
+      (by rw [hMeta1]; exact memEq32_self sPrep.mem (AccountView.keyPtr mint))
   have hAccD := dataPtr_toNat_of_lt (a := acc) (by omega)
-  rcases defaultCpiHandler_splInitializeAccount3_frame_ok sPrep.mem proposedMem inv _ _ [] hProgSpl
-      (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp18) hInvInfos (by dsimp only; omega) hDefOk with
+  rcases defaultCpiHandler_splInitializeAccount3_frame_ok sPrep.mem proposedMem inv _ mint' [] hProgSpl
+      (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp18) hInvRes (by dsimp only; omega) hDefOk with
     ⟨_, _, _, _, _, _, _, _, _, _, _, hFr⟩
   exact ⟨hSl1.trans hPrepSlot, memStackOr_of_cpi_proposed hMemPre hMem1 hFr (fun _ _ h => h)⟩
 

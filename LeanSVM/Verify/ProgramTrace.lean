@@ -64,18 +64,21 @@ theorem agaveExternalIxStep_to_agaveExternalEffects
     AgaveExternalEffects progId isOffCurve isProgPda allowedSigners c c' := by
   refine ⟨fun k a hGet hOwn => hExt.ownerRule k a hGet (by rw [hOwn]; exact hNe.symm),
           fun k a' hNone hSome hOwn => hExt.assignZeroInit progId k a' hNe.symm (Or.inl hNone) hSome hOwn,
-          fun k a hGet hInit hOwnNoSign hDelNoSign => ?_,
+          fun k a hGet hInit hOwnNoSign hDelNoSign hCloseNoSign => ?_,
           hExt.slotMono⟩
   by_cases hSpl : extProgId = splTokenProgId
   · obtain ⟨signers, hValid, hRule⟩ := hExt.splTokenRule hSpl
-    rcases hRule k a hGet hInit with hCred | hOwnIn | ⟨hDelNz, hDelIn⟩
+    rcases hRule k a hGet hInit with hCred | hOwnIn | ⟨hDelNz, hDelIn⟩ | ⟨hClsNz, hClsIn⟩
     · exact hCred
     · exact absurd hOwnNoSign (hValid a.splOwner hOwnIn)
     · rcases hDelNoSign with hZ | hCannot
       · exact absurd hZ hDelNz
       · exact absurd hCannot (hValid a.splDelegate hDelIn)
+    · rcases hCloseNoSign with hZ | hCannot
+      · exact absurd hZ hClsNz
+      · exact absurd hCannot (hValid a.splCloseAuth hClsIn)
   · obtain ⟨lam', _, hPost⟩ := hExt.ownerRule k a hGet (by rw [hInit.1]; exact Ne.symm hSpl)
-    exact ⟨{ a with lamports := lam' }, hPost, hInit, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
+    exact ⟨{ a with lamports := lam' }, hPost, hInit, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _⟩
 
 /-- **Generic Agave Program Chain Step (`ProgramAgaveStep`)**:
     Covers all 5 real Solana runtime transitions for ANY program `(progId, prog)`:

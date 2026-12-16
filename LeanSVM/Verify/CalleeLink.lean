@@ -161,26 +161,39 @@ def cpiBaselineSlotsOf (specs : List SerializedAccSpec) : List (UInt64 × Bool) 
   specs.zipIdx.filterMap fun (spec, i) =>
     if spec.isDup then none else some (accPtr ACC_MEM_LO specs i, spec.isWritable != 0)
 
-/-- Concrete Agave CPI callee state marshaler with configurable nested `innerCpi` handler. -/
+/-- Concrete Agave CPI callee state marshaler with configurable nested `innerCpi` handler,
+    propagated `linkedProgs`, and nested `innerRet` return-data handler. -/
 def marshalCpiCalleeStateWith (calleeProgId : Pubkey) (mem : UInt64 → UInt8)
-    (inv : CpiInvocation) (innerCpi : VerifyCpiHandler) : Option SvmState :=
+    (inv : CpiInvocation) (innerCpi : VerifyCpiHandler)
+    (linkedProgs : List (List UInt8) := [])
+    (innerRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) :=
+      fun _ _ => none) : Option SvmState :=
   if cpiCalleeMarshalBoundsBool mem inv then
     let calMem := marshalCpiCalleeMem calleeProgId mem inv
     let specs := cpiCalleeAccSpecs mem inv
     some {
-      mem              := calMem
-      stackSp          := STACK_MEM_HI
-      callerProgramId  := pubkeyToBytes calleeProgId
-      txDataAllocated  := inv.txDataAllocated
-      cpiHandler       := innerCpi
-      cpiBaselineMem   := some calMem
-      cpiBaselineSlots := cpiBaselineSlotsOf specs
+      mem                 := calMem
+      stackSp             := STACK_MEM_HI
+      slot                := inv.slot
+      epochStartTimestamp := inv.epochStartTimestamp
+      epoch               := inv.epoch
+      leaderScheduleEpoch := inv.leaderScheduleEpoch
+      unixTimestamp       := inv.unixTimestamp
+      rent                := inv.rent
+      callerProgramId     := pubkeyToBytes calleeProgId
+      txDataAllocated     := inv.txDataAllocated
+      cpiHandler          := innerCpi
+      linkedCalleeProgs   := linkedProgs
+      cpiBaselineMem      := some calMem
+      cpiBaselineSlots    := cpiBaselineSlotsOf specs
+      cpiReturnDataHandler := innerRet
       callerSlotPrivileges := pinCpiCallerSlots fun p =>
         let idxs := List.range specs.length
         (idxs.find? fun i => p == accPtr ACC_MEM_LO specs i + ABI.accLamportsOffset).bind fun i =>
           match specs[i]? with
           | some spec => if spec.isDup then none else some (spec.isSigner != 0, spec.isWritable != 0)
           | none => none
+      callerSlotOrigDataLens := origDataLensOfSpecs ACC_MEM_LO specs
     }
   else
     none
@@ -304,8 +317,10 @@ private theorem readCpiAccsMem_at (mem : UInt64 → UInt8) :
 
 /-- Unpack fields and Agave bounds from `marshalCpiCalleeStateWith ... = some cs`. -/
 theorem marshalCpiCalleeStateWith_elim {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
-    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {cs : SvmState}
-    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi = some cs) :
+    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {linkedProgs : List (List UInt8)}
+    {innerRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)}
+    {cs : SvmState}
+    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi linkedProgs innerRet = some cs) :
     CpiCalleeMarshalBounds mem inv ∧
     cs.mem = marshalCpiCalleeMem calleeProgId mem inv ∧
     cs.stackSp = STACK_MEM_HI ∧
@@ -334,10 +349,49 @@ theorem marshalCpiCalleeState_fields {calleeProgId : Pubkey} {mem : UInt64 → U
 
 /-- Unpack the Agave baseline fields initialized by `marshalCpiCalleeStateWith`. -/
 theorem marshalCpiCalleeStateWith_baseline {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
-    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {cs : SvmState}
-    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi = some cs) :
+    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {linkedProgs : List (List UInt8)}
+    {innerRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)}
+    {cs : SvmState}
+    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi linkedProgs innerRet = some cs) :
     cs.cpiBaselineMem = some cs.mem ∧
     cs.cpiBaselineSlots = cpiBaselineSlotsOf (cpiCalleeAccSpecs mem inv) := by
+  unfold marshalCpiCalleeStateWith at h
+  cases hb : cpiCalleeMarshalBoundsBool mem inv with
+  | false => simp [hb] at h
+  | true =>
+    simp only [hb, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    exact ⟨rfl, rfl⟩
+
+/-- Unpack forwarded sysvar fields initialized by `marshalCpiCalleeStateWith`. -/
+theorem marshalCpiCalleeStateWith_sysvars {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
+    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {linkedProgs : List (List UInt8)}
+    {innerRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)}
+    {cs : SvmState}
+    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi linkedProgs innerRet = some cs) :
+    cs.slot = inv.slot ∧
+    cs.epochStartTimestamp = inv.epochStartTimestamp ∧
+    cs.epoch = inv.epoch ∧
+    cs.leaderScheduleEpoch = inv.leaderScheduleEpoch ∧
+    cs.unixTimestamp = inv.unixTimestamp ∧
+    cs.rent = inv.rent := by
+  unfold marshalCpiCalleeStateWith at h
+  cases hb : cpiCalleeMarshalBoundsBool mem inv with
+  | false => simp [hb] at h
+  | true =>
+    simp only [hb, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Unpack propagated `linkedCalleeProgs` and `cpiReturnDataHandler` from
+    `marshalCpiCalleeStateWith`. -/
+theorem marshalCpiCalleeStateWith_linked {calleeProgId : Pubkey} {mem : UInt64 → UInt8}
+    {inv : CpiInvocation} {innerCpi : VerifyCpiHandler} {linkedProgs : List (List UInt8)}
+    {innerRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)}
+    {cs : SvmState}
+    (h : marshalCpiCalleeStateWith calleeProgId mem inv innerCpi linkedProgs innerRet = some cs) :
+    cs.linkedCalleeProgs = linkedProgs ∧
+    cs.cpiReturnDataHandler = innerRet := by
   unfold marshalCpiCalleeStateWith at h
   cases hb : cpiCalleeMarshalBoundsBool mem inv with
   | false => simp [hb] at h
@@ -911,15 +965,15 @@ private theorem commitCpiCalleeWritableGo_outside (origMem : UInt64 → UInt8) (
     writable `info.lamportsPtr[0..8)` spans is unconditionally UNCHANGED! -/
 theorem commitCpiCalleeWritable_preserves_outside (origMem : UInt64 → UInt8) (inv : CpiInvocation)
     (cs' : SvmState) (x : UInt64)
-    (hOwnerOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
+    (hOwnerOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite origMem inv info = true →
       ¬ inSpanNat info.ownerPtr 32 x)
-    (hInfoLenOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
+    (hInfoLenOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite origMem inv info = true →
       ¬ inSpanNat (info.infoPtr + 16) 8 x)
-    (hLamLenOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
+    (hLamLenOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite origMem inv info = true →
       ¬ inSpanNat (info.lamportsPtr + 8) 8 x)
-    (hDataOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
+    (hDataOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite origMem inv info = true →
       ¬ inSpanNat info.dataPtr info.dataLen.toNat x)
-    (hLamOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite origMem inv info = true →
+    (hLamOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite origMem inv info = true →
       ¬ inSpan info.lamportsPtr 8 x) :
     commitCpiCalleeWritable origMem inv cs' x = origMem x := by
   unfold commitCpiCalleeWritable
@@ -1504,21 +1558,51 @@ theorem resolveCpiInfos_of_cpiMetasMatchInfos_of_nodup (mem : UInt64 → UInt8) 
     simp only [Bool.and_eq_true] at hPair
     simp only [List.getElem_map]
     exact ((memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1).symm
-  unfold resolveCpiInfos
+  unfold resolveCpiInfos cpiInfoPool
   rw [hKeysEq]
-  exact cpi_resolveKeys_positional_of_nodup (cpiInfoKey mem) inv.infos hNd
+  have hSub : ∀ a ∈ inv.infos, a ∈ inv.infos ++ cpiExecSlotInfos inv :=
+    fun a ha => List.mem_append_left _ ha
+  have hAux : ∀ (sub : List CpiAccountInfo), (sub.map (cpiInfoKey mem)).Nodup →
+      (∀ a ∈ sub, a ∈ inv.infos) →
+      resolveKeys (cpiInfoKey mem) (inv.infos ++ cpiExecSlotInfos inv)
+        (sub.map (cpiInfoKey mem)) = some sub := by
+    intro sub hNdSub hSubIn
+    induction sub with
+    | nil => rfl
+    | cons a rest ih =>
+      rw [List.map_cons, List.nodup_cons] at hNdSub
+      have haIn : a ∈ inv.infos := hSubIn a List.mem_cons_self
+      have hFind1 : resolveKey (cpiInfoKey mem) inv.infos (cpiInfoKey mem a) = some a := by
+        have hPos := cpi_resolveKeys_positional_of_nodup (cpiInfoKey mem) inv.infos hNd
+        have haIdx := List.mem_iff_getElem.mp haIn
+        rcases haIdx with ⟨k, hk, rfl⟩
+        have hkMap : k < (inv.infos.map (cpiInfoKey mem)).length := by simp [hk]
+        have hGet := cpi_resolveKeys_getElem (cpiInfoKey mem) inv.infos _ inv.infos hPos k hkMap hk
+        simpa [resolveKey, List.getElem_map] using hGet
+      have hHead : resolveKey (cpiInfoKey mem) (inv.infos ++ cpiExecSlotInfos inv)
+          (cpiInfoKey mem a) = some a := by
+        unfold resolveKey at hFind1 ⊢
+        rw [List.find?_append, hFind1]
+        rfl
+      simp [resolveKeys, hHead, ih hNdSub.2 (fun x hx => hSubIn x (List.mem_cons_of_mem a hx))]
+  exact hAux inv.infos hNd (fun _ hx => hx)
 
 /-- **Backwards Compatibility (`cpiMetasResolveOk_of_cpiMetasMatchInfos_of_nodup`)**:
     Every unique-key positional match under `cpiMetasMatchInfos` automatically satisfies
     Agave key resolution & privilege validation (`cpiMetasResolveOk mem inv = true`). -/
 theorem cpiMetasResolveOk_of_cpiMetasMatchInfos_of_nodup (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hMatch : cpiMetasMatchInfos mem inv = true)
-    (hNd : (inv.infos.map (cpiInfoKey mem)).Nodup) :
+    (hNd : (inv.infos.map (cpiInfoKey mem)).Nodup)
+    (hSeeds : cpiSignerSeedsValid mem inv = true)
+    (hFlags : inv.metasLen ≠ 0 → cpiMetaFlagsValid mem inv.metasPtr inv.metasLen.toNat = true)
+    (hSlots : inv.callerSlots = []) :
     cpiMetasResolveOk mem inv = true := by
-  obtain ⟨hS1, hS2, hM1, hM2, hLen, hAll⟩ := (cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch
+  obtain ⟨_, _, hM1, hM2, _, hAll⟩ := (cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch
   have hRes := resolveCpiInfos_of_cpiMetasMatchInfos_of_nodup mem inv hMatch hNd
-  refine (cpiMetasResolveOk_eq_true_iff mem inv).mpr ⟨hS1, hS2, hM1, hM2, inv.infos, hRes, ?_⟩
-  intro i hm hi
+  refine (cpiMetasResolveOk_eq_true_iff mem inv).mpr
+    ⟨hSeeds, hM1, hM2, fun hNe => ⟨hFlags hNe, ?_⟩⟩
+  simp only [hSlots, List.isEmpty_nil, ↓reduceIte]
+  refine ⟨inv.infos, hRes, fun i hm hi => ?_⟩
   have hPair := hAll i hm hi
   unfold cpiMetaMatchesInfo at hPair
   simp only [Bool.and_eq_true] at hPair
@@ -1555,7 +1639,8 @@ theorem cpiMetasMatchInfos_keys_eq (mem : UInt64 → UInt8) (inv : CpiInvocation
     have hPair := hAll i hm hi
     unfold cpiMetaMatchesInfo at hPair
     simp only [Bool.and_eq_true] at hPair
-    exact hMiss (inv.infos[i]'hi) (List.getElem_mem hi) ((memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1)
+    exact hMiss (inv.infos[i]'hi) (List.mem_append_left _ (List.getElem_mem hi))
+      ((memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1)
 
 /-- Validate canonical slots before making any caller memory or return data visible. -/
 def cpiCalleeHasIllegalDebit (mem : UInt64 → UInt8) (inv : CpiInvocation)
@@ -1647,7 +1732,8 @@ def mkCalleeState (caller cs : SvmState) : SvmState :=
     epoch := caller.epoch
     leaderScheduleEpoch := caller.leaderScheduleEpoch
     unixTimestamp := caller.unixTimestamp
-    rent := caller.rent }
+    rent := caller.rent
+    linkedCalleeProgs := caller.linkedCalleeProgs }
 
 /-- Run a linked CPI with Clock and Rent supplied by the trusted caller state.
     The callee has its own memory, program ID, and return-data buffer. -/
@@ -1927,6 +2013,8 @@ theorem calleeLinked_syscall_rejection_preserves_caller
     (hReject :
       let inv := decodeCpiInvocation caller.mem ixPtr infosPtr infosLen seedsPtr seedsLen
         caller.callerProgramId caller.txDataAllocated caller.callerSlotPrivileges
+        caller.slot caller.epochStartTimestamp caller.epoch caller.leaderScheduleEpoch
+        caller.unixTimestamp caller.rent caller.callerSlotOrigDataLens
       (calleeLinkedCpiFullHandler calleeProgId calleeEntry caller
         (fun mem i => (caller.cpiHandler mem i, caller.cpiReturnDataHandler mem i))
         caller.mem inv).1.1 = 1) :
@@ -1934,7 +2022,9 @@ theorem calleeLinked_syscall_rejection_preserves_caller
     sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s := by
   let s := withCalleeLinkedCpi caller calleeProgId calleeEntry
   have hRc : (s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)).1 = 1 := hReject
+      s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch
+      s.unixTimestamp s.rent s.callerSlotOrigDataLens)).1 = 1 := hReject
   change sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .err 1 s
   unfold sysInvokeSignedC
   split
@@ -2047,13 +2137,24 @@ theorem calleeLinkedCpiHandler_callee_ok_resolved
         (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (cpiMetaKey mem) ∧
       (cpiCalleeAccSpecs mem inv).map (·.key) =
         (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (cpiMetaKey mem) := by
+  have hOk0 := hOk
   unfold calleeLinkedCpiHandler runCalleeLinkedCpi at hOk
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg] at hOk
   simp only [↓reduceIte] at hOk
   cases hResOk : cpiMetasResolveOk mem inv with
   | false => simp [hResOk] at hOk
   | true =>
-    obtain ⟨_, _, _, _, resolved, hRes, _⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hResOk
+    obtain ⟨cs, _, hM, _, _⟩ := calleeLinkedCpiHandler_callee_ok calleeProgId calleeEntry fallback
+      mem proposedMem inv hProg hOk0
+    have hB := (marshalCpiCalleeState_fields hM).1
+    unfold CpiCalleeMarshalBounds at hB
+    have hResEx : ∃ resolved, resolveCpiInfos mem inv = some resolved := by
+      cases hRes : resolveCpiInfos mem inv with
+      | none =>
+        rw [hRes] at hB
+        exact False.elim hB
+      | some resolved => exact ⟨resolved, rfl⟩
+    obtain ⟨resolved, hRes⟩ := hResEx
     exact ⟨rfl, resolved, hRes, resolveCpiInfos_keys_eq hRes, cpiCalleeAccSpecs_keys_eq hRes⟩
 
 /-- `SvmProgram` specialization of `calleeLinkedCpiHandler_callee_ok`, also returning `ValidSerializedInput`. -/
@@ -2118,6 +2219,9 @@ theorem calleeLinkedCpiHandler_callee_succeeds_of_positional
     (hProg : isProgInv calleeProgId mem inv)
     (hMatch : cpiMetasMatchInfos mem inv = true)
     (hNd : (inv.infos.map (cpiInfoKey mem)).Nodup)
+    (hSeeds : cpiSignerSeedsValid mem inv = true)
+    (hFlags : inv.metasLen ≠ 0 → cpiMetaFlagsValid mem inv.metasPtr inv.metasLen.toNat = true)
+    (hSlots : inv.callerSlots = [])
     (hM : marshalCpiCalleeState calleeProgId mem inv = some cs)
     (hRun : calleeEntry cs = .ok 0 cs')
     (hDiff : cpiDirectDiffValid (cs'.cpiBaselineMem.getD cs.mem) cs'.mem
@@ -2125,7 +2229,8 @@ theorem calleeLinkedCpiHandler_callee_succeeds_of_positional
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv =
       (0, commitCpiCalleeWritable mem inv cs') :=
   calleeLinkedCpiHandler_callee_succeeds calleeProgId calleeEntry fallback mem inv cs cs' hProg
-    (cpiMetasResolveOk_of_cpiMetasMatchInfos_of_nodup mem inv hMatch hNd) hM hRun hDiff
+    (cpiMetasResolveOk_of_cpiMetasMatchInfos_of_nodup mem inv hMatch hNd hSeeds hFlags hSlots)
+    hM hRun hDiff
 
 /-- **Fail-Closed Rejection Theorem**: whenever `cpiMetasResolveOk mem inv = false`,
     `calleeLinkedCpiHandler` rejects with `(1, mem)` without invoking `calleeEntry`. -/
@@ -2140,25 +2245,27 @@ theorem calleeLinkedCpiHandler_rejects_of_resolve_fail
   simp [hFail]
 
 /-- **Agave `MissingAccount` Rejection (`calleeLinkedCpiHandler_rejects_of_missing_key`)**:
-    If ANY decoded instruction `AccountMeta`'s pubkey is absent from `inv.infos`,
-    `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+    If ANY decoded instruction `AccountMeta`'s pubkey is absent from `cpiInfoPool inv`
+    (both `inv.infos` and executable `inv.callerSlots`), `calleeLinkedCpiHandler` fails
+    closed with `(1, mem)`. -/
 theorem calleeLinkedCpiHandler_rejects_of_missing_key
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (m : CpiAccountMeta)
     (hm : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
-    (hMissing : ∀ info ∈ inv.infos, memReadPubkey mem info.keyPtr ≠ memReadPubkey mem m.pubkeyPtr) :
+    (hMissing : ∀ info ∈ cpiInfoPool inv,
+      memReadPubkey mem info.keyPtr ≠ memReadPubkey mem m.pubkeyPtr) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
-  apply calleeLinkedCpiHandler_rejects_of_resolve_fail calleeProgId calleeEntry fallback mem inv hProg
-  cases hResOk : cpiMetasResolveOk mem inv with
-  | false => rfl
-  | true =>
-    exfalso
-    obtain ⟨_, _, _, _, resolved, hRes, _⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hResOk
-    have hNone : resolveCpiInfos mem inv = none :=
-      (resolveCpiInfos_none_iff_exists_missing mem inv).mpr ⟨m, hm, hMissing⟩
-    rw [hNone] at hRes; cases hRes
+  have hNone : resolveCpiInfos mem inv = none :=
+    (resolveCpiInfos_none_iff_exists_missing mem inv).mpr ⟨m, hm, hMissing⟩
+  have hMarNone : marshalCpiCalleeState calleeProgId mem inv = none := by
+    simp [marshalCpiCalleeState, marshalCpiCalleeStateWith, cpiCalleeMarshalBoundsBool, hNone]
+  unfold calleeLinkedCpiHandler runCalleeLinkedCpi
+  rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg]
+  cases hResOk : cpiMetasResolveOk mem inv
+  · simp
+  · simp [hMarNone]
 
 /-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_missing_key`. -/
 theorem calleeLinkedProgramCpiHandler_rejects_of_missing_key
@@ -2167,14 +2274,16 @@ theorem calleeLinkedProgramCpiHandler_rejects_of_missing_key
     (hProg : isProgInv calleeProgId mem inv)
     (m : CpiAccountMeta)
     (hm : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
-    (hMissing : ∀ info ∈ inv.infos, memReadPubkey mem info.keyPtr ≠ memReadPubkey mem m.pubkeyPtr) :
+    (hMissing : ∀ info ∈ cpiInfoPool inv,
+      memReadPubkey mem info.keyPtr ≠ memReadPubkey mem m.pubkeyPtr) :
     calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
   calleeLinkedCpiHandler_rejects_of_missing_key calleeProgId (calleeEntryOfProgram calleeProg)
     fallback mem inv hProg m hm hMissing
 
 /-- **Agave Writable Escalation Rejection (`calleeLinkedCpiHandler_rejects_of_writable_escalation`)**:
-    If `m ∈ metas` requests `isWritable = true` while its resolved canonical `info` has
-    caller writable = `false`, `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+    If `m ∈ metas` requests `isWritable = true` while its resolved canonical `info` (when
+    `inv.callerSlots = []`) or matching `inv.callerSlots` entry (for nonempty serialized caller
+    inputs) does not authorize write privilege, `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
 theorem calleeLinkedCpiHandler_rejects_of_writable_escalation
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
@@ -2183,23 +2292,52 @@ theorem calleeLinkedCpiHandler_rejects_of_writable_escalation
     (hm : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
     (hResolve : resolveCpiInfo mem inv m.pubkeyPtr = some info)
     (hMetaW : m.isWritable = true)
-    (hInfoRo : (cpiCallerPrivileges inv.callerSlotPrivileges mem info).2 = false) :
+    (hInfoRo : (cpiCallerPrivileges inv.callerSlotPrivileges mem info).2 = false)
+    (hSlots : inv.callerSlots = [] ∨
+      ∀ cs, cpiCallerSlotLookup mem inv m.pubkeyPtr = some cs →
+        ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).2 && !cs.isExecutable) = false) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
   apply calleeLinkedCpiHandler_rejects_of_resolve_fail calleeProgId calleeEntry fallback mem inv hProg
   cases hResOk : cpiMetasResolveOk mem inv with
   | false => rfl
   | true =>
     exfalso
-    obtain ⟨_, _, _, _, resolved, hRes, hPriv⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hResOk
+    obtain ⟨_, _, _, hRest⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hResOk
     obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
-    have hr : i < resolved.length := by
-      rw [resolveCpiInfos_length hRes, ← decodeCpiMetas_length mem inv.metasPtr inv.metasLen.toNat]
-      exact hi
-    have hEq := resolveCpiInfos_getElem hRes hi hr
-    rw [hResolve, Option.some.injEq] at hEq
-    have hW := (hPriv i hi hr).1
-    rw [← hEq, hMetaW, hInfoRo] at hW
-    cases hW
+    have hNe0 : inv.metasLen ≠ 0 := by
+      intro hz
+      rw [decodeCpiMetas_length, hz] at hi
+      cases hi
+    have hBody := (hRest hNe0).2
+    cases hEmp : inv.callerSlots.isEmpty with
+    | true =>
+      simp only [hEmp, ↓reduceIte] at hBody
+      obtain ⟨resolved, hRes, hPriv⟩ := hBody
+      have hr : i < resolved.length := by
+        rw [resolveCpiInfos_length hRes, ← decodeCpiMetas_length mem inv.metasPtr inv.metasLen.toNat]
+        exact hi
+      have hEq := resolveCpiInfos_getElem hRes hi hr
+      rw [hResolve, Option.some.injEq] at hEq
+      have hW := (hPriv i hi hr).1
+      rw [← hEq, hMetaW, hInfoRo] at hW
+      cases hW
+    | false =>
+      have hNotNil : inv.callerSlots ≠ [] := fun h => by
+        rw [h] at hEmp
+        cases hEmp
+      have hSlotNoW := hSlots.resolve_left hNotNil
+      simp only [hEmp, Bool.false_eq_true, ↓reduceIte] at hBody
+      have hBm := hBody _ (List.getElem_mem hi)
+      cases hLk : cpiCallerSlotLookup mem inv
+          ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hi).pubkeyPtr with
+      | none =>
+        rw [hLk] at hBm
+        exact hBm
+      | some cs =>
+        rw [hLk] at hBm
+        have hW := hBm.2.1
+        rw [hMetaW, hSlotNoW cs hLk] at hW
+        cases hW
 
 /-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_writable_escalation`. -/
 theorem calleeLinkedProgramCpiHandler_rejects_of_writable_escalation
@@ -2210,14 +2348,18 @@ theorem calleeLinkedProgramCpiHandler_rejects_of_writable_escalation
     (hm : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
     (hResolve : resolveCpiInfo mem inv m.pubkeyPtr = some info)
     (hMetaW : m.isWritable = true)
-    (hInfoRo : (cpiCallerPrivileges inv.callerSlotPrivileges mem info).2 = false) :
+    (hInfoRo : (cpiCallerPrivileges inv.callerSlotPrivileges mem info).2 = false)
+    (hSlots : inv.callerSlots = [] ∨
+      ∀ cs, cpiCallerSlotLookup mem inv m.pubkeyPtr = some cs →
+        ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).2 && !cs.isExecutable) = false) :
     calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
   calleeLinkedCpiHandler_rejects_of_writable_escalation calleeProgId (calleeEntryOfProgram calleeProg)
-    fallback mem inv hProg m info hm hResolve hMetaW hInfoRo
+    fallback mem inv hProg m info hm hResolve hMetaW hInfoRo hSlots
 
 /-- **Agave Signer Escalation Rejection (`calleeLinkedCpiHandler_rejects_of_signer_escalation`)**:
-    If `m ∈ metas` requests `isSigner = true` while its resolved canonical `info` has
-    caller signer = `false` and no valid PDA signer seeds authorize `info.keyPtr`,
+    If `m ∈ metas` requests `isSigner = true` while its resolved canonical `info` (when
+    `inv.callerSlots = []`) or matching `inv.callerSlots` entry (for nonempty serialized caller
+    inputs) has caller signer = `false` and no valid PDA signer seeds authorize it,
     `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
 theorem calleeLinkedCpiHandler_rejects_of_signer_escalation
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
@@ -2228,23 +2370,53 @@ theorem calleeLinkedCpiHandler_rejects_of_signer_escalation
     (hResolve : resolveCpiInfo mem inv m.pubkeyPtr = some info)
     (hMetaS : m.isSigner = true)
     (hInfoNoS : (cpiCallerPrivileges inv.callerSlotPrivileges mem info).1 = false)
-    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen = false) :
+    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen = false)
+    (hSlots : inv.callerSlots = [] ∨
+      ∀ cs, cpiCallerSlotLookup mem inv m.pubkeyPtr = some cs →
+        ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).1 ||
+          cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen) = false) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
   apply calleeLinkedCpiHandler_rejects_of_resolve_fail calleeProgId calleeEntry fallback mem inv hProg
   cases hResOk : cpiMetasResolveOk mem inv with
   | false => rfl
   | true =>
     exfalso
-    obtain ⟨_, _, _, _, resolved, hRes, hPriv⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hResOk
+    obtain ⟨_, _, _, hRest⟩ := (cpiMetasResolveOk_eq_true_iff mem inv).mp hResOk
     obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
-    have hr : i < resolved.length := by
-      rw [resolveCpiInfos_length hRes, ← decodeCpiMetas_length mem inv.metasPtr inv.metasLen.toNat]
-      exact hi
-    have hEq := resolveCpiInfos_getElem hRes hi hr
-    rw [hResolve, Option.some.injEq] at hEq
-    have hS := (hPriv i hi hr).2
-    rw [← hEq, hMetaS, hInfoNoS, hNoPda] at hS
-    cases hS
+    have hNe0 : inv.metasLen ≠ 0 := by
+      intro hz
+      rw [decodeCpiMetas_length, hz] at hi
+      cases hi
+    have hBody := (hRest hNe0).2
+    cases hEmp : inv.callerSlots.isEmpty with
+    | true =>
+      simp only [hEmp, ↓reduceIte] at hBody
+      obtain ⟨resolved, hRes, hPriv⟩ := hBody
+      have hr : i < resolved.length := by
+        rw [resolveCpiInfos_length hRes, ← decodeCpiMetas_length mem inv.metasPtr inv.metasLen.toNat]
+        exact hi
+      have hEq := resolveCpiInfos_getElem hRes hi hr
+      rw [hResolve, Option.some.injEq] at hEq
+      have hS := (hPriv i hi hr).2
+      rw [← hEq, hMetaS, hInfoNoS, hNoPda] at hS
+      cases hS
+    | false =>
+      have hNotNil : inv.callerSlots ≠ [] := fun h => by
+        rw [h] at hEmp
+        cases hEmp
+      have hSlotNoS := hSlots.resolve_left hNotNil
+      simp only [hEmp, Bool.false_eq_true, ↓reduceIte] at hBody
+      have hBm := hBody _ (List.getElem_mem hi)
+      cases hLk : cpiCallerSlotLookup mem inv
+          ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hi).pubkeyPtr with
+      | none =>
+        rw [hLk] at hBm
+        exact hBm
+      | some cs =>
+        rw [hLk] at hBm
+        have hS := hBm.2.2
+        rw [hMetaS, Bool.not_true, Bool.false_or, hSlotNoS cs hLk] at hS
+        cases hS
 
 /-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_signer_escalation`. -/
 theorem calleeLinkedProgramCpiHandler_rejects_of_signer_escalation
@@ -2256,10 +2428,14 @@ theorem calleeLinkedProgramCpiHandler_rejects_of_signer_escalation
     (hResolve : resolveCpiInfo mem inv m.pubkeyPtr = some info)
     (hMetaS : m.isSigner = true)
     (hInfoNoS : (cpiCallerPrivileges inv.callerSlotPrivileges mem info).1 = false)
-    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen = false) :
+    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen = false)
+    (hSlots : inv.callerSlots = [] ∨
+      ∀ cs, cpiCallerSlotLookup mem inv m.pubkeyPtr = some cs →
+        ((cpiCallerPrivileges inv.callerSlotPrivileges mem cs.info).1 ||
+          cpiSignedBySeeds mem inv.callerProgramId cs.info.keyPtr inv.seedsPtr inv.seedsLen) = false) :
     calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
   calleeLinkedCpiHandler_rejects_of_signer_escalation calleeProgId (calleeEntryOfProgram calleeProg)
-    fallback mem inv hProg m info hm hResolve hMetaS hInfoNoS hNoPda
+    fallback mem inv hProg m info hm hResolve hMetaS hInfoNoS hNoPda hSlots
 
 /-! #### 3.1 Unique-Key Permutation & Extra-Unused-Info Invariance -/
 
@@ -2316,10 +2492,13 @@ theorem cpiCalleeAccSpecs_eq_of_subset_unique (mem : UInt64 → UInt8) (inv₁ i
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
+    (hSlots : inv₂.callerSlots = inv₁.callerSlots)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey mem info ≠ cpiInfoKey mem cs)
     (hRes1 : resolveCpiInfos mem inv₁ = some resolved) :
     cpiCalleeAccSpecs mem inv₂ = cpiCalleeAccSpecs mem inv₁ := by
   have hRes2 := resolveCpiInfos_eq_of_subset_unique mem inv₁ inv₂ resolved
-    hMetasPtr hMetasLen hNd1 hNd2 hSub hRes1
+    hMetasPtr hMetasLen hNd1 hNd2 hSub hSlots hNoShadow hRes1
   unfold cpiCalleeAccSpecs cpiCalleeAccSpecsOf
   rw [hRes1, hRes2]
   exact cpiCalleeAccSpecsAux_congr mem inv₁ inv₂ hMetasPtr hMetasLen hSeedsPtr hSeedsLen
@@ -2334,15 +2513,21 @@ theorem marshalCpiCalleeStateWith_eq_of_subset_unique (calleeProgId : Pubkey)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
+    (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
+    (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
+    (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
+    (hSlots : inv₂.callerSlots = inv₁.callerSlots)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey mem info ≠ cpiInfoKey mem cs)
     (hRes1 : resolveCpiInfos mem inv₁ = some resolved) :
     marshalCpiCalleeStateWith calleeProgId mem inv₂ innerCpi =
       marshalCpiCalleeStateWith calleeProgId mem inv₁ innerCpi := by
   have hRes2 := resolveCpiInfos_eq_of_subset_unique mem inv₁ inv₂ resolved
-    hMetasPtr hMetasLen hNd1 hNd2 hSub hRes1
+    hMetasPtr hMetasLen hNd1 hNd2 hSub hSlots hNoShadow hRes1
   have hSpecsEq := cpiCalleeAccSpecs_eq_of_subset_unique mem inv₁ inv₂
-    hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub hRes1
+    hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub hSlots hNoShadow hRes1
   have hB : cpiCalleeMarshalBoundsBool mem inv₂ = cpiCalleeMarshalBoundsBool mem inv₁ := by
     unfold cpiCalleeMarshalBoundsBool
     rw [hRes1, hRes2, hSpecsEq, hDataLen]
@@ -2351,7 +2536,7 @@ theorem marshalCpiCalleeStateWith_eq_of_subset_unique (calleeProgId : Pubkey)
     unfold marshalCpiCalleeMem
     rw [hRes1, hRes2, hSpecsEq, hDataLen, hDataPtr]
   unfold marshalCpiCalleeStateWith
-  rw [hB, hM, hTxAlloc, hSpecsEq]
+  rw [hB, hM, hTxAlloc, hSlot, hEpochTs, hEpoch, hLeader, hUnixTs, hRent, hSpecsEq]
 
 theorem commitCpiCalleeWritable_eq_of_subset_unique (origMem : UInt64 → UInt8)
     (inv₁ inv₂ : CpiInvocation) (cs' : SvmState) {resolved : List CpiAccountInfo}
@@ -2362,10 +2547,13 @@ theorem commitCpiCalleeWritable_eq_of_subset_unique (origMem : UInt64 → UInt8)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
     (hNd1 : (inv₁.infos.map (cpiInfoKey origMem)).Nodup) (hNd2 : (inv₂.infos.map (cpiInfoKey origMem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
+    (hSlots : inv₂.callerSlots = inv₁.callerSlots)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey origMem info ≠ cpiInfoKey origMem cs)
     (hRes1 : resolveCpiInfos origMem inv₁ = some resolved) :
     commitCpiCalleeWritable origMem inv₂ cs' = commitCpiCalleeWritable origMem inv₁ cs' := by
   have hRes2 := resolveCpiInfos_eq_of_subset_unique origMem inv₁ inv₂ resolved
-    hMetasPtr hMetasLen hNd1 hNd2 hSub hRes1
+    hMetasPtr hMetasLen hNd1 hNd2 hSub hSlots hNoShadow hRes1
   have hGo : ∀ (allSpecs : List SerializedAccSpec) (idx : Nat) (infos : List CpiAccountInfo)
       (specsTail : List SerializedAccSpec) (curMem : UInt64 → UInt8),
       commitCpiCalleeWritableGo origMem inv₂ allSpecs cs' idx infos specsTail curMem =
@@ -2404,8 +2592,8 @@ theorem commitCpiCalleeWritable_eq_of_subset_unique (origMem : UInt64 → UInt8)
 
 /-- **Extra-Unused-Info Invariance (`calleeLinkedCpiHandler_eq_of_subset_unique`)**:
     Whenever `inv₁` succeeds resolution with unique-key `inv₁.infos`, extending `inv₁.infos`
-    to any unique-key superset `inv₂.infos` (extra unused accounts!) yields IDENTICAL behavior
-    from `calleeLinkedCpiHandler`! -/
+    to any unique-key superset `inv₂.infos` (extra unused accounts that do not shadow executable
+    caller slots) yields IDENTICAL behavior from `calleeLinkedCpiHandler`! -/
 theorem calleeLinkedCpiHandler_eq_of_subset_unique
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv₁ inv₂ : CpiInvocation)
@@ -2415,11 +2603,17 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     (hSeedsPtr : inv₂.seedsPtr = inv₁.seedsPtr) (hSeedsLen : inv₂.seedsLen = inv₁.seedsLen)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
+    (hCallerSlots : inv₂.callerSlots = inv₁.callerSlots)
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
+    (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
+    (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
+    (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hProg : isProgInv calleeProgId mem inv₁)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup)
     (hNd2 : (inv₂.infos.map (cpiInfoKey mem)).Nodup)
     (hSub : ∀ info ∈ inv₁.infos, info ∈ inv₂.infos)
+    (hNoShadow : ∀ info ∈ inv₂.infos, info ∉ inv₁.infos →
+      ∀ cs ∈ cpiExecSlotInfos inv₁, cpiInfoKey mem info ≠ cpiInfoKey mem cs)
     (hOk1 : cpiMetasResolveOk mem inv₁ = true) :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv₂ =
       calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv₁ := by
@@ -2429,11 +2623,12 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     exact hProg
   have hOk2 : cpiMetasResolveOk mem inv₂ = true :=
     cpiMetasResolveOk_of_subset_unique mem inv₁ inv₂ hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller
-      hCallerPriv hNd1 hNd2 hSub hOk1
-  obtain ⟨_, _, _, _, resolved, hRes1, _⟩ := (cpiMetasResolveOk_eq_true_iff mem inv₁).mp hOk1
+      hCallerPriv hCallerSlots hNd1 hNd2 hSub hOk1
+  obtain ⟨resolved, hRes1⟩ := resolveCpiInfos_isSome_of_resolveOk mem inv₁ hOk1
   have hMar := marshalCpiCalleeStateWith_eq_of_subset_unique calleeProgId mem inv₁ inv₂
     defaultCpiHandler hMetasPtr hMetasLen hDataLen hDataPtr hSeedsPtr hSeedsLen hCaller hCallerPriv
-    hTxAlloc hNd1 hNd2 hSub hRes1
+    hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent hNd1 hNd2 hSub
+    hCallerSlots hNoShadow hRes1
   unfold calleeLinkedCpiHandler runCalleeLinkedCpi
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv₁).mpr hProg,
       (isProgInvBool_eq_true_iff calleeProgId mem inv₂).mpr hProg2,
@@ -2445,7 +2640,8 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     rw [hMar, hM1]
   | some cs =>
     have hSpecsEq := cpiCalleeAccSpecs_eq_of_subset_unique mem inv₁ inv₂
-      hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub hRes1
+      hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub
+      hCallerSlots hNoShadow hRes1
     have hM2 : marshalCpiCalleeState calleeProgId mem inv₂ = some cs := hMar.trans hM1
     have hCs0_1 := marshalCpiCalleeState_cs0_eq hM1
     have hCs0_2 := marshalCpiCalleeState_cs0_eq hM2
@@ -2458,11 +2654,12 @@ theorem calleeLinkedCpiHandler_eq_of_subset_unique
     | ok _ _ =>
       dsimp only
       rw [commitCpiCalleeWritable_eq_of_subset_unique mem inv₁ inv₂ _
-        hProgKey hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub hRes1]
+        hProgKey hMetasPtr hMetasLen hSeedsPtr hSeedsLen hCaller hCallerPriv hNd1 hNd2 hSub
+        hCallerSlots hNoShadow hRes1]
 
 /-- **Permutation Invariance (`calleeLinkedCpiHandler_eq_of_perm_unique`)**:
-    Reordering unique-key `inv.infos` yields IDENTICAL `calleeLinkedCpiHandler` results
-    (both on success and on fail-closed rejection)! -/
+    Reordering unique-key `inv.infos` with unchanged `inv.callerSlots` yields IDENTICAL
+    `calleeLinkedCpiHandler` results (both on success and on fail-closed rejection)! -/
 theorem calleeLinkedCpiHandler_eq_of_perm_unique
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv₁ inv₂ : CpiInvocation)
@@ -2472,7 +2669,11 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
     (hSeedsPtr : inv₂.seedsPtr = inv₁.seedsPtr) (hSeedsLen : inv₂.seedsLen = inv₁.seedsLen)
     (hCaller : inv₂.callerProgramId = inv₁.callerProgramId)
     (hCallerPriv : inv₂.callerSlotPrivileges = inv₁.callerSlotPrivileges)
+    (hCallerSlots : inv₂.callerSlots = inv₁.callerSlots)
     (hTxAlloc : inv₂.txDataAllocated = inv₁.txDataAllocated)
+    (hSlot : inv₂.slot = inv₁.slot) (hEpochTs : inv₂.epochStartTimestamp = inv₁.epochStartTimestamp)
+    (hEpoch : inv₂.epoch = inv₁.epoch) (hLeader : inv₂.leaderScheduleEpoch = inv₁.leaderScheduleEpoch)
+    (hUnixTs : inv₂.unixTimestamp = inv₁.unixTimestamp) (hRent : inv₂.rent = inv₁.rent)
     (hProg : isProgInv calleeProgId mem inv₁)
     (hNd1 : (inv₁.infos.map (cpiInfoKey mem)).Nodup)
     (hPerm : inv₁.infos.Perm inv₂.infos) :
@@ -2486,8 +2687,10 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
   cases hOk1 : cpiMetasResolveOk mem inv₁ with
   | true =>
     exact calleeLinkedCpiHandler_eq_of_subset_unique calleeProgId calleeEntry fallback mem inv₁ inv₂
-      hProgKey hMetasPtr hMetasLen hDataPtr hDataLen hSeedsPtr hSeedsLen hCaller hCallerPriv hTxAlloc
-      hProg hNd1 hNd2 (fun _ hx => hPerm.mem_iff.mp hx) hOk1
+      hProgKey hMetasPtr hMetasLen hDataPtr hDataLen hSeedsPtr hSeedsLen hCaller hCallerPriv
+      hCallerSlots hTxAlloc hSlot hEpochTs hEpoch hLeader hUnixTs hRent
+      hProg hNd1 hNd2 (fun _ hx => hPerm.mem_iff.mp hx)
+      (fun _ h2 h1 => absurd (hPerm.mem_iff.mpr h2) h1) hOk1
   | false =>
     have hOk2 : cpiMetasResolveOk mem inv₂ = false := by
       cases h2 : cpiMetasResolveOk mem inv₂ with
@@ -2495,7 +2698,8 @@ theorem calleeLinkedCpiHandler_eq_of_perm_unique
       | true =>
         exfalso
         have h1 := cpiMetasResolveOk_of_perm_unique mem inv₂ inv₁ hMetasPtr.symm hMetasLen.symm
-          hSeedsPtr.symm hSeedsLen.symm hCaller.symm hCallerPriv.symm hNd2 hPerm.symm h2
+          hSeedsPtr.symm hSeedsLen.symm hCaller.symm hCallerPriv.symm
+          hCallerSlots.symm hNd2 hPerm.symm h2
         rw [hOk1] at h1
         cases h1
     rw [calleeLinkedCpiHandler_rejects_of_resolve_fail calleeProgId calleeEntry fallback mem inv₁ hProg hOk1,
@@ -2655,15 +2859,15 @@ theorem calleeLinkedCpiHandler_preserves_readonly
     (hProg : isProgInv calleeProgId mem inv)
     (hOk : calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (0, proposedMem))
     (x : UInt64)
-    (hOwnerOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true →
+    (hOwnerOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true →
       ¬ inSpanNat info.ownerPtr 32 x)
-    (hInfoLenOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true →
+    (hInfoLenOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true →
       ¬ inSpanNat (info.infoPtr + 16) 8 x)
-    (hLamLenOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true →
+    (hLamLenOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true →
       ¬ inSpanNat (info.lamportsPtr + 8) 8 x)
-    (hDataOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true →
+    (hDataOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true →
       ¬ inSpanNat info.dataPtr info.dataLen.toNat x)
-    (hLamOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true →
+    (hLamOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true →
       ¬ inSpan info.lamportsPtr 8 x) :
     proposedMem x = mem x := by
   obtain ⟨_, cs', _, _, rfl⟩ :=
@@ -2680,13 +2884,13 @@ theorem calleeLinkedCpiHandler_preserves_caller_stack
     (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isProgInv calleeProgId mem inv)
     (hOk : calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (0, proposedMem))
-    (hAccLo : ∀ info ∈ inv.infos,
+    (hAccLo : ∀ info ∈ cpiInfoPool inv,
       ACC_MEM_LO.toNat ≤ info.ownerPtr.toNat ∧
       ACC_MEM_LO.toNat ≤ (info.lamportsPtr + 8).toNat ∧
       ACC_MEM_LO.toNat ≤ info.dataPtr.toNat ∧
       ACC_MEM_LO.toNat ≤ info.lamportsPtr.toNat)
     (x : UInt64) (hxLt : x.toNat < ACC_MEM_LO.toNat)
-    (hInfoLenOut : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true →
+    (hInfoLenOut : ∀ info ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv info = true →
       ¬ inSpanNat (info.infoPtr + 16) 8 x) :
     proposedMem x = mem x :=
   calleeLinkedCpiHandler_preserves_readonly calleeProgId calleeEntry fallback mem proposedMem inv
@@ -2816,12 +3020,18 @@ theorem sysInvokeSignedC_calleeLinked_contract
     (hSys : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s')
     (hProg : isProgInv calleeProgId s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges))
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+        s.callerSlotOrigDataLens))
     (hPre : Pre s.mem
       (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges)) :
+        s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+        s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+        s.callerSlotOrigDataLens)) :
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
+      s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+      s.callerSlotOrigDataLens
     ∃ proposedMem,
       Post s.mem proposedMem inv ∧
       s'.stackSp = s.stackSp ∧ s'.cpiHandler = s.cpiHandler ∧
@@ -2921,19 +3131,19 @@ def expectedCpiInfosList (s : SvmState) (infosPtr : Ptr) : List AccountView → 
 theorem expectedCpiInfosList_valid (s : SvmState) (inv : CpiInvocation) (p : Ptr)
     (views : List AccountView) (infos : inv.infos = expectedCpiInfosList s p views)
     (priv : inv.callerSlotPrivileges = s.callerSlotPrivileges)
-    (slots : ∀ a ∈ views, CallerAccount s a) : cpiAccountInfosValid inv = true := by
-  unfold cpiAccountInfosValid
-  rw [infos, priv]
-  clear infos priv
-  simp only [Bool.and_eq_true]
-  constructor
-  · induction views generalizing p with
+    (slots : ∀ a ∈ views, CallerAccount s a) : cpiAccountInfosValid s.mem inv = true := by
+  refine cpiAccountInfosValid_of_all s.mem inv ?_ ?_
+  · rw [infos]
+    clear infos priv
+    induction views generalizing p with
     | nil => rfl
     | cons a rest ih =>
       simp only [expectedCpiInfosList, List.all_cons, Bool.and_eq_true]
       exact ⟨expectedCpiInfo_pinned s p a (slots a (by simp)),
         ih (p + 56) (fun v hv => slots v (by simp [hv]))⟩
-  · induction views generalizing p with
+  · rw [infos, priv]
+    clear infos priv
+    induction views generalizing p with
     | nil => rfl
     | cons a rest ih =>
       simp only [expectedCpiInfosList, List.all_cons, Bool.and_eq_true]
@@ -3197,6 +3407,66 @@ private theorem writeInfosList_callerSlotPrivileges :
       rfl
     exact (writeInfosList_callerSlotPrivileges rest (infosPtr + 56) s1 s' h2).trans hPriv1
 
+private def CpiSetupSysvarsEq (a b : SvmState) : Prop :=
+  a.epochStartTimestamp = b.epochStartTimestamp ∧
+  a.epoch = b.epoch ∧
+  a.leaderScheduleEpoch = b.leaderScheduleEpoch ∧
+  a.unixTimestamp = b.unixTimestamp ∧
+  a.rent = b.rent ∧
+  a.callerSlotOrigDataLens = b.callerSlotOrigDataLens
+
+private theorem writeMetasList_sysvars :
+    ∀ (entries : List (AccountView × UInt8 × UInt8)) (metasPtr : Ptr) (s s' : SvmState),
+      writeMetasList metasPtr entries s = .ok () s' → CpiSetupSysvarsEq s' s
+  | [], _, s, s', h => by
+    unfold writeMetasList at h
+    rw [pure_ok_iff] at h
+    rw [h.2]
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | (acc, w, sg) :: rest, metasPtr, s, s', h => by
+    unfold writeMetasList at h
+    rcases (bind_ok_iff _ _ () s s').mp h with ⟨_, s1, h1, h2⟩
+    have hs1 : CpiSetupSysvarsEq s1 s := by
+      unfold CPI.writeMeta storeU64 rawStoreU64 storeU8 rawStoreU8 at h1
+      simp only [Bind.bind, SolanaM.bind] at h1
+      cases h1
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    have hr := writeMetasList_sysvars rest (metasPtr + 16) s1 s' h2
+    exact ⟨hr.1.trans hs1.1, hr.2.1.trans hs1.2.1, hr.2.2.1.trans hs1.2.2.1,
+      hr.2.2.2.1.trans hs1.2.2.2.1, hr.2.2.2.2.1.trans hs1.2.2.2.2.1,
+      hr.2.2.2.2.2.trans hs1.2.2.2.2.2⟩
+
+private theorem writeInfosList_sysvars :
+    ∀ (accs : List AccountView) (infosPtr : Ptr) (s s' : SvmState),
+      writeInfosList infosPtr accs s = .ok () s' → CpiSetupSysvarsEq s' s
+  | [], _, s, s', h => by
+    unfold writeInfosList at h
+    rw [pure_ok_iff] at h
+    rw [h.2]
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | acc :: rest, infosPtr, s, s', h => by
+    unfold writeInfosList at h
+    rcases (bind_ok_iff _ _ () s s').mp h with ⟨_, s1, h1, h2⟩
+    have hs1 : CpiSetupSysvarsEq s1 s := by
+      unfold CPI.writeAccountInfo AccountView.dataLen rawLoadU64 rawLoadU8 storeU64 rawStoreU64
+        storeU8 rawStoreU8 at h1
+      simp only [Bind.bind, SolanaM.bind] at h1
+      cases h1
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    have hr := writeInfosList_sysvars rest (infosPtr + 56) s1 s' h2
+    exact ⟨hr.1.trans hs1.1, hr.2.1.trans hs1.2.1, hr.2.2.1.trans hs1.2.2.1,
+      hr.2.2.2.1.trans hs1.2.2.2.1, hr.2.2.2.2.1.trans hs1.2.2.2.2.1,
+      hr.2.2.2.2.2.trans hs1.2.2.2.2.2⟩
+
+private theorem writeInstruction_sysvars (ixPtr progKeyPtr metasPtr numMetas dataPtr dataLen : UInt64)
+    (s s' : SvmState)
+    (h : CPI.writeInstruction ixPtr progKeyPtr metasPtr numMetas dataPtr dataLen s = .ok () s') :
+    CpiSetupSysvarsEq s' s := by
+  unfold CPI.writeInstruction storeU64 rawStoreU64 at h
+  simp only [Bind.bind, SolanaM.bind] at h
+  cases h
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /-- Eliminate `let rc ← m; SolanaM.require (rc == 0) err` cleanly to `m s = .ok 0 s'`. -/
 theorem cpi_require_rc0_elim {m : SolanaM UInt64} {err : UInt64 → UInt64} {s s' : SvmState}
     (h : (do let rc ← m; SolanaM.require (rc == 0) (err rc)) s = .ok () s') :
@@ -3236,6 +3506,8 @@ theorem cpi_setup_and_invoke_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr (UInt64.ofNat entries.length)
         seedsPtr seedsLen s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧
       sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧
@@ -3340,9 +3612,24 @@ theorem cpi_setup_and_invoke_spec
           fun x hx => hm3.2.2.2.2.2.2.2.2.2 x fun hin => by
             unfold inSpanNat at hx hin; rcases hDisjIxInfos with h | h <;> omega,
         ← hMapLen, hm2.2.2.2.2.2.1, hExpInfosEq]
+  have hSys1 := writeMetasList_sysvars entries metasPtr s0 s1 hMetas
+  have hSys2 := writeInfosList_sysvars (entries.map Prod.fst) infosPtr s1 s2 hInfos
+  have hSys3 := writeInstruction_sysvars ixPtr progKeyPtr metasPtr (UInt64.ofNat entries.length)
+    dataPtr dataLen s2 sPre hIx
+  have hETs : sPre.epochStartTimestamp = s0.epochStartTimestamp :=
+    hSys3.1.trans (hSys2.1.trans hSys1.1)
+  have hEp : sPre.epoch = s0.epoch := hSys3.2.1.trans (hSys2.2.1.trans hSys1.2.1)
+  have hLdr : sPre.leaderScheduleEpoch = s0.leaderScheduleEpoch :=
+    hSys3.2.2.1.trans (hSys2.2.2.1.trans hSys1.2.2.1)
+  have hUTs : sPre.unixTimestamp = s0.unixTimestamp :=
+    hSys3.2.2.2.1.trans (hSys2.2.2.2.1.trans hSys1.2.2.2.1)
+  have hRnt : sPre.rent = s0.rent :=
+    hSys3.2.2.2.2.1.trans (hSys2.2.2.2.2.1.trans hSys1.2.2.2.2.1)
+  have hOrig : sPre.callerSlotOrigDataLens = s0.callerSlotOrigDataLens :=
+    hSys3.2.2.2.2.2.trans (hSys2.2.2.2.2.2.trans hSys1.2.2.2.2.2)
   obtain ⟨_, _, hPriv, proposedMem, hCall, hSp', hCpi', hPid', hSlot', hMem', _⟩ :=
     sysInvokeSignedC_ok0_elim ixPtr infosPtr (UInt64.ofNat entries.length) seedsPtr seedsLen sPre s' hSys
-  rw [hPidPre, hTxPre, hPrivPre] at hPriv hCall hMem'
+  rw [hPidPre, hTxPre, hPrivPre, hSlotPre, hETs, hEp, hLdr, hUTs, hRnt, hOrig] at hPriv hCall hMem'
   rw [hCpiPre] at hCall hCpi'
   rw [hSpPre] at hSp'
   rw [hPidPre] at hPid'
@@ -3357,7 +3644,7 @@ theorem cpi_setup_and_invoke_spec
     rw [hLenNat]
     exact hDecInfos
   · intro a
-    simpa [hPidPre, hTxPre, hPrivPre] using hMem' a
+    simpa [hPidPre, hTxPre, hPrivPre, hSlotPre, hETs, hEp, hLdr, hUTs, hRnt, hOrig] using hMem' a
 
 /-! #### 4.1 Concrete 1-, 2-, 3-, and 4-Account CPI Call-Site Helpers -/
 
@@ -3466,6 +3753,8 @@ theorem cpi_setup_and_invoke1_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 1 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3509,6 +3798,8 @@ theorem cpi_setup_and_invoke1_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 1 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3558,6 +3849,8 @@ theorem cpi_setup_and_invoke2_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 2 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3607,6 +3900,8 @@ theorem cpi_setup_and_invoke2_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 2 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3661,6 +3956,8 @@ theorem cpi_setup_and_invoke3_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 3 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3718,6 +4015,8 @@ theorem cpi_setup_and_invoke3_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 3 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3781,6 +4080,8 @@ theorem cpi_setup_and_invoke4_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 4 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3844,6 +4145,8 @@ theorem cpi_setup_and_invoke4_require_spec
     ∃ (sPre : SvmState) (proposedMem : UInt64 → UInt8),
       let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr 4 seedsPtr seedsLen
         s0.callerProgramId s0.txDataAllocated s0.callerSlotPrivileges
+        s0.slot s0.epochStartTimestamp s0.epoch s0.leaderScheduleEpoch s0.unixTimestamp s0.rent
+        s0.callerSlotOrigDataLens
       sPre.stackSp = s0.stackSp ∧ sPre.cpiHandler = s0.cpiHandler ∧
       sPre.callerProgramId = s0.callerProgramId ∧ sPre.txDataAllocated = s0.txDataAllocated ∧
       sPre.slot = s0.slot ∧ sPre.callerSlotPrivileges = s0.callerSlotPrivileges ∧
@@ -3903,7 +4206,9 @@ theorem cpiCalleeIsWritable_of_expected {mem : UInt64 → UInt8} {inv : CpiInvoc
       simp [hCallerW, beq_false_of_ne hMetasLen, beq_false_of_ne hMetasPtr]
     rw [hBadF]
     simp only [Bool.false_eq_true, ↓reduceIte, hMetaAt, expectedCpiMeta, expectedCpiInfo]
-    simp [bne_iff_ne, hW, memEq32_self]
+    simp only [Bool.and_eq_true]
+    exact ⟨memEq32_self .., List.any_eq_true.mpr ⟨_, List.mem_of_getElem? hMetaAt,
+      by simp [expectedCpiMeta, hW, memEq32_self]⟩⟩
   exact ⟨hCalleeW, cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv idx _ hCalleeW⟩
 
 /-- If `decodeCpiMetas` matches `metas` and `metas[idx]? = some (expectedCpiMeta acc w sg)` with
@@ -3925,11 +4230,10 @@ theorem cpiCalleeIsSigner_of_expected {mem : UInt64 → UInt8} {inv : CpiInvocat
     have hBadF : (inv.metasLen == 0 || inv.metasPtr == 0) = false := by
       simp [beq_false_of_ne hMetasLen, beq_false_of_ne hMetasPtr]
     simp only [hBadF, Bool.false_eq_true, ↓reduceIte, hMetaAt]
-    rcases hAuth with hSig | hPda
-    · simp [expectedCpiMeta, expectedCpiInfo, bne_iff_ne, hSg, memEq32_self]
-      left
-      exact hSig
-    · simp [expectedCpiMeta, expectedCpiInfo, bne_iff_ne, hSg, hPda, memEq32_self]
+    simp only [Bool.and_eq_true, Bool.or_eq_true]
+    refine ⟨⟨by simp [expectedCpiInfo, expectedCpiMeta, memEq32_self], hAuth⟩,
+      List.any_eq_true.mpr ⟨_, List.mem_of_getElem? hMetaAt,
+        by simp [expectedCpiMeta, expectedCpiInfo, hSg, memEq32_self]⟩⟩
   exact ⟨hCalleeS, cpiCalleeIsSigner_implies_cpiMetaAllowsSign mem inv idx _ hCalleeS⟩
 
 end LeanSVM.Verify

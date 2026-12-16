@@ -315,6 +315,8 @@ from unfolding a terminal action (e.g. a bare `storeU64 ..`) while trying to uni
 elab "svm_check_peelable " h:ident : tactic => withMainContext do
   let ty ← instantiateMVars (← inferType (mkFVar (← getFVarId h)))
   let some (_, lhs, _) := ty.eq? | throwError "svm_peel: {h} is not an equation"
+  unless lhs.isApp do
+    throwError "svm_peel: {h} LHS is not a monadic application"
   let hd := lhs.appFn!.getAppFn
   unless hd.isConstOf ``Bind.bind || hd.isConstOf ``ite || hd.isConstOf ``letFun || hd.isLet do
     throwError "svm_peel: {h} has no leading `>>=` step"

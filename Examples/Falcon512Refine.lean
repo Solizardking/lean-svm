@@ -32,10 +32,11 @@
   twiddle-table hypotheses of the NTT-level specs.
 
   Public-key decoding is in `Examples/Falcon512DecodeRefine.lean` (`decodePk_refines`),
-  signature decoding in `Examples/Falcon512SigRefine.lean` (`sigPhase_refines`), and the
-  Keccak-f[1600] permutation in `Examples/Falcon512KeccakRefine.lean` (`permute_spec`).
+  signature decoding in `Examples/Falcon512SigRefine.lean` (`sigPhase_refines`), the
+  Keccak-f[1600] permutation in `Examples/Falcon512KeccakRefine.lean` (`permute_spec`), and the
+  SHAKE256 absorb in `Examples/Falcon512ShakeRefine.lean` (`absorbPhase_spec`).
 
-  Planned (not yet done): the SHAKE256 absorb/squeeze loops behind HashToPoint, and the final
+  Planned (not yet done): the SHAKE256 squeeze loop behind HashToPoint, and the final
   composition for the entrypoint.
 -/
 import Examples.Falcon512Verify

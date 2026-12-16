@@ -93,16 +93,10 @@ structure SbpfRes where
   (regs : List (Nat × UInt64)) (memWords : List (UInt64 × UInt64)) (logs : List String)
   deriving Repr, BEq
 
-def writeRoMemGo (ro : ByteArray) (base : UInt64) (idx : Nat) (m : MemFn) : MemFn :=
-  if h : idx < ro.size then
-    let b := ro[idx]
-    let p := base + UInt64.ofNat idx
-    writeRoMemGo ro base (idx + 1) (fun a => if a == p then b else m a)
-  else m
-  termination_by ro.size - idx
-
-def writeRoMem (mem : MemFn) (base : UInt64) (ro : ByteArray) : MemFn :=
-  writeRoMemGo ro base 0 mem
+/-- Overlay `ro` on `mem` at `[base, base + ro.size)` (wrapping mod `2 ^ 64`): one offset check per read. -/
+def writeRoMem (mem : MemFn) (base : UInt64) (ro : ByteArray) : MemFn := fun a =>
+  let off := (a - base).toNat
+  if off < ro.size then ro.get! off else mem a
 
 def evalSbpf (req : SbpfReq) : SbpfRes :=
   let vTag := match verifyProgram req.bytes with

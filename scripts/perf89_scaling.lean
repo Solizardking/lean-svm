@@ -5,12 +5,14 @@
      1B-fuel run must stop early (`< 1000 ms`).
   2. Assembler / verifier: `L` labels + `L` jumps must assemble and verify in time linear in `L`
      (32K `< 5000 ms` and `t(32K) < 12 * t(4K) + 200 ms`, a quadratic path costs `64 * t(4K)`).
+  3. Register file: `K` steps alternating a write of `r0` with a read of `r1` must run in time linear in
+     `K` (`t(32K) < 12 * t(4K) + 200 ms`).
   Run: `lake env lean --run scripts/perf89_scaling.lean` (exit code 1 on any mismatch or budget overrun).
 -/
 import LeanSVM.SBPF.V3Machine
 
 open LeanSVM.SBPF LeanSVM.SBPF.AssembleSound LeanSVM.SBPF.V3Machine LeanSVM.SBPF.RequisiteVerifier
-open LeanSVM.Compiler.ProgramMachine
+open LeanSVM.Compiler.ProgramMachine LeanSVM.SBPF.RawBytes LeanSVM.SBPF.V3Decode
 
 private def haltInsns : Array Insn := #[.alu64Imm .mov Reg.r0 42, .exit]
 
@@ -87,6 +89,10 @@ private def v3Snap (vs : V3MachineState) : V3Snap :=
 private def jumpInsns (labels : Nat) : Array Insn :=
   (Array.range labels).flatMap (fun i => #[.label s!"L{i}", .ja s!"L{i}"]) |>.push .exit
 
+/-- `neg32 r0`, then `jmp32 r1 != 1` back to slot 0: each step reads a register the other step never writes. -/
+private def regLoopText : ByteArray :=
+  rawWordBytes neg32Opc 0 0 0 0 ++ rawWordBytes (jmp32ImmOpc .ne) 1 0 (-2) 1
+
 private def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
   let t0 ← IO.monoMsNow
   let a := f ()
@@ -123,6 +129,17 @@ def main : IO UInt32 := do
     IO.println s!"fuel={fuel} machineRun={tm}ms rawMachineRun={tr}ms v3MachineRun={tv}ms identical={same}"
     ok := (← check s!"fuel={fuel} final state differs from the fuel-2 state" same) && ok
     ok := (← check s!"fuel={fuel} halted run exceeded {haltedRunBudgetMs}ms" fast) && ok
+  let sReg := { s0 with regs := fun r => if r == Reg.r0 then 0x100000001 else s0.regs r }
+  let mut regTimes : Array Nat := #[]
+  for steps in [4000, 32000] do
+    let (v, t) ← timed fun _ => v3MachineRun regLoopText steps { v3Init sReg with cuRemaining := steps }
+    let good := v.pc == 0 && v.cuRemaining == 0 && v.status == .running &&
+      v.regs Reg.r0 == 1 && v.regs Reg.r1 == sReg.regs Reg.r1
+    IO.println s!"regLoop steps={steps} v3MachineRun={t}ms ok={good}"
+    ok := (← check s!"regLoop steps={steps} wrong final state" good) && ok
+    regTimes := regTimes.push t
+  ok := (← check s!"v3MachineRun register file not linear: t(32K)={regTimes[1]!}ms >= \
+    12*t(4K)+200={linearBudgetMs regTimes[0]!}ms" (regTimes[1]! < linearBudgetMs regTimes[0]!)) && ok
   let mut times : Array (Nat × Nat) := #[]
   for labels in [4000, 8000, 16000, 32000] do
     let insns := jumpInsns labels

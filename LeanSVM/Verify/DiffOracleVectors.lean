@@ -12,6 +12,7 @@
   6. `runtimeRentVectors`: every disjunct and conjunct of `rentStateTransitionValid`.
   7. `runtimeTxnVectors`: `executeChainTxn` commit, revert, and read-only isolation.
   Every expectation is derived by hand from the model's definitions and then checked by the kernel.
+  `writeRoMem_eq_ref` proves the `writeRoMem` overlay equal to its closure-per-byte reference semantics.
 -/
 import LeanSVM.Verify.DiffOracle
 
@@ -421,6 +422,54 @@ theorem oracle_default_maxSteps_triggers_cu_exhaustion :
         ("cuBudget", Json.num 2)]) with
       | .ok r => sbpfExact "ok" "fault:ExceededMaxInstructions" 2 2 3 (evalOracle (.sbpf r))
       | .error _ => false) = true := by decide +kernel
+
+/-! ### 10. `writeRoMem` Overlay = Closure-Per-Byte Reference (`lean-svm#89` #8c) -/
+
+/-- Reference semantics of `writeRoMem`: one closure per byte, written in ascending index order. -/
+def writeRoMemRef (ro : ByteArray) (base : UInt64) (idx : Nat) (m : MemFn) : MemFn :=
+  if h : idx < ro.size then
+    writeRoMemRef ro base (idx + 1) (fun a => if a == base + UInt64.ofNat idx then ro[idx] else m a)
+  else m
+  termination_by ro.size - idx
+
+private theorem writeRoMemRef_apply (ro : ByteArray) (base : UInt64) (hSz : ro.size ≤ UInt64.size) (idx : Nat)
+    (m : MemFn) (a : UInt64) : writeRoMemRef ro base idx m a =
+      if idx ≤ (a - base).toNat ∧ (a - base).toNat < ro.size then ro.get! (a - base).toNat else m a := by
+  induction idx, m using writeRoMemRef.induct ro base with
+  | case1 idx m h ih =>
+    rw [writeRoMemRef]
+    simp only [h, ↓reduceDIte]
+    simp only [dite_eq_ite] at ih
+    rw [ih]
+    have hIdx : (a == base + UInt64.ofNat idx) = decide ((a - base).toNat = idx) := by
+      rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_iff]
+      constructor
+      · intro hA
+        subst hA
+        rw [UInt64.add_comm, UInt64.add_sub_cancel, UInt64.toNat_ofNat_of_lt' (Nat.lt_of_lt_of_le h hSz)]
+      · intro hA
+        subst hA
+        rw [UInt64.ofNat_toNat, UInt64.add_comm, UInt64.sub_add_cancel]
+    by_cases hA : (a - base).toNat = idx
+    · simp only [hIdx, hA, h, Nat.add_one_le_iff, Nat.lt_irrefl, Nat.le_refl, false_and, true_and, decide_true,
+        ↓reduceIte]
+      exact (getElem!_pos ro.data idx h).symm
+    · simp only [hIdx, hA, decide_false, Bool.false_eq_true, ↓reduceIte]
+      congr 1
+      simp only [eq_iff_iff]
+      omega
+  | case2 idx m h =>
+    rw [writeRoMemRef]
+    simp only [h, ↓reduceDIte]
+    exact (ite_eq_right_iff.mpr fun hLt => absurd (Nat.lt_of_le_of_lt hLt.1 hLt.2) h).symm
+
+/-- **THEOREM (`writeRoMem_eq_ref`)**: for every `ro` whose indices fit the address space (beyond it
+    the reference's wrapped writes alias and the last one wins), the single offset-checked overlay is
+    the closure-per-byte write chain. -/
+theorem writeRoMem_eq_ref (mem : MemFn) (base : UInt64) (ro : ByteArray) (hSz : ro.size ≤ UInt64.size) :
+    writeRoMem mem base ro = writeRoMemRef ro base 0 mem := by
+  funext a
+  simp [writeRoMemRef_apply ro base hSz, writeRoMem]
 
 end LeanSVM.Verify.DiffOracle
 

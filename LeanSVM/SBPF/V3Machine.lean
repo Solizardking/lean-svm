@@ -6,6 +6,7 @@
     instruction plus Agave's per-symbol syscall charge (`SyscallCost.syscallCuCost`, checked
     before the syscall runs, `V3Fault.computationalBudgetExceeded` on shortfall)
   - Full execution for all `V3Insn` extensions (`JMP32`, `LE`/`BE`, `NEG32`, `CALL_REG`)
+  - Dense `RegFile` runner (`v3MachineRunFast`, `@[csimp] v3MachineRun_eq_fast`): `O(1)` register reads
   - Universal single-step & multi-step agreement with `RawSbpfMachine` (`v3_agrees_with_raw`)
   - `decide +kernel` witnesses incl. real `emitElf` + `verifyProgram` + `v3MachineRun`.
 -/
@@ -272,14 +273,138 @@ def v3MachineRun (bytes : ByteArray) : Nat → V3MachineState → V3MachineState
     | some vs' => vs'
     | none => v3MachineRun bytes n vs
 
-/-- Constant-stack `v3MachineRun`: steps forward from `vs` and stops at the first `none`. -/
-def v3MachineRunTR (bytes : ByteArray) : Nat → V3MachineState → V3MachineState :=
-  stepRunTR (v3MachineStep? bytes)
+/-- Dense register file: an array slot for each index a 4-bit instruction field can name, and an exact
+    closure fallback for the `Reg` indices above them (which no decoded instruction writes). -/
+structure RegFile where
+  (lo : Vector UInt64 16) (hi : Reg → UInt64)
+def RegFile.ofFn (f : Reg → UInt64) : RegFile := ⟨Vector.ofFn fun i => f ⟨UInt8.ofNat i⟩, f⟩
+def RegFile.get (rf : RegFile) (r : Reg) : UInt64 := if h : r.idx.toNat < 16 then rf.lo[r.idx.toNat] else rf.hi r
+def RegFile.set (rf : RegFile) (r : Reg) (v : UInt64) : RegFile :=
+  if h : r.idx.toNat < 16 then { rf with lo := rf.lo.set r.idx.toNat v }
+  else { rf with hi := fun r' => if r' == r then v else rf.hi r' }
 
-@[csimp] theorem v3MachineRun_eq_TR : @v3MachineRun = @v3MachineRunTR := by
-  funext bytes
-  exact stepRun_eq_TR _ _ (fun _ => rfl) (fun _ _ _ h => by rw [v3MachineRun, h])
-    (fun _ _ h => by rw [v3MachineRun, h])
+private theorem RegFile.get_ofFn (f : Reg → UInt64) : (RegFile.ofFn f).get = f := by
+  funext r
+  simp [RegFile.get, RegFile.ofFn]
+
+private theorem RegFile.get_set (rf : RegFile) (r r' : Reg) (v : UInt64) :
+    (rf.set r v).get r' = if r' == r then v else rf.get r' := by
+  have hIdx : r.idx.toNat = r'.idx.toNat ↔ r' = r :=
+    ⟨fun hEq => (congrArg Reg.mk (UInt8.toNat_inj.mp hEq)).symm, fun hEq => hEq ▸ rfl⟩
+  by_cases h : r' = r
+  · subst h
+    simp only [RegFile.get, RegFile.set]
+    split
+    all_goals simp [*]
+  · simp only [RegFile.get, RegFile.set]
+    repeat' split
+    all_goals simp_all
+
+private theorem RegFile.get_foldl_set (f : Reg → UInt64) (ws : List Reg) (rf : RegFile) (r : Reg) :
+    (ws.foldl (fun rf r => rf.set r (f r)) rf).get r = if r ∈ ws then f r else rf.get r := by
+  induction ws generalizing rf with
+  | nil => rfl
+  | cons w ws ih =>
+    rw [List.foldl_cons, ih, RegFile.get_set]
+    by_cases hW : r = w
+    · simp [hW]
+    · simp [hW]
+
+/-- The registers a `v3StepAt` of `insn` may change. -/
+def v3InsnWrites : V3Insn → List Reg
+  | .core (.alu64Reg _ d _) | .core (.alu64Imm _ d _) | .core (.alu32Reg _ d _) | .core (.alu32Imm _ d _)
+  | .core (.neg64 d) | .core (.lddw d _) | .core (.lddwRodata d _) | .core (.ldx _ d _ _)
+  | .endian _ _ d | .neg32 d => [d]
+  | .core (.callLocal _) | .callReg _ => [Reg.r10]
+  | .core (.callSyscall _) => [Reg.r0]
+  | .core .exit => [Reg.r6, Reg.r7, Reg.r8, Reg.r9, Reg.r10]
+  | _ => []
+
+private theorem v3StepAt_regs_frame (bytes : ByteArray) (vs : V3MachineState) (insn : V3Insn) (adv : Nat)
+    (r : Reg) (h : r ∉ v3InsnWrites insn) : (v3StepAt bytes vs insn adv).regs r = vs.regs r := by
+  cases insn with
+  | core c =>
+    cases c
+    all_goals simp only [v3StepAt, v3StepCore, v3ApplyCoreStraight, v3CallSyscall, v3SetReg, v3Jump,
+      v3PushFrame, v3PopFrame, execInsnChecked, execInsn, MachState.setReg, bind, Except.bind, pure,
+      Except.pure]
+    all_goals repeat' split
+    all_goals simp_all [v3InsnWrites]
+    all_goals
+      rename_i hOk
+      split at hOk
+      all_goals cases hOk
+      simp [h]
+  | _ =>
+    simp only [v3StepAt, v3SetReg, v3Jump, v3PushFrame]
+    repeat' split
+    all_goals simp_all [v3InsnWrites]
+
+/-- The machine state a dense runner state denotes: `regs` reads the register file. -/
+def v3Dense (s : V3MachineState × RegFile) : V3MachineState := { s.1 with regs := s.2.get }
+
+private theorem v3Dense_eq (vs : V3MachineState) (rf : RegFile) (h : rf.get = vs.regs) :
+    v3Dense (vs, rf) = vs := by
+  rw [v3Dense, h]
+
+/-- `v3MachineStep?` on a dense state: steps `v3Dense s`, then refreshes only the written file slots,
+    so every register read costs `O(1)` however many writes preceded it. A write copies the 16 `lo`
+    slots, because the stepped state still reads the previous file. -/
+def v3StepFast (bytes : ByteArray) (s : V3MachineState × RegFile) : Option (V3MachineState × RegFile) :=
+  match s.1.status with
+  | .halted | .fault _ => none
+  | .running =>
+    if s.1.cuRemaining == 0 then some ({ s.1 with status := .fault .exceededMaxInstructions }, s.2)
+    else
+      let vs1 := { s.1 with cuRemaining := s.1.cuRemaining - 1 }
+      match decodeV3InsnAt bytes vs1.pc with
+      | .error err => some ({ vs1 with status := .fault (.decodeError err) }, s.2)
+      | .ok (insn, adv) =>
+        let vs' := v3StepAt bytes { vs1 with regs := s.2.get } insn adv
+        some (vs', (v3InsnWrites insn).foldl (fun rf r => rf.set r (vs'.regs r)) s.2)
+
+private theorem v3StepFast_dense (bytes : ByteArray) (s : V3MachineState × RegFile) :
+    (v3StepFast bytes s).map v3Dense = v3MachineStep? bytes (v3Dense s) := by
+  obtain ⟨vs, rf⟩ := s
+  simp only [v3StepFast, v3MachineStep?, v3Dense]
+  cases vs.status with
+  | halted | fault _ => rfl
+  | running =>
+    by_cases hCu : (vs.cuRemaining == 0) = true
+    · simp only [hCu, ↓reduceIte]
+      rfl
+    · simp only [hCu, Bool.false_eq_true, ↓reduceIte]
+      cases decodeV3InsnAt bytes vs.pc with
+      | error _ => rfl
+      | ok d =>
+        refine congrArg some (v3Dense_eq _ _ (funext fun r => ?_))
+        rw [RegFile.get_foldl_set]
+        split
+        · rfl
+        · rw [v3StepAt_regs_frame _ _ _ _ r ‹_›]
+
+private theorem stepRunTR_map {σ τ : Type} (π : σ → τ) (stepF : σ → Option σ) (step : τ → Option τ)
+    (h : ∀ s, (stepF s).map π = step (π s)) (n : Nat) (s : σ) :
+    π (stepRunTR stepF n s) = stepRunTR step n (π s) := by
+  induction n generalizing s with
+  | zero => rfl
+  | succ n ih =>
+    rw [stepRunTR, stepRunTR, ← h s]
+    cases stepF s with
+    | none => rfl
+    | some s' => exact ih s'
+
+/-- Constant-stack `v3MachineRun` over the dense register file: steps forward from `vs` and stops at
+    the first `none`. -/
+def v3MachineRunFast (bytes : ByteArray) (n : Nat) (vs : V3MachineState) : V3MachineState :=
+  v3Dense (stepRunTR (v3StepFast bytes) n (vs, RegFile.ofFn vs.regs))
+
+@[csimp] theorem v3MachineRun_eq_fast : @v3MachineRun = @v3MachineRunFast := by
+  funext bytes n vs
+  rw [v3MachineRunFast, stepRunTR_map v3Dense _ _ (v3StepFast_dense bytes),
+    v3Dense_eq _ _ (RegFile.get_ofFn vs.regs)]
+  exact congrFun (congrFun (stepRun_eq_TR _ _ (fun _ => rfl) (fun _ _ _ h => by rw [v3MachineRun, h])
+    (fun _ _ h => by rw [v3MachineRun, h])) n) vs
 
 /-! ### 3. Universal Agreement with `RawSbpfMachine` (`v3_agrees_with_raw`) -/
 

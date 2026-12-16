@@ -36,7 +36,7 @@ def domainSep : Nat := 0x1f
 
 /-- Pack `0..7` trailing message bytes followed by FIPS 202 SHAKE domain byte `0x1F`
     into a little-endian 64-bit lane. -/
-private def padPartialLane : List UInt8 → Nat
+def padPartialLane : List UInt8 → Nat
   | [] => 0x1f
   | [b0] => b0.toNat + 0x1f * 256
   | [b0, b1] => b0.toNat + b1.toNat * 256 + 0x1f * 65536

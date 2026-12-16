@@ -10,7 +10,7 @@
   - `initKeccakTables_spec`: the table set-up installs the 24 round constants (`RCHeld`).
   - `permute_spec`: with `RCHeld`, the 24-round `permute` refines `Keccak256.permute`.
 
-  Planned: the SHAKE256 absorb/squeeze loops behind HashToPoint.
+  The SHAKE256 absorb built on this is in `Examples/Falcon512ShakeRefine.lean`.
 -/
 import Examples.Falcon512SigRefine
 

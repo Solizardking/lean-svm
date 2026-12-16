@@ -323,7 +323,7 @@ private partial def tryCloseAutoCongGoal : Nat → MVarId → TacticM Bool
         if (← hasHyp ``WritesWithin) && (← tryApply ``AgreeOn_of_writesWithin_meta true) then
           return true
       if tgt.isAppOfArity ``LE.le 4 || tgt.isAppOfArity ``LT.lt 4 then
-        if ← tryTac (evalTactic (← `(tactic| omega))) then return true
+        if ← tryTac Lean.Elab.Tactic.Omega.omegaDefault then return true
       if let some (_, lhs, rhs) := tgt.eq? then
         let lhs := lhs.consumeMData
         let rhs := rhs.consumeMData

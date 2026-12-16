@@ -37,6 +37,17 @@ private def tryTacBool (tac : TacticM Unit) (g : MVarId) : TacticM Bool := do
   restoreState st
   return false
 
+/-- MetaM-native `rfl` leaf closer (issue #88, item 2): verbatim the body of the builtin
+    `rfl` tactic, without syntax quotation + `evalTactic` dispatch on every waterfall
+    branch. -/
+private def rflTac : TacticM Unit :=
+  liftMetaTactic fun m => do withAssignableSyntheticOpaque m.refl; return []
+
+/-- MetaM-native `contradiction` leaf closer (issue #88, item 2): verbatim the body of
+    the builtin `contradiction` tactic. -/
+private def contradictionTac : TacticM Unit :=
+  liftMetaTactic fun m => do m.contradiction; return []
+
 private partial def splitAndHyps (g : MVarId) : TacticM MVarId := do
   let mut cur := g
   for _ in List.range 16 do
@@ -93,7 +104,7 @@ private def solveSideTac (g : MVarId) : TacticM Bool :=
         decide_eq_false_iff_not, decide_eq_true_eq, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le,
         UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat] at *))
     if ← (← getMainGoal).assumptionCore then return
-    evalTactic (← `(tactic| omega))) g
+    Lean.Elab.Tactic.Omega.omegaDefault) g
 
 private def tryApplySameHead (g : MVarId) : TacticM Bool := do
   let cands ← g.withContext do
@@ -111,7 +122,7 @@ private def tryApplySameHead (g : MVarId) : TacticM Bool := do
       let mut ok := true
       for sg in sub do
         if !(← sg.isAssigned) && !(← sg.assumptionCore) && !(← solveSideTac sg) &&
-           !(← withReducible (tryTacBool (evalTactic (← `(tactic| rfl))) sg)) then
+           !(← withReducible (tryTacBool rflTac sg)) then
           ok := false
           break
       if ok then return true
@@ -174,7 +185,7 @@ private def trySimpReadWrite (g : MVarId) : TacticM Bool :=
       | [] => break
       | [cur] =>
         if (← cur.isAssigned) || (← cur.assumptionCore) || (← solveSideTac cur) ||
-           (← tryTacBool (evalTactic (← `(tactic| rfl))) cur) || (← tryApplySameHead cur) then
+           (← tryTacBool rflTac cur) || (← tryApplySameHead cur) then
           setGoals []
           break
         match ← tryRwStep cur with
@@ -192,7 +203,10 @@ private def introAndContinue (g : MVarId) (k : MVarId → TacticM Bool) : Tactic
     g'.withContext do
       if let some (_, lhs, rhs) := (← instantiateMVars (← fv.getType)).consumeMData.eq? then
         if lhs.isFVar || rhs.isFVar then
-          try evalTactic (← `(tactic| subst $(mkIdent (← fv.getUserName))))
+          -- `Meta.subst` on the `FVarId` itself (issue #88, item 2): the previous
+          -- `` `(tactic| subst $(mkIdent (← fv.getUserName))) `` round-trip broke whenever
+          -- two local declarations shared a user name or the binder was hygienic.
+          try setGoals [← Meta.subst g' fv]
           catch _ => setGoals [g']
     if ← (← getGoals).allM (fun s => do if ← s.isAssigned then return true else k s) then
       return true
@@ -226,8 +240,8 @@ partial def tryWaterfallGoal : Nat → MVarId → TacticM Bool
     setGoals [g]
     if ← g.assumptionCore then return true
     if tgt.isEq then
-      if ← withReducible (tryTacBool (evalTactic (← `(tactic| rfl))) g) then return true
-    if ← tryTacBool (evalTactic (← `(tactic| contradiction))) g then return true
+      if ← withReducible (tryTacBool rflTac g) then return true
+    if ← tryTacBool contradictionTac g then return true
     if ← solveSideTac g then return true
     if ← tryTacBool (evalTactic (← `(tactic| exact sep_ptsTo_lookup (by assumption)))) g then return true
     if ← tryApplySameHead g then return true

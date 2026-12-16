@@ -12,7 +12,8 @@
     in `BUF` and the round constants), and `absorbPhase_spec`, the entrypoint's absorb-and-pad
     tail, ending in `stOf = Shake256.absorb msg`.
 
-  Planned: the squeeze loop (`sampleBlock`/`squeezeLoop`) against `hashToPointLoop`.
+  The squeeze loop (`sampleBlock`/`squeezeLoop`) against `hashToPointLoop` is in
+  `Examples/Falcon512SqueezeRefine.lean`.
 -/
 import Examples.Falcon512KeccakRefine
 

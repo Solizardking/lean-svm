@@ -25,7 +25,30 @@ inductive Loc where
   | reg (r : SBPF.Reg)
   | stack (off : Int16) -- negative offset from `r10`, e.g. `-8`, `-16`, ...
   | imm (val : UInt64)  -- rematerialized SSA constant (0 registers, 0 spills!)
-  deriving Repr, BEq, Inhabited
+  deriving Repr, BEq, Hashable, Inhabited
+
+/-- `Loc`'s derived `==` is equality. Deliberately not an instance, so that no `simp` set gains it
+    implicitly. Proof modules opt in with `local instance : LawfulBEq Loc := locLawfulBEq`. -/
+theorem locLawfulBEq : LawfulBEq Loc where
+  eq_of_beq {a b} h := by
+    cases a with
+    | reg r1 =>
+      cases b with
+      | reg r2 => exact congrArg (fun i => Loc.reg ⟨i⟩) (eq_of_beq (α := UInt8) h)
+      | stack _ | imm _ => cases h
+    | stack o1 =>
+      cases b with
+      | stack o2 => exact congrArg Loc.stack (eq_of_beq h)
+      | reg _ | imm _ => cases h
+    | imm v1 =>
+      cases b with
+      | imm v2 => exact congrArg Loc.imm (eq_of_beq h)
+      | reg _ | stack _ => cases h
+  rfl {a} := by
+    cases a with
+    | reg r => exact beq_self_eq_true r.idx
+    | stack o => exact beq_self_eq_true o
+    | imm v => exact beq_self_eq_true v
 
 /-- Result of register allocation for a function. -/
 structure AllocResult where
@@ -34,6 +57,45 @@ structure AllocResult where
   totalStackBytes : Nat -- aligned to 8 bytes (`stackAllocBytes + spillBytes`)
   spillCount      : Nat
   usesScratch     : Bool
+
+/-- Strongly connected component representative of every block reachable from the entry block `0`
+    (iterative path-based search, linear in blocks plus edges). A successor missing from `blkMap`
+    is a sink with its own component. -/
+private def sccRoots (blkMap : Std.HashMap BlockId Block) : Std.HashMap BlockId BlockId := Id.run do
+  let mut order : Std.HashMap BlockId Nat := {}
+  let mut root : Std.HashMap BlockId BlockId := {}
+  let mut openBlks : Array BlockId := #[]
+  let mut bounds : Array BlockId := #[]
+  let mut work : Array (BlockId × Nat) := #[(0, 0)]
+  while !work.isEmpty do
+    let (bid, si) := work.back!
+    if si == 0 then
+      order := order.insert bid order.size
+      openBlks := openBlks.push bid
+      bounds := bounds.push bid
+    let succs := match blkMap.get? bid with
+      | some blk => blk.term.succs
+      | none => #[]
+    if si < succs.size then
+      let s := succs[si]!
+      work := work.pop.push (bid, si + 1)
+      match order.get? s with
+      | none => work := work.push (s, 0)
+      | some sOrder =>
+        if !root.contains s then
+          while order.getD bounds.back! 0 > sOrder do
+            bounds := bounds.pop
+    else
+      work := work.pop
+      if bounds.back! == bid then
+        bounds := bounds.pop
+        let mut closing := true
+        while closing do
+          let member := openBlks.back!
+          openBlks := openBlks.pop
+          root := root.insert member bid
+          closing := member != bid
+  return root
 
 /-- Order blocks in loop-friendly RPO so loop bodies stay next to their headers
     and cold error-exit blocks sink to the tail. -/
@@ -46,21 +108,9 @@ def orderBlocksRPO (f : Func) : Array Block := Id.run do
     | some blk => blk.term.succs.isEmpty
     | none => false
 
-  let reaches (start target : BlockId) : Bool := Id.run do
-    let mut vis : Std.HashSet BlockId := {}
-    let mut q : Array BlockId := #[start]
-    vis := vis.insert start
-    let mut qi := 0
-    while qi < q.size do
-      let cur := q[qi]!
-      qi := qi + 1
-      if let some blk := blkMap.get? cur then
-        for s in blk.term.succs do
-          if s == target then return true
-          if !vis.contains s then
-            vis := vis.insert s
-            q := q.push s
-    return false
+  -- A successor `s` of a visited block `bid` has a path back to `bid` iff both share a component.
+  let sccRoot := sccRoots blkMap
+  let loopsBack (s bid : BlockId) : Bool := sccRoot.get? s == sccRoot.get? bid
 
   let mut visited : Std.HashSet BlockId := {}
   let mut postOrder : Array BlockId := #[]
@@ -79,8 +129,8 @@ def orderBlocksRPO (f : Func) : Array Block := Id.run do
           if succs.size == 2 then
             let s0 := succs[0]!
             let s1 := succs[1]!
-            let s0Loops := reaches s0 bid
-            let s1Loops := reaches s1 bid
+            let s0Loops := loopsBack s0 bid
+            let s1Loops := loopsBack s1 bid
             if s1Loops && !s0Loops then #[s1, s0]
             else if s0Loops && !s1Loops then #[s0, s1]
             else if isShortExit s0 && !isShortExit s1 then #[s1, s0]
@@ -109,6 +159,15 @@ private structure LiveInterval where
   forbidR5     : Bool := false
   deriving Repr, Inhabited
 
+/-- Index of the first element of the ascending array `xs` strictly above `x` (`xs.size` if none). -/
+private def firstAbove (xs : Array Nat) (x : Nat) : Nat := Id.run do
+  let mut lo := 0
+  let mut hi := xs.size
+  while lo < hi do
+    let mid := (lo + hi) / 2
+    if xs[mid]! <= x then lo := mid + 1 else hi := mid
+  return lo
+
 /-- Compute exact per-block `liveIn` / `liveOut` dataflow sets + register coalescing hints. -/
 private def computeIntervals (f : Func) (blocks : Array Block) : Array LiveInterval := Id.run do
   let mut blkUse : Std.HashMap BlockId (Std.HashSet VReg) := {}
@@ -128,14 +187,19 @@ private def computeIntervals (f : Func) (blocks : Array Block) : Array LiveInter
 
   -- Detect natural loop blocks (any block between a back-edge target and its source in RPO)
   -- and weight their uses 10x so loop-carried variables always win physical registers!
-  let mut inLoop : Std.HashSet BlockId := {}
+  -- Each back-edge span `[sIdx, idx]` is one `+1`/`-1` pair, and a prefix sum gives the span depth.
+  let mut spanDelta : Array Int := Array.replicate (blocks.size + 1) 0
   for idx in [0:blocks.size] do
     let blk := blocks[idx]!
     for s in blk.term.succs do
       if let some sIdx := blkIdx.get? s then
         if sIdx <= idx then
-          for li in [sIdx : idx + 1] do
-            inLoop := inLoop.insert blocks[li]!.id
+          spanDelta := (spanDelta.modify sIdx (· + 1)).modify (idx + 1) (· - 1)
+  let mut inLoop : Std.HashSet BlockId := {}
+  let mut spanDepth : Int := 0
+  for idx in [0:blocks.size] do
+    spanDepth := spanDepth + spanDelta[idx]!
+    if spanDepth > 0 then inLoop := inLoop.insert blocks[idx]!.id
 
   for blk in blocks do
     let w : Nat := if inLoop.contains blk.id then 10 else 1
@@ -297,11 +361,7 @@ private def computeIntervals (f : Func) (blocks : Array Block) : Array LiveInter
   let mut intervals : Array LiveInterval := #[]
   for (v, dPos) in firstDef.toList do
     let uPos := max (lastUse.getD v dPos) (dPos + 1)
-    let mut crosses := false
-    for cp in callPositions do
-      if dPos < cp && cp < uPos then
-        crosses := true
-        break
+    let crosses := callPositions[firstAbove callPositions dPos]?.any (· < uPos)
     let pref? : Option SBPF.Reg :=
       if crosses then none else paramPref.get? v
     intervals := intervals.push {
@@ -536,11 +596,12 @@ private def computeValidatorLiveOut (f : Func) (blocks : Array Block) :
   return liveOut
 
 /-- True iff the location of `v` is a non-register under `locs` (exact mirror of
-    `Validate.isNonRegLoc` on top of the `CodeGen.getLoc` `.reg r0` default). -/
+    `Validate.isNonRegLoc`: an unallocated `v` takes the `CodeGen.getLoc` `.reg r0` default). -/
 private def locIsNonReg (locs : Std.HashMap VReg Loc) (v : VReg) : Bool :=
-  match locs.getD v (.reg SBPF.Reg.r0) with
-  | .reg _ => false
-  | .stack _ | .imm _ => true
+  match locs.get? v with
+  | some (.reg _) => false
+  | some (.stack _) | some (.imm _) => true
+  | none => false
 
 /-- True iff `CodeGen.emitStmt` reloads the second operand of `s` through scratch `r5` under `locs`
     (exact mirror of `Validate.stmtUsesScratchR5`). -/
@@ -560,32 +621,25 @@ private def edgeMoveUsesMemTmp (dst src : Loc) : Bool :=
   | .stack _, .imm v => (SBPF.fitsInt32 v).isNone
   | _, _ => false
 
+/-- Does any parallel move of an edge passing `args` to block parameters `params` route through
+    `memTmp = r5` under `locs`? -/
+private def edgeUsesMemTmp (locs : Std.HashMap VReg Loc) (params args : Array VReg) : Bool :=
+  (List.zip params.toList args.toList).any fun (dst, src) =>
+    edgeMoveUsesMemTmp (locs.getD dst (.reg SBPF.Reg.r0)) (locs.getD src (.reg SBPF.Reg.r0))
+
 /-- Check whether `CodeGen` will ever use `Reg.r5` as a scratch register for `f` under `locs`
     (any non-register operand in a second-operand `loadVReg _ _ r5` position). -/
 def funcUsesScratchR5 (f : Func) (locs : Std.HashMap VReg Loc) : Bool :=
-  let isNonReg (v : VReg) : Bool :=
-    match locs.get? v with
-    | some (.reg _) => false
-    | some (.stack _) | some (.imm _) => true
-    | none => false
+  let blkMap : Std.HashMap BlockId Block := f.blocks.foldl (fun m b => m.insertIfNew b.id b) {}
   f.blocks.any fun blk =>
-    (blk.stmts.any fun s =>
-      match s with
-      | .binOp _ _ _ r => isNonReg r
-      | .cmp _ _ _ r => isNonReg r
-      | .store _ _ _ v => isNonReg v
-      | .rodataLoad _ d _ _ _ => isNonReg d
-      | _ => false) ||
+    (blk.stmts.any fun s => stmtScratchesR5 locs s) ||
     (match blk.term with
-     | .brCmp _ _ r _ _ _ _ => isNonReg r
+     | .brCmp _ _ r _ _ _ _ => locIsNonReg locs r
      | _ => false) ||
     (termEdges blk.term).any fun (tgt, args) =>
-      match f.blocks.find? (fun tb => tb.id == tgt) with
+      match blkMap.get? tgt with
       | none => false
-      | some tb =>
-        (List.zip tb.params.toList args.toList).any fun (dst, src) =>
-          edgeMoveUsesMemTmp (locs.getD dst (.reg SBPF.Reg.r0))
-            (locs.getD src (.reg SBPF.Reg.r0))
+      | some tb => edgeUsesMemTmp locs tb.params args
 
 /-- Set-version of the `liveBefore` recursion inside `Validate.checkStmtsBackward`. -/
 private def r5LiveBefore (live : Std.HashSet VReg) (s : Stmt) : Std.HashSet VReg :=
@@ -680,10 +734,7 @@ private def r5Conflicts (blocks : Array Block) (blkMap : Std.HashMap BlockId Blo
     | _ => pure ()
     for (tgt, args) in termEdges blk.term do
       if let some tb := blkMap.get? tgt then
-        let memTmpMove := List.zip tb.params.toList args.toList |>.any (fun p =>
-          edgeMoveUsesMemTmp (locs.getD p.1 (.reg SBPF.Reg.r0))
-            (locs.getD p.2 (.reg SBPF.Reg.r0)))
-        if memTmpMove then
+        if edgeUsesMemTmp locs tb.params args then
           for v in liveOutSet.toList do
             if isR5 v then out := v :: out
           for p in tb.params do

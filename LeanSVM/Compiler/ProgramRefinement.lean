@@ -25,32 +25,7 @@ open LeanSVM.Compiler.LowerProofs
 
 /-! ## 1. Pure Address & Spill-Region Geometry -/
 
-private theorem reg_beq_eq (r1 r2 : Reg) (h : (r1 == r2) = true) : r1 = r2 := by
-  cases r1; cases r2
-  have h1 : _ = _ := eq_of_beq (show (_ : UInt8) == _ from h)
-  exact congrArg Reg.mk h1
-
-private theorem reg_beq_refl (r : Reg) : (r == r) = true := by
-  cases r; exact beq_self_eq_true _
-
-/-- Pure `LawfulBEq` for `Loc` (needed for `beq_self_eq_true` / `eq_of_beq` on locations). -/
-instance : LawfulBEq Loc where
-  eq_of_beq {a b} h := by
-    cases a with
-    | reg r1 => cases b with
-      | reg r2 => exact congrArg Loc.reg (reg_beq_eq r1 r2 h)
-      | stack _ | imm _ => simp [BEq.beq, instBEqLoc.beq] at h
-    | stack o1 => cases b with
-      | stack o2 => simp [BEq.beq, instBEqLoc.beq] at h; exact congrArg Loc.stack h
-      | reg _ | imm _ => simp [BEq.beq, instBEqLoc.beq] at h
-    | imm v1 => cases b with
-      | imm v2 => simp [BEq.beq, instBEqLoc.beq] at h; exact congrArg Loc.imm h
-      | reg _ | stack _ => simp [BEq.beq, instBEqLoc.beq] at h
-  rfl {a} := by
-    cases a with
-    | reg r => exact reg_beq_refl r
-    | stack _ => simp [BEq.beq, instBEqLoc.beq]
-    | imm _ => simp [BEq.beq, instBEqLoc.beq]
+local instance : LawfulBEq Loc := locLawfulBEq
 
 /-- Helper: two stack slot byte addresses `sp + signExt16 o1 + b1` and `sp + signExt16 o2 + b2`
     with `b1, b2 < 8` and `|o1.toInt - o2.toInt| ≥ 8` are strictly distinct! -/
@@ -324,7 +299,7 @@ theorem emitParallelLocMovesLoop_append (fuel : Nat) (pending : Array (Loc × Lo
   induction fuel generalizing pending acc with
   | zero => simp [emitParallelLocMovesLoop]
   | succ k ih =>
-    unfold emitParallelLocMovesLoop
+    unfold emitParallelLocMovesLoop readyMoveIdx
     split
     · simp
     · cases hfind : pending.findIdx? (fun m => !pending.any (fun p => p.2 == m.1)) with
@@ -615,7 +590,7 @@ theorem emitParallelLocMovesLoop_sound (cycleTmp memTmp : Reg) (allowMemTmp : Bo
     | zero => omega
     | succ f =>
       have hNotEmpty : pending.isEmpty = false := by simp [Array.isEmpty, hSz]
-      unfold emitParallelLocMovesLoop
+      unfold emitParallelLocMovesLoop readyMoveIdx
       simp only [hNotEmpty, Bool.false_eq_true, ↓reduceIte]
       -- Helper to prove `dst_disj` on any `eraseIdx!` of `pending`
       have hEraseDisj : ∀ (idx : Nat) (hidx : idx < pending.size),

@@ -35,6 +35,8 @@ open LeanSVM.Compiler.LowerProofs
 open LeanSVM.Compiler.ProgramRefinement
 open LeanSVM.Compiler.ProgramMachine
 
+local instance : LawfulBEq Loc := locLawfulBEq
+
 def Placed (insns : Array Insn) : Nat → List Insn → Prop
   | _, [] => True
   | pc, i :: L =>

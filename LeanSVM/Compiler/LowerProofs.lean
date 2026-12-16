@@ -28,32 +28,7 @@ instance : LawfulBEq Block where
   eq_of_beq h := of_decide_eq_true h
   rfl := decide_eq_true rfl
 
-private theorem reg_eq_of_beq {a b : Reg} (h : (a == b) = true) : a = b := by
-  cases a; cases b; exact congrArg Reg.mk (eq_of_beq h)
-
-private theorem reg_beq_refl (a : Reg) : (a == a) = true := by
-  cases a; exact beq_self_eq_true _
-
-instance : LawfulBEq Loc where
-  eq_of_beq {a b} h := by
-    cases a with
-    | reg r1 =>
-      cases b with
-      | reg r2 => exact congrArg Loc.reg (reg_eq_of_beq h)
-      | stack _ | imm _ => cases h
-    | stack o1 =>
-      cases b with
-      | stack o2 => exact congrArg Loc.stack (eq_of_beq h)
-      | reg _ | imm _ => cases h
-    | imm v1 =>
-      cases b with
-      | imm v2 => exact congrArg Loc.imm (eq_of_beq h)
-      | reg _ | stack _ => cases h
-  rfl {a} := by
-    cases a with
-    | reg r => exact reg_beq_refl r
-    | stack o => exact beq_self_eq_true o
-    | imm v => exact beq_self_eq_true v
+local instance : LawfulBEq Loc := locLawfulBEq
 
 /-! ## 1. Formal SbfIR Operational Semantics -/
 

@@ -69,13 +69,64 @@ def emitSingleLocMove (dst src : Loc) (memTmp : Reg) (out : Array Insn) : Array 
     | none => emitConst64 memTmp val out |>.push (.stx .b8 Reg.r10 memTmp doff)
   | .imm _, _ => out
 
+/-- Source set of one round of `readyMoveIdxFast`. Wide move sets build one `Std.HashSet`.
+    Narrow ones get `none` and keep the plain scan: up to 64 moves it is at least as fast as
+    hashing even in the worst pending order. -/
+def moveSrcSet? (pending : Array (Loc × Loc)) : Option (Std.HashSet Loc) :=
+  if pending.size > 64 then some (pending.foldl (fun s p => s.insert p.2) {}) else none
+
+/-- Is `l` the source of a pending move, answered from `srcs?` when the round built a set. -/
+def isMoveSrc (pending : Array (Loc × Loc)) (srcs? : Option (Std.HashSet Loc)) (l : Loc) : Bool :=
+  match srcs? with
+  | some srcs => srcs.contains l
+  | none => pending.any (fun p => p.2 == l)
+
+section MoveSrc
+
+/-- `Loc`'s derived `==` is equality. Kept local to this section so that no other `simp` set
+    gains it. -/
+local instance : LawfulBEq Loc := locLawfulBEq
+
+/-- With the round's own source set, `isMoveSrc` answers exactly the `pending.any` source scan. -/
+theorem isMoveSrc_eq (pending : Array (Loc × Loc)) (l : Loc) :
+    isMoveSrc pending (moveSrcSet? pending) l = pending.any (fun p => p.2 == l) := by
+  have hSet : ∀ (ps : List (Loc × Loc)) (s : Std.HashSet Loc),
+      (ps.foldl (fun s p => s.insert p.2) s).contains l = (s.contains l || ps.any (fun p => p.2 == l)) := by
+    intro ps
+    induction ps with
+    | nil => simp
+    | cons p ps ih =>
+      intro s
+      rw [List.foldl_cons, ih, Std.HashSet.contains_insert, List.any_cons, Bool.or_assoc]
+      exact Bool.or_left_comm _ _ _
+  unfold moveSrcSet?
+  split
+  · rw [isMoveSrc, ← Array.foldl_toList, ← Array.any_toList]
+    simpa using hSet pending.toList {}
+  · rfl
+
+end MoveSrc
+
+/-- First pending move whose destination is not read by any pending move (spec form). -/
+def readyMoveIdx (pending : Array (Loc × Loc)) : Option Nat :=
+  pending.findIdx? (fun m => !pending.any (fun p => p.2 == m.1))
+
+/-- Runtime form of `readyMoveIdx`: tests readiness against one shared `moveSrcSet?`. -/
+def readyMoveIdxFast (pending : Array (Loc × Loc)) : Option Nat :=
+  let srcs? := moveSrcSet? pending
+  pending.findIdx? (fun m => !isMoveSrc pending srcs? m.1)
+
+@[csimp] theorem readyMoveIdx_eq_fast : @readyMoveIdx = @readyMoveIdxFast := by
+  funext pending
+  simp only [readyMoveIdx, readyMoveIdxFast, isMoveSrc_eq]
+
 /-- Structurally recursive core of cycle-safe parallel location moves (total and kernel-transparent). -/
 def emitParallelLocMovesLoop : Nat → Array (Loc × Loc) → Reg → Reg → Array Insn → Array Insn
   | 0, _, _, _, acc => acc
   | fuel + 1, pending, cycleTmp, memTmp, acc =>
     if pending.isEmpty then acc
     else
-      match pending.findIdx? (fun m => !pending.any (fun p => p.2 == m.1)) with
+      match readyMoveIdx pending with
       | some idx =>
         let (dst, src) := pending[idx]!
         let pending' := pending.eraseIdx! idx
@@ -93,7 +144,7 @@ def emitParallelLocMovesLoop : Nat → Array (Loc × Loc) → Reg → Reg → Ar
         emitParallelLocMovesLoop fuel pending' cycleTmp memTmp acc2
 
 /-- Emit cycle-safe parallel register/stack moves: `dsts[i] := srcs[i]`.
-    `cycleTmp` (`r0`) breaks pure cycles; `memTmp` (`r5`, reserved whenever spills occur)
+    `cycleTmp` (`r0`) breaks pure cycles, and `memTmp` (`r5`, reserved whenever spills occur)
     handles stack-to-stack copies so `cycleTmp` is NEVER clobbered! -/
 def emitParallelLocMoves (moves : Array (Loc × Loc)) (cycleTmp : Reg) (memTmp : Reg := Reg.r5)
     (out : Array Insn) : Array Insn :=
@@ -132,6 +183,13 @@ def emitRodataScale (sz : MemSize) (d : Reg) (acc : Array Insn) : Array Insn :=
   match sz with
   | .b1 => acc
   | _ => acc.push (.alu64Imm .lsh d (Int32.ofNat (rodataShift sz)))
+
+/-- Parallel-move list marshaling the first five `args` of a call/syscall into `r1..r5`. -/
+def callArgMoves (alloc : AllocResult) (args : Array VReg) : Array (Loc × Loc) := Id.run do
+  let mut ms : Array (Loc × Loc) := Array.emptyWithCapacity (min args.size 5)
+  for i in [0:min args.size 5] do
+    ms := ms.push (.reg (#[Reg.r1, Reg.r2, Reg.r3, Reg.r4, Reg.r5] : Array Reg)[i]!, getLoc alloc args[i]!)
+  return ms
 
 /-- Emit sBPF instructions for a single IR statement. -/
 def emitStmt (f : Func) (alloc : AllocResult) (stmt : Stmt) (cmpCounter : Nat) (out : Array Insn) :
@@ -175,7 +233,7 @@ def emitStmt (f : Func) (alloc : AllocResult) (stmt : Stmt) (cmpCounter : Nat) (
   | .binImm op dst lhs imm =>
     -- Normalize ALL `.sub64`/`.sub32` immediates to `ADD_IMM` (never emitting `SUB64_IMM`/`SUB32_IMM`)
     -- so emitted bytecode is version-invariant across both sBPF v2 (`imm - dst`) and v3 (`dst - imm`):
-    -- - `sub64 d, -2^31` -> `add64 d, 2^30; add64 d, 2^30` (0 extra regs, exact in `UInt64`!)
+    -- - `sub64 d, -2^31` -> two `add64 d, 2^30` (0 extra regs, exact in `UInt64`!)
     -- - `sub32 d, imm`   -> `add32 d, Int32.ofInt (-imm.toInt)` (works for ALL `Int32`, incl. `-2^31`!)
     let (effOp, effImm) :=
       if op == .sub64 && imm.toInt != -2147483648 then
@@ -297,14 +355,7 @@ def emitStmt (f : Func) (alloc : AllocResult) (stmt : Stmt) (cmpCounter : Nat) (
         |>.push (.stx .b8 Reg.r10 Reg.r0 soff), cmpCounter)
     | .imm _ => (out, cmpCounter)
   | .syscall dst? sym args =>
-    let argRegs := #[Reg.r1, Reg.r2, Reg.r3, Reg.r4, Reg.r5]
-    let n := min args.size 5
-    let moves : Array (Loc × Loc) := Id.run do
-      let mut ms : Array (Loc × Loc) := Array.emptyWithCapacity n
-      for i in [0:n] do
-        ms := ms.push (.reg argRegs[i]!, getLoc alloc args[i]!)
-      return ms
-    let o1 := emitParallelLocMoves moves Reg.r0 Reg.r5 out
+    let o1 := emitParallelLocMoves (callArgMoves alloc args) Reg.r0 Reg.r5 out
     let o2 := o1.push (.callSyscall sym)
     let o3 :=
       match dst? with
@@ -312,14 +363,7 @@ def emitStmt (f : Func) (alloc : AllocResult) (stmt : Stmt) (cmpCounter : Nat) (
       | none => o2
     (o3, cmpCounter)
   | .call dst? fnLabel args =>
-    let argRegs := #[Reg.r1, Reg.r2, Reg.r3, Reg.r4, Reg.r5]
-    let n := min args.size 5
-    let moves : Array (Loc × Loc) := Id.run do
-      let mut ms : Array (Loc × Loc) := Array.emptyWithCapacity n
-      for i in [0:n] do
-        ms := ms.push (.reg argRegs[i]!, getLoc alloc args[i]!)
-      return ms
-    let o1 := emitParallelLocMoves moves Reg.r0 Reg.r5 out
+    let o1 := emitParallelLocMoves (callArgMoves alloc args) Reg.r0 Reg.r5 out
     let o2 := o1.push (.callLocal fnLabel)
     let o3 :=
       match dst? with

@@ -3478,7 +3478,7 @@ theorem emitParallelLocMoves_regSwap_sound (a b : Reg) (st : MachState)
       simp [Array.eraseIdx!, haa]
     rw [emitParallelLocMovesLoop, hne1]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind1]
+    rw [readyMoveIdx, hfind1]
     dsimp only
     rw [h0_1]
     dsimp only
@@ -3495,7 +3495,7 @@ theorem emitParallelLocMoves_regSwap_sound (a b : Reg) (st : MachState)
       simp [Array.eraseIdx!]
     rw [emitParallelLocMovesLoop, hne2]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind2]
+    rw [readyMoveIdx, hfind2]
     dsimp only
     rw [h0_2, herase2]
     change emitParallelLocMovesLoop 22 #[] Reg.r0 Reg.r5
@@ -3637,7 +3637,8 @@ theorem emitParallelLocMoves_stackSwap_sound (s1 s2 : Int16) (st : MachState)
         #[(Loc.stack s2, Loc.reg Reg.r0)] := by
       simp [Array.eraseIdx!, h11]
     rw [emitParallelLocMovesLoop, hne1]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind1]; dsimp only
+    rw [readyMoveIdx, hfind1]
+    dsimp only
     change emitParallelLocMovesLoop 23
         (((#[(Loc.stack s1, Loc.stack s2), (Loc.stack s2, Loc.stack s1)]).eraseIdx! 0).map
           (fun p => if (p.2 == Loc.stack s1) = true then (p.1, Loc.reg Reg.r0) else p))
@@ -3650,7 +3651,8 @@ theorem emitParallelLocMoves_stackSwap_sound (s1 s2 : Int16) (st : MachState)
         (fun m => !(#[(Loc.stack s2, Loc.reg Reg.r0)]).any (fun p => p.2 == m.1)) = some 0 := by
       simp [Array.findIdx?, Array.findIdx?.loop, Array.any, Array.anyM, Array.anyM.loop, h0s2]
     rw [emitParallelLocMovesLoop, hne2]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind2]; dsimp only
+    rw [readyMoveIdx, hfind2]
+    dsimp only
     have herase2 : (#[(Loc.stack s2, Loc.reg Reg.r0)]).eraseIdx! 0 = #[] := by simp [Array.eraseIdx!]
     rw [herase2]
     change emitParallelLocMovesLoop 22 #[] Reg.r0 Reg.r5

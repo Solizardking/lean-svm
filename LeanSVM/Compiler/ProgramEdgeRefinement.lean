@@ -70,6 +70,8 @@ def blockLabel (f : Func) (bid : BlockId) : String :=
 def edgeCode (fc : FuncCert) (params args : Array VReg) : List Insn :=
   (emitParallelLocMoves (edgeMoveArray fc.alloc params.toList args.toList) .r0 .r5 #[]).toList
 
+local instance : LawfulBEq Loc := locLawfulBEq
+
 private instance : DecidableEq Loc := instDecidableEqOfLawfulBEq
 
 abbrev Refines (fc : FuncCert) (outer : UInt64 → Prop) (live : List VReg) :=

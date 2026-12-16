@@ -476,6 +476,9 @@ Replaces per-opcode dispatch boilerplate walls: builds directly on `HandlerAuto.
 **C41. CPI caller-header framing & `StepWp` MetaM VCGen (`LeanSVM.Verify.CpiCaller{Frame,Reread,Transport}` & `StepWp`/`AutoCong`; standalone imports).**
 Provides `CallerHeaderByte` (deliberately excluding mutable data/lamports/owner), `CallerSlotCert` (`callerSlotCert_of_serialized`, `.of_mem_eq`, `.of_memStackOr`, `.of_stepFrame`, `.of_writesWithin`), and `accCallerWritable_of_*` / `accCallerWritable_of_bundle_requireWritable` for Agave caller-slot parity without weakening headline specs. `StepWp` / `AutoCong` provide MetaM-native leaf closers, `wp_vcgen`, and `set_option trace.svm.wp true` (with leading-`let` support beneath `∀`).
 
+**C42. PDA-signed SPL transfers on `LocalTxSetup` (`ConstructivePdaTransferAuto`; exported by `LeanSVM.Verify`).**
+`pdaTransferInputs` + `pdaTransfer_ok` run the signed CPI. After a plain step, re-supply `StackRoom s 449` there.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

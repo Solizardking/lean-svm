@@ -37,9 +37,10 @@
   SHAKE256 absorb in `Examples/Falcon512ShakeRefine.lean` (`absorbPhase_spec`), and the
   SHAKE256 squeeze behind HashToPoint in `Examples/Falcon512SqueezeRefine.lean`
   (`squeeze_spec`). The entrypoint composition is under way in
-  `Examples/Falcon512EntryRefine.lean` (`hashPhase_spec`: copy, zero, absorb and squeeze).
+  `Examples/Falcon512EntryRefine.lean` (`hashPhase_spec`: copy, zero, absorb and squeeze;
+  `arithPhase_spec`: tables, NTTs, product and `‖s₁‖²`).
 
-  Planned (not yet done): the arithmetic tail and the full entrypoint composition.
+  Planned (not yet done): the end-to-end entrypoint statement.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

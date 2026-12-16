@@ -14,7 +14,7 @@ theorem strict_checks (env : Lean.Environment) (entry : Lean.Name)
     (h : compileEntrypointCertifiedStrict env entry opts = .ok r) :
     validateMachineProgram r.optProg r.entryCert r.helperCerts = true ∧
       checkCertifiedImage r = true := by
-  unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith at h
+  unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith certifyModeStages at h
   simp only [CertificationMode.checkStaticSpills] at h
   cases hc : compileEntrypointCertifiedCore env entry true with
   | error msg => simp [hc, bind, Except.bind] at h

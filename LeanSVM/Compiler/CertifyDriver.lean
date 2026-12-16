@@ -26,13 +26,10 @@ def CertifiedCompileResult.withOptions (r : CertifiedCompileResult) (opts : Comp
       String.intercalate "\n\n" ((r.optProg.entry :: r.optProg.helpers.toList).map formatFunc) else ""
     asmDump := if opts.dumpAsm then SBPF.formatProgram r.insns else "" }
 
-/-- Shared compilation with an explicit, fail-closed lowering policy. Compatibility performs
-    no source extraction. Unsupported strict replay rules return an error. -/
-def compileEntrypointCertifiedWith (mode : CertificationMode)
-    (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
-    Except String CertifiedCompileResult := do
-  let r ← compileEntrypointCertifiedCore env entry
-    mode.checkStaticSpills
+/-- Presentation options and the mode-specific stages that follow core compilation. Strict mode
+    replays lowering against the source and validates the machine program and the ELF image. -/
+def certifyModeStages (mode : CertificationMode) (env : Environment) (entry : Name)
+    (opts : CompileOptions) (r : CertifiedCompileResult) : Except String CertifiedCompileResult := do
   let r := r.withOptions opts
   match mode with
   | .compat => return r
@@ -44,6 +41,49 @@ def compileEntrypointCertifiedWith (mode : CertificationMode)
     if !CertifiedElf.checkCertifiedImage r then
       throw "certified ELF image validation failed"
     return { r with lowerEvidence? := some ev, translationValid := true }
+
+/-- Shared compilation with an explicit, fail-closed lowering policy. Compatibility performs
+    no source extraction. Unsupported strict replay rules return an error. -/
+def compileEntrypointCertifiedWith (mode : CertificationMode)
+    (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
+    Except String CertifiedCompileResult := do
+  let r ← compileEntrypointCertifiedCore env entry
+    mode.checkStaticSpills
+  certifyModeStages mode env entry opts r
+
+/-- Runtime form of `compileEntrypointCertifiedWith` (`aeyakovenko/lean-svm#91`): `prog` is lowered
+    once, `validateTraceSpillSafe` runs on a worker thread, and the rest of the pipeline (core
+    certification, then the mode stages) runs on the calling thread meanwhile. The join reports
+    errors in the sequential order: lowering, then the spill gate, then any later stage. The
+    worker receives a private copy, so the program replayed on the calling thread never becomes a
+    shared (atomically counted) object. -/
+def compileEntrypointCertifiedWithPar (mode : CertificationMode)
+    (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
+    Except String CertifiedCompileResult :=
+  match lowerEntrypoint env entry with
+  | .error err => .error err
+  | .ok prog =>
+    let priv := prog.privateCopy
+    ParGuard.guardedPar
+      (fun _ => if mode.checkStaticSpills then validateTraceSpillSafe priv else checkCallGraph priv)
+      (fun _ => (certifyLoweredProgram entry prog).bind (certifyModeStages mode env entry opts))
+
+/-- Compiled code runs the overlapped form. The specification and its theorems are unchanged. -/
+@[csimp] theorem CertifyPar.with_eq_par :
+    @compileEntrypointCertifiedWith = @compileEntrypointCertifiedWithPar := by
+  funext mode env entry opts
+  unfold compileEntrypointCertifiedWith compileEntrypointCertifiedWithPar
+    compileEntrypointCertifiedCore
+  dsimp only [bind, Except.bind]
+  cases lowerEntrypoint env entry with
+  | error err => rfl
+  | ok prog =>
+    dsimp only
+    rw [ParGuard.guardedPar_eq, ProgramCopy.privateCopy_eq]
+    unfold ParGuard.guarded
+    cases (if mode.checkStaticSpills then validateTraceSpillSafe prog else checkCallGraph prog) with
+    | some err => rfl
+    | none => rfl
 
 /-- Original three-argument API and certification policy. -/
 def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : CompileOptions := {}) :
@@ -276,7 +316,7 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
             · rename_i hm
               split at hfin
               · rename_i hi
-                unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith
+                unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith certifyModeStages
                 simp only [CertificationMode.checkStaticSpills, hc, bind, Except.bind, he,
                   Except.mapError, hm, hi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
                 cases hfin
@@ -335,7 +375,7 @@ theorem compileEntrypointCertified_compat_core (env : Lean.Environment) (entry :
     (opts : CompileOptions) :
     compileEntrypointCertified env entry opts =
       (compileEntrypointCertifiedCore env entry).map (fun r => r.withOptions opts) := by
-  unfold compileEntrypointCertified compileEntrypointCertifiedWith
+  unfold compileEntrypointCertified compileEntrypointCertifiedWith certifyModeStages
   simp only [CertificationMode.checkStaticSpills]
   cases compileEntrypointCertifiedCore env entry
   all_goals rfl
@@ -351,7 +391,7 @@ theorem compileEntrypointCertifiedWith_facts
       r.insns = c.insns ∧ r.elfBytes = c.elfBytes ∧
       r.prePeepholeInsns = c.prePeepholeInsns ∧ r.prePeepholeElf = c.prePeepholeElf ∧
       r.lowerValid = c.lowerValid ∧ r.optValid = c.optValid ∧ r.refinementValid = c.refinementValid := by
-  unfold compileEntrypointCertifiedWith at h
+  unfold compileEntrypointCertifiedWith certifyModeStages at h
   cases hc : compileEntrypointCertifiedCore env entry
       mode.checkStaticSpills with
   | error msg => simp [hc, bind, Except.bind] at h
@@ -466,7 +506,7 @@ theorem compileEntrypointCertified_certifies_lower
           LowerABIEndToEnd.ReachableDisplacedClockAt priv
             ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ x →
           LowerScratchObs.LowerRefinesCursorAt priv ev.monoProg ev.rodata r.rawProg x) := by
-  unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith at h
+  unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith certifyModeStages at h
   simp only [CertificationMode.checkStaticSpills] at h
   cases hc : compileEntrypointCertifiedCore env entry true with
   | error msg => simp [hc, bind, Except.bind] at h
@@ -534,3 +574,4 @@ end LeanSVM.Compiler.CertifiedElf
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifiedEmission."
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.diagnoseStrict"
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifyPar."

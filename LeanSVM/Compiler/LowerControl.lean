@@ -7,6 +7,7 @@
   join-point jump `jmp` (parallel block-parameter binding).
 -/
 import LeanSVM.Compiler.LowerBoolMaterialize
+import LeanSVM.Compiler.LowerEdgeFast
 import LeanSVM.Verify.Hygiene
 
 namespace LeanSVM.Compiler.LowerControl
@@ -314,6 +315,26 @@ def edgeCheck (ctx : LowerCtx) (n s : LowerNode) (tgt : BlockId) (args : Array V
   | some tb =>
     args.size == tb.params.size && listNoDup tb.params.toList &&
       tb.params.toList.all (fun pr => decide (jpProtected ctx pr s.jpMap))
+
+/-- Runtime form of `edgeCheck` (`aeyakovenko/lean-svm#91`): the join-point closure of `s.jpMap`
+    is computed once and walked once for all block parameters instead of once per parameter. -/
+def edgeCheckFast (ctx : LowerCtx) (n s : LowerNode) (tgt : BlockId) (args : Array VReg) : Bool :=
+  decide (s.irLoc = ⟨n.irLoc.helperLabel?, tgt, 0⟩) &&
+  decide (Flow n s) &&
+  match blockAt ctx n tgt with
+  | none => false
+  | some tb =>
+    args.size == tb.params.size && listNoDup tb.params.toList &&
+      LowerEdgeFast.jpProtectedAllBool ctx tb.params.toList s.jpMap
+
+/-- Compiled code runs the one-pass form. `edgeCheck` itself and every theorem about it are
+    unchanged. -/
+@[csimp] theorem edgeCheck_eq_fast : @edgeCheck = @edgeCheckFast := by
+  funext ctx n s tgt args
+  unfold edgeCheck edgeCheckFast
+  cases blockAt ctx n tgt with
+  | none => rfl
+  | some tb => simp only [LowerEdgeFast.jpProtectedAllBool_eq]
 
 /-- Cursor after the IR jump into block `tb` with parallel parameter binding. -/
 def jumpCursor (ic : IRCursor) (tb : Block) (tgt : BlockId) (args : Array VReg) : IRCursor :=

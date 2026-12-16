@@ -36,6 +36,8 @@ import LeanSVM.Compiler.SpillSafe
 import LeanSVM.Compiler.ProgramRefinement
 import LeanSVM.Compiler.OptimizeEndToEnd
 import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.ParGuard
+import LeanSVM.Compiler.ProgramCopy
 
 namespace LeanSVM.Compiler
 
@@ -146,22 +148,11 @@ private def firstFailingStepDiag (funcName : String) (trace : List (OptStep × O
       else go (idx + 1) rest
   go 0 trace
 
-/-- Compile a Lean 4 Solana entrypoint and enforce the full formally verified certificate chain:
-    1. `OptimizeProofs.certifyLoweredProg = true` (post-lowering IR/ABI well-formedness)
-    2. `OptimizeProofs.validateOptProgram = true` (whole-program SSA optimizer soundness)
-    3. `ProgramRefinement.validateProgramRefinement = true` (RegAlloc + CodeGen soundness)
-    4. ELF header, loadable segment, and `.text` check against an independent re-assembly of the
-       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning.
-
-Strict mode discharges spill privacy through explicit runtime admissibility.
-Compatibility retains the conservative static pointer analysis. Both check the call graph. -/
-def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (checkSpills : Bool := true) :
+/-- Stages 1b to 3b of `compileEntrypointCertifiedCore` on an already lowered program: everything
+    after lowering and the spill / call-graph gate. It does not depend on that gate, which is what
+    lets the runtime evaluate the two concurrently (`compileEntrypointCertifiedCorePar`). -/
+def certifyLoweredProgram (entryName : Name) (prog : Program) :
     Except String CertifiedCompileResult := do
-  -- Stage 1: LCNF Mono → SbfIR
-  let prog ← lowerEntrypoint env entryName
-  if let some err := (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) then
-    throw err
-
   -- Stage 1b: Post-Lowering Structural & ABI Certification (`certifyLoweredProg`)
   let lowerValid := certifyLoweredProg prog
   if !lowerValid then
@@ -245,6 +236,55 @@ def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (check
     optStepsCount    := optStepsCount
     refinementValid  := refinementValid
   }
+
+/-- Compile a Lean 4 Solana entrypoint and enforce the full formally verified certificate chain:
+    1. `OptimizeProofs.certifyLoweredProg = true` (post-lowering IR/ABI well-formedness)
+    2. `OptimizeProofs.validateOptProgram = true` (whole-program SSA optimizer soundness)
+    3. `ProgramRefinement.validateProgramRefinement = true` (RegAlloc + CodeGen soundness)
+    4. ELF header, loadable segment, and `.text` check against an independent re-assembly of the
+       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning.
+
+Strict mode discharges spill privacy through explicit runtime admissibility.
+Compatibility retains the conservative static pointer analysis. Both check the call graph. -/
+def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (checkSpills : Bool := true) :
+    Except String CertifiedCompileResult := do
+  -- Stage 1: LCNF Mono → SbfIR
+  let prog ← lowerEntrypoint env entryName
+  if let some err := (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) then
+    throw err
+  -- Stages 1b to 3b
+  certifyLoweredProgram entryName prog
+
+/-- Runtime form of `compileEntrypointCertifiedCore` (`aeyakovenko/lean-svm#91`): `prog` is lowered
+    once, the spill / call-graph gate runs on a worker thread and `certifyLoweredProgram` runs on
+    the calling thread meanwhile. The join reports a gate diagnostic before any later-stage
+    failure, exactly like the sequential specification. The worker receives a private copy, so
+    the program the calling thread keeps using never becomes a shared (atomically counted) object. -/
+def compileEntrypointCertifiedCorePar (env : Environment) (entryName : Name)
+    (checkSpills : Bool := true) : Except String CertifiedCompileResult :=
+  match lowerEntrypoint env entryName with
+  | .error err => .error err
+  | .ok prog =>
+    let priv := prog.privateCopy
+    ParGuard.guardedPar
+      (fun _ => if checkSpills then validateTraceSpillSafe priv else checkCallGraph priv)
+      (fun _ => certifyLoweredProgram entryName prog)
+
+/-- Compiled code runs the overlapped form. The specification and its theorems are unchanged. -/
+@[csimp] theorem CertifyPar.core_eq_par :
+    @compileEntrypointCertifiedCore = @compileEntrypointCertifiedCorePar := by
+  funext env entryName checkSpills
+  unfold compileEntrypointCertifiedCore compileEntrypointCertifiedCorePar
+  dsimp only [bind, Except.bind]
+  cases lowerEntrypoint env entryName with
+  | error err => rfl
+  | ok prog =>
+    dsimp only
+    rw [ParGuard.guardedPar_eq, ProgramCopy.privateCopy_eq]
+    unfold ParGuard.guarded
+    cases (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) with
+    | some err => rfl
+    | none => rfl
 
 end LeanSVM.Compiler
 
@@ -416,7 +456,7 @@ theorem compileEntrypointCertifiedCore_facts
     (r.insns = r.prePeepholeInsns ∧ r.elfBytes = r.prePeepholeElf ∧ r.lowerValid = true ∧
       r.optValid = true ∧ r.refinementValid = true ∧
       r.insns = CertifiedEmission.certifiedInsns r.optProg r.entryCert r.helperCerts) := by
-  unfold compileEntrypointCertifiedCore at h
+  unfold compileEntrypointCertifiedCore certifyLoweredProgram at h
   dsimp only [bind, Except.bind, pure, Except.pure] at h
   cases hLow : lowerEntrypoint env entryName with
   | error _ =>

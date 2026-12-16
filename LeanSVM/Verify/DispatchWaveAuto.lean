@@ -339,8 +339,8 @@ private theorem Solvent.frame (h : Solvent progId k c) (u : FieldUnchanged k ⟨
   have ⟨a', hA', hO', hS', _⟩ := u _ hA
   ⟨a', hA', hO'.trans hO, hS' ▸ hSz, (u.readU64 hA hA' (off := 0) (by decide) (by decide)) ▸ hNz⟩
 /-- Opcode 1 fixes the balance word of EVERY account although it stores into `[8, 16)` of the same account.
-    `svm_field_unchanged` regression: it skips the other transaction (`hB2`, `hFr2`) and the footprints without
-    a `FieldAvoids` (`hFr0` older and `hFr1` newer than the right frame) to pick `hFr`. -/
+    `svm_field_unchanged` regression: it skips the older `True`-footprint frame without a `FieldAvoids` to pick
+    the concrete `WSpan` store frame. -/
 private theorem stamp_safe (progId k : Pubkey) :
     BranchPreserves progId (entryArg mockArg) 1 hStamp (fun _ => FieldUnchanged k ⟨0, 8⟩) := by
   intro c metas signers ix hCpi sPost _ hB _ hRun

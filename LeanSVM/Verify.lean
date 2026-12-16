@@ -63,6 +63,7 @@ import LeanSVM.Verify.HandlerStepAuto
 import LeanSVM.Verify.TypedArrayAuto
 import LeanSVM.Verify.ConstructiveChainAuto
 import LeanSVM.Verify.ConstructiveExitAuto
+import LeanSVM.Verify.DispatchWaveAuto
 import LeanSVM.Verify.CpiInvokeAuto
 import LeanSVM.Verify.ConstructiveCpiFwd
 import LeanSVM.Verify.CpiChainStepAuto

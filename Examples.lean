@@ -14,5 +14,6 @@ import Examples.Falcon512Verify
 import Examples.Falcon512Refine
 import Examples.Falcon512DecodeRefine
 import Examples.Falcon512SigRefine
+import Examples.Falcon512KeccakRefine
 import Examples.FnDsa512Verify
 import Examples.TypedVault

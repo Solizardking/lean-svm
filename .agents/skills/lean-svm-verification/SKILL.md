@@ -43,6 +43,48 @@ Every new protocol verification, bug-fix proof, or Strangler-Fig replacement MUS
 
 ---
 
+## 0.5 Minimizing Slop Proofs (`SLOP = P0` Architecture & Audit Standard)
+
+Large proof suites rot when every new property copies another 1,000–5,000 LOC of raw `SvmState`/`ByteArray`/parser boilerplate (turning a 10K-LOC protocol into 300K–400K LOC of unauditable byte-slop). Treat **proof and code slop as a P0 merge blocker** alongside soundness:
+
+### A. Keep Proof-to-Implementation Ratio Auditable (`~2:1–3.5:1`, Never `30:1`)
+Structure protocol verification as a **4-layer Strangler-Fig stack** instead of monolithic per-story byte towers:
+1. **Layer 0 — Canonical Compiled Handler Specs & Shared `svm_symexec +split` Write-Footprint Layer:** Prove each kernel/handler spec and its write footprint (`WritesWithin` / `SymFrame` / `StepFrame`) **ONCE** (`~3–10` lines per kernel using `svm_symexec +split`). Every downstream safety, oracle-frame, buffer-provenance, CPI, and multi-op dispatch theorem imports and reuses Layer 0 — **never** re-peel or re-symbolically-execute a handler in a second file.
+2. **Layer 1 — Decoupled Certified Artifacts:** Keep certified ELF proofs (`CheckedArtifact` / `FullCursorReplayCertificate`, zero `Lean.Environment`) in tiny decoupled leaves.
+3. **Layer 2 — Pure Algebraic Protocol Promises (`< 290` LOC/leaf):** Express economic invariants (solvency, margin/liquidation, ADL, share-pool math, exit games, wind-down, governance, incentives) over crisp typed `structure`s and `AbstractStep` relations, decoupled from raw byte offsets.
+4. **Layer 3 — Compiled Boundary Glue & Multi-Program RG:** Connect Layer 0 compiled handlers to Layer 2 promises using reusable `LeanSVM.Verify.*` kits (`ConstructiveExitAuto`, `DispatchWaveAuto`, `CpiCallerTransport`, `DepthRgCpi`, `ConstructiveChainAuto`) rather than bespoke byte-framing walls.
+
+### B. Whole-Family Strangler-Fig Replacement (Never 1:1 Split Byte-Slop)
+- **NEVER 1:1 split** a 5,000-LOC legacy byte-level proof tower into twenty 250-LOC byte-level files — that preserves 100% of the slop and burns context/tokens rewriting the same tower multiple times.
+- Instead: (1) build the reusable upstream `LeanSVM.Verify.*` kit (0 consumer identifiers) if a pattern repeats across `≥ 2` proofs; (2) rebuild the compact Layer 0–3 promise-level replacement with equal or stronger guarantees; (3) audit it; (4) **whole-file delete** the legacy tower in one atomic swap.
+
+### C. The `SLOP = P0` Pre-Merge Audit Checklist (Block Merge on Any Hit)
+`Hygiene.auditNamespace` only catches syntactic unbound existentials and non-standard axioms — every review MUST also block these **5 semantic & structural slop classes**:
+
+1. **Duplicated Symbolic Execution, Helpers, or Macros:**
+   - Re-peeling a handler or duplicating `peel`/`skip`/`ops_priv%`/`findLeg_readOnly` macros across leaves instead of strengthening & exporting the single canonical Layer-0 spec.
+   - Copy-pasting an entire validator/checker to create a `@[csimp]` `*Fast` twin instead of factoring the shared core over parameterized lookup functions (`getBlock`, `getLive`).
+   - Re-implementing an existing SDK helper (`CPI.writeInstruction`, `memWritePubkey`, `HandlerAuto.opDispatch`, `DoStep.do_fail_ne_ok`).
+2. **Floating / Disconnected Existentials & Hidden Semantic Vacuity:**
+   - Existential intermediate states (`∃ navIn pre swept mCtx`) that are not chained deterministically back to entry state `s` and forward to final state `t`.
+   - Conclusions gated on an unproved property of an existential intermediate state (e.g., `8 ≤ priceIn.stackSp.toNat → …`) — ALWAYS discharge stack room from an entry hypothesis on `s`.
+   - Split-state conclusions where property A holds at `mid` and property B holds at `post` (or payout holds at `swept` before a final `sweepResolvedDust`) — prove the 5-line read-only/frame lemma so **all** conclusions hold at `post`.
+   - Forward-exit steps missing an explicit `.ok ()` execution witness (allowing rolled-back failures to satisfy the trace), or rollback regression tests whose `.fail` branch never mutates writable state before returning `.err` (making rollback assertions vacuous).
+   - Error-mapping wrappers that collapse every `.err _` to a single expected verdict string (hiding unrelated failures inside negative tests).
+   - Contradictory or unreachable trace premises (e.g., `s.slot < votingEnd` with no `AdvanceSlot` step to reach post-voting execution).
+3. **Dead Wrappers, Redundant Conjuncts & Unused Noise:**
+   - Wrapper theorems that merely rename binders or project a trivial corollary already exposed by an upstream theorem.
+   - Unused hypotheses, unused named binders (`execPrice`, `s1`, `synced`), `And.intro` immediately destructured, redundant transitive imports, dead local helpers (`byteArrayToHex`), or stale doc comments that disagree with the theorem body.
+   - Manually unrolled multi-turn concrete traces (`step1; step2; step3; step4`) where a 5-line inductive/recursive witness (`play_quiet` / `ExitTrace`) suffices.
+4. **Accidental Quadratic / Non-FBIP Fast Paths & Tactics:**
+   - Erasing from a `Std.HashMap` before reading it (forces shared refcount and quadratic bucket-array copies — always bind `next := m[k]` **before** `m.erase k`!).
+   - Updating nested arrays with `let x := a[i]!; a.set! i (x.push v)` instead of `a.modify i (·.push v)` (copies `Θ(m²)` elements).
+   - Recomputing loop-invariant work inside a memo fold (e.g., same-block cycle checks already computed by `acyclic`), or non-backtracking tactic matchers that commit to the first `StepFrame`/`TxPreserves` hypothesis when multiple writers exist.
+5. **Orphan & Unwired Leaves:**
+   - Every new proof leaf MUST be wired into the root module, aggregate hygiene module, and doc anchors (`check_orphans.py`, `check_docs.py`) before merging to `main`.
+
+---
+
 ## 1. Non-Negotiable Anti-Circularity & Proof-Hygiene Rules
 
 Apply these rules at **every** verification step:
@@ -424,6 +466,15 @@ Provides `AcctPred`, `owns`/`ownsSome`/`ownsNone`/`ownsOpt`, `ModifiesOnly`, `Fr
 
 **C38. Preorder & monotone BFS trace transport (`LeanSVM.Verify.MonoTransportTactic`; `import LeanSVM.Verify`).**
 Provides `TracePreorder`, `ReflTransGen`, `FrozenAcross`, `MonoNatAcross`, `PersistentAcross` across `Eq`/`Nat.le`/`UInt64.le`/`ModifiesOnly`/`ChainTrace`/`ProgramAgaveTrace`/`Star`, and pure `TacticM` tactic `svm_mono_bfs` (**66–72 hb** for 6-hop conjunctive frozen + mono + persistent transport).
+
+**C39. Constructive multi-tx exit traces (`LeanSVM.Verify.ConstructiveExitAuto`; standalone import).**
+Replaces bespoke multi-tx exit/crank witness towers: provides `ExitStep` (requiring an explicit `.ok ()` execution witness so rolled-back failures are rejected), inductive `ExitTrace`, `delayed_exit` (`request → tick → withdraw`), `crank_chain`, and panic-free backtracking `MetaM` tactics `svm_transport_local`, `svm_keys_sub`, and `svm_exit_chain`.
+
+**C40. Multi-opcode dispatch waves & cross-op field frames (`LeanSVM.Verify.DispatchWaveAuto`; standalone import).**
+Replaces per-opcode dispatch boilerplate walls: builds directly on `HandlerAuto.opDispatch` & `DoStep.do_fail_ne_ok` to provide `DispatchTable`, `dispatch_preserves`, `dispatch_inv_trace`, `FieldUnchanged`, `FieldFrameAcrossOps.trace`, backtracking `svm_field_unchanged` (resolving competing writers across `StepFrame`, `TxPreserves`, and `FieldFrameAcrossOps`), hygienic `svm_dispatch_cases`, and head-guided `svm_peel_guard`.
+
+**C41. CPI caller-header framing & `StepWp` MetaM VCGen (`LeanSVM.Verify.CpiCaller{Frame,Reread,Transport}` & `StepWp`/`AutoCong`; standalone imports).**
+Provides `CallerHeaderByte` (deliberately excluding mutable data/lamports/owner), `CallerSlotCert` (`callerSlotCert_of_serialized`, `.of_mem_eq`, `.of_memStackOr`, `.of_stepFrame`, `.of_writesWithin`), and `accCallerWritable_of_*` / `accCallerWritable_of_bundle_requireWritable` for Agave caller-slot parity without weakening headline specs. `StepWp` / `AutoCong` provide MetaM-native leaf closers, `wp_vcgen`, and `set_option trace.svm.wp true` (with leading-`let` support beneath `∀`).
 
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 

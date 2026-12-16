@@ -122,3 +122,13 @@ python3 .lake/packages/lean-svm/scripts/lean_prover.py tasks.json \
 - **Chain Wave N into Wave N+1:** insert already-solved Wave-N lemmas into the frozen header of Wave N+1 so dependent theorems solve in 1 check (~1–2s).
 - **Warm-start near-misses in theorem mode (`att > 0`, `nerr <= 4`):** `lean_prover.py` runs staged attempt rounds by default (opt out via `--parallel-attempts`) and in theorem mode automatically feeds the lowest-error previous attempt into the next attempt with an immediate-check budget (`1` explore before first `check`); when a short lemma repeatedly fails on all attempts, check whether the statement itself is false before retrying.
 - **Never normalize frozen source:** strip trailing whitespace only on model-generated `helpers`/`proof`/`body`, keeping frozen `header`/`statement`/`footer` byte-identical.
+
+---
+
+## 6. Minimizing Proof Slop & Controlling Proof-to-Impl Ratio
+
+Fast iteration fails if the verification suite itself bloats to 30× the implementation size. Enforce these anti-slop rules from day one:
+
+1. **Keep consumer leaf files `< 300 LOC` and target `~2:1–3.5:1` proof-to-impl ratio:** Build a single shared Layer-0 `svm_symexec +split` write-footprint layer (~3 lines per kernel) and reuse it across every frame, oracle, CPI, and multi-opcode dispatch theorem — never re-peel a handler in a second file.
+2. **Replace & whole-file delete (never 1:1 split legacy byte-slop):** Splitting a 5,000-LOC byte-level tower into twenty 250-LOC byte-level files keeps 100% of the maintenance and audit cost. Lift repeated patterns into `LeanSVM.Verify.*` (`ConstructiveExitAuto`, `DispatchWaveAuto`, `CpiCallerTransport`, `SeparationFrameTactic`, `MonoTransportTactic`), prove the clean promise-level replacement, and delete the legacy tower atomically.
+3. **Audit every commit with `SLOP = P0`:** Block merges on (a) duplicated handler symexec, validator bodies, or local `peel`/`skip` macros; (b) floating/disconnected existentials (`∃ navIn pre swept`) or existential `stackSp` guards not chained to entry `s` and final `t`; (c) split-state postconditions (`mid`/`swept` instead of `post`); (d) vacuous rollback tests (`.fail` must mutate state before returning `.err`) or wildcard error-string collapsing; (e) dead wrappers, unused binders/imports, or non-FBIP map/array updates (`HashMap.erase` before read, `a.set! i (a[i]!.push v)` instead of `a.modify`).

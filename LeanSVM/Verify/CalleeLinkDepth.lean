@@ -481,7 +481,7 @@ private def w1Tx : HarnessTx :=
           data := bytesOfList (u64LeBytes 0 ++ u64LeBytes 0), isWritable := true } ]
     cpiHandler := depthCpiHandler w1Registry 1 defaultCpiHandler }
 
-private def w1Check : Bool :=
+private noncomputable def w1Check : Bool :=
   match w1Tx.run w1CallerProg with
   | .ok () s' =>
     let pAcc := accPtrAt w1Tx 1
@@ -695,7 +695,7 @@ private def w2ModeCheckFor (linked : List Pubkey) : Bool :=
     | none => false
   | none => false
 
-private def w2AcyclicCheck : Bool :=
+private noncomputable def w2AcyclicCheck : Bool :=
   match runW2 w2AcyclicTx 2 [wProgBId, wProgCId] with
   | .ok () s' =>
     let pA := accPtrAt w2AcyclicTx 2
@@ -712,7 +712,7 @@ private def w2NestedCommittedWriteVal (linked : List Pubkey) : Option UInt64 :=
   | .ok () s' => some (readAccDataU64 s' (accPtrAt w2NestedCommitTx 2) 0)
   | .err _ _ => none
 
-private def w2DirectSelfCheck : Bool :=
+private noncomputable def w2DirectSelfCheck : Bool :=
   match runW2 w2DirectSelfTx 1 [wProgAId] with
   | .ok () s' =>
     let pA := accPtrAt w2DirectSelfTx 1

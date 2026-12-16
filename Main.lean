@@ -7,7 +7,7 @@
 import Lean
 import LeanSVM.Compiler.CertifyBase
 import LeanSVM.Compiler.CertificateArtifact
-import LeanSVM.Verify.DiffOracle
+import LeanSVM.Verify.DiffOracleVectors
 
 open Lean
 open LeanSVM.Compiler

@@ -42,6 +42,9 @@ for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so:" \
   echo "  [REPRO OK] build/$outf  sha256=$sha"
 done
 
+echo "=== 2c. lean-svm#89 fast-path scaling regression (early-stop runners, linear assemble/verify) ==="
+lake env lean --run scripts/perf89_scaling.lean
+
 echo "=== 3. Compile hand-rolled #![no_std] Rust baselines (if Solana platform-tools installed) ==="
 SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.cache/solana/v1.58/platform-tools}"
 if [ -x "$SOLANA_TOOLS/rust/bin/rustc" ]; then

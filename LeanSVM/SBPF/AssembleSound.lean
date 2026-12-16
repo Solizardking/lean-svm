@@ -67,6 +67,13 @@ def rawMachineRun (bytes rodata : ByteArray) : Nat → MachineState → MachineS
   | n + 1, s => match rawMachineStep? bytes rodata (rawMachineRun bytes rodata n s) with
     | some s' => s'
     | none => rawMachineRun bytes rodata n s
+/-- Constant-stack `rawMachineRun`: steps forward from `s` and stops at the first `none`. -/
+def rawMachineRunTR (bytes rodata : ByteArray) : Nat → MachineState → MachineState :=
+  stepRunTR (rawMachineStep? bytes rodata)
+@[csimp] theorem rawMachineRun_eq_TR : @rawMachineRun = @rawMachineRunTR := by
+  funext bytes rodata
+  exact stepRun_eq_TR _ _ (fun _ => rfl) (fun _ _ _ h => by rw [rawMachineRun, h])
+    (fun _ _ h => by rw [rawMachineRun, h])
 def RawMachineHalts (bytes rodata : ByteArray) (x : Input) (y : Output) : Prop :=
   ∃ s0 sN, MachineInputRel rodata x s0 ∧ (∃ fuel, rawMachineRun bytes rodata fuel s0 = sN) ∧
     MachineOutputRel sN y

@@ -206,8 +206,11 @@ private def introAndContinue (g : MVarId) (k : MVarId → TacticM Bool) : Tactic
           -- `Meta.subst` on the `FVarId` itself (issue #88, item 2): the previous
           -- `` `(tactic| subst $(mkIdent (← fv.getUserName))) `` round-trip broke whenever
           -- two local declarations shared a user name or the binder was hygienic.
-          try setGoals [← Meta.subst g' fv]
-          catch _ => setGoals [g']
+          -- `observing?` restores the Meta state if `subst` fails part-way, so a failed
+          -- attempt cannot leak partial metavariable assignments into the fallback goal.
+          match ← observing? (Meta.subst g' fv) with
+          | some g'' => setGoals [g'']
+          | none => setGoals [g']
     if ← (← getGoals).allM (fun s => do if ← s.isAssigned then return true else k s) then
       return true
   catch _ => pure ()
@@ -402,6 +405,18 @@ theorem test_waterfall_sibling_preserved (p q : Ptr) (v : UInt64) (s : SvmState)
 set_option linter.unusedVariables false in
 theorem test_waterfall_illtyped_fwd_guard (P : SvmState → SvmState → Prop) (a b : SvmState)
     (h : ∀ s : SvmState, P s s → False) (hab : P a b) (x : Nat) (hx : x < 10) : x < 20 := by
+  svm_waterfall
+
+/-- Regression for issue #88 item 2: equality hypotheses whose binders are shadowed (`n`
+    twice) or share a user name (`h` twice) are substituted by `FVarId`. The uninterpreted
+    `f` keeps `omega`/`assumption` from closing the goal without the substitution. -/
+theorem test_waterfall_subst_shadowed_binders (f : Nat → Prop) (hf : f 7) :
+    ∀ n : Nat, n = 3 → ∀ n : Nat, n = 7 → f n := by
+  svm_waterfall
+
+set_option linter.unusedVariables false in
+theorem test_waterfall_subst_same_hyp_name (f : Nat → Nat → Prop) (hf : f 2 4) :
+    ∀ (a b : Nat) (h : a = 2) (h : b = 4), f a b := by
   svm_waterfall
 
 example : True := by

@@ -674,15 +674,15 @@ theorem evalIRProgBlocks_refines_svm_exit_static {σ : Type}
     let total := alloc.totalStackBytes
     let depth := m.frames.length
     have hValF' := hValF
-    unfold validateFuncRefinementFull at hValF'
+    unfold validateFuncRefinementFull validateFuncRefinementFullWith at hValF'
     simp only [Bool.and_eq_true, List.all_eq_true] at hValF'
     rcases hValF' with ⟨⟨⟨⟨⟨hParamsLe5, hCert⟩, _hOrd0⟩, hBlksEq⟩, hB0Ok⟩, hAllBlks⟩
     have hCert' := hCert
-    unfold checkAllocCert at hCert'
+    unfold checkAllocCert checkAllocCertWith at hCert'
     simp only [Bool.and_eq_true, List.all_eq_true] at hCert'
     rcases hCert' with ⟨⟨⟨⟨⟨⟨⟨hBaseLeTotal, hTotalLe4096⟩, _hStackBounds⟩, _hCertOrd0⟩, hCfg⟩, hFParamsOk⟩, hFParamsDisj⟩, hBlkChecks⟩
     have hCfg' := hCfg
-    unfold checkBlocksCFG at hCfg'
+    unfold checkBlocksCFG checkBlocksCFGWith at hCfg'
     simp only [Bool.and_eq_true, List.all_eq_true] at hCfg'
     have hNoDupIds : listNoDup (alloc.orderedBlocks.toList.map (·.id)) = true := hCfg'.1.1.1.2
     unfold evalIRProgBlocks at hEval
@@ -1921,15 +1921,15 @@ theorem evalIRProgBlocks_refines_svm_exit_static {σ : Type}
                   let cBase := alignedBaseStack hf.stackAllocBytes
                   let cTotal := hc.alloc.totalStackBytes
                   have hValHf' := hValHf
-                  unfold validateFuncRefinementFull at hValHf'
+                  unfold validateFuncRefinementFull validateFuncRefinementFullWith at hValHf'
                   simp only [Bool.and_eq_true, List.all_eq_true] at hValHf'
                   rcases hValHf' with ⟨⟨⟨⟨⟨hHfParamsLe5, hHfCert⟩, _⟩, hHfBlksEq⟩, hHfB0Ok⟩, _⟩
                   have hHfCert' := hHfCert
-                  unfold checkAllocCert at hHfCert'
+                  unfold checkAllocCert checkAllocCertWith at hHfCert'
                   simp only [Bool.and_eq_true, List.all_eq_true] at hHfCert'
                   rcases hHfCert' with ⟨⟨⟨⟨⟨⟨⟨_, hHfTotalLe⟩, _⟩, _⟩, hHfCfg⟩, hHfParamsOk⟩, hHfParamsDisj⟩, _⟩
                   have hHfCfg' := hHfCfg
-                  unfold checkBlocksCFG at hHfCfg'
+                  unfold checkBlocksCFG checkBlocksCFGWith at hHfCfg'
                   simp only [Bool.and_eq_true] at hHfCfg'
                   have hHfNoDupP : listNoDup hf.params.toList = true :=
                     checkFuncSSA_params_nodup_sp hf.params hc.alloc.orderedBlocks.toList hHfCfg'.1.1.2
@@ -2405,15 +2405,15 @@ theorem evalIRProg_refines_svm_exit_static {σ : Type}
   have hValEntry : validateFuncRefinementFull prog.helpers.toList prog.entry
       entryCert.alloc entryCert.inCert entryCert.outCert = true := hValP.1.2
   have hValE' := hValEntry
-  unfold validateFuncRefinementFull at hValE'
+  unfold validateFuncRefinementFull validateFuncRefinementFullWith at hValE'
   simp only [Bool.and_eq_true, List.all_eq_true] at hValE'
   rcases hValE' with ⟨⟨⟨⟨⟨hEParamsLe5, hECert⟩, _⟩, hEBlksEq⟩, hEB0Ok⟩, _⟩
   have hECert' := hECert
-  unfold checkAllocCert at hECert'
+  unfold checkAllocCert checkAllocCertWith at hECert'
   simp only [Bool.and_eq_true, List.all_eq_true] at hECert'
   rcases hECert' with ⟨⟨⟨⟨⟨⟨⟨_, hETotalLe⟩, _⟩, _⟩, hECfg⟩, hEParamsOk⟩, hEParamsDisj⟩, _⟩
   have hECfg' := hECfg
-  unfold checkBlocksCFG at hECfg'
+  unfold checkBlocksCFG checkBlocksCFGWith at hECfg'
   simp only [Bool.and_eq_true] at hECfg'
   have hENoDupIds : listNoDup (entryCert.alloc.orderedBlocks.toList.map (·.id)) = true := hECfg'.1.1.1.2
   have hENoDupP : listNoDup prog.entry.params.toList = true := by
@@ -2437,7 +2437,7 @@ theorem evalIRProg_refines_svm_exit_static {σ : Type}
         simp [List.getElem_zip]
       rw [hBoundsHelpers _ _ hMemZip]
       have hValH := (List.all_eq_true.mp hValP.2) _ hMemZip
-      unfold validateFuncRefinementFull checkAllocCert at hValH
+      unfold validateFuncRefinementFull validateFuncRefinementFullWith checkAllocCert checkAllocCertWith at hValH
       simp only [Bool.and_eq_true] at hValH
       exact of_decide_eq_true hValH.1.1.1.1.2.1.1.1.1.1.1.2
   let eBase := alignedBaseStack prog.entry.stackAllocBytes

@@ -1201,7 +1201,7 @@ private theorem certified_spill_bound {f : Func} {alloc : AllocResult}
     {r : Int16} (hr : getLoc alloc v = .stack r) :
     r.toInt ≤ -(alignedBaseStack f.stackAllocBytes : Int) - 8 := by
   have hcert := hc
-  unfold checkAllocCert at hcert
+  unfold checkAllocCert checkAllocCertWith at hcert
   dsimp only at hcert
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
   have valid (h : vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc v = true) :
@@ -1456,7 +1456,7 @@ theorem return_only_spilled_parameter :
     let f : Func := { witnessFunc with params := #[5], blocks := #[{ id := 0, stmts := #[], term := .ret 5 }] }
     let a : AllocResult := ⟨(∅ : Std.HashMap VReg Loc).insert 5 (.stack (-72)), f.blocks, 72, 1, false⟩
     checkAllocCert f a [] [] = true ∧ getLoc a 5 = .stack (-72) := by
-  simp +decide [checkAllocCert, vregLocValid, getLoc, Term.edges, Term.directUses]
+  simp +decide [checkAllocCert, checkAllocCertWith, vregLocValid, getLoc, Term.edges, Term.directUses]
 
 theorem clock_accepted : checkStackAlloc witnessFunc clockSite (.stackAddr 1 (-40)) = true := by
   decide

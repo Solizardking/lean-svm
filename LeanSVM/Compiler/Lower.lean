@@ -297,6 +297,24 @@ def emit (s : Stmt) : LowerM Unit :=
     let blk := st.blocks[bid]!
     { st with blocks := st.blocks.set! bid { blk with stmts := blk.stmts.push s } }
 
+/-- Runtime form of `emit`: `Array.modify` takes the block out of `st.blocks` before the push, so
+    `stmts` stays uniquely owned and grows in place instead of being copied for every statement.
+    An out-of-bounds `curBlock` keeps the bounds failure of `emit`. -/
+def emitFast (s : Stmt) : LowerM Unit := fun st =>
+  if st.curBlock < st.blocks.size then
+    pure ((), { st with
+      blocks := st.blocks.modify st.curBlock fun blk => { blk with stmts := blk.stmts.push s } })
+  else emit s st
+
+@[csimp] theorem emit_eq_fast : @emit = @emitFast := by
+  funext s st
+  unfold emitFast
+  split
+  · rename_i h
+    simp [emit, modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet, Array.modify,
+      Array.modifyM, Array.setIfInBounds, h]
+  · rfl
+
 def setTerm (t : Term) : LowerM Unit :=
   modify fun st =>
     let bid := st.curBlock

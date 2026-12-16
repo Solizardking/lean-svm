@@ -790,7 +790,7 @@ private theorem checkAllocCert_eq_pure {alloc : AllocResult} {xs : List (VReg ×
             liveBefore.all fun v =>
               blk.params.contains v || (blk.id == 0 && f.params.contains v) || bIn.contains v
         paramsOk && edgesOk && termUsesOk && termR5Ok && stmtsOk := by
-  unfold checkAllocCert
+  unfold checkAllocCert checkAllocCertWith
   simp only [vregLocValid_eq_pure hL, vregLocValid_eq_pure_fn hL, getLoc_eq_pure hL,
     pairwiseDisjointLocs_eq_pure hL, isNonRegLoc, isNonRegLocPure, checkStmtsBackward_eq_pure hL]
   rfl
@@ -878,7 +878,7 @@ theorem validateFuncRefinementFull_eq_pure {alloc : AllocResult} {xs : List (VRe
             | some hf => args.size == hf.params.size
             | none => false
           | _ => true := by
-  unfold validateFuncRefinementFull
+  unfold validateFuncRefinementFull validateFuncRefinementFullWith
   simp only [checkAllocCert_eq_pure hL, vregLocValid_eq_pure_fn hL]
   rfl
 

@@ -850,7 +850,7 @@ theorem checkBlocksCFG_edge_arity (params : Array VReg) (blocks : List Block)
     (blk : Block) (hblk : blk ∈ blocks) (tgt : BlockId) (args : Array VReg)
     (hEdge : (tgt, args) ∈ blk.term.edges) :
     ∃ tb, findBlock? blocks tgt = some tb ∧ tb.params.size = args.size := by
-  unfold checkBlocksCFG at hCfg
+  unfold checkBlocksCFG checkBlocksCFGWith at hCfg
   simp only [Bool.and_eq_true, List.all_eq_true] at hCfg
   have hEdges := (hCfg.2 blk hblk).2 (tgt, args) hEdge
   cases hF : findBlock? blocks tgt with
@@ -3745,7 +3745,7 @@ theorem checkJumpThreadStep_sound {σ : Type} (sys : IRSyscallSem σ) (f f' : Fu
                     (by rw [hTm1]; unfold evalIRTerm; dsimp only; rw [hcond]; rfl)
               | _ => rw [hTm2] at hJT; cases hJT
   have h0Exists : (findBlock? f.blocks.toList 0).isSome = true := by
-    unfold checkBlocksCFG at hCfg1; simp only [Bool.and_eq_true] at hCfg1; exact hCfg1.1.2
+    unfold checkBlocksCFG checkBlocksCFGWith at hCfg1; simp only [Bool.and_eq_true] at hCfg1; exact hCfg1.1.2
   rcases findBlock_zip_corresp f.blocks.toList f'.blocks.toList hLen hIds 0 with
     ⟨hn1, _⟩ | ⟨b01, b02, _, hf01, hf02⟩
   · rw [hn1] at h0Exists; cases h0Exists

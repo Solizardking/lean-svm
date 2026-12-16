@@ -17,6 +17,7 @@ import Examples.Falcon512SigRefine
 import Examples.Falcon512KeccakRefine
 import Examples.Falcon512ShakeRefine
 import Examples.Falcon512SqueezeRefine
+import Examples.Falcon512EntryRefine
 import Examples.FnDsa512Verify
 import Examples.TypedVault
 import Examples.TypedTransferHook

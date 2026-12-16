@@ -36,9 +36,10 @@
   Keccak-f[1600] permutation in `Examples/Falcon512KeccakRefine.lean` (`permute_spec`), and the
   SHAKE256 absorb in `Examples/Falcon512ShakeRefine.lean` (`absorbPhase_spec`), and the
   SHAKE256 squeeze behind HashToPoint in `Examples/Falcon512SqueezeRefine.lean`
-  (`squeeze_spec`).
+  (`squeeze_spec`). The entrypoint composition is under way in
+  `Examples/Falcon512EntryRefine.lean` (`hashPhase_spec`: copy, zero, absorb and squeeze).
 
-  Planned (not yet done): the final composition for the entrypoint.
+  Planned (not yet done): the arithmetic tail and the full entrypoint composition.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

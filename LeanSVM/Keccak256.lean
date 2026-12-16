@@ -205,6 +205,25 @@ def keccakRound (st : State) (rc : Nat) : State :=
     a03 := r03,  a13 := r13, a23 := r23, a33 := r33, a43 := r43,
     a04 := r04,  a14 := r14, a24 := r24, a34 := r34, a44 := r44 }
 
+/-! ### Unfolding lemmas for the strict continuation helpers (used by refinement proofs) -/
+
+theorem forceNat_apply {α : Type} (x : Nat) (k : Nat → α) : forceNat x k = k x := by
+  cases x <;> rfl
+
+theorem forceNat5_apply {α : Type} (x0 x1 x2 x3 x4 : Nat) (k : Nat → Nat → Nat → Nat → Nat → α) :
+    forceNat5 x0 x1 x2 x3 x4 k = k x0 x1 x2 x3 x4 := by
+  simp only [forceNat5, forceNat_apply]
+
+theorem chiRow_apply {α : Type} (b0 b1 b2 b3 b4 : Nat) (k : Nat → Nat → Nat → Nat → Nat → α) :
+    chiRow b0 b1 b2 b3 b4 k =
+      k (b0 ^^^ ((mask64 - b1) &&& b2)) (b1 ^^^ ((mask64 - b2) &&& b3))
+        (b2 ^^^ ((mask64 - b3) &&& b4)) (b3 ^^^ ((mask64 - b4) &&& b0))
+        (b4 ^^^ ((mask64 - b0) &&& b1)) := by
+  simp only [chiRow, forceNat5_apply]
+
+theorem forceState_apply {α : Type} (st : State) (k : State → α) : forceState st k = k st := by
+  cases st; rfl
+
 /-- Run all 24 rounds of `Keccak-f[1600]` strictly (forcing the state between every round). -/
 def runRounds : List Nat → State → State
   | [], st => st

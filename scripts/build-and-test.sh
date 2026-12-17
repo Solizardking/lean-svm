@@ -19,6 +19,7 @@ lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.
 lake exe lean-svm build Examples.PdaReturnData Examples.PdaReturnData.entrypoint -o build/pda_return_data.so --certify
 lake exe lean-svm build Examples.Falcon512Verify Examples.Falcon512Verify.entrypoint -o build/falcon512_verify.so --certify
 lake exe lean-svm build Examples.FnDsa512Verify Examples.FnDsa512Verify.entrypoint -o build/fndsa512_verify.so --certify
+lake exe lean-svm build Examples.PohVerify Examples.PohVerify.entrypoint -o build/poh_verify.so --certify
 
 echo "=== 2a. Generate deterministic LeanSVM.Keccak256 parity vectors (0..=1029) ==="
 lake env lean --run scripts/gen_keccak_vectors.lean > build/keccak_vectors.txt
@@ -52,6 +53,11 @@ lake build falcon-vectors fndsa-vectors
 # Independent source-model inverse transform oracle; not compiled sBPF parity.
 python3 tests/falcon512/intt_oracle.py
 lake env lean --run tests/falcon512/InttParity.lean
+
+echo "=== 2d. Proof of History: vectors from an Agave v4.4.2 slot, pure spec vs Agave's hashes ==="
+python3 -I scripts/gen_poh_vectors.py tests/poh
+git diff --exit-code tests/poh/vectors.json
+lake env lean --run tests/poh/SpecParity.lean 1000
 
 echo "=== 3. Compile hand-rolled #![no_std] Rust baselines (if Solana platform-tools installed) ==="
 SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.cache/solana/v1.58/platform-tools}"

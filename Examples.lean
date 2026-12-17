@@ -20,6 +20,8 @@ import Examples.Falcon512SqueezeRefine
 import Examples.Falcon512EntryRefine
 import Examples.Falcon512EndToEnd
 import Examples.Falcon512Complete
+import Examples.PohVerify
+import Examples.PohVerifyProof
 import Examples.FnDsa512Verify
 import Examples.TypedVault
 import Examples.TypedTransferHook

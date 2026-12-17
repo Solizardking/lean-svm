@@ -2166,6 +2166,57 @@ fn test_falcon512() {
     );
 }
 
+fn test_poh() {
+    let so = load_so("poh_verify.so");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/poh/vectors.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("tests/poh/vectors.json")).expect("json");
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    };
+    let compute_budget: Address = address!("ComputeBudget111111111111111111111111111111");
+    let mut cu_limit = vec![2u8];
+    cu_limit.extend_from_slice(&1_400_000u32.to_le_bytes());
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+    let (mut n, mut acc, mut max_cu) = (0usize, 0usize, 0u64);
+    for v in json["vectors"].as_array().unwrap() {
+        let name = v["name"].as_str().unwrap();
+        let expect = v["expect"].as_bool().unwrap();
+        let data = hex(v["data"].as_str().unwrap());
+        let scr = Address::new_unique();
+        svm.set_account(scr, Account { lamports: 1_000_000_000, data: vec![0u8; 64], owner: program_id, ..Default::default() }).unwrap();
+        let ixs = [
+            Instruction { program_id: compute_budget, accounts: vec![], data: cu_limit.clone() },
+            Instruction { program_id, accounts: vec![AccountMeta::new(scr, false)], data },
+        ];
+        let tx = Transaction::new(&[&payer], Message::new(&ixs, Some(&payer.pubkey())), svm.latest_blockhash());
+        let res = svm.send_transaction(tx);
+        svm.expire_blockhash();
+        match &res {
+            Ok(meta) => {
+                assert!(expect, "PoH vector {name}: accepted, expected reject");
+                max_cu = max_cu.max(meta.compute_units_consumed);
+                let fin = hex(v["final"].as_str().unwrap());
+                assert_eq!(&svm.get_account(&scr).unwrap().data[32..64], &fin[..], "{name}: final hash");
+                acc += 1;
+            }
+            Err(e) => {
+                assert!(!expect, "PoH vector {name}: rejected ({:?}), expected accept", e.err);
+                assert!(format!("{:?}", e.err).contains("Custom(3)"), "{name}: wrong error {:?}", e.err);
+            }
+        }
+        n += 1;
+    }
+    println!(
+        "[PASS] PohVerify    | .so = {:>6} B | {n} vectors from an Agave v4.4.2 slot ({acc} accepted with Agave's hashes, {} tampered rejected) | max CUs = {max_cu}",
+        so.len(), n - acc
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "fndsa512-gen") {
@@ -2174,6 +2225,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "fndsa512") {
         fndsa512::test();
+        return;
+    }
+    if std::env::args().any(|a| a == "poh") {
+        test_poh();
         return;
     }
     if std::env::args().any(|a| a == "falcon512") {
@@ -2197,6 +2252,7 @@ fn main() {
     test_compiler_optimizations();
     test_spl_token_v1_parity();
     test_falcon512();
+    test_poh();
     fndsa512::test();
     bench_vs_rust();
     println!("  ALL 8 FORMALLY VERIFIED LEAN 4 PROGRAMS + HEAD-TO-HEAD RUST BENCHMARKS PASSED!");

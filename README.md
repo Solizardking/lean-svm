@@ -253,6 +253,32 @@ lake exe lean-svm build Examples.FnDsa512Verify Examples.FnDsa512Verify.entrypoi
 cargo run --manifest-path svm-runner/Cargo.toml --release -- fndsa512
 ```
 
+## Proof of History Segment Verification
+
+An on-chain verifier for Solana's **Proof of History**, hashing with `sol_sha256`, proved to accept exactly what a pure spec of Agave's `next_hash` accepts, and run on LiteSVM against a slot built by Agave v4.4.2 itself.
+
+| File | What it is |
+| --- | --- |
+| `Examples/PohVerify.lean` | `PohSpec`: `hashN`, `nextHash` (a tick hashes `num_hashes` times; an entry with transactions hashes `num_hashes − 1` times, saturating, then `sha256(h ‖ mixin)`), `verify` and `final`, following `entry/src/entry.rs` and `entry/src/poh.rs` at v4.4.2. The on-chain program: one program-owned scratch account (64 bytes), instruction data `start[32] ‖ record*` with 80-byte records `num_hashes:u64 ‖ kind:u64 ‖ mixin[32] ‖ hash[32]`. It hashes in place through two `sol_sha256` slice descriptors (no copying of the mixin), succeeds iff every record's hash matches, and leaves the last hash in the scratch account; errors 1 accounts, 2 layout, 3 hash mismatch. Builds with `--certify` to a 2,048-byte ELF (0 unverified peephole rewrites). |
+| `Examples/PohVerifyProof.lean` | The proofs, 140 theorems, audit-clean. |
+| `tests/poh/` | `agave_entries.bin`: 160 entries (64 ticks, 192 legacy and v0 transfers) that Agave v4.4.2's crates built, hashed and serialized (from `lean-solana-client`, provenance there). `scripts/gen_poh_vectors.py` replays that slot from the start hash, checking each computed hash against the one Agave wrote, then emits 58 vectors: 48 runs of transaction entries and 10 tampered copies (one bit of a hash or mixin flipped, `num_hashes + 1`, a record recast as a tick, a wrong start hash). `SpecParity.lean` runs `PohSpec` on them. |
+
+**Proved** (`Examples/PohVerifyProof.lean`, against `SolanaM`, where `sysSha256` is byte-exact FIPS 180-4):
+- `hashLoop_spec`, `eqLoop_spec`, `copyLoop_spec`, `stepEntry_spec`: each loop computes its spec value, writes only the 64-byte scratch block, and never fails.
+- `loop_spec` and `verifyCore_spec`: over `k` records, the program succeeds exactly when `PohSpec.verify` accepts the decoded entries (then the scratch block holds `PohSpec.final`), and fails with error 3 exactly when it rejects.
+- `entrypoint_iff`: once the account and instruction checks pass (proved to only read memory), `entrypoint` succeeds **if and only if** `PohSpec.verify` accepts the start hash and the records of the instruction data. `entrypoint_final` adds the last hash in the scratch account, and that nothing outside its 64 bytes changed. `entrypoint_sound` needs no checks hypothesis.
+- Hypotheses are memory layout only: the scratch data is 8-byte aligned (as the loader lays out account data) and does not wrap; the instruction data does not wrap and does not overlap the scratch block.
+
+**Tested:** the compiled program accepts all 48 Agave segments, leaving Agave's hash in the scratch account, and rejects the 10 tampered ones with error 3 (max 180,625 CU). `PohSpec` gives the same 58 verdicts.
+
+**Not proved or not covered:** the mixin is an input. Computing `hash_signatures` from the transactions on chain, and proving it, is the next step. Ticks of ~12,500 hashes exceed one transaction's compute budget, so the vectors are runs of transaction entries. Nothing below `SolanaM` is proved: these theorems are about the Lean program, not the sBPF bytes.
+
+```bash
+lake exe lean-svm build Examples.PohVerify Examples.PohVerify.entrypoint -o build/poh_verify.so --certify
+cargo run --manifest-path svm-runner/Cargo.toml --release -- poh
+lake env lean --run tests/poh/SpecParity.lean 1000
+```
+
 ## Quick Start
 
 ```bash

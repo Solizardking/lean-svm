@@ -1,5 +1,6 @@
-/- LeanSVM.Verify.OpContractAuto — Opcode specs, trace lifting (`TxStep`/`dispatch_inv`/`dispatch_frame`/
-   `refines_star`/`refines_stutter`), linked CPI (`CalleeTxView`/`LinkedCpiSpec`/`Unsigned`/
+/- LeanSVM.Verify.OpContractAuto — Opcode specs, trace lifting (`TxStep`/`MultiProgTxStep`/
+   `dispatch_inv`/`dispatch_frame`/`refines_star`/`refines_stutter`/`multiProg_refines_star`/
+   `multiProg_preserves_inv`), linked CPI (`CalleeTxView`/`LinkedCpiSpec`/`Unsigned`/
    `ComposedLinkedTxStep`/`composeLinkedStep`), exit lifts (`opContractFwd_exitTrace`..), and witnesses. -/
 import LeanSVM.Verify.CpiChainStepAuto
 import LeanSVM.Verify.ConstructiveTokenOpsAuto
@@ -91,6 +92,42 @@ theorem OpContractFwd.txStep (F : OpContractFwd progId dispatch op) (bounds : Ag
       ∀ k, ¬ F.Foot ms k → (commitTx c ms sg t).acctOrEmpty k = c.acctOrEmpty k :=
   let ⟨t, r, ex, sp, fr⟩ := F.forward bounds hOp enabled
   ⟨t, r, ex ▸ .tx c ms sg ix hCpi linked bounds adm, sp, fr⟩
+/-- Multi-program transaction step indexed by `ι` dispatching `(progId i, dispatch i)` with admission `Adm i`. -/
+inductive MultiProgTxStep {ι : Type} (progId : ι → Pubkey) (dispatch : ι → SvmProgram)
+    (Adm : ι → TxPred) : Chain → Chain → Prop where
+  | step (i : ι) {c c' : Chain} :
+      TxStep (progId i) (dispatch i) (Adm i) c c' → MultiProgTxStep progId dispatch Adm c c'
+theorem multiProg_refines_star {ι Abs : Type} {progId : ι → Pubkey} {dispatch : ι → SvmProgram}
+    {Adm : ι → TxPred} (K : ∀ i op, OpContract (progId i) (dispatch i) op)
+    {R : Chain → Abs → Prop} {AStep : Abs → Abs → Prop}
+    (sim : ∀ i x ms sg ix hCpi linked y a, Adm i x ms sg ix hCpi linked → R x a →
+      (K i (byteArrayRead ix 0)).Spec x ms sg ix hCpi linked y →
+      (∀ k, ¬ (K i (byteArrayRead ix 0)).Foot ms k → y.acctOrEmpty k = x.acctOrEmpty k) →
+      ∃ a', R y a' ∧ Star AStep a a')
+    {c c' : Chain} (trace : Star (MultiProgTxStep progId dispatch Adm) c c') {a : Abs} (start : R c a) :
+    ∃ a', R c' a' ∧ Star AStep a a' := by
+  induction trace with
+  | refl => exact ⟨a, start, .refl a⟩
+  | snoc _ s ih =>
+    obtain ⟨b, rel, path⟩ := ih
+    obtain ⟨i, st⟩ := s
+    obtain ⟨b', rel', seg⟩ := (st.committed (K i)).elim (fun e => e ▸ ⟨b, rel, .refl b⟩)
+      fun ⟨ms, sg, ix, hCpi, linked, adm, sp, fr⟩ => sim i _ ms sg ix hCpi linked _ b adm rel sp fr
+    exact ⟨b', rel', path.trans seg⟩
+theorem multiProg_preserves_inv {ι Abs : Type} {progId : ι → Pubkey} {dispatch : ι → SvmProgram}
+    {Adm : ι → TxPred} (K : ∀ i op, OpContract (progId i) (dispatch i) op)
+    {R : Chain → Abs → Prop} {AStep : Abs → Abs → Prop} {GlobalInv : Abs → Prop}
+    (sim : ∀ i x ms sg ix hCpi linked y a, Adm i x ms sg ix hCpi linked → R x a →
+      (K i (byteArrayRead ix 0)).Spec x ms sg ix hCpi linked y →
+      (∀ k, ¬ (K i (byteArrayRead ix 0)).Foot ms k → y.acctOrEmpty k = x.acctOrEmpty k) →
+      ∃ a', R y a' ∧ Star AStep a a')
+    (pres : ∀ a a', GlobalInv a → AStep a a' → GlobalInv a')
+    {c c' : Chain} (trace : Star (MultiProgTxStep progId dispatch Adm) c c') {a : Abs}
+    (start : R c a) (inv : GlobalInv a) : ∃ a', R c' a' ∧ GlobalInv a' ∧ Star AStep a a' := by
+  obtain ⟨a', rel, path⟩ := multiProg_refines_star K sim trace start
+  have hInv : ∀ {x y}, Star AStep x y → GlobalInv x → GlobalInv y := fun p h => by
+    induction p with | refl => exact h | snoc _ s ih => exact pres _ _ ih s
+  exact ⟨a', rel, hInv path inv, path⟩
 
 /-! ### 3. Linked CPI composition -/
 abbrev calleeTx (m : Memory) (i : CpiInvocation) (p : Pubkey) (h : VerifyCpiHandler) (l : List (List UInt8)) :=
@@ -561,6 +598,98 @@ private theorem unsigned_linked_witness : let dCallee := Pubkey.mk 3 0 0 0
           ((t.readU64 (p + ABI.accDataLenOffset)).toNat == 1) && (t.mem (AccountView.dataPtr p + 0) == 1) &&
           (count (commitTx c0 ms [] t) dK0 == 1)
       | .err _ _ => false) = true := ⟨rfl, by decide, by decide +kernel⟩
+
+private def uCallerContract (callerId : Pubkey) (op : UInt8) : OpContract callerId uCaller op where
+  Enabled := fun _ _ _ ix _ _ => 0 < ix.size
+  Foot := fun ms k => metaIsWritable ms k = true
+  Spec := fun c ms sg ix hCpi linked y => y = executeChainTxnWithLinkedCpi c callerId uCaller ms sg ix hCpi linked
+  sound _ _ run := by simp only [executeChainTxnWithLinkedCpi, run]
+  frame _ _ _ k out := by
+    simp only [Chain.acctOrEmpty, commitTx_not_writable_eq _ _ _ _ (Bool.eq_false_iff.mpr out)]
+private theorem multiProg_counter_caller_test :
+    let dCallee := Pubkey.mk 3 0 0 0
+    let dCaller := Pubkey.mk 4 0 0 0
+    let c0 := chainOf [⟨dK0, dCallee, 1, ⟨#[0]⟩, false⟩, ⟨dK1, dCaller, 1, ⟨#[7]⟩, false⟩,
+      ⟨dCallee, Pubkey.zero, 1, .empty, true⟩]
+    let msU := [⟨dK0, true⟩, ⟨dK1, false⟩, ⟨dCallee, false⟩]
+    let hCpi := calleeLinkedProgramCpiHandler dCallee counter defaultCpiHandler
+    let linked := [pubkeyToBytes dCallee]
+    let progId : Bool → Pubkey := fun b => bif b then dCaller else dCallee
+    let disp : Bool → SvmProgram := fun b => bif b then uCaller else counter
+    let Adm : Bool → TxPred := fun b c ms sg ix hC l =>
+      bif b then c = c0 ∧ ms = msU ∧ sg = [] ∧ ix = ⟨#[0]⟩ ∧ hC = hCpi ∧ l = linked
+      else ms.head?.map TxAccMeta.key = some dK0
+    let AStep : ((UInt8 × UInt8) × Bool) → ((UInt8 × UInt8) × Bool) → Prop := fun p q =>
+      (p.2 = false ∧ q = ((p.1.1 + 1, p.1.2), false)) ∨ (p.2 = false ∧ q = (p.1, true)) ∨
+        (p.2 = true ∧ q = ((p.1.1 + 1, p.1.2), false))
+    let R : Chain → ((UInt8 × UInt8) × Bool) → Prop := fun y p => p = ((count y dK0, count y dK1), false)
+    let GlobalInv : ((UInt8 × UInt8) × Bool) → Prop := fun p => p.1.2 = 7
+    ∃ c2 c3, c3 = c2 ∧ count c3 dK0 = 2 ∧ count c3 dK1 = 7 ∧ Star (MultiProgTxStep progId disp Adm) c0 c3 ∧
+      (∃ a2, R c2 a2 ∧ Star AStep ((0, 7), false) a2) ∧
+      (∃ a', R c3 a' ∧ GlobalInv a' ∧ Star AStep ((0, 7), false) a') := by
+  intro dCallee dCaller c0 msU hCpi linked progId disp Adm AStep R GlobalInv
+  let c1 := executeChainTxnWithLinkedCpi c0 dCaller uCaller msU [] ⟨#[0]⟩ hCpi linked
+  let K : ∀ b op, OpContract (progId b) (disp b) op := fun b op =>
+    match b with | false => (counterContract dCallee op).toOpContract | true => uCallerContract dCaller op
+  have hB0 : AgaveTxBounds c0 msU [] ⟨#[0]⟩ := ⟨by decide, fun m hm =>
+    (List.mem_cons.mp hm).elim (· ▸ by decide) fun hm =>
+      (List.mem_cons.mp hm).elim (· ▸ by decide) fun hm => List.mem_singleton.mp hm ▸ by decide, by decide⟩
+  have hC1 : (count c1 dK0 == 1 && (c1.acctOrEmpty dK0).data.size == 1 &&
+      (c1.acctOrEmpty dK1).data.size == 1) = true := by decide +kernel
+  have hSz10 : (c1.acctOrEmpty dK0).data.size = 1 :=
+    beq_iff_eq.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hC1).1).2
+  have hSz11 : (c1.acctOrEmpty dK1).data.size = 1 := beq_iff_eq.mp (Bool.and_eq_true_iff.mp hC1).2
+  have hCnt1 : count c1 dK0 = 1 := beq_iff_eq.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hC1).1).1
+  have hS1 := demoSetup dCallee c1 ⟨#[0]⟩ hSz10 hSz11 (by decide)
+  obtain ⟨t2, _, hSt2, hSp2, hFr2⟩ := (counterContract dCallee 0).txStep (hCpi := defaultCpiHandler)
+    (linked := []) (Adm := Adm false) hS1.bounds rfl rfl
+    ⟨rfl, ⟨by decide, ⟨dK0, true⟩, [⟨dK1, true⟩], rfl, rfl, hSz10 ▸ Nat.zero_lt_one⟩⟩
+  let c2 := commitTx c1 dMs [] t2
+  have hS2 := demoSetup dCallee c2 ⟨#[1]⟩ ((hSp2 dK0 rfl).1.size.trans hSz10)
+    ((congrArg (·.data.size) (hFr2 dK1 fun h => absurd (Option.some.inj h) (by decide))).trans hSz11) (by decide)
+  let c3 := executeChainTxnWithLinkedCpi c2 dCallee counter dMs [] ⟨#[1]⟩ defaultCpiHandler []
+  have hEq3 : c3 = c2 :=
+    match hR : counter ACC_MEM_LO (serializeTxWithLinkedCpi c2 dMs [] ⟨#[1]⟩ dCallee defaultCpiHandler []) with
+    | .ok () _ => absurd hR (counter_rejects hS2.bounds (by decide))
+    | .err _ _ => by simp only [c3, executeChainTxnWithLinkedCpi, hR]
+  have hPre : Star (MultiProgTxStep progId disp Adm) c0 c2 :=
+    ((Star.refl c0).snoc (.step true (.tx c0 msU [] ⟨#[0]⟩ hCpi linked hB0 ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩))).snoc
+      (.step false hSt2)
+  have hTrace : Star (MultiProgTxStep progId disp Adm) c0 c3 :=
+    hPre.snoc (.step false (.tx c2 dMs [] ⟨#[1]⟩ defaultCpiHandler [] hS2.bounds rfl))
+  have sim : ∀ b x ms sg ix hC l y a, Adm b x ms sg ix hC l → R x a →
+      (K b (byteArrayRead ix 0)).Spec x ms sg ix hC l y →
+      (∀ k, ¬ (K b (byteArrayRead ix 0)).Foot ms k → y.acctOrEmpty k = x.acctOrEmpty k) →
+      ∃ a', R y a' ∧ Star AStep a a' := by
+    intro b x ms sg ix hC l y a adm rel sp fr
+    cases b with
+    | false =>
+      have hK1 : count y dK1 = count x dK1 :=
+        congrArg (fun z : ChainAcct => byteArrayRead z.data 0)
+          (fr dK1 fun h => absurd (Option.some.inj (h.symm.trans adm)) (by decide))
+      exact ⟨((count y dK0, count y dK1), false), rfl,
+        Star.single (.inl ⟨congrArg Prod.snd rel, by rw [rel, (sp dK0 adm).2, hK1]⟩)⟩
+    | true =>
+      obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := adm
+      have hK1 : count y dK1 = count c0 dK1 :=
+        congrArg (fun z : ChainAcct => byteArrayRead z.data 0) (fr dK1 fun h => by
+          simp only [K, uCallerContract, metaIsWritable] at h
+          exact absurd h (by decide))
+      have hY : y = c1 := sp
+      exact ⟨((count y dK0, count y dK1), false), rfl,
+        (Star.single (R := AStep) (b := ((count c0 dK0, count c0 dK1), true))
+          (.inr (.inl ⟨congrArg Prod.snd rel, by rw [rel]⟩))).trans
+          (Star.single (R := AStep) (.inr (.inr ⟨rfl, by
+            rw [hK1, hY, hCnt1]
+            rfl⟩)))⟩
+  obtain ⟨a2, hR2, hPath2⟩ := multiProg_refines_star K sim hPre rfl
+  obtain ⟨a', hR3, hInv3, hPath3⟩ := multiProg_preserves_inv K sim (GlobalInv := GlobalInv)
+    (fun _ _ hInv hSt => hSt.elim (fun h => h.2 ▸ hInv) (fun h => h.elim (fun h => h.2 ▸ hInv) (fun h => h.2 ▸ hInv)))
+    hTrace rfl rfl
+  have hCnt2 : count c2 dK0 = 2 := (hSp2 dK0 rfl).2.trans (congrArg (· + 1) hCnt1)
+  have hCnt31 : count c3 dK1 = 7 := (congrArg (Prod.snd ∘ Prod.fst) hR3).symm.trans hInv3
+  exact ⟨c2, c3, hEq3, (congrArg (count · dK0) hEq3).trans hCnt2,
+    hCnt31, hTrace, ⟨a2, hR2, hPath2⟩, ⟨a', hR3, hInv3, hPath3⟩⟩
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "LeanSVM.Verify.OpContractAuto.")

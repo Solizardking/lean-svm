@@ -9,7 +9,7 @@ instruction-layout checks. `verifyCore_sound` proves that when it succeeds, the 
 `entrypoint_sound` carries this to the whole entrypoint.
 
 This is the soundness direction: the program accepts only what the spec accepts. The converse
-(every spec-valid signature is accepted on-chain) is not proved here.
+and the combined `entrypoint_iff` are in `Examples/Falcon512Complete.lean`.
 -/
 
 namespace Examples.Falcon512EndToEnd

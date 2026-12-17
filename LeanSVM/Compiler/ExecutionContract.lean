@@ -52,6 +52,11 @@ structure RuntimeInputContract (x : Input) (s : SvmState) : Prop where
     ∀ sym : String, sym ∉ supportedHostSyscalls →
       ∀ args mem md, solanaSyscallSem.call sym args mem md = none
   cpiBaselineNone : x.hostState.cpiBaselineMem = none
+  callerOrigLensValid :
+    ∃ specs ixLen, ValidSerializedInput s x.ptr specs ixLen ∧
+      ∀ (k : Nat) (hk : k < specs.length), (specs[k]'hk).isDup = false →
+        (x.hostState.callerSlotOrigDataLens (accPtr x.ptr specs k)).getD (specs[k]'hk).dataLen =
+          (specs[k]'hk).dataLen
 
 /-- Every input satisfying `RuntimeInputContract` has an 8-byte aligned input pointer. -/
 theorem RuntimeInputContract.ptr_aligned {x : Input} {s : SvmState}
@@ -156,6 +161,15 @@ theorem serializeTxWithCpiSp_valid_input
     (s2 := serializeTxWithCpiSp c metas signers ix progId cpi initSp) rfl
     (serializeTx_valid_input c metas signers ix progId hMaxAccs hDataSmall hNoWrap)
 
+private theorem callerOrigLens_of_serialize {s : SvmState} {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s ACC_MEM_LO accs ixLen)
+    (hLens : s.callerSlotOrigDataLens = origDataLensOfSpecs ACC_MEM_LO accs) :
+    ∀ (k : Nat) (hk : k < accs.length), (accs[k]'hk).isDup = false →
+      (s.callerSlotOrigDataLens (accPtr ACC_MEM_LO accs k)).getD (accs[k]'hk).dataLen =
+        (accs[k]'hk).dataLen := fun _ hk hNd => by
+  rw [hLens, hv.origDataLensOfSpecs_accPtr hk hNd]
+  rfl
+
 /-- Any Agave-serialized transaction from `serializeTxWithCpiSp` with an admissible initial stack
     pointer `initSp` satisfies `RuntimeInputContract`. -/
 theorem RuntimeInputContract.of_serializeTxWithCpiSp
@@ -174,18 +188,19 @@ theorem RuntimeInputContract.of_serializeTxWithCpiSp
     let s := serializeTxWithCpiSp c metas signers ix progId cpi initSp
     RuntimeInputContract (Input.ofSvmState ACC_MEM_LO s s.stackSp rodataBase privateRegion) s := by
   intro s
+  have hv := serializeTxWithCpiSp_valid_input c metas signers ix progId cpi initSp
+    hMaxAccs hDataSmall hNoWrap
   refine
     { inputRep := InputRep.ofSvmState ACC_MEM_LO s rodataBase privateRegion
       ptrEq := rfl
-      serializedValid :=
-        ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size,
-          serializeTxWithCpiSp_valid_input c metas signers ix progId cpi initSp
-            hMaxAccs hDataSmall hNoWrap⟩
+      serializedValid := ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size, hv⟩
       stackGeometry := hSp
       observableAccounts := hPriv
       cleanReturnData := ⟨rfl, rfl, rfl⟩
       supportedHostOps := solanaSyscallSem_unsupported_none
-      cpiBaselineNone := rfl }
+      cpiBaselineNone := rfl
+      callerOrigLensValid := ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size, hv,
+        callerOrigLens_of_serialize hv rfl⟩ }
 
 /-- Any Agave-serialized transaction from `serializeTx` satisfies `RuntimeInputContract` whenever
     the compiler's private scratch region stays strictly below `ACC_MEM_LO`. -/
@@ -202,20 +217,54 @@ theorem RuntimeInputContract.of_serializeTx
     let s := serializeTx c metas signers ix progId
     RuntimeInputContract (Input.ofSvmState ACC_MEM_LO s s.stackSp rodataBase privateRegion) s := by
   intro s
+  have hv := serializeTx_valid_input c metas signers ix progId hMaxAccs hDataSmall hNoWrap
   refine
     { inputRep := InputRep.ofSvmState ACC_MEM_LO s rodataBase privateRegion
       ptrEq := rfl
-      serializedValid :=
-        ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size,
-          serializeTx_valid_input c metas signers ix progId hMaxAccs hDataSmall hNoWrap⟩
+      serializedValid := ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size, hv⟩
       stackGeometry := ?_
       observableAccounts := hPriv
       cleanReturnData := ⟨rfl, rfl, rfl⟩
       supportedHostOps := solanaSyscallSem_unsupported_none
-      cpiBaselineNone := rfl }
+      cpiBaselineNone := rfl
+      callerOrigLensValid := ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size, hv,
+        callerOrigLens_of_serialize hv rfl⟩ }
   have hSp : s.stackSp = STACK_MEM_HI := rfl
   rw [hSp]
   decide
+
+/-- Updating `cpiReturnDataHandler` on an initial transaction state preserves `RuntimeInputContract`. -/
+theorem RuntimeInputContract.with_cpiReturnDataHandler {x : Input} {s : SvmState}
+    (h : RuntimeInputContract x s)
+    (retH : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)) :
+    let s' := { s with cpiReturnDataHandler := retH }
+    let x' := { x with hostState := s'.toMeta }
+    RuntimeInputContract x' s' := by
+  intro s' x'
+  obtain ⟨specs, ixLen, hv⟩ := h.serializedValid
+  obtain ⟨specsO, ixLenO, hvO, hOrigO⟩ := h.callerOrigLensValid
+  have hv' := validSerializedInput_of_mem_eq (s1 := s) (s2 := s') rfl hv
+  have hvO' := validSerializedInput_of_mem_eq (s1 := s) (s2 := s') rfl hvO
+  refine
+    { inputRep := ⟨h.inputRep.1, h.inputRep.2.1, rfl⟩
+      ptrEq := h.ptrEq
+      serializedValid := ⟨specs, ixLen, hv'⟩
+      stackGeometry := h.stackGeometry
+      observableAccounts := h.observableAccounts
+      cleanReturnData := h.cleanReturnData
+      supportedHostOps := h.supportedHostOps
+      cpiBaselineNone := by
+        have hEq : x'.hostState.cpiBaselineMem = x.hostState.cpiBaselineMem := by
+          change s.cpiBaselineMem = x.hostState.cpiBaselineMem
+          exact congrArg SvmMeta.cpiBaselineMem h.inputRep.2.2.symm
+        rw [hEq]
+        exact h.cpiBaselineNone
+      callerOrigLensValid := ⟨specsO, ixLenO, hvO', fun k hk hNd => by
+        have hEq : x'.hostState.callerSlotOrigDataLens = x.hostState.callerSlotOrigDataLens := by
+          change s.callerSlotOrigDataLens = x.hostState.callerSlotOrigDataLens
+          exact congrArg SvmMeta.callerSlotOrigDataLens h.inputRep.2.2.symm
+        rw [hEq]
+        exact hOrigO k hk hNd⟩ }
 
 /-! ## 2. Three-Way `ExecutionOutcome` & `SourceCorrespondenceOn` -/
 

@@ -25,9 +25,15 @@ def CpiInputsVisible (priv : Ptr → Prop) (m₁ m₂ : Memory) (inv : CpiInvoca
       cpiCalleeIsWritable m₁ inv idx cs.info = cpiCalleeIsWritable m₂ inv idx cs.info ∧
       SpanVis priv cs.info.ownerPtr 32 ∧ SpanVis priv cs.info.lamportsPtr 8 ∧
       SpanVis priv cs.info.dataPtr cs.info.dataLen.toNat))
-def HostRespectsPrivate (priv : Ptr → Prop) (h : CpiHandler) : Prop :=
+def CpiHandlerRespectsPrivate (priv : Ptr → Prop) (h : CpiHandler) : Prop :=
   ∀ m₁ m₂ inv, MemAgreeOutside priv m₁ m₂ → CpiInputsVisible priv m₁ m₂ inv →
     (h m₁ inv).1 = (h m₂ inv).1 ∧ MemAgreeOutside priv (h m₁ inv).2 (h m₂ inv).2
+def ReturnDataRespectsPrivate (priv : Ptr → Prop) (r : CpiReturnDataHandler) : Prop :=
+  ∀ m₁ m₂ inv, MemAgreeOutside priv m₁ m₂ → CpiInputsVisible priv m₁ m₂ inv →
+    r m₁ inv = r m₂ inv
+structure HostRespectsPrivate (priv : Ptr → Prop) (h : CpiHandler) (r : CpiReturnDataHandler) : Prop where
+  cpi : CpiHandlerRespectsPrivate priv h
+  retData : ReturnDataRespectsPrivate priv r
 
 theorem vsh {priv : Ptr → Prop} {p : UInt64} {n : Nat} (k : UInt64) (len : Nat) (h : SpanVis priv p n)
     (hb : k.toNat + len ≤ n := by decide) : SpanVis priv (p + k) len := fun off ho =>
@@ -290,7 +296,9 @@ private theorem splXfer {priv : Ptr → Prop} {m₁ m₂ : Memory} {inv : CpiInv
   rw [← hSL', ← hDL']
   exact ⟨rfl, wrU64 _ _ (wrU64 _ _ hm2)⟩
 
-theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsPrivate priv defaultCpiHandler := by
+theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) :
+    HostRespectsPrivate priv defaultCpiHandler (fun _ _ => none) := by
+  refine ⟨?_, fun _ _ _ _ _ => rfl⟩
   intro m₁ m₂ inv hm ⟨hP, hD, hMP, hMK, hI, hS⟩
   unfold defaultCpiHandler
   rw [← eqResolveDefaultCpiInfos hm hMP hMK (fun info hi => (hI 0 info hi).2.2.1)
@@ -493,6 +501,13 @@ theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsP
               split
               · exact wrU64 _ _ (wrU32 _ _ (wrZero _ 93 (wrU64 _ _ hm2)))
               · exact wrZero _ 93 (wrU64 _ _ hm2)
+
+/-- Any real return-data handler reading `inv.progKeyPtr` respects `priv` via `CpiInputsVisible`. -/
+theorem progKeyReturnData_respects_private (priv : Ptr → Prop) (payload : List UInt8) :
+    ReturnDataRespectsPrivate priv (fun mem inv => some (memReadBytes mem inv.progKeyPtr 32, payload)) :=
+  fun _ _ _ hm hVis => by
+    dsimp only
+    rw [eqReadBytes hm hVis.1]
 
 end LeanSVM.Compiler.RuntimeCpiPrivacy
 

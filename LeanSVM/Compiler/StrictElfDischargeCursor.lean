@@ -71,7 +71,7 @@ structure FullCursorReplayCertificate where
     RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
     x.privateRegion = cursorSpillPriv optReplay.optProg cursorBundle.frame machineReplay x.initStackSp →
     HostRespectsPrivate (cursorSpillPriv optReplay.optProg cursorBundle.frame machineReplay x.initStackSp)
-      x.hostState.cpiHandler →
+      x.hostState.cpiHandler x.hostState.cpiReturnDataHandler →
     HostSafePriv optReplay.optProg machineReplay.entryReplay.fc (machineReplay.helperReplays.map (·.fc))
       (cursorSpillPriv optReplay.optProg cursorBundle.frame machineReplay x.initStackSp) x
 
@@ -84,7 +84,7 @@ structure CursorRuntimeInput (c : FullCursorReplayCertificate) (x : Input) (s : 
   rodata : RodataMirror x.initMem x.rodataBase c.optReplay.optProg.rodata
   roBound : x.rodataBase.toNat + c.optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat
   cpiPriv : HostRespectsPrivate (cursorSpillPriv c.optReplay.optProg c.cursorBundle.frame c.machineReplay
-    x.initStackSp) x.hostState.cpiHandler
+    x.initStackSp) x.hostState.cpiHandler x.hostState.cpiReturnDataHandler
 
 namespace FullCursorReplayCertificate
 def toLowerEvidence (c : FullCursorReplayCertificate) : LowerEvidence :=

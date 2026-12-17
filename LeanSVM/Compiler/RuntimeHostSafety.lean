@@ -20,13 +20,12 @@ abbrev HostRespectsPrivate := RuntimeCpiPrivacy.HostRespectsPrivate
 abbrev cpiProp (env : Host) (m : Memory) (inv : CpiInvocation) : Memory := (env.cpiHandler m inv).2
 private abbrev pOf (env : Host) (m₁ m₂ : Memory) (a : Args) : Memory := cpiProp env m₂ (invocation m₁ env a)
 structure HostMemoryContract (priv : Ptr → Prop) (env : Host) (a : Args) (m₁ m₂ : Memory) : Prop where
-  handler : HostRespectsPrivate priv env.cpiHandler
+  handler : HostRespectsPrivate priv env.cpiHandler env.cpiReturnDataHandler
   baselineNone : env.cpiBaselineMem = none
   invEq : invocation m₁ env a = invocation m₂ env a
   inputsVisible : CpiInputsVisible priv m₁ m₂ (invocation m₁ env a)
   privValidEq : cpiPrivilegesValid m₁ (invocation m₁ env a) = cpiPrivilegesValid m₂ (invocation m₁ env a)
   infosValidEq : cpiAccountInfosValid m₁ (invocation m₁ env a) = cpiAccountInfosValid m₂ (invocation m₁ env a)
-  retDataEq : env.cpiReturnDataHandler m₁ (invocation m₁ env a) = env.cpiReturnDataHandler m₂ (invocation m₁ env a)
   committedEq : cpiCommittedWritebackOk m₁ (pOf env m₁ m₁ a) (invocation m₁ env a) =
     cpiCommittedWritebackOk m₂ (pOf env m₁ m₂ a) (invocation m₁ env a)
   dataLensEq : cpiDataLensValid m₁ (pOf env m₁ m₁ a) (invocation m₁ env a) (cpiActiveInfos m₁ (invocation m₁ env a)) =
@@ -651,7 +650,7 @@ theorem invokeSigned_spillFrame_sub (S F priv : Ptr → Prop) (hS : ∀ a, S a �
   let inv := invocation irMem env a
   let p1 := cpiProp env irMem inv
   let p2 := cpiProp env machMem inv
-  obtain ⟨hRc, hProp⟩ := hc.handler irMem machMem inv hAgPriv hc.inputsVisible
+  obtain ⟨hRc, hProp⟩ := hc.handler.cpi irMem machMem inv hAgPriv hc.inputsVisible
   have hR1 : CpiReady irMem p1 env a := by
     have hC := hCall
     simp only [solanaSyscallSem] at hC
@@ -688,7 +687,9 @@ theorem invokeSigned_spillFrame_sub (S F priv : Ptr → Prop) (hS : ∀ a, S a �
   have hInvEq := hc.invEq
   have ⟨h1, h2, hObs⟩ := invoke_calls_agree (fun _ => priv) (dummyIn priv irMem env) irMem machMem p1 p2 env a
     hR1 hR2 hAgPriv hProp hInvEq (hInvEq ▸ hc.windowsEq) (hInvEq ▸ hc.dataIncEq)
-    (by simp only [cpiReturn, ← hInvEq, hc.retDataEq])
+    (by
+      simp only [cpiReturn, ← hInvEq]
+      rw [hc.handler.retData irMem machMem (invocation irMem env a) hAgPriv hc.inputsVisible])
   dsimp only at h1 h2 hObs
   rw [h1] at hCall
   cases hCall
@@ -719,11 +720,12 @@ theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (i
   invokeSigned_spillFrame_sub priv priv priv (fun _ h => h) (fun _ h => h)
     a env irMem machMem rv mem' env' hAgree hc
 /-! ### 4. `defaultCpiHandler_respects_private`, Negative Privacy & `reach_host_spillFrame` -/
-theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsPrivate priv defaultCpiHandler :=
+theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) :
+    HostRespectsPrivate priv defaultCpiHandler (fun _ _ => none) :=
   RuntimeCpiPrivacy.defaultCpiHandler_respects_private priv
 theorem arbitrary_cpi_not_private :
     ¬ LowerEffects.Respects (fun a => a = 99) "sol_invoke_signed_c" ∧
-    ¬ HostRespectsPrivate (fun a => a = 99) inspectingHost.cpiHandler := by
+    ¬ HostRespectsPrivate (fun a => a = 99) inspectingHost.cpiHandler inspectingHost.cpiReturnDataHandler := by
   refine ⟨invoke_does_not_respect_arbitrary_privacy, fun hResp => ?_⟩
   have hVis : CpiInputsVisible (fun a => a = 99) zeroMemory privateByteMemory
       (invocation zeroMemory inspectingHost emptyCpiArgs) := by
@@ -742,60 +744,56 @@ theorem arbitrary_cpi_not_private :
     · intro _ hcs
       simp [invocation, decodeCpiInvocation, emptyCpiArgs, decodeCpiCallerSlots,
         zeroMemory, memReadU64, memReadU32] at hcs
-  have hEq := (hResp zeroMemory privateByteMemory _ cpi_private_inputs_agree.1 hVis).1
+  have hEq := (hResp.cpi zeroMemory privateByteMemory _ cpi_private_inputs_agree.1 hVis).1
   simp [inspectingHost, zeroMemory, privateByteMemory] at hEq
+private abbrev HashArgsSafe (priv : Ptr → Prop) (a : Args) (env : Host) (irMem : Memory) : Prop :=
+  ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
+    a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
 /-- Argument-level privacy and buffer separation contract covering all 17 `supportedHostSyscalls`. -/
 def SyscallArgsSafe (priv : Ptr → Prop) (sym : String) (a : Args) (env : Host) (irMem machMem : Memory) : Prop :=
-  if sym = "sol_log_" then BytesVisible priv a.1 a.2.1.toNat
-  else if sym = "sol_log_64_" then True
-  else if sym = "sol_log_compute_units_" then True
-  else if sym = "sol_memcpy_" then a.2.2.1 ≠ 0 →
+  match sym with
+  | "sol_log_" => BytesVisible priv a.1 a.2.1.toNat
+  | "sol_log_64_" | "sol_log_compute_units_" => True
+  | "sol_memcpy_" => a.2.2.1 ≠ 0 →
       (a.1.toNat + a.2.2.1.toNat ≤ a.2.1.toNat ∨ a.2.1.toNat + a.2.2.1.toNat ≤ a.1.toNat) →
       BytesVisible priv a.2.1 a.2.2.1.toNat ∧
       a.1.toNat + a.2.2.1.toNat ≤ 2 ^ 64 ∧ BufferSeparated a.1 a.2.2.1.toNat priv
-  else if sym = "sol_memset_" then ∀ addr, priv addr → ¬ MemsetWrites a.1 a.2.2.1 addr
-  else if sym = "sol_memcmp_" then a.2.2.2.1.toNat % 4 = 0 →
+  | "sol_memset_" => ∀ addr, priv addr → ¬ MemsetWrites a.1 a.2.2.1 addr
+  | "sol_memcmp_" => a.2.2.2.1.toNat % 4 = 0 →
       BytesVisible priv a.1 a.2.2.1.toNat ∧ BytesVisible priv a.2.1 a.2.2.1.toNat ∧
       BufferSeparated a.2.2.2.1 4 priv
-  else if sym = "sol_sha256" then
-      ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
-      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
-  else if sym = "sol_keccak256" then
-      ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
-      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
-  else if sym = "sol_blake3" then
-      ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
-      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
-  else if sym = "sol_secp256k1_recover" then a.1 ≠ 0 → a.2.2.1 ≠ 0 → a.2.2.2.1 ≠ 0 → a.2.1 ≤ 3 →
+  | "sol_sha256" | "sol_keccak256" | "sol_blake3" => HashArgsSafe priv a env irMem
+  | "sol_secp256k1_recover" => a.1 ≠ 0 → a.2.2.1 ≠ 0 → a.2.2.2.1 ≠ 0 → a.2.1 ≤ 3 →
       BytesVisible priv a.1 32 ∧ BytesVisible priv a.2.2.1 64 ∧
       a.2.2.2.1.toNat + 64 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 64 priv
-  else if sym = "sol_get_clock_sysvar" then a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
+  | "sol_get_clock_sysvar" => a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
       a.1.toNat + 40 ≤ 2 ^ 64 ∧ BufferSeparated a.1 40 priv
-  else if sym = "sol_get_rent_sysvar" then a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
+  | "sol_get_rent_sysvar" => a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
       a.1.toNat + 24 ≤ 2 ^ 64 ∧ BufferSeparated a.1 24 priv
-  else if sym = "sol_set_return_data" then a.2.1 ≤ MAX_RETURN_DATA → (a.2.1 = 0 ∨ a.1 ≠ 0) →
+  | "sol_set_return_data" => a.2.1 ≤ MAX_RETURN_DATA → (a.2.1 = 0 ∨ a.1 ≠ 0) →
       BytesVisible priv a.1 a.2.1.toNat
-  else if sym = "sol_get_return_data" then 0 < min a.2.1.toNat env.returnData.length →
+  | "sol_get_return_data" => 0 < min a.2.1.toNat env.returnData.length →
       a.1.toNat + min a.2.1.toNat env.returnData.length ≤ 2 ^ 64 ∧
       BufferSeparated a.1 (min a.2.1.toNat env.returnData.length) priv ∧
       a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
-  else if sym = "sol_create_program_address" then
+  | "sol_create_program_address" =>
       (a.2.2.1 == 0 || a.2.1 > MAX_PDA_SEEDS || (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0))) = false →
       decodeSignerSeedGroup irMem a.1 a.2.1.toNat = decodeSignerSeedGroup machMem a.1 a.2.1.toNat ∧
       BytesVisible priv a.2.2.1 32 ∧
       (a.2.2.2.1 ≠ 0 → a.2.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 32 priv)
-  else if sym = "sol_try_find_program_address" then
+  | "sol_try_find_program_address" =>
       (a.2.2.1 == 0 || a.2.1 > MAX_PDA_SEEDS || (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0))) = false →
       decodeSignerSeedGroup irMem a.1 a.2.1.toNat = decodeSignerSeedGroup machMem a.1 a.2.1.toNat ∧
       BytesVisible priv a.2.2.1 32 ∧ a.2.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 32 priv ∧
       ¬ priv a.2.2.2.2
-  else if sym = "sol_invoke_signed_c" then HostMemoryContract priv env a irMem machMem
-  else False
+  | "sol_invoke_signed_c" => HostMemoryContract priv env a irMem machMem
+  | _ => False
 /-- Syscall-argument safety predicate over `Reach` parameterized by any privacy predicate `priv`. -/
 abbrev HostSafePriv (p : Program) (ec : FuncCert) (hs : List FuncCert) (priv : Ptr → Prop) (x : Input) : Prop :=
   ∀ f fc d saved dst sym args ss ir env,
     Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
-    ∀ machMem, MemAgreeOutside priv ir.mem machMem → HostRespectsPrivate priv env.cpiHandler →
+    ∀ machMem, MemAgreeOutside priv ir.mem machMem →
+      HostRespectsPrivate priv env.cpiHandler env.cpiReturnDataHandler →
       SyscallArgsSafe priv sym (evalCallArgs ir args) env ir.mem machMem
 private theorem bytesVisible_mono {S P : Ptr → Prop} (hSub : ∀ a, S a → P a) :
     ∀ {p n}, BytesVisible P p n → BytesVisible S p n
@@ -810,117 +808,63 @@ private theorem slicesVisible_mono {S P : Ptr → Prop} (hSub : ∀ a, S a → P
 private theorem bufSep_mono {F P : Ptr → Prop} (hSub : ∀ a, F a → P a) {p n}
     (hSep : BufferSeparated p n P) : BufferSeparated p n F :=
   fun a ha hf => hSep a ha (hSub a hf)
+private theorem hashArgs_mono {S F priv : Ptr → Prop} {a : Args} {env : Host} {irMem : Memory}
+    (hSub : ∀ a, S a → priv a) (hF : ∀ a, F a → priv a) (hs : HashArgsSafe priv a env irMem)
+    (hv : ShaValid a.1 a.2.1 a.2.2.1) :
+    SlicesVisible S (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 F :=
+  ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩
 /-- Polymorphic M12 `HostSafe` discharge over any privacy predicate `priv` across all 17 syscalls. -/
 theorem reach_host_spillFrame_priv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
     {priv : Ptr → Prop} (hPriv : x.privateRegion = priv)
-    (hResp : HostRespectsPrivate priv x.hostState.cpiHandler) (hSafe : HostSafePriv p ec hs priv x) :
+    (hResp : HostRespectsPrivate priv x.hostState.cpiHandler x.hostState.cpiReturnDataHandler)
+    (hSafe : HostSafePriv p ec hs priv x) :
     HostSafe p ec hs x := by
   intro f fc d saved dst sym args ss D ir env hr hAct hDPriv mem rv mem' env' hAg
   have hSub : ∀ a, D a → priv a := hPriv ▸ hDPriv
   have hF : ∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → priv a := fun a ha => hSub a (hAct a ha)
   have hAgPriv : MemAgreeOutside priv ir.mem mem := fun a hNP => hAg a fun h => hNP (hSub a h)
-  have hs := hSafe f fc d saved dst sym args ss ir env hr.toReach mem hAgPriv
-    ((reach_host_handlers hr.toReach).1 ▸ hResp)
-  unfold SyscallArgsSafe at hs
-  by_cases h1 : sym = "sol_log_"
-  · subst h1
-    simp only [↓reduceIte] at hs
-    exact log_spillFrame _ _ _ _ _ _ _ _ _ hAg (bytesVisible_mono hSub hs)
-  simp only [h1, ↓reduceIte] at hs
-  by_cases h2 : sym = "sol_log_64_"
-  · subst h2
-    exact log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg
-  simp only [h2, ↓reduceIte] at hs
-  by_cases h3 : sym = "sol_log_compute_units_"
-  · subst h3
-    exact logCu_spillFrame _ _ _ _ _ _ _ _ _ hAg
-  simp only [h3, ↓reduceIte] at hs
-  by_cases h4 : sym = "sol_memcpy_"
-  · subst h4
-    simp only [↓reduceIte] at hs
-    exact memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun h0 hd => ⟨bytesVisible_mono hSub (hs h0 hd).1, (hs h0 hd).2.1, bufSep_mono hF (hs h0 hd).2.2⟩)
-  simp only [h4, ↓reduceIte] at hs
-  by_cases h5 : sym = "sol_memset_"
-  · subst h5
-    simp only [↓reduceIte] at hs
-    exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg (fun a ha => hs a (hF a ha))
-  simp only [h5, ↓reduceIte] at hs
-  by_cases h6 : sym = "sol_memcmp_"
-  · subst h6
-    simp only [↓reduceIte] at hs
-    exact memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun hm => ⟨bytesVisible_mono hSub (hs hm).1, bytesVisible_mono hSub (hs hm).2.1, bufSep_mono hF (hs hm).2.2⟩)
-  simp only [h6, ↓reduceIte] at hs
-  by_cases h7 : sym = "sol_sha256"
-  · subst h7
-    simp only [↓reduceIte] at hs
-    exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun hv => ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩)
-  simp only [h7, ↓reduceIte] at hs
-  by_cases h8 : sym = "sol_keccak256"
-  · subst h8
-    simp only [↓reduceIte] at hs
-    exact keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun hv => ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩)
-  simp only [h8, ↓reduceIte] at hs
-  by_cases h9 : sym = "sol_blake3"
-  · subst h9
-    simp only [↓reduceIte] at hs
-    exact blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun hv => ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩)
-  simp only [h9, ↓reduceIte] at hs
-  by_cases h10 : sym = "sol_secp256k1_recover"
-  · subst h10
-    simp only [↓reduceIte] at hs
-    exact secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 a4 =>
-      ⟨bytesVisible_mono hSub (hs a1 a2 a3 a4).1, bytesVisible_mono hSub (hs a1 a2 a3 a4).2.1,
-       (hs a1 a2 a3 a4).2.2.1, bufSep_mono hF (hs a1 a2 a3 a4).2.2.2⟩)
-  simp only [h10, ↓reduceIte] at hs
-  by_cases h11 : sym = "sol_get_clock_sysvar"
-  · subst h11
-    simp only [↓reduceIte] at hs
-    exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
-  simp only [h11, ↓reduceIte] at hs
-  by_cases h12 : sym = "sol_get_rent_sysvar"
-  · subst h12
-    simp only [↓reduceIte] at hs
-    exact rent_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
-  simp only [h12, ↓reduceIte] at hs
-  by_cases h13 : sym = "sol_set_return_data"
-  · subst h13
-    simp only [↓reduceIte] at hs
-    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 (fun h1 h2 => bytesVisible_mono hSub (hs h1 h2))
-  simp only [h13, ↓reduceIte] at hs
-  by_cases h14 : sym = "sol_get_return_data"
-  · subst h14
-    simp only [↓reduceIte] at hs
-    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2
-      (fun hp => ⟨(hs hp).1, bufSep_mono hF (hs hp).2.1, (hs hp).2.2.1, bufSep_mono hF (hs hp).2.2.2⟩)
-  simp only [h14, ↓reduceIte] at hs
-  by_cases h15 : sym = "sol_create_program_address"
-  · subst h15
-    simp only [↓reduceIte] at hs
-    exact createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1,
-        fun hz => ⟨((hs hg).2.2 hz).1, bufSep_mono hF ((hs hg).2.2 hz).2⟩⟩)
-  simp only [h15, ↓reduceIte] at hs
-  by_cases h16 : sym = "sol_try_find_program_address"
-  · subst h16
-    simp only [↓reduceIte] at hs
-    exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg
-      (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1, (hs hg).2.2.1,
-        bufSep_mono hF (hs hg).2.2.2.1, fun hf => (hs hg).2.2.2.2 (hF _ hf)⟩)
-  simp only [h16, ↓reduceIte] at hs
-  by_cases h17 : sym = "sol_invoke_signed_c"
-  · subst h17
-    simp only [↓reduceIte] at hs
-    exact invokeSigned_spillFrame_sub D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv hSub hF
-      _ _ _ _ _ _ _ hAg hs
-  simp only [h17, ↓reduceIte] at hs
+  have hH := reach_host_handlers hr.toReach
+  have hs := hSafe f fc d saved dst sym args ss ir env hr.toReach mem hAgPriv (hH.1 ▸ hH.2.1 ▸ hResp)
+  by_cases hSup : sym ∈ ExecutionContract.supportedHostSyscalls
+  · simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hSup
+    rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    all_goals dsimp only [SyscallArgsSafe] at hs
+    · exact log_spillFrame _ _ _ _ _ _ _ _ _ hAg (bytesVisible_mono hSub hs)
+    · exact log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg
+    · exact logCu_spillFrame _ _ _ _ _ _ _ _ _ hAg
+    · exact memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg
+        (fun h0 hd => ⟨bytesVisible_mono hSub (hs h0 hd).1, (hs h0 hd).2.1, bufSep_mono hF (hs h0 hd).2.2⟩)
+    · exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg (fun a ha => hs a (hF a ha))
+    · exact memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg
+        (fun hm => ⟨bytesVisible_mono hSub (hs hm).1, bytesVisible_mono hSub (hs hm).2.1, bufSep_mono hF (hs hm).2.2⟩)
+    · exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs)
+    · exact keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs)
+    · exact blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs)
+    · exact secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 a4 =>
+        ⟨bytesVisible_mono hSub (hs a1 a2 a3 a4).1, bytesVisible_mono hSub (hs a1 a2 a3 a4).2.1,
+         (hs a1 a2 a3 a4).2.2.1, bufSep_mono hF (hs a1 a2 a3 a4).2.2.2⟩)
+    · exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
+    · exact rent_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
+    · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 (fun h1 h2 => bytesVisible_mono hSub (hs h1 h2))
+    · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2
+        (fun hp => ⟨(hs hp).1, bufSep_mono hF (hs hp).2.1, (hs hp).2.2.1, bufSep_mono hF (hs hp).2.2.2⟩)
+    · exact createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg
+        (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1,
+          fun hz => ⟨((hs hg).2.2 hz).1, bufSep_mono hF ((hs hg).2.2 hz).2⟩⟩)
+    · exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg
+        (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1, (hs hg).2.2.1,
+          bufSep_mono hF (hs hg).2.2.2.1, fun hf => (hs hg).2.2.2.2 (hF _ hf)⟩)
+    · exact invokeSigned_spillFrame_sub D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv hSub hF
+        _ _ _ _ _ _ _ hAg hs
+  · exact sfOf fun hCall => by
+      rw [ExecutionContract.solanaSyscallSem_unsupported_none sym hSup _ _ _] at hCall
+      cases hCall
 theorem reach_host_spillFrame {cert : FrameLayoutCert} {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
     (_hLay : checkFrameLayout cert p = true) (_hCert : checkCertFrames cert ec hs = true)
-    (hPriv : x.privateRegion = backendPrivate) (hResp : HostRespectsPrivate backendPrivate x.hostState.cpiHandler)
+    (hPriv : x.privateRegion = backendPrivate)
+    (hResp : HostRespectsPrivate backendPrivate x.hostState.cpiHandler x.hostState.cpiReturnDataHandler)
     (hSafe : HostSafePriv p ec hs backendPrivate x) : HostSafe p ec hs x :=
   reach_host_spillFrame_priv hPriv hResp hSafe
 /-! ### 5. Concrete Kernel-Checked Witness for `defaultCpiHandler` -/
@@ -976,6 +920,139 @@ private theorem hostWitness_reach {f fc d saved loc ir env}
     simp [hostWitnessEntry, findBlock?] at hb
     subst hb
     simp [evalIRTerm] at ht
+private theorem acc_spanVis (k len : Nat) (hk : k ≤ 1024) (hl : len ≤ 1024) :
+    SpanVis backendPrivate (ACC_MEM_LO + UInt64.ofNat k) len := fun off ho =>
+  backendPrivate_account_visible _ (by
+    have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
+    have hOf : ∀ n : Nat, (UInt64.ofNat n).toNat = n % 2 ^ 64 := fun _ => rfl
+    have hkM : k % 2 ^ 64 = k := Nat.mod_eq_of_lt (by omega)
+    have hoM : off % 2 ^ 64 = off := Nat.mod_eq_of_lt (by omega)
+    rw [UInt64.toNat_add, UInt64.toNat_add, hAL, hOf, hOf, hkM, hoM]
+    omega)
+private theorem zeroIx_readU64 {irMem : Memory} {ixPtr : Ptr}
+    (hZeroIx : ∀ off < 40, irMem (ixPtr + UInt64.ofNat off) = 0)
+    (k : UInt64) (hk : k.toNat + 8 ≤ 40) : memReadU64 irMem (ixPtr + k) = 0 := by
+  have hB : ∀ i : UInt64, i.toNat < 8 → irMem (ixPtr + k + i) = 0 := fun i hi => by
+    have hEq : ixPtr + k + i = ixPtr + UInt64.ofNat (k.toNat + i.toNat) :=
+      UInt64.toNat_inj.mp (by
+        simp only [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc])
+    rw [hEq]
+    exact hZeroIx _ (by omega)
+  have h0 : irMem (ixPtr + k) = 0 := by simpa only [UInt64.add_zero] using hB 0 (by decide)
+  have h5 : irMem (ixPtr + k + 4 + 1) = 0 := by
+    rw [UInt64.add_assoc]
+    exact hB (4 + 1) (by decide)
+  have h6 : irMem (ixPtr + k + 4 + 2) = 0 := by
+    rw [UInt64.add_assoc]
+    exact hB (4 + 2) (by decide)
+  have h7 : irMem (ixPtr + k + 4 + 3) = 0 := by
+    rw [UInt64.add_assoc]
+    exact hB (4 + 3) (by decide)
+  simp only [memReadU64, memReadU32, h0, hB 1 (by decide), hB 2 (by decide), hB 3 (by decide),
+    hB 4 (by decide), h5, h6, h7]
+  decide
+/-- Shared `HostMemoryContract` builder for a zeroed 40-byte `SolInstruction` at `ixPtr`
+    and empty `infos` / `seeds`, parameterized over privacy predicate `priv` and caller slots. -/
+theorem zeroIxCpiContract {priv : Ptr → Prop} {ixPtr : Ptr} {env : Host} {irMem machMem : Memory}
+    (hAgree : MemAgreeOutside priv irMem machMem) (hBase : env.cpiBaselineMem = none)
+    (hResp : HostRespectsPrivate priv env.cpiHandler env.cpiReturnDataHandler)
+    (hLowVis : SpanVis priv 0 32) (hIxVis : SpanVis priv ixPtr 40)
+    (hZeroIx : ∀ off < 40, irMem (ixPtr + UInt64.ofNat off) = 0)
+    (hSlotsEq : decodeCpiCallerSlots irMem env.callerSlotOrigDataLens =
+      decodeCpiCallerSlots machMem env.callerSlotOrigDataLens)
+    (hSlotsVis : ∀ cs ∈ decodeCpiCallerSlots irMem env.callerSlotOrigDataLens,
+      SpanVis priv cs.info.keyPtr 32 ∧
+      (cs.isExecutable = true →
+        SpanVis priv cs.info.ownerPtr 32 ∧ SpanVis priv cs.info.lamportsPtr 8 ∧
+        SpanVis priv cs.info.dataPtr cs.info.dataLen.toNat)) :
+    HostMemoryContract priv env (ixPtr, 0, 0, 0, 0) irMem machMem := by
+  have hM : ∀ k : UInt64, k.toNat + 8 ≤ 40 → memReadU64 machMem (ixPtr + k) = 0 := fun k hk =>
+    (eqU64 hAgree (vsh k 8 hIxVis hk)).symm.trans (zeroIx_readU64 hZeroIx k hk)
+  let inv0 : CpiInvocation :=
+    { progKeyPtr := 0, metasPtr := 0, metasLen := 0, dataPtr := 0, dataLen := 0,
+      infos := [], seedsPtr := 0, seedsLen := 0,
+      callerProgramId := env.callerProgramId, txDataAllocated := env.txDataAllocated,
+      callerSlotPrivileges := env.callerSlotPrivileges,
+      callerSlots := decodeCpiCallerSlots irMem env.callerSlotOrigDataLens, slot := env.slot,
+      epochStartTimestamp := env.epochStartTimestamp, epoch := env.epoch,
+      leaderScheduleEpoch := env.leaderScheduleEpoch, unixTimestamp := env.unixTimestamp, rent := env.rent }
+  have hInv0 : invocation irMem env (ixPtr, 0, 0, 0, 0) = inv0 := by
+    simp only [invocation, decodeCpiInvocation,
+      show memReadU64 irMem ixPtr = 0 from by
+        simpa only [UInt64.add_zero] using zeroIx_readU64 hZeroIx 0 (by decide),
+      zeroIx_readU64 hZeroIx 8 (by decide), zeroIx_readU64 hZeroIx 16 (by decide),
+      zeroIx_readU64 hZeroIx 24 (by decide), zeroIx_readU64 hZeroIx 32 (by decide),
+      UInt64.toNat_zero, decodeCpiInfos]
+    rfl
+  have hInvM : invocation machMem env (ixPtr, 0, 0, 0, 0) = inv0 := by
+    simp only [invocation, decodeCpiInvocation,
+      show memReadU64 machMem ixPtr = 0 from by simpa only [UInt64.add_zero] using hM 0 (by decide),
+      hM 8 (by decide), hM 16 (by decide), hM 24 (by decide), hM 32 (by decide),
+      UInt64.toNat_zero, decodeCpiInfos, ← hSlotsEq]
+    rfl
+  exact
+    { handler := hResp, baselineNone := hBase, invEq := hInv0.trans hInvM.symm,
+      inputsVisible := (by
+        refine ⟨hInv0 ▸ hLowVis, ?_, ?_, ?_, ?_, ?_⟩
+        · intro _ ho
+          rw [hInv0] at ho
+          simp only [inv0, UInt64.toNat_zero] at ho
+          omega
+        · intro _ ho
+          rw [hInv0] at ho
+          simp only [inv0, UInt64.toNat_zero] at ho
+          omega
+        · intro _ hm
+          rw [hInv0] at hm
+          simp only [inv0, UInt64.toNat_zero, decodeCpiMetas] at hm
+          cases hm
+        · intro _ _ hi
+          rw [hInv0] at hi
+          cases hi
+        · intro cs hcs
+          rw [hInv0] at hcs
+          obtain ⟨hK, hEx⟩ := hSlotsVis cs hcs
+          refine ⟨hK, fun hex idx => ⟨?_, ?_, hEx hex⟩⟩
+          · simp [cpiCalleeIsSigner, hInv0, inv0]
+          · simp [cpiCalleeIsWritable, hInv0, inv0]),
+      privValidEq := by
+        rw [hInv0]
+        simp [inv0, cpiPrivilegesValid, cpiSignerSeedsValid],
+      infosValidEq := by
+        rw [hInv0]
+        simp [inv0, cpiAccountInfosValid, cpiActiveInfos],
+      committedEq := by
+        rw [hInv0]
+        simp [inv0, cpiCommittedWritebackOk, cpiLamportsSumDedup, cpiActiveInfos],
+      dataLensEq := by
+        rw [hInv0]
+        simp [inv0, cpiDataLensValid, cpiActiveInfos],
+      dataIncEq := by
+        rw [hInv0]
+        simp [inv0, cpiTotalDataIncrease, cpiActiveInfos],
+      windowsEq := by
+        rw [hInv0]
+        simp [inv0, cpiWindows, cpiActiveInfos],
+      windowsDisjoint := fun w hw => by
+        rw [hInv0] at hw
+        dsimp only [inv0] at hw
+        simp [cpiWindows, cpiActiveInfos] at hw }
+private theorem emptyAccZeroIxCpiContract {env : Host} {irMem machMem : Memory}
+    (hAgree : MemAgreeOutside backendPrivate irMem machMem) (hBase : env.cpiBaselineMem = none)
+    (hResp : HostRespectsPrivate backendPrivate env.cpiHandler env.cpiReturnDataHandler)
+    (hZeroIx : ∀ off < 40, irMem (ACC_MEM_LO + UInt64.ofNat off) = 0) :
+    HostMemoryContract backendPrivate env (ACC_MEM_LO, 0, 0, 0, 0) irMem machMem := by
+  have hAccVis : SpanVis backendPrivate ACC_MEM_LO 40 := by
+    simpa only [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] using acc_spanVis 0 40 (by decide) (by decide)
+  have hLowVis : SpanVis backendPrivate 0 32 := fun off _ ⟨hLo, _⟩ => by
+    rw [UInt64.toNat_add, show (0 : UInt64).toNat = 0 from rfl, UInt64.toNat_ofNat'] at hLo
+    have hStk : STACK_MEM_LO.toNat = 0x200000000 := rfl
+    omega
+  have hZ0 : memReadU64 irMem ACC_MEM_LO = 0 := by
+    simpa only [UInt64.add_zero] using zeroIx_readU64 hZeroIx 0 (by decide)
+  have hM0 : memReadU64 machMem ACC_MEM_LO = 0 := (eqU64 hAgree (vsh0 8 hAccVis)).symm.trans hZ0
+  exact zeroIxCpiContract hAgree hBase hResp hLowVis hAccVis hZeroIx
+    (by simp [decodeCpiCallerSlots, hZ0, hM0]) (fun _ hcs => by simp [decodeCpiCallerSlots, hZ0] at hcs)
 theorem hostWitness_hostSafe : HostSafe hostWitnessProg hostWitnessCert [] hostWitnessInput := by
   refine reach_host_spillFrame (cert := hostWitnessLayout) (by decide) (by decide) rfl
     (defaultCpiHandler_respects_private _) (fun f fc d saved dst sym args ss ir env hr machMem hAg hEnv => ?_)
@@ -983,51 +1060,13 @@ theorem hostWitness_hostSafe : HostSafe hostWitnessProg hostWitnessCert [] hostW
   all_goals try cases h0
   all_goals try cases h2
   cases h1
-  have hOf : ∀ n : Nat, (UInt64.ofNat n).toNat = n % 2 ^ 64 := fun _ => rfl
-  have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
-  have hZ : (0 : UInt64).toNat = 0 := rfl
-  have hAccVis : SpanVis backendPrivate ACC_MEM_LO 40 := fun off ho =>
-    backendPrivate_account_visible _ (by rw [UInt64.toNat_add, hAcc, hOf]
-                                         omega)
-  have hLowVis : SpanVis backendPrivate 0 32 := fun off ho ⟨hLo, _⟩ => by
-    rw [UInt64.toNat_add, hZ, hOf] at hLo
-    have hStk : STACK_MEM_LO.toNat = 0x200000000 := rfl
-    omega
   rw [show evalCallArgs ir #[0] = (ACC_MEM_LO, 0, 0, 0, 0) by simp [evalCallArgs, hV0]]
   rw [hMem0] at hAg ⊢
-  have hAcc0 : memReadU64 machMem ACC_MEM_LO = 0 :=
-    (eqU64 hAg (vsh0 8 hAccVis)).symm.trans rfl
-  have hSlots0 : decodeCpiCallerSlots (fun _ => 0) env.callerSlotOrigDataLens = [] := rfl
-  have hSlotsM : decodeCpiCallerSlots machMem env.callerSlotOrigDataLens = [] := by
-    simp [decodeCpiCallerSlots, hAcc0]
-  exact
-    { handler := hEnv, baselineNone := (reach_host_handlers hr).2.2 rfl,
-      invEq := by simp only [invocation, decodeCpiInvocation, eqU64 hAg (vsh0 8 hAccVis),
-        eqU64 hAg (vsh 8 8 hAccVis), eqU64 hAg (vsh 16 8 hAccVis), eqU64 hAg (vsh 24 8 hAccVis),
-        eqU64 hAg (vsh 32 8 hAccVis), hZ, decodeCpiInfos, hSlots0, hSlotsM],
-      inputsVisible := ⟨hLowVis, fun _ ho => by simp [invocation, decodeCpiInvocation, memReadU64, memReadU32] at ho,
-        fun _ ho => by simp [invocation, decodeCpiInvocation, memReadU64, memReadU32] at ho,
-        fun _ hm => by simp [invocation, decodeCpiInvocation, memReadU64, memReadU32, hZ, decodeCpiMetas] at hm,
-        fun _ _ hi => by simp [invocation, decodeCpiInvocation, hZ, decodeCpiInfos] at hi,
-        fun _ hcs => by simp [invocation, decodeCpiInvocation, hSlots0] at hcs⟩,
-      privValidEq := by
-        simp [invocation, decodeCpiInvocation, cpiPrivilegesValid, cpiSignerSeedsValid,
-          memReadU64, memReadU32, hZ, decodeCpiInfos, hSlots0],
-      infosValidEq := by
-        simp [invocation, decodeCpiInvocation, cpiAccountInfosValid, cpiActiveInfos, hZ, decodeCpiInfos],
-      retDataEq := by rw [← (reach_host_handlers hr).2.1]
-                      rfl,
-      committedEq := by
-        simp [invocation, decodeCpiInvocation, cpiCommittedWritebackOk, cpiLamportsSumDedup,
-          cpiActiveInfos, hZ, decodeCpiInfos],
-      dataLensEq := by
-        simp [invocation, decodeCpiInvocation, cpiDataLensValid, cpiActiveInfos, hZ, decodeCpiInfos],
-      dataIncEq := by
-        simp [invocation, decodeCpiInvocation, cpiTotalDataIncrease, cpiActiveInfos, hZ, decodeCpiInfos],
-      windowsEq := by
-        simp [invocation, decodeCpiInvocation, cpiWindows, cpiActiveInfos, hZ, decodeCpiInfos],
-      windowsDisjoint := fun w hw => by
-        simp [invocation, decodeCpiInvocation, cpiWindows, cpiActiveInfos, hZ, decodeCpiInfos] at hw }
+  exact emptyAccZeroIxCpiContract hAg ((reach_host_handlers hr).2.2 rfl) hEnv (fun _ _ => rfl)
+private def sampleHost : Host :=
+  { SvmState.empty.toMeta with returnData := [1, 2, 3, 4], returnDataProgramId := List.replicate 32 1 }
+private def sampleIrMem : Memory :=
+  ((SvmState.empty.writeU64 (ACC_MEM_LO + 64) (ACC_MEM_LO + 80)).writeU64 (ACC_MEM_LO + 72) 8).mem
 private def sampleSyscallArgs (sym : String) : Args :=
   match sym with
   | "sol_log_" | "sol_set_return_data" => (ACC_MEM_LO, 8, 0, 0, 0)
@@ -1035,13 +1074,13 @@ private def sampleSyscallArgs (sym : String) : Args :=
   | "sol_memcpy_" => (ACC_MEM_LO, ACC_MEM_LO + 32, 16, 0, 0)
   | "sol_memset_" => (ACC_MEM_LO, 0, 16, 0, 0)
   | "sol_memcmp_" => (ACC_MEM_LO, ACC_MEM_LO + 32, 16, ACC_MEM_LO + 64, 0)
-  | "sol_sha256" | "sol_keccak256" | "sol_blake3" => (ACC_MEM_LO, 0, ACC_MEM_LO + 32, 0, 0)
+  | "sol_sha256" | "sol_keccak256" | "sol_blake3" => (ACC_MEM_LO + 64, 1, ACC_MEM_LO + 96, 0, 0)
   | "sol_secp256k1_recover" => (ACC_MEM_LO, 0, ACC_MEM_LO + 32, ACC_MEM_LO + 96, 0)
   | "sol_get_clock_sysvar" | "sol_get_rent_sysvar" => (0x100000000, 0, 0, 0, 0)
   | "sol_get_return_data" => (ACC_MEM_LO, 8, ACC_MEM_LO + 16, 0, 0)
   | "sol_create_program_address" => (0, 0, ACC_MEM_LO, ACC_MEM_LO + 32, 0)
   | "sol_try_find_program_address" => (0, 0, ACC_MEM_LO, ACC_MEM_LO + 32, ACC_MEM_LO + 64)
-  | "sol_invoke_signed_c" => (0, 0, 0, 0, 0)
+  | "sol_invoke_signed_c" => (ACC_MEM_LO, 0, 0, 0, 0)
   | _ => (0, 0, 0, 0, 0)
 private theorem span_outside_backendPrivate {p : Ptr} {n : Nat}
     (hBound : p.toNat + n ≤ STACK_MEM_LO.toNat ∨ ACC_MEM_LO.toNat ≤ p.toNat ∧ p.toNat + n < 2 ^ 64) :
@@ -1068,13 +1107,27 @@ private theorem span_outside_backendPrivate {p : Ptr} {n : Nat}
         · exact Or.inl (by omega)
         · exact Or.inr ⟨by omega, by omega⟩
   refine ⟨hBytes n p hBound, fun addr ⟨hLoB, hHiB⟩ ⟨hLoP, _⟩ => by omega⟩
+private theorem wordVisible_of_bytesVisible {R : Ptr → Prop} {p : Ptr}
+    (hb : BytesVisible R p 8) : WordVisible R p := fun q hq => by
+  rcases hb with ⟨h0, h1, h2, h3, h4, h5, h6, h7, _⟩
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals simp only [UInt64.add_assoc] at *
+  · exact h0
+  · exact h1
+  · exact h2
+  · exact h3
+  · exact h4
+  · exact h5
+  · exact h6
+  · exact h7
 /-- Every one of the 17 syscalls in `ExecutionContract.supportedHostSyscalls` is accepted by
     `SyscallArgsSafe` (never falling into `_ => False`) on concrete non-trapping buffers. -/
 theorem syscallArgsSafe_all_17_supported (sym : String)
     (hMem : sym ∈ ExecutionContract.supportedHostSyscalls) (machMem : Memory)
-    (hAgree : MemAgreeOutside backendPrivate (fun _ => 0) machMem) :
-    SyscallArgsSafe backendPrivate sym (sampleSyscallArgs sym) SvmState.empty.toMeta
-      (fun _ => 0) machMem := by
+    (hAgree : MemAgreeOutside backendPrivate sampleIrMem machMem) :
+    SyscallArgsSafe backendPrivate sym (sampleSyscallArgs sym) sampleHost
+      sampleIrMem machMem := by
   have hAcc : ∀ k n : Nat, k + n ≤ 1024 →
       BytesVisible backendPrivate (ACC_MEM_LO + UInt64.ofNat k) n ∧
       BufferSeparated (ACC_MEM_LO + UInt64.ofNat k) n backendPrivate := fun k n hK => by
@@ -1085,10 +1138,35 @@ theorem syscallArgsSafe_all_17_supported (sym : String)
     exact span_outside_backendPrivate (Or.inr ⟨by omega, by omega⟩)
   have h0Acc := hAcc 0
   rw [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] at h0Acc
+  have hHashSlices : HashArgsSafe backendPrivate (ACC_MEM_LO + 64, 1, ACC_MEM_LO + 96, 0, 0)
+      sampleHost sampleIrMem := fun _ => by
+    have hR0 : (SvmState.ofMemMeta sampleIrMem sampleHost).readU64 (ACC_MEM_LO + 64) =
+        ACC_MEM_LO + 80 := by decide
+    have hR1 : (SvmState.ofMemMeta sampleIrMem sampleHost).readU64 (ACC_MEM_LO + 64 + 8) = 8 := by decide
+    refine ⟨?_, by decide, (hAcc 96 32 (by decide)).2⟩
+    refine ⟨wordVisible_of_bytesVisible (hAcc 64 8 (by decide)).1,
+      wordVisible_of_bytesVisible (hAcc 72 8 (by decide)).1, ?_, trivial⟩
+    rw [hR0, hR1]
+    exact (hAcc 80 8 (by decide)).1
+  have hZeroIx : ∀ off < 40, sampleIrMem (ACC_MEM_LO + UInt64.ofNat off) = 0 := fun off ho => by
+    have hOut : ∀ (s : SvmState) (p v : UInt64),
+        p ≤ (0xFFFFFFFFFFFFFFF7 : UInt64) → (ACC_MEM_LO + UInt64.ofNat off).toNat < p.toNat →
+        (s.writeU64 p v).mem (ACC_MEM_LO + UInt64.ofNat off) = s.mem (ACC_MEM_LO + UInt64.ofNat off) :=
+      fun s p v hWrap hLt => SvmState.mem_writeU64_outside s p _ v hWrap
+        (Or.inl (UInt64.lt_iff_toNat_lt.mpr hLt))
+    have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
+    have hOff : (ACC_MEM_LO + UInt64.ofNat off).toNat = ACC_MEM_LO.toNat + off := by
+      rw [UInt64.toNat_add, UInt64.toNat_ofNat']
+      omega
+    have h64 : (ACC_MEM_LO + 64 : UInt64).toNat = ACC_MEM_LO.toNat + 64 := by decide
+    have h72 : (ACC_MEM_LO + 72 : UInt64).toNat = ACC_MEM_LO.toNat + 72 := by decide
+    dsimp only [sampleIrMem]
+    rw [hOut _ _ _ (by decide) (by omega), hOut _ _ _ (by decide) (by omega)]
+    rfl
   simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hMem
   rcases hMem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
       rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  all_goals simp only [SyscallArgsSafe, sampleSyscallArgs, String.reduceEq, ↓reduceIte]
+  all_goals simp only [SyscallArgsSafe, sampleSyscallArgs]
   · exact (h0Acc 8 (by decide)).1
   · exact fun _ _ => ⟨(hAcc 32 16 (by decide)).1, by decide, (h0Acc 16 (by decide)).2⟩
   · exact fun addr ⟨_, hHiP⟩ ⟨j, hj, hEq⟩ => by
@@ -1104,122 +1182,42 @@ theorem syscallArgsSafe_all_17_supported (sym : String)
       rw [hEq, hAdd] at hHiP
       omega
   · exact fun _ => ⟨(h0Acc 16 (by decide)).1, (hAcc 32 16 (by decide)).1, (hAcc 64 4 (by decide)).2⟩
-  · exact fun _ => ⟨trivial, by decide, (hAcc 32 32 (by decide)).2⟩
-  · exact fun _ => ⟨trivial, by decide, (hAcc 32 32 (by decide)).2⟩
-  · exact fun _ => ⟨trivial, by decide, (hAcc 32 32 (by decide)).2⟩
+  · exact hHashSlices
+  · exact hHashSlices
+  · exact hHashSlices
   · exact fun _ _ _ _ => ⟨(h0Acc 32 (by decide)).1, (hAcc 32 64 (by decide)).1,
       by decide, (hAcc 96 64 (by decide)).2⟩
   · exact fun _ _ _ => ⟨by decide, (span_outside_backendPrivate (Or.inl (by decide))).2⟩
   · exact fun _ _ _ => ⟨by decide, (span_outside_backendPrivate (Or.inl (by decide))).2⟩
   · exact fun _ _ => (h0Acc 8 (by decide)).1
-  · exact fun hPos => by
-      have hLen : SvmState.empty.toMeta.returnData.length = 0 := rfl
-      omega
+  · exact fun _ => by
+      have hMin : min (8 : UInt64).toNat sampleHost.returnData.length = 4 := by decide
+      rw [hMin]
+      exact ⟨by decide, (h0Acc 4 (by decide)).2, by decide, (hAcc 16 32 (by decide)).2⟩
   · exact fun _ => ⟨rfl, (h0Acc 32 (by decide)).1, fun _ => ⟨by decide, (hAcc 32 32 (by decide)).2⟩⟩
   · refine fun _ => ⟨rfl, (h0Acc 32 (by decide)).1, by decide, (hAcc 32 32 (by decide)).2,
       fun ⟨_, hHi⟩ => ?_⟩
     have h64 : (ACC_MEM_LO + 64 : UInt64).toNat = 0x400000000 + 64 := by decide
     have hSH : STACK_MEM_HI.toNat = 0x300000000 := rfl
     omega
-  · have hLow : SpanVis backendPrivate 0 40 := fun off _ ⟨hLo, _⟩ => by
-      have h0 : (0 : UInt64).toNat = 0 := rfl
-      have hZ : (0 + UInt64.ofNat off).toNat = off % 2 ^ 64 := by
-        rw [UInt64.toNat_add, h0, UInt64.toNat_ofNat']
-        omega
-      have hSL : STACK_MEM_LO.toNat = 0x200000000 := rfl
-      omega
-    have hLow32 : SpanVis backendPrivate 0 32 := fun off ho => hLow off (by omega)
-    have hZ0 : memReadU64 (fun _ => 0) 0 = 0 := rfl
-    have hZ8 : memReadU64 (fun _ => 0) (0 + 8) = 0 := rfl
-    have hZ16 : memReadU64 (fun _ => 0) (0 + 16) = 0 := rfl
-    have hZ24 : memReadU64 (fun _ => 0) (0 + 24) = 0 := rfl
-    have hZ32 : memReadU64 (fun _ => 0) (0 + 32) = 0 := rfl
-    have hM0 : memReadU64 machMem 0 = 0 := (eqU64 hAgree (vsh0 8 hLow)).symm.trans rfl
-    have hM8 : memReadU64 machMem (0 + 8) = 0 := (eqU64 hAgree (vsh 8 8 hLow)).symm.trans rfl
-    have hM16 : memReadU64 machMem (0 + 16) = 0 := (eqU64 hAgree (vsh 16 8 hLow)).symm.trans rfl
-    have hM24 : memReadU64 machMem (0 + 24) = 0 := (eqU64 hAgree (vsh 24 8 hLow)).symm.trans rfl
-    have hM32 : memReadU64 machMem (0 + 32) = 0 := (eqU64 hAgree (vsh 32 8 hLow)).symm.trans rfl
-    have hSlots0 : decodeCpiCallerSlots (fun _ => 0) SvmState.empty.toMeta.callerSlotOrigDataLens = [] := rfl
-    have hSlotsM : decodeCpiCallerSlots machMem SvmState.empty.toMeta.callerSlotOrigDataLens = [] := by
-      have hAcc0 : memReadU64 machMem ACC_MEM_LO = 0 :=
-        (eqU64 hAgree (fun off _ ⟨hLo, _⟩ => by
-          have : (ACC_MEM_LO + UInt64.ofNat off).toNat = 0x400000000 + off % 2 ^ 64 := by
-            rw [UInt64.toNat_add, UInt64.toNat_ofNat']
-            have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
-            omega
-          have hSH : STACK_MEM_HI.toNat = 0x300000000 := rfl
-          omega)).symm.trans rfl
-      simp [decodeCpiCallerSlots, hAcc0]
-    let inv0 : CpiInvocation :=
-      { progKeyPtr := 0, metasPtr := 0, metasLen := 0, dataPtr := 0, dataLen := 0,
-        infos := [], seedsPtr := 0, seedsLen := 0,
-        callerProgramId := SvmState.empty.toMeta.callerProgramId,
-        txDataAllocated := SvmState.empty.toMeta.txDataAllocated,
-        callerSlotPrivileges := SvmState.empty.toMeta.callerSlotPrivileges,
-        callerSlots := [], slot := SvmState.empty.toMeta.slot,
-        epochStartTimestamp := SvmState.empty.toMeta.epochStartTimestamp,
-        epoch := SvmState.empty.toMeta.epoch,
-        leaderScheduleEpoch := SvmState.empty.toMeta.leaderScheduleEpoch,
-        unixTimestamp := SvmState.empty.toMeta.unixTimestamp,
-        rent := SvmState.empty.toMeta.rent }
-    have hInv0 : invocation (fun _ => 0) SvmState.empty.toMeta (0, 0, 0, 0, 0) = inv0 := by
-      simp only [invocation, decodeCpiInvocation, hZ0, hZ8, hZ16, hZ24, hZ32,
-        UInt64.toNat_zero, decodeCpiInfos, hSlots0]
-      rfl
-    have hInvM : invocation machMem SvmState.empty.toMeta (0, 0, 0, 0, 0) = inv0 := by
-      simp only [invocation, decodeCpiInvocation, hM0, hM8, hM16, hM24, hM32,
-        UInt64.toNat_zero, decodeCpiInfos, hSlotsM]
-      rfl
-    exact
-      { handler := defaultCpiHandler_respects_private _, baselineNone := rfl,
-        invEq := hInv0.trans hInvM.symm,
-        inputsVisible := (by
-          refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-          · rw [hInv0]
-            exact hLow32
-          · intro _ ho
-            rw [hInv0] at ho
-            change _ < (0 : UInt64).toNat at ho
-            rw [UInt64.toNat_zero] at ho
-            omega
-          · intro _ ho
-            rw [hInv0] at ho
-            change _ < (0 : UInt64).toNat * 16 at ho
-            rw [UInt64.toNat_zero] at ho
-            omega
-          · intro _ hm
-            rw [hInv0] at hm
-            change _ ∈ decodeCpiMetas _ 0 (0 : UInt64).toNat at hm
-            rw [UInt64.toNat_zero, decodeCpiMetas] at hm
-            cases hm
-          · intro _ _ hi
-            rw [hInv0] at hi
-            cases hi
-          · intro _ hcs
-            rw [hInv0] at hcs
-            cases hcs),
-        privValidEq := by
-          rw [hInv0]
-          rfl,
-        infosValidEq := by
-          rw [hInv0]
-          rfl,
-        retDataEq := rfl,
-        committedEq := by
-          rw [hInv0]
-          rfl,
-        dataLensEq := by
-          rw [hInv0]
-          rfl,
-        dataIncEq := by
-          rw [hInv0]
-          rfl,
-        windowsEq := by
-          rw [hInv0]
-          rfl,
-        windowsDisjoint := fun w hw => by
-          rw [hInv0] at hw
-          cases hw }
+  · exact emptyAccZeroIxCpiContract hAgree rfl (defaultCpiHandler_respects_private _) hZeroIx
+
+/-- Non-vacuity check on `sampleSyscallArgs`: CPI uses non-null account-memory `ixPtr`,
+    `sol_get_return_data` has positive `min len returnData.length`, and hash syscalls have
+    `numSlices = 1` with valid `ShaValid`. -/
+theorem sampleSyscalls_nonvacuous :
+    (sampleSyscallArgs "sol_invoke_signed_c").1 ≠ 0 ∧
+    ACC_MEM_LO.toNat ≤ (sampleSyscallArgs "sol_invoke_signed_c").1.toNat ∧
+    0 < min (sampleSyscallArgs "sol_get_return_data").2.1.toNat sampleHost.returnData.length ∧
+    1 ≤ (sampleSyscallArgs "sol_sha256").2.1.toNat ∧
+    ShaValid (sampleSyscallArgs "sol_sha256").1 (sampleSyscallArgs "sol_sha256").2.1
+      (sampleSyscallArgs "sol_sha256").2.2.1 ∧
+    ShaValid (sampleSyscallArgs "sol_keccak256").1 (sampleSyscallArgs "sol_keccak256").2.1
+      (sampleSyscallArgs "sol_keccak256").2.2.1 ∧
+    ShaValid (sampleSyscallArgs "sol_blake3").1 (sampleSyscallArgs "sol_blake3").2.1
+      (sampleSyscallArgs "sol_blake3").2.2.1 :=
+  ⟨by decide, by decide, by decide, by decide, rfl, rfl, rfl⟩
+
 end LeanSVM.Compiler.RuntimeHostSafety
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM do

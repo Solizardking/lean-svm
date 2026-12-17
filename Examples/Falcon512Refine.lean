@@ -38,8 +38,9 @@
   SHAKE256 squeeze behind HashToPoint in `Examples/Falcon512SqueezeRefine.lean`
   (`squeeze_spec`). The entrypoint segments are composed in
   `Examples/Falcon512EntryRefine.lean` (`hashPhase_spec`: copy, zero, absorb and squeeze;
-  `arithPhase_spec`: tables, NTTs, product and `‖s₁‖²`), and the end-to-end soundness theorem
-  is `entrypoint_sound` in `Examples/Falcon512EndToEnd.lean`.
+  `arithPhase_spec`: tables, NTTs, product and `‖s₁‖²`). The end-to-end soundness theorem is
+  `entrypoint_sound` in `Examples/Falcon512EndToEnd.lean`, and `entrypoint_iff` in
+  `Examples/Falcon512Complete.lean` proves both directions.
 -/
 import Examples.Falcon512Verify
 import LeanSVM.Verify.Memory

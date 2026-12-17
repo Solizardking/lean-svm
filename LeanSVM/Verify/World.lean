@@ -139,6 +139,7 @@ def ChainAcct.splDelegateOpt (a : ChainAcct) : UInt32 := byteArrayReadU32 a.data
 def ChainAcct.splDelegate (a : ChainAcct) : Pubkey := byteArrayReadPubkey a.data 76
 def ChainAcct.splState (a : ChainAcct) : UInt8 := byteArrayRead a.data 108
 def ChainAcct.splIsNative (a : ChainAcct) : UInt32 := byteArrayReadU32 a.data 109
+def ChainAcct.splNativeReserve (a : ChainAcct) : UInt64 := byteArrayReadU64 a.data 113
 def ChainAcct.splDelegatedAmount (a : ChainAcct) : UInt64 := byteArrayReadU64 a.data 121
 def ChainAcct.splCloseAuthOpt (a : ChainAcct) : UInt32 := byteArrayReadU32 a.data 129
 def ChainAcct.splCloseAuth (a : ChainAcct) : Pubkey := byteArrayReadPubkey a.data 133

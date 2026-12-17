@@ -805,30 +805,8 @@ theorem sysInvokeSignedC_ok0_elim
 theorem sysInvokeSignedC_rent
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
     (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
-    s'.rent = s.rent := by
-  unfold sysInvokeSignedC at h
-  dsimp only at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · split at h
-      · cases h
-      · cases s.cpiHandler s.mem (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-          s.callerProgramId s.txDataAllocated s.callerSlotPrivileges
-          s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
-          s.callerSlotOrigDataLens) with
-        | mk rc proposedMem =>
-          split at h
-          · cases h
-          · split at h
-            · cases h
-            · split at h
-              · cases h
-              · split at h
-                · cases h
-                · rcases SvmStep.ok.inj h with ⟨_, hs'⟩
-                  rw [← hs']
+    s'.rent = s.rent :=
+  (sysInvokeSignedC_preserves_caller_meta ixPtr infosPtr infosLen seedsPtr seedsLen s s' 0 h).2.2.2.2.2.2.1
 
 /-- Universal frame lift through `sysInvokeSignedC`: if `proposedMem x = s.mem x`, then `s'.mem x = s.mem x`. -/
 theorem sysInvokeSignedC_mem_eq_of_proposed_eq
@@ -1711,9 +1689,14 @@ theorem defaultCpiHandler_splInitializeAccount3_frame_ok
     (hNW : acc.dataPtr.toNat + 165 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     cpiCalleeIsWritable mem inv 0 acc = true ∧
-    memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧ memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
-    acc.dataLen = 165 ∧ mint.dataLen = 82 ∧
-    mem (acc.dataPtr + 108) = 0 ∧ mem (mint.dataPtr + 45) = 1 ∧ mem' (acc.dataPtr + 108) = 1 ∧
+    memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧
+    acc.dataLen = 165 ∧
+    mem (acc.dataPtr + 108) = 0 ∧
+    (isNativeMintKey mem mint.keyPtr = false →
+      memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
+      mint.dataLen = 82 ∧
+      mem (mint.dataPtr + 45) = 1) ∧
+    mem' (acc.dataPtr + 108) = 1 ∧
     memReadU64 mem' (acc.dataPtr + 64) =
       (if isNativeMintKey mem mint.keyPtr then
         memReadU64 mem acc.lamportsPtr - UInt64.ofNat (rentExemptMinBalance inv.rent 165)
@@ -1726,9 +1709,9 @@ theorem defaultCpiHandler_splInitializeAccount3_frame_ok
        memReadU64 mem' (acc.dataPtr + 113) = UInt64.ofNat (rentExemptMinBalance inv.rent 165))) ∧
     memEqOutside mem' mem (inSpanNat acc.dataPtr 165) := by
   rcases defaultCpiHandler_splInitializeAccount3_ok mem mem' inv acc mint rest hProg hLen hOp hResolved hOk with
-    ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', _, hRest⟩
+    ⟨hW, hAO, hAS, hASt, hNonNatMint, hASt', _, hRest⟩
   rcases hRest hNW with ⟨hAmt, hDel, hNonNat, hNat, _, _, hFr⟩
-  exact ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hAmt, hDel,
+  exact ⟨hW, hAO, hAS, hASt, hNonNatMint, hASt', hAmt, hDel,
     ⟨fun hF => (hNonNat hF).1, fun hT =>
       let ⟨hR, hTag, hRes, _⟩ := hNat hT
       ⟨hR, hTag, hRes⟩⟩,

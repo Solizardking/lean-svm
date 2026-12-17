@@ -221,11 +221,44 @@ structure RentSysvar where
   burnPercent            : UInt8  := 50
   deriving Repr, BEq, DecidableEq
 
-/-- Agave `Rent::minimum_balance(dataLen)` for standard `exemptionThreshold = 2.0`:
-    `(128 + dataLen) * lamportsPerByteYear * 2` (`890,880` for 0B, `904,800` for 2B,
-    `2,039,280` for 165B at mainnet `3480`). -/
+/-- Pure `Nat`/`UInt64` IEEE-754 `binary64` scaling of `base` by `exemptionThresholdBits`
+    (avoids `Float` axioms and stays 100% kernel-reducible for `rfl`/`decide`). -/
+private def scaleF64Nat (base : Nat) (bits : UInt64) : Nat :=
+  let bNat := bits.toNat
+  let exp  := (bNat / 4503599627370496) % 2048
+  let mant := bNat % 4503599627370496
+  if bNat ≥ 9223372036854775808 || exp == 2047 || (exp == 0 && mant == 0) then 0
+  else
+    let sig := if exp == 0 then mant else 4503599627370496 + mant
+    if exp ≥ 1075 then base * sig * 2 ^ (exp - 1075)
+    else (base * sig) / 2 ^ (if exp == 0 then 1074 else 1075 - exp)
+
+/-- Agave `Rent::minimum_balance(dataLen)` (`((128 + dataLen) * lamportsPerByteYear) * exemptionThreshold`):
+    fast-paths default `exemptionThresholdBits = 0x4000000000000000` (`2.0`) to
+    `(128 + dataLen) * r.lamportsPerByteYear.toNat * 2`, and decodes arbitrary IEEE-754 `f64`
+    thresholds cleanly via `scaleF64Nat` with zero `Float` axioms. -/
 def rentExemptMinBalance (r : RentSysvar) (dataLen : Nat) : Nat :=
-  (128 + dataLen) * r.lamportsPerByteYear.toNat * 2
+  let base := (128 + dataLen) * r.lamportsPerByteYear.toNat
+  if r.exemptionThresholdBits == 0x4000000000000000 then base * 2
+  else scaleF64Nat base r.exemptionThresholdBits
+
+/-- `rentExemptMinBalance` is monotone in `dataLen` for any `RentSysvar`. -/
+theorem rentExemptMinBalance_mono (r : RentSysvar) {a b : Nat} (h : a ≤ b) :
+    rentExemptMinBalance r a ≤ rentExemptMinBalance r b := by
+  have hBase : (128 + a) * r.lamportsPerByteYear.toNat ≤ (128 + b) * r.lamportsPerByteYear.toNat :=
+    Nat.mul_le_mul_right _ (Nat.add_le_add_left h 128)
+  unfold rentExemptMinBalance
+  by_cases h2 : r.exemptionThresholdBits = 0x4000000000000000
+  · simp only [h2, beq_self_eq_true, ↓reduceIte]
+    exact Nat.mul_le_mul_right _ hBase
+  · simp only [beq_iff_eq, h2, ↓reduceIte]
+    unfold scaleF64Nat
+    dsimp only
+    split
+    · exact Nat.le_refl _
+    · split
+      · exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hBase)
+      · exact Nat.div_le_div_right (Nat.mul_le_mul_right _ hBase)
 
 /-- Serialize `RentSysvar` to Agave's exact 24-byte `#[repr(C)]` layout (little-endian `u64` +
     `f64` bits + `u8` + **7 zeroed alignment padding bytes `17..23`** matching Agave `CloneZeroed`). -/
@@ -1201,11 +1234,12 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
             let accLam := memReadU64 mem acc.lamportsPtr
             if !cpiCalleeIsWritable mem inv 0 acc ||
                !memEq32 mem acc.ownerPtr inv.progKeyPtr ||
-               !memEq32 mem mint.ownerPtr inv.progKeyPtr ||
                !validTokSize acc.dataLen ||
-               !validMintSize mint.dataLen ||
                mem (acc.dataPtr + 108) != 0 ||
-               mem (mint.dataPtr + 45) != 1 ||
+               (!isNativeMint &&
+                 (!memEq32 mem mint.ownerPtr inv.progKeyPtr ||
+                  !validMintSize mint.dataLen ||
+                  mem (mint.dataPtr + 45) != 1)) ||
                (isNativeMint && accLam.toNat < reserveNat) then (1, mem)
             else
               let reserveU64 := UInt64.ofNat reserveNat
@@ -4017,7 +4051,8 @@ private def readNativeMintByte (off : UInt64) : UInt8 :=
   else 0
 
 private def mkSplV1InitAccount3State (useNativeMint : Bool) (accLam : UInt64)
-    (ownerKey : UInt64 := 77) : SvmState :=
+    (dirtyTail : Bool := false) (nativeMintInitialized : Bool := false)
+    (ownerKey : UInt64 := 77) (rent : RentSysvar := {}) : SvmState :=
   let mem : UInt64 → UInt8 := fun a =>
     let page := a >>> 8
     let off  := a &&& 0xFF
@@ -4033,7 +4068,9 @@ private def mkSplV1InitAccount3State (useNativeMint : Bool) (accLam : UInt64)
       else 0
     else if page == 0x2000001 then
       if off < 56 then readInfoByte 0x400000100 165 0 1 off
-      else if off < 112 then readInfoByte 0x400000300 82 0 0 (off - 56)
+      else if off < 112 then
+        let mintLen := if !useNativeMint || nativeMintInitialized then 82 else 0
+        readInfoByte 0x400000300 mintLen 0 0 (off - 56)
       else 0
     else if page == 0x2000002 then
       if off < 16 then readMetaByte 0x400000108 1 0 off
@@ -4046,27 +4083,29 @@ private def mkSplV1InitAccount3State (useNativeMint : Bool) (accLam : UInt64)
       else if off >= 40 && off < 72 then readTokProgByte (off - 40)
       else if off >= 72 && off < 80 then readLeU64Byte accLam (off - 72)
       else if off >= 80 && off < 88 then readLeU64Byte 165 (off - 80)
-      -- Dirty pre-existing bytes across +72..165 (except state@108=0 so init is allowed)
+      -- Clean zero-initialized account by default, optionally fill +72..165 with 0xAB (state@108=0)
       else if off == 196 then 0
-      else if off >= 160 && off < 253 then 0xAB
+      else if dirtyTail && off >= 160 && off < 253 then 0xAB
       else 0
     else if page == 0x4000003 then
       if off == 1 then 0
       else if off == 2 then 0
       else if off >= 8 && off < 40 then
         if useNativeMint then readNativeMintByte (off - 8) else readLeU64Byte 2 (off - 8)
-      else if off >= 40 && off < 72 then readTokProgByte (off - 40)
-      else if off == 133 then 1
+      else if !useNativeMint || nativeMintInitialized then
+        if off >= 40 && off < 72 then readTokProgByte (off - 40)
+        else if off == 133 then 1
+        else 0
       else 0
     else 0
-  { SvmState.empty with mem := mem }
+  { SvmState.empty with mem := mem, rent := rent }
 
 /-- `InitializeAccount3` on a dirty 165-byte buffer zeroes ALL remaining bytes `+72..165`
     (`delegate_option`, `delegate`, `is_native`, `delegated_amount`, `close_authority`) before
     setting `state := 1` at `+108`! -/
 theorem sysInvokeSignedC_spl_v1_initAccount3_zeroes_dirty_tail :
     (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
-        (mkSplV1InitAccount3State false 1) with
+        (mkSplV1InitAccount3State false 1 (dirtyTail := true)) with
       | .ok 0 s' =>
         s'.readU64 (0x400000100 + 88) == 2 &&
         s'.readU64 (0x400000100 + 88 + 32) == 77 &&
@@ -4080,16 +4119,18 @@ theorem sysInvokeSignedC_spl_v1_initAccount3_zeroes_dirty_tail :
         s'.readU8  (0x400000100 + 88 + 164) == 0
       | _ => false) = true := rfl
 
-/-- Issue #111 regression 1: `InitializeAccount3` with the native wSOL mint rejects accounts
-    whose lamports are below `rentExemptMinBalance` (`2_039_279 < 2_039_280`). -/
+/-- Issue #111 regression 1 (clean fixture, uninitialized non-SPL mint skipped for `NATIVE_MINT`):
+    `InitializeAccount3` with the native wSOL mint rejects accounts whose lamports are below
+    `rentExemptMinBalance` (`2_039_279 < 2_039_280`). -/
 theorem sysInvokeSignedC_spl_v1_initAccount3_native_below_reserve_fails :
     (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
         (mkSplV1InitAccount3State true 2039279) with
       | .err 1 _ => true | _ => false) = true := rfl
 
-/-- Issue #111 regression 2: `InitializeAccount3` with the native wSOL mint and `5_000_000`
-    lamports sets `amount = 2_960_720`, `state = 1`, `is_native = Some(2_039_280)`, and
-    zeroes dirty bytes in `+72..108` and `+121..165`. -/
+/-- Issue #111 regression 2 (clean zero-initialized fixture + uninitialized `NATIVE_MINT` account):
+    `InitializeAccount3` with the native wSOL mint and `5_000_000` lamports succeeds even when
+    the native mint account has 0 bytes / non-SPL owner, setting `amount = 2_960_720`,
+    `state = 1`, `is_native = Some(2_039_280)`, and keeping `+72..108` and `+121..165` zeroed. -/
 theorem sysInvokeSignedC_spl_v1_initAccount3_native_surplus_ok :
     (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
         (mkSplV1InitAccount3State true 5000000) with
@@ -4101,6 +4142,40 @@ theorem sysInvokeSignedC_spl_v1_initAccount3_native_surplus_ok :
         memAllZero s'.mem (0x400000100 + 88 + 72) 36 &&
         memAllZero s'.mem (0x400000100 + 88 + 121) 44
       | _ => false) = true := rfl
+
+/-- Dedicated native dirty-buffer sanitization test: `InitializeAccount3` with `NATIVE_MINT` on a
+    dirty buffer (`+72..165 = 0xAB`) zeroes `+72..108` and `+121..165` while writing
+    `is_native = Some(2_039_280)` and `state = 1`. -/
+theorem sysInvokeSignedC_spl_v1_initAccount3_native_zeroes_dirty_tail :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 5000000 (dirtyTail := true)) with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88 + 64) == 2960720 &&
+        s'.readU8  (0x400000100 + 88 + 108) == 1 &&
+        s'.readU32 (0x400000100 + 88 + 109) == 1 &&
+        s'.readU64 (0x400000100 + 88 + 113) == 2039280 &&
+        memAllZero s'.mem (0x400000100 + 88 + 72) 36 &&
+        memAllZero s'.mem (0x400000100 + 88 + 121) 44
+      | _ => false) = true := rfl
+
+/-- Custom `RentSysvar` (`lamportsPerByteYear = 6960`, `exemptionThresholdBits = 1.0`) `rfl`
+    unit test: computes `reserve = 2_039_280` (NOT `4_078_560`) and works end-to-end in
+    `InitializeAccount3` on `NATIVE_MINT` (succeeding at `5_000_000`, failing at `2_039_279`). -/
+theorem rentExemptMinBalance_custom_threshold_one_rfl :
+    let customRent : RentSysvar :=
+      { lamportsPerByteYear := 6960, exemptionThresholdBits := 0x3ff0000000000000 }
+    rentExemptMinBalance customRent 165 = 2039280 ∧
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 5000000 (rent := customRent)) with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88 + 64) == 2960720 &&
+        s'.readU32 (0x400000100 + 88 + 109) == 1 &&
+        s'.readU64 (0x400000100 + 88 + 113) == 2039280
+      | _ => false) = true ∧
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 2039279 (rent := customRent)) with
+      | .err 1 _ => true | _ => false) = true :=
+  ⟨rfl, rfl, rfl⟩
 
 /-- Issue #111 regression 3: `InitializeAccount3` with the native wSOL mint and exact
     rent-exempt reserve (`2_039_280` lamports) succeeds with `amount = 0` and

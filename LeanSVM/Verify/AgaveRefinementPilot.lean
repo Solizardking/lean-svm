@@ -36,9 +36,8 @@ def agaveVerifyRentState (r : RentSysvar) (pre post : ChainAcct) : Except RentEr
     (RentStateLlbc.fromAccount (rentExemptMinBalance r) post) pre.owner post.owner
 
 private theorem rentExemptMinBalance_mono (r : RentSysvar) {a b : Nat} (h : a ≤ b) :
-    rentExemptMinBalance r a ≤ rentExemptMinBalance r b := by
-  unfold rentExemptMinBalance
-  exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (Nat.add_le_add_left h 128))
+    rentExemptMinBalance r a ≤ rentExemptMinBalance r b :=
+  LeanSVM.rentExemptMinBalance_mono r h
 
 private theorem rent_bool_equiv :
     ∀ (post0 postEx pre0 preEx szOk ownOk lamOk : Bool),

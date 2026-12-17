@@ -1207,15 +1207,18 @@ private theorem memReadU64_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
     SPL Token v1 `InitializeAccount3` (op 18) under `defaultCpiHandler`:
     Whenever `defaultCpiHandler mem inv = (0, mem')` on an `InitializeAccount3` invocation
     with `infos = [acc, mint]` and `dataLen ≥ 33`:
-    1. All real SPL Token v1 preconditions hold: callee-writable `acc`, Token-v1-owned `acc` and
-       `mint`, `acc.dataLen = 165`, `mint.dataLen = 82`, `acc.state = 0` (uninitialized),
-       and `mint.is_initialized = 1`.
+    1. All real SPL Token v1 preconditions hold: callee-writable `acc`, Token-v1-owned `acc`,
+       `acc.dataLen = 165`, `acc.state = 0` (uninitialized), when `mint.key ≠ NATIVE_MINT`
+       Token-v1-owned `mint` with `mint.dataLen = 82` and `mint.is_initialized = 1`, and when
+       `mint.key = NATIVE_MINT` `acc.lamports ≥ rentExemptMinBalance inv.rent 165`.
     2. `mem' (acc.dataPtr + 108) = 1` (`state := Initialized`).
     3. Assuming `acc.dataPtr + 165 ≤ 2^64`:
-       - `amount` at `+64` is `0` (`memReadU64 mem' (acc.dataPtr + 64) = 0`),
-       - `delegate_option` at `+72` is `0` and `is_native` at `+109` is `0`,
-       - EVERY remaining byte in `[acc.dataPtr + 72, acc.dataPtr + 165)` except `+108` is `0`
-         (zeroing dirty buffers so no stale delegate / native / close_authority survives!),
+       - `amount` at `+64` is `acc.lamports - rentExemptMinBalance inv.rent 165` when `mint.key = NATIVE_MINT`,
+         and `0` otherwise,
+       - `delegate_option` at `+72` is `0`, when `mint.key = NATIVE_MINT`, `is_native` at `+109..121`
+         is `Some(rentExemptMinBalance inv.rent 165)` and bytes `[72..108)` and `[121..165)` are `0`,
+         otherwise `is_native` at `+109` is `0` and EVERY byte in `[acc.dataPtr + 72, acc.dataPtr + 165)`
+         except `+108` is `0` (zeroing dirty buffers so no stale delegate / native / close_authority survives!),
        - `mint` bytes `[0..32)` equal `mem[mint.keyPtr + i]` (for every `i < 32`),
        - `owner` bytes `[32..64)` equal `mem[inv.dataPtr + 1 + i]` (whenever `acc.data[0..32)` is
          disjoint from `inv.data[1..33)`),
@@ -1230,11 +1233,12 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     cpiCalleeIsWritable mem inv 0 acc = true ∧
     memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧
-    memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
     acc.dataLen = 165 ∧
-    mint.dataLen = 82 ∧
     mem (acc.dataPtr + 108) = 0 ∧
-    mem (mint.dataPtr + 45) = 1 ∧
+    (isNativeMintKey mem mint.keyPtr = false →
+      memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
+      mint.dataLen = 82 ∧
+      mem (mint.dataPtr + 45) = 1) ∧
     mem' (acc.dataPtr + 108) = 1 ∧
     (isNativeMintKey mem mint.keyPtr = true →
       rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat) ∧
@@ -1284,11 +1288,12 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     show ((18 : UInt8) == 18) = true by decide] at hOk
   by_cases hBad : (!cpiCalleeIsWritable mem inv 0 acc ||
       !memEq32 mem acc.ownerPtr inv.progKeyPtr ||
-      !memEq32 mem mint.ownerPtr inv.progKeyPtr ||
       !(acc.dataLen == 165) ||
-      !(mint.dataLen == 82) ||
       mem (acc.dataPtr + 108) != 0 ||
-      mem (mint.dataPtr + 45) != 1 ||
+      (!isNativeMintKey mem mint.keyPtr &&
+        (!memEq32 mem mint.ownerPtr inv.progKeyPtr ||
+         !(mint.dataLen == 82) ||
+         mem (mint.dataPtr + 45) != 1)) ||
       (isNativeMintKey mem mint.keyPtr &&
         decide ((memReadU64 mem acc.lamportsPtr).toNat < rentExemptMinBalance inv.rent 165))) = true
   · simp only [hBad, ↓reduceIte] at hOk; cases hOk
@@ -1296,20 +1301,25 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     cases hOk
     simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_true, bne_iff_ne, decide_eq_true_eq,
       not_or, not_and] at hBad
-    rcases hBad with ⟨⟨⟨⟨⟨⟨⟨hW0, hAccOwn⟩, hMintOwn⟩, hAccSz⟩, hMintSz⟩, hAccSt⟩, hMintInit⟩, hRentOk⟩
+    rcases hBad with ⟨⟨⟨⟨⟨hW0, hAccOwn⟩, hAccSz⟩, hAccSt⟩, hMintOk⟩, hRentOk⟩
     have hBoolT : ∀ b : Bool, ¬ b = false → b = true := fun b hb => by
       cases b with | false => exact absurd rfl hb | true => rfl
     have hW0T : cpiCalleeIsWritable mem inv 0 acc = true := hBoolT _ hW0
     have hAccOwnT : memEq32 mem acc.ownerPtr inv.progKeyPtr = true := hBoolT _ hAccOwn
-    have hMintOwnT : memEq32 mem mint.ownerPtr inv.progKeyPtr = true := hBoolT _ hMintOwn
     have hAccSzEq : acc.dataLen = 165 := beq_iff_eq.mp (hBoolT _ hAccSz)
-    have hMintSzEq : mint.dataLen = 82 := beq_iff_eq.mp (hBoolT _ hMintSz)
     have hAccStEq : mem (acc.dataPtr + 108) = 0 := Classical.byContradiction hAccSt
-    have hMintInitEq : mem (mint.dataPtr + 45) = 1 := Classical.byContradiction hMintInit
+    have hNonNatChecks : isNativeMintKey mem mint.keyPtr = false →
+        memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
+        mint.dataLen = 82 ∧
+        mem (mint.dataPtr + 45) = 1 := by
+      intro hF
+      have hRest := hMintOk (by simp [hF])
+      rcases hRest with ⟨⟨hMO, hMSz⟩, hMI⟩
+      exact ⟨hBoolT _ hMO, beq_iff_eq.mp (hBoolT _ hMSz), Classical.byContradiction hMI⟩
     have hRentGe : isNativeMintKey mem mint.keyPtr = true →
         rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat :=
       fun hNat => Nat.le_of_not_lt (hRentOk hNat)
-    refine ⟨hW0T, hAccOwnT, hMintOwnT, hAccSzEq, hMintSzEq, hAccStEq, hMintInitEq, ?_, hRentGe, ?_⟩
+    refine ⟨hW0T, hAccOwnT, hAccSzEq, hAccStEq, hNonNatChecks, ?_, hRentGe, ?_⟩
     · unfold memWriteU8; simp
     · intro hNW
       have h32 : (32 : UInt64).toNat = 32 := rfl
@@ -1540,11 +1550,12 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: mint :: rest))
     (hW0 : cpiCalleeIsWritable mem inv 0 acc = true)
     (hAccOwn : memEq32 mem acc.ownerPtr inv.progKeyPtr = true)
-    (hMintOwn : memEq32 mem mint.ownerPtr inv.progKeyPtr = true)
     (hAccSz : acc.dataLen = 165)
-    (hMintSz : mint.dataLen = 82)
     (hAccSt : mem (acc.dataPtr + 108) = 0)
-    (hMintInit : mem (mint.dataPtr + 45) = 1)
+    (hNonNativeMint : isNativeMintKey mem mint.keyPtr = false →
+      memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
+      mint.dataLen = 82 ∧
+      mem (mint.dataPtr + 45) = 1)
     (hNativeRent : isNativeMintKey mem mint.keyPtr = true →
       rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat) :
     let isNativeMint := isNativeMintKey mem mint.keyPtr
@@ -1574,15 +1585,24 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     have : (1 : UInt64).toNat = 1 := rfl; have : (33 : UInt64).toNat = 33 := rfl; omega
   have hLen33 : ¬ (inv.dataLen < 33) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
+  have hNonNatCond : (!isNativeMintKey mem mint.keyPtr &&
+      (!memEq32 mem mint.ownerPtr inv.progKeyPtr ||
+       !(mint.dataLen == 82) ||
+       mem (mint.dataPtr + 45) != 1)) = false := by
+    cases hNat : isNativeMintKey mem mint.keyPtr
+    · obtain ⟨hMO, hMS, hMI⟩ := hNonNativeMint hNat
+      simp [hMO, hMS, hMI]
+    · simp
   have hNotRentLt : (isNativeMintKey mem mint.keyPtr &&
       decide ((memReadU64 mem acc.lamportsPtr).toNat < rentExemptMinBalance inv.rent 165)) = false := by
     cases hNat : isNativeMintKey mem mint.keyPtr
     · rfl
     · simp [Nat.not_lt.mpr (hNativeRent hNat)]
   unfold defaultCpiHandler
-  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, hW0, hAccOwn, hMintOwn,
-    hAccSz, hMintSz, hAccSt, hMintInit, hNotRentLt,
-    Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte,
+  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, hW0, hAccOwn,
+    hAccSz, hAccSt, hNonNatCond, hNotRentLt,
+    Bool.not_true, Bool.or_false, Bool.false_eq_true, bne_self_eq_false,
+    beq_self_eq_true, ↓reduceIte,
     show ((18 : UInt8) == 3) = false by decide,
     show ((18 : UInt8) == 12) = false by decide,
     show ((18 : UInt8) == 7) = false by decide,

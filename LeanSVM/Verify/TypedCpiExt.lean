@@ -655,7 +655,7 @@ theorem systemAllocateSigned_memStackOr
       inSpan (pdaAcc + ABI.accDataLenOffset) 8 x ∨ inSpanNat (AccountView.dataPtr pdaAcc) space.toNat x) := by
   obtain ⟨_, hSl, _, _, hSpaceLe, hMemFn⟩ := systemAllocateSigned_prep_and_frame hPol
     hHand hSpLo hSpHi hSysLo hSysNW hSysId hAccLo (by omega) hOk
-  obtain ⟨hSp, hH, hC, hDL0, hOwn0, hWrt0, hDL1, hZero, hPda, _⟩ :=
+  obtain ⟨hSp, hH, hC, hDL0, hOwn0, hWrt0, hDL1, hZero, hPda, _, _⟩ :=
     SplTokenSpecs.systemAllocateSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId
       hAccLo hAccNW hSeedLo hSeedNW hOk
   exact ⟨hSp, hSl, hH, hC, hSpaceLe, hDL0, hOwn0, hWrt0, hDL1, hZero, hPda, hMemFn hAccNW⟩
@@ -885,7 +885,7 @@ theorem systemAssignSigned_memStackOr
     MemStackOr s0 s1 (fun x => inSpanNat (AccountView.ownerPtr pdaAcc) 32 x) := by
   have ⟨hSl, hMem⟩ := systemAssignSigned_slot_and_memStackOr hPol hHand hSpLo hSpHi
     hSysLo hSysNW hSysId hAccLo hAccNW hNewLo hNewNW hOk
-  obtain ⟨hSp, hH, hC, hOwn, hNe, _⟩ :=
+  obtain ⟨hSp, hH, hC, hOwn, hNe, _, _⟩ :=
     SplTokenSpecs.systemAssignSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId
       hAccLo hAccNW hNewLo hNewNW hSeedLo hSeedNW hOk
   exact ⟨hSp, hSl, hH, hC, hOwn, hNe, hMem⟩
@@ -1090,7 +1090,7 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
   have hAccD := dataPtr_toNat_of_lt (a := acc) (by omega)
   rcases defaultCpiHandler_splInitializeAccount3_frame_ok sPrep.mem proposedMem inv _ mint' [] hProgSpl
       (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp18) hInvRes (by dsimp only; omega) hDefOk with
-    ⟨_, _, _, _, _, _, _, _, _, _, _, hFr⟩
+    ⟨_, _, _, _, _, _, _, _, _, hFr⟩
   exact ⟨hSl1.trans hPrepSlot, memStackOr_of_cpi_proposed hMemPre hMem1 hFr (fun _ _ h => h)⟩
 
 theorem tokenInitializeAccount3_memStackOr

@@ -116,3 +116,4 @@ import LeanSVM.Verify.LVarWorklist
 import LeanSVM.Verify.LVarDataflow
 import LeanSVM.Verify.AgaveRefinementPilot
 import LeanSVM.Verify.ConstructivePdaTransferAuto
+import LeanSVM.Verify.OpContractAuto

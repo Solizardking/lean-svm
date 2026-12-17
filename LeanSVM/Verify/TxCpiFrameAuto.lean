@@ -54,8 +54,6 @@ structure ActPost (W : Ptr → Prop) (k : Nat) (s t : SvmState) : Prop extends S
 namespace ActPost
 variable {W V : Ptr → Prop} {k k₁ k₂ : Nat} {s u v t : SvmState}
 
-theorem fr (p : ActPost W k s t) : SymFrame W s t := p.toStepFrame.toSymFrame
-theorem sp (p : ActPost W k s t) : StackStep s t k := p.stack
 theorem refl (W : Ptr → Prop) (k : Nat) (s : SvmState) : ActPost W k s s :=
   ⟨StepFrame.refl W k s, CfgEq.refl s⟩
 theorem mono (p : ActPost W k₁ s t) (hw : ∀ x, W x → V x) (hk : k₁ ≤ k₂) : ActPost V k₂ s t :=

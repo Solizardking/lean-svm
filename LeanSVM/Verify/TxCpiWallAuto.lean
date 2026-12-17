@@ -120,11 +120,6 @@ structure CpiSlotCallReady (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) 
         info.dataPtr = AccountView.dataPtr p ∧ info.dataLen = s.readU64 (p + 80) ∧
         m0.pubkeyPtr = AccountView.keyPtr p
 
-private theorem decodeCpiInfos_length (mem : Ptr → UInt8) (ip : Ptr) :
-    ∀ n, (decodeCpiInfos mem ip n).length = n
-  | 0 => rfl
-  | k + 1 => by simp [decodeCpiInfos, decodeCpiInfos_length mem (ip + 56) k]
-
 theorem cpiCallArgs_info_bound {call : CpiCallArgs} {s : SvmState} {info : CpiAccountInfo}
     (h : info ∈ (call.inv s).infos) : ∃ k < call.infosLen.toNat, (call.inv s).infos[k]? = some info := by
   obtain ⟨k, hk, hGet⟩ := List.getElem_of_mem h

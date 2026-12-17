@@ -497,6 +497,28 @@ example (p : Prop) (h : p ∨ p) : p := by
   fail_if_success wp_vcgen
   exact h.elim id id
 
+private def customByte (s : SvmState) (p : Ptr) : UInt8 := s.readU8 p
+
+@[auto_cong_agree]
+private theorem customByte_agree {F : SvmFootprint} {s₁ s₂ : SvmState} {p : Ptr}
+    (hHas : HasSpan F p 1) (hAg : AgreeOn F s₁ s₂) : customByte s₁ p = customByte s₂ p :=
+  readU8_agree hHas hAg
+
+private def customPoke (s : SvmState) (q : Ptr) (v : UInt8) : SvmState := s.writeU8 q v
+
+@[auto_cong_write]
+private theorem AgreeOn_customPoke {F : SvmFootprint} (s : SvmState) (q : Ptr) (v : UInt8)
+    (hDisj : ¬ InFootprintMem F.memSpans q) : AgreeOn F s (customPoke s q v) :=
+  AgreeOn_writeU8 s q v hDisj
+
+theorem test_downstream_autocong_ext (s : SvmState) (p q : Ptr) (v : UInt8) (hne : p ≠ q) :
+    customByte s p = customByte (customPoke s q v) p := by
+  svm_autocong
+
+theorem test_downstream_waterfall_autocong (s : SvmState) (p q : Ptr) (v : UInt8) (hne : p ≠ q) :
+    customByte s p = customByte (customPoke s q v) p := by
+  svm_waterfall
+
 end LeanSVM.Verify.StepWp
 
 open Lean Elab Command in

@@ -99,6 +99,7 @@ import LeanSVM.Verify.CpiCallerFrame
 import LeanSVM.Verify.CpiCallerReread
 import LeanSVM.Verify.CpiCallerTransport
 import LeanSVM.Verify.CpiCallerTransportTest
+import LeanSVM.Verify.AutoCongRules
 import LeanSVM.Verify.AutoCong
 import LeanSVM.Verify.SepHeap
 import LeanSVM.Verify.DepthRgCpi

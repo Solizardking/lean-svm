@@ -210,8 +210,7 @@ theorem legacyUnSpecs_ok : ∀ r ∈ legacyUnSpecs, ∃ f, scalarUnOps.lookup r.
     UInt64.and_assoc, and_ones]
 
 theorem cast32_mask (a : UInt64) : a.toUInt32.toUInt64 = a &&& 0xFFFFFFFF := by
-  apply UInt64.toNat_inj.mp
-  simpa using (and_mod a 32 (by decide)).symm
+  grind
 
 theorem native_add32 (a b : UInt64) : evalBinOp .add32 a b = (a + b) &&& 0xFFFFFFFF := by
   simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, ↓reduceIte,

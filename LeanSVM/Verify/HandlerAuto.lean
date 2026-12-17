@@ -411,14 +411,9 @@ section StackMoving
 
 variable {s s' : SvmState}
 
-private theorem aligned_le {size : UInt64} (hRoom : size.toNat + 7 ≤ s.stackSp.toNat) :
+private theorem aligned_le (size : UInt64) :
     ((size + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat ≤ size.toNat + 7 := by
-  have hlt := s.stackSp.toNat_lt
-  have h7 : (7 : UInt64).toNat = 7 := rfl
-  have hadd : (size + 7).toNat = size.toNat + 7 := by
-    rw [u64_add_toNat_noWrap (by omega), h7]
-  rw [UInt64.toNat_and, hadd]
-  exact Nat.and_le_left
+  grind
 
 /-- `stackAlloc` only moves `stackSp` down (given room for the 8-byte-aligned request), never
 touches memory, and preserves the slot. -/
@@ -427,7 +422,7 @@ theorem stackAlloc_belowSp {size p : UInt64} (hRoom : size.toNat + 7 ≤ s.stack
     s'.stackSp.toNat ≤ s.stackSp.toNat ∧ MemBelowSpOr s s' (fun _ => False) ∧
       s'.slot = s.slot := by
   obtain ⟨hp, hs'⟩ := (stackAlloc_ok_iff size p s s').mp h
-  have hle := aligned_le hRoom
+  have hle := aligned_le size
   have hsub : p.toNat = s.stackSp.toNat - ((size + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat := by
     rw [hp]; exact u64_sub_toNat_noWrap (by omega)
   subst hs'
@@ -437,7 +432,7 @@ theorem stackAlloc_belowSp {size p : UInt64} (hRoom : size.toNat + 7 ≤ s.stack
 theorem stackAlloc_stackStep {size p : UInt64} (hRoom : size.toNat + 7 ≤ s.stackSp.toNat)
     (h : stackAlloc size s = .ok p s') : MathSpecs.StackStep s s' (size.toNat + 7) := by
   obtain ⟨hp, hs'⟩ := (stackAlloc_ok_iff size p s s').mp h
-  have hle := aligned_le hRoom
+  have hle := aligned_le size
   have hsub : p.toNat = s.stackSp.toNat - ((size + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat := by
     rw [hp]; exact u64_sub_toNat_noWrap (by omega)
   subst hs'

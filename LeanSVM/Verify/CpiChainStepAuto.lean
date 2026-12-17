@@ -206,7 +206,7 @@ def SlotBinding (b : TxSlotBundle c ms sg ix caller n) (C : CalleeContract) (dir
     ∃ j : Fin n, j.val ∈ dirty ∧ b.nonDup j = true ∧ info.keyPtr = AccountView.keyPtr (b.slotPtr j.val) ∧
       info.dataLen.toNat = (b.acct j).data.size
 
-private theorem dirtySlot {dirty : List Nat} {mem inv p} (slots : SlotBinding b C dirty mem inv)
+theorem dirtySlot {dirty : List Nat} {mem inv p} (slots : SlotBinding b C dirty mem inv)
     (h : C.DirtyByte mem inv p) : b.inDirtySlots dirty p := by
   obtain ⟨i, hi, info, atMeta, region⟩ := h
   obtain ⟨j, hj, nd, key, len⟩ := slots i hi info atMeta
@@ -214,7 +214,7 @@ private theorem dirtySlot {dirty : List Nat} {mem inv p} (slots : SlotBinding b 
   simpa only [key, AccountView.keyPtr, UInt64.add_sub_cancel, len] using region
 
 /-- Memory equality for the real syscall writeback, including marshalling above the caller's stack. -/
-private theorem calleeFrame {q : SignedInvoke} {s u t : SvmState} {dirty : List Nat}
+theorem calleeFrame {q : SignedInvoke} {s u t : SvmState} {dirty : List Nat}
     (wire : q.Wire s u) (ok : SignedCpiCallSpec (q.call s) u t) (layout : q.Layout s)
     (effect : C.Effect u.mem (proposal (q.call s) u) ((q.call s).inv u))
     (slots : SlotBinding b C dirty u.mem ((q.call s).inv u)) : MemStackOr s t (b.inDirtySlots dirty) := by
@@ -226,7 +226,7 @@ private theorem calleeFrame {q : SignedInvoke} {s u t : SvmState} {dirty : List 
   · next accepted => exact (effect.2 p _ above accepted clean).trans (wire.above p (Nat.le_trans layout.room.2 above))
   · exact wire.above p (Nat.le_trans layout.room.2 above)
 
-private theorem widenSlots {xs ys : List Nat} (sub : ∀ i ∈ xs, i ∈ ys) {p}
+theorem widenSlots {xs ys : List Nat} (sub : ∀ i ∈ xs, i ∈ ys) {p}
     (h : b.inDirtySlots xs p) : b.inDirtySlots ys p := by
   obtain ⟨j, hj, nd, inside⟩ := h
   exact ⟨j, sub _ hj, nd, inside⟩
@@ -241,7 +241,7 @@ structure CommittedAccounts (b : TxSlotBundle c ms sg ix caller n) (dirty : List
     some (readChainAcctFromSlot s (b.key j) (b.slotPtr j.val) (b.acct j).executable)
   unchanged : ∀ pk, CleanKey b dirty pk → c'.accts pk = c.accts pk
 
-private theorem committedAccounts {dirty : List Nat} {s : SvmState}
+theorem committedAccounts {dirty : List Nat} {s : SvmState}
     (frame : MemStackOr b.sPre s (b.inDirtySlots dirty)) (covers : CoversNew b dirty) :
     CommittedAccounts b dirty s (commitTx c ms sg s) := by
   refine ⟨fun j hw => commitTx_writable_at_slot c ms sg s hw.2 (Nat.lt_of_lt_of_le j.isLt b.hLen) rfl
@@ -250,6 +250,30 @@ private theorem committedAccounts {dirty : List Nat} {s : SvmState}
   cases wr : metaIsWritable ms pk with
   | false => exact commitTx_readOnly_eq _ _ _ _ wr
   | true => exact b.commitTx_untouched_of_memStackOr rfl frame (fun i nd key => clean i nd key wr) (covers pk clean)
+
+/-- Combine prefix, callee writeback, and post-call frames into a full step frame and commit readback. -/
+theorem composeInvokeFrame {q : SignedInvoke} (s₀ : SvmState) {s u t finish : SvmState} {d₁ d₂ d₃ : List Nat}
+    {k₁ k₃ : Nat} (hMem₀ : s₀.mem = b.sPre.mem) (hSp₀ : s₀.stackSp = STACK_MEM_HI)
+    (preFrame : StepFrame (b.inDirtySlots d₁) k₁ s₀ s)
+    (postFrame : StepFrame (b.inDirtySlots d₃) k₃ t finish)
+    (layout : q.Layout s) (wire : q.Wire s u) (ok : SignedCpiCallSpec (q.call s) u t)
+    (raw : StepFrame (writableByte (q.call s) u) q.reserve.toNat s t)
+    (effect : C.Effect u.mem (proposal (q.call s) u) ((q.call s).inv u))
+    (slots : SlotBinding b C d₂ u.mem ((q.call s).inv u)) (covers : CoversNew b (d₁ ++ d₂ ++ d₃)) :
+    StepFrame (b.inDirtySlots (d₁ ++ d₂ ++ d₃)) (k₁ + q.reserve.toNat + k₃) s₀ finish ∧
+      CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish (commitTx c ms sg finish) := by
+  have middle := calleeFrame wire ok layout effect slots
+  have mem := (((preFrame.to_memStackOr (hSp₀ ▸ Nat.le_refl _)).trans middle).trans
+    (postFrame.to_memStackOr (Nat.le_trans raw.spLe layout.room.2))).weaken fun p h => by
+      rcases h with (h | h) | h
+      · exact widenSlots (ys := d₁ ++ d₂ ++ d₃) (fun i hi => by simp [hi]) h
+      · exact widenSlots (ys := d₁ ++ d₂ ++ d₃) (fun i hi => by simp [hi]) h
+      · exact widenSlots (ys := d₁ ++ d₂ ++ d₃) (fun i hi => by simp [hi]) h
+  have memPre : MemStackOr b.sPre finish (b.inDirtySlots (d₁ ++ d₂ ++ d₃)) := fun x hx =>
+    (mem x hx).trans (congrFun hMem₀ x)
+  exact ⟨⟨fun x hx => mem x (by simpa only [stackOrRegion, hSp₀] using hx),
+    (preFrame.stack.trans raw.stack).trans postFrame.stack,
+    postFrame.slotEq.trans (raw.slotEq.trans preFrame.slotEq)⟩, committedAccounts (b := b) memPre covers⟩
 
 /-- Read one byte even when the callee changed a slot's size. The bound uses the post-state length. -/
 theorem CommittedAccounts.byte {dirty : List Nat} {s : SvmState} (reads : CommittedAccounts b dirty s c')
@@ -331,15 +355,8 @@ theorem compose_caller_callee_step {γ : Type} {pre : Ptr → SolanaM γ} {reque
   obtain ⟨u, _, wire, ok, raw⟩ := invokeSigned_spec layout.aligned layout.fit layout.room headers invoke
   have admitted := SignedInvoke.admitted site layout wire ok
   have effect := wire.lift ok (installed ▸ law.contract) admitted
-  have middle := calleeFrame wire ok layout effect (slots u wire)
-  have hi : (b.sPreCpi handler).stackSp.toNat ≤ STACK_MEM_HI.toNat := Nat.le_refl _
-  have mem := (((preFrame.to_memStackOr hi).trans middle).trans
-    (postFrame.to_memStackOr (Nat.le_trans raw.spLe layout.room.2))).weaken (fun p h => by
-      rcases h with (h | h) | h
-      · exact widenSlots (ys := d₁ ++ d₂ ++ d₃) (fun i hi => by simp [hi]) h
-      · exact widenSlots (ys := d₁ ++ d₂ ++ d₃) (fun i hi => by simp [hi]) h
-      · exact widenSlots (ys := d₁ ++ d₂ ++ d₃) (fun i hi => by simp [hi]) h)
-  have reads := committedAccounts (b := b) mem covers
+  have ⟨frame, reads⟩ := composeInvokeFrame (b.sPreCpi handler) rfl rfl preFrame postFrame layout wire ok raw effect
+    (slots u wire) covers
   have rel : law.Rel c (commitTx c ms sg finish) := by
     unfold CalleeChainLaw.Rel
     rw [input u wire, output u wire ok effect.1 reads]
@@ -347,9 +364,7 @@ theorem compose_caller_callee_step {γ : Type} {pre : Ptr → SolanaM γ} {reque
   have run : callerEntry pre request post ACC_MEM_LO (b.sPreCpi handler) = .ok () finish :=
     callerEntry_ok_iff.mpr ⟨a, s, t, preRun, invoke, postRun⟩
   change callerEntry pre request post ACC_MEM_LO (serializeTxWithCpi c ms sg ix caller handler) = _ at run
-  exact ⟨run, by simp only [executeChainTxnWithCpi, run], rfl,
-    ⟨mem, (preFrame.stack.trans raw.stack).trans postFrame.stack,
-      postFrame.slotEq.trans (raw.slotEq.trans preFrame.slotEq)⟩, reads, rel, stable _ rel reads⟩
+  exact ⟨run, by simp only [executeChainTxnWithCpi, run], rfl, frame, reads, rel, stable _ rel reads⟩
 
 /-- The two indexed families may describe arbitrarily many direct programs and caller/callee pairs. -/
 inductive MultiProgTrace {ι κ : Type} (direct : ι → Chain → Chain → Prop) (via : κ → Chain → Chain → Prop) :

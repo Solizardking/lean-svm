@@ -188,18 +188,21 @@ theorem unsigned_of_wire {call : CpiCallArgs} {s u : SvmState} {program : Accoun
 theorem composeLinkedStep {linked : List (List UInt8)} {Admit : Memory → CpiInvocation → Prop} {γ : Type}
     {pre : Ptr → SolanaM γ} {request : γ → SignedInvoke} {post : γ → SolanaM Unit} {a : γ}
     (meaning : ChainInterpretation C α β) (contract : CpiContract handler Admit C.Effect)
+    (preFree : SwapCpiFree (pre ACC_MEM_LO))
     (preRun : pre ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix caller handler linked) = .ok a s)
     (invoke : (request a).run s = .ok () t) (postRun : post a t = .ok () finish)
     (preFrame : StepFrame (b.inDirtySlots d₁) k₁ (serializeTxWithLinkedCpi c ms sg ix caller handler linked) s)
-    (postFrame : StepFrame (b.inDirtySlots d₃) k₃ t finish) (installed : s.cpiHandler = handler)
-    (layout : (request a).Layout s) (headers : ∀ x ∈ (request a).program :: (request a).views, AccountHeader x)
+    (postFrame : StepFrame (b.inDirtySlots d₃) k₃ t finish)
+    (inLinked : pubkeyToBytes C.programId ∈ linked)
+    (layout : (request a).Layout s) (headers : ∀ x ∈ (request a).views, AccountHeader x)
+    (target : ∀ {mem inv}, Admit mem inv → isProgInv C.programId mem inv)
     (adm : ∀ u, (request a).Wire s u → SignedCpiCallSpec ((request a).call s) u t →
       Admit u.mem (((request a).call s).inv u))
     (slots : ∀ u, (request a).Wire s u → SlotBinding b C d₂ u.mem (((request a).call s).inv u))
     (covers : CoversNew b (d₁ ++ d₂ ++ d₃))
     (input : ∀ u, (request a).Wire s u → meaning.before c = meaning.input u.mem (((request a).call s).inv u))
     (output : ∀ u, (request a).Wire s u → SignedCpiCallSpec ((request a).call s) u t →
-      u.linkedCalleeProgs = s.linkedCalleeProgs →
+      cpiModeOf u (((request a).call s).inv u) = .committed →
       C.Post u.mem (proposal ((request a).call s) u) (((request a).call s).inv u) →
       CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish (commitTx c ms sg finish) → meaning.after (commitTx c ms sg finish) =
         meaning.output u.mem (proposal ((request a).call s) u) (((request a).call s).inv u))
@@ -207,38 +210,25 @@ theorem composeLinkedStep {linked : List (List UInt8)} {Admit : Memory → CpiIn
       CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish y → JointInv c → JointInv y) :
     ComposedLinkedTxStep b handler linked (callerEntry pre request post) (d₁ ++ d₂ ++ d₃)
       (k₁ + (request a).reserve.toNat + k₃) finish (commitTx c ms sg finish)
-      (fun x y => meaning.transition (meaning.before x) (meaning.after y)) JointInv := by
-  obtain ⟨u, prep, wire, ok, raw⟩ := invokeSigned_spec layout.aligned layout.fit layout.room
-    (fun x hx => headers x (List.mem_cons_of_mem _ hx)) invoke
-  have eff := contract _ _ _ ((wire.handler.trans installed).symm ▸ ok.success) (adm u wire ok)
-  have mid : MemStackOr s t (b.inDirtySlots d₂) := fun p out => by
-    have ab := Nat.le_of_not_gt fun h => out (.inl h)
-    have cl : ¬ C.DirtyByte u.mem (((request a).call s).inv u) p := fun ⟨i, hi, info, atM, reg⟩ =>
-      let ⟨j, hj, nd, k, l⟩ := slots u wire i hi info atM
-      out (.inr ⟨j, hj, nd, by simpa only [k, AccountView.keyPtr, UInt64.add_sub_cancel, l] using reg⟩)
-    rw [ok.writeback]
-    split
-    · next acc => exact (eff.2 p _ ab acc cl).trans (wire.above p (Nat.le_trans preFrame.spLe ab))
-    · exact wire.above p (Nat.le_trans preFrame.spLe ab)
-  have w {xs} (sub : ∀ i, i ∈ xs → i ∈ d₁ ++ d₂ ++ d₃) {p} :
-      b.inDirtySlots xs p → b.inDirtySlots _ p := fun ⟨j, hj, nd, i⟩ => ⟨j, sub _ hj, nd, i⟩
-  have mem := (((preFrame.to_memStackOr (Nat.le_refl _)).trans mid).trans (postFrame.to_memStackOr
-    (Nat.le_trans raw.spLe preFrame.spLe))).weaken fun _ => (Or.elim · (Or.elim ·
-      (w fun _ => List.mem_append_left _ ∘ List.mem_append_left _)
-      (w fun _ => List.mem_append_left _ ∘ List.mem_append_right _)) (w fun _ => List.mem_append_right _))
-  have reads : CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish (commitTx c ms sg finish) :=
-    ⟨fun j hw => commitTx_writable_at_slot c ms sg finish hw.2 (Nat.lt_of_lt_of_le j.isLt b.hLen) rfl
-      (b.hNonDup j hw.1), fun pk clean => match wr : metaIsWritable ms pk with
-      | false => commitTx_readOnly_eq _ _ _ _ wr
-      | true => b.commitTx_untouched_of_memStackOr (serializeTxWithLinkedCpi_mem ..) mem
-          (fun i nd key => clean i nd key wr) (covers pk clean)⟩
+      (fun x y => meaning.transition (meaning.before x) (meaning.after y)) JointInv ∧
+    ∃ u, (request a).Wire s u ∧ SignedCpiCallSpec ((request a).call s) u t ∧
+      cpiModeOf u (((request a).call s).inv u) = .committed := by
+  obtain ⟨u, prep, wire, ok, raw⟩ := invokeSigned_spec layout.aligned layout.fit layout.room headers invoke
+  have ⟨installed, sLinked⟩ := preFree.preserves_cfg preRun
+  change s.cpiHandler = handler at installed
+  change s.linkedCalleeProgs = linked at sLinked
+  have eff := wire.lift ok (installed ▸ contract) (adm u wire ok)
+  have ⟨frame, reads⟩ := composeInvokeFrame (serializeTxWithLinkedCpi c ms sg ix caller handler linked)
+    (serializeTxWithLinkedCpi_mem ..) rfl preFrame postFrame layout wire ok raw eff (slots u wire) covers
+  have hMode : cpiModeOf u (((request a).call s).inv u) = .committed :=
+    cpiModeOf_committed (target (adm u wire ok))
+      ((marshal_linkedCalleeProgs (s := { s with stackSp := s.stackSp - (request a).reserve }) prep).symm ▸
+        sLinked.symm ▸ inLinked)
   have run := callerEntry_ok_iff.mpr ⟨a, s, t, preRun, invoke, postRun⟩
-  have hLnk := marshal_linkedCalleeProgs (s := { s with stackSp := s.stackSp - (request a).reserve }) prep
   have stepRel : meaning.transition (meaning.before c) (meaning.after (commitTx c ms sg finish)) :=
-    (input u wire).symm ▸ (output u wire ok hLnk eff.1 reads).symm ▸ meaning.refine _ _ _ eff.1
-  exact ⟨run, by simp only [executeChainTxnWithLinkedCpi, run], rfl, ⟨mem, (preFrame.stack.trans raw.stack).trans
-    postFrame.stack, postFrame.slotEq.trans (raw.slotEq.trans preFrame.slotEq)⟩, reads, stepRel,
-    stable _ stepRel reads⟩
+    (input u wire).symm ▸ (output u wire ok hMode eff.1 reads).symm ▸ meaning.refine _ _ _ eff.1
+  exact ⟨⟨run, by simp only [executeChainTxnWithLinkedCpi, run], rfl, frame, reads, stepRel,
+    stable _ stepRel reads⟩, u, wire, ok, hMode⟩
 end LinkedComposition
 structure LinkedCpiSpecFwd (C : CalleeContract) (Admit : Memory → CpiInvocation → Prop) (callee : SvmProgram)
     (op : UInt8) (F : OpContractFwd C.programId callee op) : Prop extends
@@ -541,8 +531,11 @@ private theorem unsigned_linked_witness : let dCallee := Pubkey.mk 3 0 0 0
       (calleeLinkedProgramCpiHandler dCallee counter defaultCpiHandler) linked
     let p := accPtr ACC_MEM_LO (txAccSpecs c0 ms []) 0
     s0.linkedCalleeProgs = linked ∧ linked ≠ [] ∧ (match uCaller ACC_MEM_LO s0 with
-      | .ok () t => (match t.cpiTrace with | [inv] => inv.seedsLen == 0 | _ => false) &&
-          ((t.readU64 (p + ABI.accDataLenOffset)).toNat == 1) && (t.mem (AccountView.dataPtr p + 0) == 1)
+      | .ok () t => (match t.cpiTrace with
+          | [inv] => inv.seedsLen == 0 && cpiModeOf t inv == .committed
+          | _ => false) &&
+          ((t.readU64 (p + ABI.accDataLenOffset)).toNat == 1) && (t.mem (AccountView.dataPtr p + 0) == 1) &&
+          (count (commitTx c0 ms [] t) dK0 == 1)
       | .err _ _ => false) = true := ⟨rfl, by decide, by decide +kernel⟩
 
 open Lean Elab Command in

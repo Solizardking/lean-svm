@@ -117,3 +117,5 @@ import LeanSVM.Verify.LVarDataflow
 import LeanSVM.Verify.AgaveRefinementPilot
 import LeanSVM.Verify.ConstructivePdaTransferAuto
 import LeanSVM.Verify.OpContractAuto
+import LeanSVM.Verify.TxCpiFrameAuto
+import LeanSVM.Verify.TxCpiWallAuto

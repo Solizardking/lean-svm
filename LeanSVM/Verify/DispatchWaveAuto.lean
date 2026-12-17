@@ -5,6 +5,7 @@ import LeanSVM.Verify.ChainLegSum
 import LeanSVM.Verify.AccountFrameAuto
 import LeanSVM.Verify.HandlerAuto
 import LeanSVM.Verify.Hygiene
+import LeanSVM.Verify.MetaTacticCore
 set_option autoImplicit false
 namespace LeanSVM.Verify.DispatchWaveAuto
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.PeelFrameAuto LeanSVM.Verify.ChainLegSum LeanSVM.Verify.SvmPeel
@@ -193,34 +194,57 @@ macro_rules | `(tactic| svm_dispatch_cases $h:ident) => `(tactic| first
           try svm_dispatch_cases $h
           rotate_right)
 open Lean Elab Tactic Meta
+open LeanSVM.Verify.MetaTacticCore
+
+private def closeFieldUnchanged (g : MVarId) : MetaM (Option MVarId) := do
+  if ← withReducible (tryAssumption g) then return none
+  if ← tryCommit (do return (← applyConstR g ``FieldUnchanged.refl).isEmpty) then return none
+  if ← tryCommit (do
+      let [h] ← applyConstR g ``FieldUnchanged.of_accts_eq | return false
+      withReducible (tryAssumption h)) then return none
+  let lctx ← g.withContext getLCtx
+  for d in lctx do
+    if d.isImplementationDetail then continue
+    let ty ← g.withContext (instantiateMVars d.type)
+    if !(ty.isAppOf ``TxPreserves || ty.isAppOf ``FieldFrameAcrossOps) then continue
+    let ok ← tryCommit <| g.withContext do
+      let gH :: gRefl :: rest ← applyConstR g ``TxPreserves.exec | return false
+      unless ← withReducible (isDefEq (← gH.getType) ty) do return false
+      gH.assign d.toExpr
+      let (_, gRefl') ← gRefl.intros
+      unless (← applyConstR gRefl' ``FieldUnchanged.refl).isEmpty do return false
+      rest.allM fun sg => do
+        if ← sg.isAssigned then return true
+        withReducible (tryAssumption sg)
+    if ok then return none
+  for mustClose in [true, false] do
+    for d in lctx do
+      if d.isImplementationDetail then continue
+      let ty ← g.withContext (instantiateMVars d.type)
+      unless ty.isAppOf ``StepFrame do continue
+      let res ← observing? <| g.withContext do
+        let gB :: gFr :: gAvoid :: rest ← applyConstR g ``commit_readback_untouched_field
+          | throwError "unexpected subgoals"
+        unless ← withReducible (isDefEq (← gFr.getType) ty) do throwError "frame mismatch"
+        gFr.assign d.toExpr
+        unless ← withReducible (tryAssumption gB) do throwError "no bounds"
+        unless ← rest.allM (·.isAssigned) do throwError "unresolved implicits"
+        if mustClose then
+          unless ← withReducible (tryAssumption gAvoid) do throwError "no avoid"
+          return none
+        else
+          return some gAvoid
+      if let some out := res then return out
+  throwError "svm_field_unchanged: no hypothesis, equality, `TxPreserves` or matching `StepFrame` closes the goal"
+
 /-- Close `FieldUnchanged k f c c'` by a hypothesis, reflexivity, an account-map equality, a `TxPreserves`, or a
     commit readback from a `StepFrame` hypothesis that reducibly matches the goal's states, preferring one whose
     `FieldAvoids` is in context (otherwise the first, leaving `FieldAvoids` as the goal). -/
-elab "svm_field_unchanged" : tactic => withMainContext do
-  if ← tryTactic (evalTactic (← `(tactic|
-      with_reducible first
-        | assumption
-        | exact FieldUnchanged.refl
-        | (apply FieldUnchanged.of_accts_eq
-           assumption)))) then return
-  for d in ← getLCtx do
-    if d.isImplementationDetail then continue
-    let ty ← instantiateMVars d.type
-    if !(ty.isAppOf ``TxPreserves || ty.isAppOf ``FieldFrameAcrossOps) then continue
-    let hStx ← Term.exprToSyntax d.toExpr
-    if ← tryTactic (evalTactic (← `(tactic|
-        (with_reducible
-           apply TxPreserves.exec $hStx (fun _ _ => FieldUnchanged.refl)
-           all_goals assumption)))) then return
-  for mustClose in [true, false] do
-    for d in ← getLCtx do
-      if d.isImplementationDetail || !(← instantiateMVars d.type).isAppOf ``StepFrame then continue
-      let close ← if mustClose then `(tactic| with_reducible assumption) else `(tactic| skip)
-      if ← tryTactic (evalTactic (← `(tactic|
-          (with_reducible
-             refine commit_readback_untouched_field _ (by assumption) $(← Term.exprToSyntax d.toExpr) ?_
-           $close)))) then return
-  throwError "svm_field_unchanged: no hypothesis, equality, `TxPreserves` or matching `StepFrame` closes the goal"
+elab "svm_field_unchanged" : tactic => do
+  let g ← getMainGoal
+  match ← closeFieldUnchanged g with
+  | none => replaceMainGoal []
+  | some rem => replaceMainGoal [rem]
 /-- Peel the leading steps of `h : m s = .ok r t` by the head constant of each action (`requireSigner`,
     `requireWritable`, terminal `SolanaM.require`, else `svm_peel_step_ext`). Guards become `hGuard1`, `hGuard2`, ... -/
 elab "svm_peel_guard " h:ident : tactic => withMainContext do

@@ -5,6 +5,7 @@
 import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.Hygiene
 import LeanSVM.Verify.AutoCongRules
+import LeanSVM.Verify.MetaTacticCore
 set_option autoImplicit false
 namespace LeanSVM.Verify.AutoCong
 open LeanSVM LeanSVM.Verify
@@ -252,45 +253,10 @@ theorem CongOn.mono {F₁ F₂ : SvmFootprint} {α : Type} {f : SvmState → α}
     (hSub : F₁.sub F₂) (hf : CongOn F₁ f) : CongOn F₂ f := fun s₁ s₂ h => hf s₁ s₂ (AgreeOn_mono hSub h)
 /-! ### 4. `MetaM` Leaf Closers, Congruence Tactic (`svm_autocong`) & Command (`#autocong_check`) -/
 open Lean Meta Elab Tactic Command
+open LeanSVM.Verify.MetaTacticCore (tryAssumption tryOmega)
 
-/-- Run `x`, keeping its `MetaM` effects only when it returns `true` (failures and exceptions roll back). -/
-def tryCommit (x : MetaM Bool) : MetaM Bool :=
-  commitWhen (try x catch _ => pure false)
-
-/-- Run the closing tactic `x`: `true` when it succeeds, otherwise roll back. -/
-def tryClose (x : MetaM Unit) : MetaM Bool :=
-  tryCommit (x *> pure true)
-
-/-- `apply` the constant `lem` with fresh universe level metavariables at `.reducible` transparency. -/
-def applyConstR (g : MVarId) (lem : Name) : MetaM (List MVarId) :=
-  withReducible (g.applyConst lem)
-
-/-- `MetaM`-native `omega` over all local hypotheses of `g` (no syntax quotation or elaboration). -/
-def omegaGoal (g : MVarId) : MetaM Unit := do
-  let some g ← g.falseOrByContra | return
-  g.withContext do
-    let pf ← mkFreshExprSyntheticOpaqueMVar (mkConst ``False)
-    Omega.omega (← getLocalHyps).toList pf.mvarId!
-    g.assign (← mkAuxTheorem (mkConst ``False) (← instantiateMVars pf) (zetaDelta := true))
-
-/-- `Simp.Context` of a non-failing `simp only [names]`: theorems rewrite, other constants unfold. -/
-def simpOnlyCtx (names : Array Name) (zetaDelta : Bool := false) : MetaM Simp.Context := do
-  let mut thms : SimpTheorems := {}
-  for n in #[``eq_self, ``iff_self] ++ names do
-    thms ← if ← isProp (← getConstInfo n).type then thms.addConst n else thms.addDeclToUnfold n
-  Simp.mkContext { zetaDelta, failIfUnchanged := false } #[thms] (← getSimpCongrTheorems)
-
-/-- `e` without metadata and with its leading `let`s zeta-reduced. -/
-def headZeta (e : Expr) : Expr := Id.run do
-  let mut e := e.consumeMData
-  while e.isLet do
-    e := (e.letBody!.instantiate1 e.letValue!).consumeMData
-  return e
-
-/-- Zeta-reduce the leading `let`s of the target of `g` (`g` itself when there is none). -/
-def zetaTarget (g : MVarId) : MetaM MVarId := do
-  let tgt := (← instantiateMVars (← g.getType)).consumeMData
-  if tgt.isLet then g.replaceTargetDefEq (headZeta tgt) else return g
+export _root_.LeanSVM.Verify.MetaTacticCore
+  (tryCommit tryClose applyConstR omegaGoal simpOnlyCtx headZeta zetaTarget)
 
 private def tryCloseAutoCongGoal : Nat → MVarId → MetaM Bool
   | 0, _ => return false
@@ -298,7 +264,7 @@ private def tryCloseAutoCongGoal : Nat → MVarId → MetaM Bool
     let tgt := (← instantiateMVars (← g.getType)).consumeMData
     if tgt.isFalse || !(← isProp tgt) then return false
     if tgt.isLet then return ← tryCloseAutoCongGoal depth (← zetaTarget g)
-    if ← g.assumptionCore then return true
+    if ← tryAssumption g then return true
     let tryList (gs : List MVarId) : MetaM Bool := do
       let mut dataGoals : Array MVarId := #[]
       for sub in gs do
@@ -316,7 +282,7 @@ private def tryCloseAutoCongGoal : Nat → MVarId → MetaM Bool
     if tgt.isAppOf ``HasSpan then
       if ← tryCommit (do
         let [mem] ← applyConstR g ``HasSpan.of_mem | return false
-        if ← mem.assumptionCore then return true
+        if ← tryAssumption mem then return true
         let ctx ← simpOnlyCtx (zetaDelta := true) #[``SvmFootprint.span, ``SvmFootprint.union,
           ``List.mem_append, ``List.mem_cons, ``List.not_mem_nil, ``true_or, ``or_true]
         return (← simpTarget mem ctx).1.isNone) then return true
@@ -327,7 +293,7 @@ private def tryCloseAutoCongGoal : Nat → MVarId → MetaM Bool
     if tgt.isAppOfArity ``Ne 3 then
       if ← tryCommit (do
         let [h] ← applyConstR g ``Ne.symm | return false
-        h.assumptionCore) then return true
+        tryAssumption h) then return true
     if tgt.isAppOf ``AgreeOn then
       let hasHyp (c : Name) : MetaM Bool := do
         return (← getLCtx).any fun d => !d.isImplementationDetail && d.type.consumeMData.isAppOf c
@@ -347,7 +313,7 @@ private def tryCloseAutoCongGoal : Nat → MVarId → MetaM Bool
       if (← hasHyp ``WritesWithin) && (← tryApply ``AgreeOn_of_writesWithin_meta true) then
         return true
     if tgt.isAppOfArity ``LE.le 4 || tgt.isAppOfArity ``LT.lt 4 then
-      if ← tryClose (omegaGoal g) then return true
+      if ← tryOmega g then return true
     if let some (_, lhs, rhs) := tgt.eq? then
       let lhs := lhs.consumeMData
       let rhs := rhs.consumeMData

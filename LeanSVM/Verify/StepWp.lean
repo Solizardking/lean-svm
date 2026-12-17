@@ -6,6 +6,7 @@
   (`set_option trace.svm.wp true` traces rules fired and stuck VCs), and `SolanaM` regression benchmarks.
 -/
 import LeanSVM.Verify.StepWpRules
+import LeanSVM.Verify.MetaTacticCore
 import LeanSVM.Verify.AutoCong
 import LeanSVM.Verify.SepHeap
 
@@ -13,7 +14,8 @@ set_option autoImplicit false
 
 namespace LeanSVM.Verify.StepWp
 
-open LeanSVM LeanSVM.Verify LeanSVM.Verify.AutoCong LeanSVM.Verify.SepHeap Std.Do
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.MetaTacticCore LeanSVM.Verify.AutoCong
+open LeanSVM.Verify.SepHeap Std.Do
 
 /-! ### 1. Core `@[step_wp]` `DiscrTree` Rules for `SolanaM` Primitives -/
 
@@ -73,20 +75,12 @@ private def prepLeafHyps (g : MVarId) : MetaM MVarId := do
       cur := g'
   splitAndHyps cur
 
-/-- `try simp only [names] at *` in `MetaM` (`none` when `simp` closes the goal). -/
-private def simpOnlyAll? (g : MVarId) (names : Array Name) : MetaM (Option MVarId) := do
-  let (res, _) ← simpGoal g (← simpOnlyCtx names) (fvarIdsToSimp := ← g.getNondepPropHyps)
-  return res.map (·.2)
-
-private def closeRfl (g : MVarId) : MetaM Bool :=
-  tryClose g.applyRfl
-
 private def solveSideTac (g : MVarId) : MetaM Bool := tryCommit do
   if ← g.assumptionCore then return true
   let some g ← simpOnlyAll? g #[``spansDisjoint, ``UInt64.add_zero, ``UInt64.sub_zero,
     ``decide_eq_false_iff_not, ``decide_eq_true_eq, ``UInt64.lt_iff_toNat_lt, ``UInt64.le_iff_toNat_le,
     ``UInt64.toNat_add, ``UInt64.toNat_sub, ``UInt64.toNat_ofNat] | return true
-  g.assumptionCore <||> tryClose (omegaGoal g)
+  g.assumptionCore <||> tryOmega g
 
 private def closeSide (g : MVarId) : MetaM Bool :=
   g.isAssigned <||> solveSideTac g
@@ -100,7 +94,7 @@ private def tryApplySameHead (g : MVarId) : MetaM Bool := do
         out.push ld.fvarId
       else out
   cands.anyM fun fv => tryCommit do
-    (← withReducible (g.apply (mkFVar fv))).allM fun sg => closeSide sg <||> withReducible (closeRfl sg)
+    (← withReducible (g.apply (mkFVar fv))).allM fun sg => closeSide sg <||> withReducible (tryRefl sg)
 
 /-- Rewrite the target of `g` with `heq` (built in the context of `g`) as `rw` does:
     the rewritten goal and the side goals. -/
@@ -130,12 +124,12 @@ private def readWriteRules (g : MVarId) : MetaM (Array (MetaM Expr)) := g.withCo
 private def closeReadWrite : Nat → MVarId → MetaM Bool
   | 0, _ => return false
   | fuel + 1, g =>
-    closeSide g <||> closeRfl g <||> tryApplySameHead g <||> do
+    closeSide g <||> tryRefl g <||> tryApplySameHead g <||> do
       for rule in ← readWriteRules g do
         if let some main ← observing? (do
             let (main, sides) ← rwTarget g rule
             if ← sides.allM closeSide then return main else throwError "stuck side goal") then
-          return ← withReducible (closeRfl main) <||> closeReadWrite fuel main
+          return ← withReducible (tryRefl main) <||> closeReadWrite fuel main
       return false
 
 private def trySimpReadWrite (g : MVarId) : MetaM Bool := tryCommit do
@@ -172,7 +166,7 @@ def tryWaterfallGoal : Nat → MVarId → MetaM Bool
     tryCommit do
       let g ← prepLeafHyps g
       let ifEq (x : MetaM Bool) : MetaM Bool := if tgt.isEq then x else pure false
-      ifEq (withReducible (closeRfl g)) <||> tryClose g.contradiction <||>
+      ifEq (withReducible (tryRefl g)) <||> tryClose g.contradiction <||>
         solveSideTac g <||> tryCommit (do
           let h :: _ ← applyConstR g ``sep_ptsTo_lookup | return false
           h.assumptionCore) <||>

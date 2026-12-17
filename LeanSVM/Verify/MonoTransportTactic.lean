@@ -12,6 +12,7 @@
 -/
 import LeanSVM.Verify.SeparationFrameTactic
 import LeanSVM.Verify.ProgramTrace
+import LeanSVM.Verify.MetaTacticCore
 
 set_option autoImplicit false
 
@@ -228,6 +229,7 @@ end TransportCombinators
 
 section Tactics
 open Lean Elab Tactic Meta
+open LeanSVM.Verify.MetaTacticCore
 
 private partial def resolveEnv (env : Array Expr) : Expr → Expr
   | .mdata _ e => resolveEnv env e
@@ -512,15 +514,15 @@ private partial def runMonoConj : TacticM Bool := tryWithBacktrack do
   let mut go := true
   while go && !(← getGoals).isEmpty do
     go := false
-    if let .letE _ ty _ _ _ := (← instantiateMVars (← getMainTarget)).consumeMData then
-      if ← isProp ty then replaceMainGoal [(← (← getMainGoal).intro1).2]
-      else evalTactic (← `(tactic| dsimp only))
+    if let .letE _ ty v b _ := (← instantiateMVars (← getMainTarget)).consumeMData then
+      let g ← getMainGoal
+      if ← isProp ty then replaceMainGoal [(← g.intro1).2]
+      else replaceMainGoal [← g.replaceTargetDefEq (b.instantiate1 v).headBeta]
       go := true
   if (← getGoals).isEmpty then return true
   let tgt := (← instantiateMVars (← getMainTarget)).consumeMData
   if tgt.isAppOfArity ``And 2 then
-    evalTactic (← `(tactic| constructor))
-    for g in ← getGoals do
+    for g in ← applyConstR (← getMainGoal) ``And.intro do
       setGoals [g]
       unless ← runMonoConj do return false
     setGoals []

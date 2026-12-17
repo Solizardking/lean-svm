@@ -25,7 +25,8 @@ structure BoundaryLoadCert where
   allowedStackShaNodes : List Nat := []
   deriving DecidableEq, Repr
 def isAutoSafeSyscall (sym : String) : Bool :=
-  sym == "sol_log_64_" || sym == "sol_memset_" || sym == "sol_get_clock_sysvar"
+  sym == "sol_log_64_" || sym == "sol_memset_" || sym == "sol_get_clock_sysvar" ||
+    sym == "sol_get_rent_sysvar"
 def checkBoundaryNode (bcert : BoundaryLoadCert) (n : LowerNode) : Bool :=
   match n.srcCode with
   | .letBind _ (.app fn args) _ => match loadOps.lookup fn with
@@ -669,18 +670,23 @@ theorem reachable_boundaryLoadsOutsidePrivate {fcert : FrameLayoutCert} {bcert :
         · subst hClk
           exact LowerCursorDisplaced.respects_clock (lowerPrivate ctx x) callArgs mc.mem mem2 mc.host
             rv mem host hAgree hCall
-        · have hAutoF : isAutoSafeSyscall sym = false := by
-            simp [isAutoSafeSyscall, beq_false_of_ne hLog, beq_false_of_ne hMem, beq_false_of_ne hClk]
-          simp only [hAutoF, Bool.false_eq_true, ↓reduceIte] at hNode
-          by_cases hS256 : sym = "sol_sha256"
-          · subst hS256
-            simp only [beq_self_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hNode
-            obtain ⟨p, cnt, out, rfl, rfl⟩ := sysArgs_len3 ((evalAtoms_length hEv).trans hNode.2) hSys
-            exact sha256_respects_of_slices hAgree (hSha dst args body env k mc p cnt out hEq hEv) hCall
-          · simp only [beq_false_of_ne hS256, Bool.false_eq_true, ↓reduceIte, List.contains_eq_mem,
-              decide_eq_true_eq] at hNode
-            exact (hExtra s hs) dst sym args body env k mc xs callArgs rv mem host mem2
-              hEq hNode hEv hSys hAgree hCall
+        · by_cases hRnt : sym = "sol_get_rent_sysvar"
+          · subst hRnt
+            exact LowerCursorDisplaced.respects_rent (lowerPrivate ctx x) callArgs mc.mem mem2 mc.host
+              rv mem host hAgree hCall
+          · have hAutoF : isAutoSafeSyscall sym = false := by
+              simp [isAutoSafeSyscall, beq_false_of_ne hLog, beq_false_of_ne hMem,
+                beq_false_of_ne hClk, beq_false_of_ne hRnt]
+            simp only [hAutoF, Bool.false_eq_true, ↓reduceIte] at hNode
+            by_cases hS256 : sym = "sol_sha256"
+            · subst hS256
+              simp only [beq_self_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hNode
+              obtain ⟨p, cnt, out, rfl, rfl⟩ := sysArgs_len3 ((evalAtoms_length hEv).trans hNode.2) hSys
+              exact sha256_respects_of_slices hAgree (hSha dst args body env k mc p cnt out hEq hEv) hCall
+            · simp only [beq_false_of_ne hS256, Bool.false_eq_true, ↓reduceIte, List.contains_eq_mem,
+                decide_eq_true_eq] at hNode
+              exact (hExtra s hs) dst sym args body env k mc xs callArgs rv mem host mem2
+                hEq hNode hEv hSys hAgree hCall
 
 /-! ### 2. Unified `CursorReplayBundle` & `cursorConditions_of_replay` -/
 /-- Unified static certificate bundle covering all M13a-d cursor-scratch obligations. -/

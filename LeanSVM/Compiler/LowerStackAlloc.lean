@@ -1894,7 +1894,7 @@ def rebaseCall (sp : UInt64) (r : Option (UInt64 × (UInt64 → UInt8) × SvmMet
   r.map fun (v, mem, host) => (v, mem, { host with stackSp := sp })
 
 def SafeSyscall (sym : String) : Prop :=
-  sym = "sol_log_64_" ∨ sym = "sol_get_clock_sysvar" ∨
+  sym = "sol_log_64_" ∨ sym = "sol_get_clock_sysvar" ∨ sym = "sol_get_rent_sysvar" ∨
     sym = "sol_try_find_program_address" ∨ sym = "sol_invoke_signed_c"
 
 theorem clock_meta (p : UInt64) (s : SvmState) : (clockWrite p s).toMeta = s.toMeta := rfl
@@ -1962,87 +1962,84 @@ private theorem pda_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
       · simp only [h2, Bool.false_eq_true, ↓reduceIte]
         exact tryFindPdaDecoded_stackSp c d e sp s (some seedBytes)
 
-private theorem pda_call_rebase (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
-    (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) :
-    solanaSyscallSem.call "sol_try_find_program_address" args mem { host with stackSp := sp } =
-      rebaseCall sp (solanaSyscallSem.call "sol_try_find_program_address" args mem host) := by
-  have hL : solanaSyscallSem.call "sol_try_find_program_address" args mem { host with stackSp := sp } =
-      match sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
-          { SvmState.ofMemMeta mem host with stackSp := sp } with
+private theorem call_rebase_of_step (fn : SvmState → SvmStep UInt64) (mem : UInt64 → UInt8)
+    (host : SvmMeta) (sp : UInt64)
+    (hstep : fn { SvmState.ofMemMeta mem host with stackSp := sp } =
+      stepRebase sp (fn (SvmState.ofMemMeta mem host))) :
+    (match fn { SvmState.ofMemMeta mem host with stackSp := sp } with
+     | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+     | .err _ _ => none) =
+    rebaseCall sp (match fn (SvmState.ofMemMeta mem host) with
       | .ok rc s' => some (rc, s'.mem, s'.toMeta)
-      | .err _ _ => none := rfl
-  have hR : solanaSyscallSem.call "sol_try_find_program_address" args mem host =
-      match sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
-          (SvmState.ofMemMeta mem host) with
-      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
-      | .err _ _ => none := rfl
-  rw [hL, hR, pda_step_stackSp]
-  generalize sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
-      (SvmState.ofMemMeta mem host) = stepRes
-  cases stepRes with
+      | .err _ _ => none) := by
+  rw [hstep]
+  cases fn (SvmState.ofMemMeta mem host) with
   | ok rc s' => rfl
   | err _ _ => rfl
 
+private theorem rent_step_stackSp (p sp : UInt64) (s : SvmState) :
+    sysGetRent p { s with stackSp := sp } = stepRebase sp (sysGetRent p s) := by
+  unfold sysGetRent
+  by_cases h1 : (p == 0) = true
+  · simp only [h1, ↓reduceIte, stepRebase]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    by_cases h2 : (decide (p.toNat ≥ ACC_MEM_LO.toNat) || (p.toNat % 8 != 0)) = true
+    · simp only [h2, ↓reduceIte, stepRebase]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte, stepRebase]
+      have hrent : ({ s with stackSp := sp } : SvmState).rent = s.rent := rfl
+      rw [hrent, writeBytes_stackSp]
+
+private theorem pda_call_rebase (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) :
+    solanaSyscallSem.call "sol_try_find_program_address" args mem { host with stackSp := sp } =
+      rebaseCall sp (solanaSyscallSem.call "sol_try_find_program_address" args mem host) :=
+  call_rebase_of_step (sysTryFindProgramAddress args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2)
+    mem host sp (pda_step_stackSp _ _ _ _ _ sp _)
+
 private theorem invoke_step_stackSp (a b c d e sp : UInt64) (s : SvmState) :
     sysInvokeSignedC a b c d e { s with stackSp := sp } =
-      match sysInvokeSignedC a b c d e s with
-      | .ok rc s' => .ok rc { s' with stackSp := sp }
-      | .err code s' => .err code { s' with stackSp := sp } := by
+      stepRebase sp (sysInvokeSignedC a b c d e s) := by
   unfold sysInvokeSignedC
   dsimp only
   by_cases h1 : (a == 0 || (c != 0 && b == 0) || c > 255) = true
-  · simp only [h1, ↓reduceIte]
+  · simp only [h1, ↓reduceIte, stepRebase]
   · simp only [h1, Bool.false_eq_true, ↓reduceIte]
     generalize decodeCpiInvocation s.mem a b c d e s.callerProgramId
       s.txDataAllocated s.callerSlotPrivileges s.slot s.epochStartTimestamp
       s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
       s.callerSlotOrigDataLens = inv
     by_cases h2 : (!cpiPrivilegesValid s.mem inv || !cpiAccountInfosValid s.mem inv) = true
-    · simp only [h2, ↓reduceIte]
+    · simp only [h2, ↓reduceIte, stepRebase]
     · simp only [h2, Bool.false_eq_true, ↓reduceIte]
       by_cases h3 : (s.cpiBaselineMem.isSome &&
           !cpiDirectDiffValid (s.cpiBaselineMem.getD s.mem) s.mem s.callerProgramId
             s.cpiBaselineSlots) = true
-      · simp only [h3, ↓reduceIte]
+      · simp only [h3, ↓reduceIte, stepRebase]
       · simp only [h3, Bool.false_eq_true, ↓reduceIte]
         have hmode : cpiModeOf { s with stackSp := sp } inv = cpiModeOf s inv := rfl
         rw [hmode]
         by_cases h4 : ((s.cpiHandler s.mem inv).1 != 0) = true
-        · simp only [h4, ↓reduceIte]
+        · simp only [h4, ↓reduceIte, stepRebase]
         · simp only [h4, Bool.false_eq_true, ↓reduceIte]
           by_cases h5 : (cpiModeOf s inv == .committed &&
               !cpiCommittedWritebackOk s.mem (s.cpiHandler s.mem inv).2 inv) = true
-          · simp only [h5, ↓reduceIte]
+          · simp only [h5, ↓reduceIte, stepRebase]
           · simp only [h5, Bool.false_eq_true, ↓reduceIte]
             by_cases h6 : (!cpiDataLensValid s.mem (s.cpiHandler s.mem inv).2 inv (cpiActiveInfos s.mem inv)) = true
-            · simp only [h6, ↓reduceIte]
+            · simp only [h6, ↓reduceIte, stepRebase]
             · simp only [h6, Bool.false_eq_true, ↓reduceIte]
               generalize cpiTotalDataIncrease s.mem (s.cpiHandler s.mem inv).2 inv (cpiActiveInfos s.mem inv) = growth
               by_cases h7 : (s.txDataAllocated + growth < s.txDataAllocated ||
                   s.txDataAllocated + growth > MAX_TX_DATA_ALLOC) = true
-              · simp only [h7, ↓reduceIte]
-              · simp only [h7, Bool.false_eq_true, ↓reduceIte]
+              · simp only [h7, ↓reduceIte, stepRebase]
+              · simp only [h7, Bool.false_eq_true, ↓reduceIte, stepRebase]
 
 private theorem invoke_call_rebase (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
     (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) :
     solanaSyscallSem.call "sol_invoke_signed_c" args mem { host with stackSp := sp } =
-      rebaseCall sp (solanaSyscallSem.call "sol_invoke_signed_c" args mem host) := by
-  have hL : solanaSyscallSem.call "sol_invoke_signed_c" args mem { host with stackSp := sp } =
-      match sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
-          { SvmState.ofMemMeta mem host with stackSp := sp } with
-      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
-      | .err _ _ => none := rfl
-  have hR : solanaSyscallSem.call "sol_invoke_signed_c" args mem host =
-      match sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
-          (SvmState.ofMemMeta mem host) with
-      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
-      | .err _ _ => none := rfl
-  rw [hL, hR, invoke_step_stackSp]
-  generalize sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2
-      (SvmState.ofMemMeta mem host) = stepRes
-  cases stepRes with
-  | ok rc s' => rfl
-  | err _ _ => rfl
+      rebaseCall sp (solanaSyscallSem.call "sol_invoke_signed_c" args mem host) :=
+  call_rebase_of_step (sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2)
+    mem host sp (invoke_step_stackSp _ _ _ _ _ sp _)
 
 theorem clock_call (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
     (mem : UInt64 → UInt8) (host : SvmMeta) :
@@ -2066,7 +2063,7 @@ theorem syscall_rebase (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt
     (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) (hs : SafeSyscall sym) :
     solanaSyscallSem.call sym args mem { host with stackSp := sp } =
       rebaseCall sp (solanaSyscallSem.call sym args mem host) := by
-  rcases hs with rfl | rfl | rfl | rfl
+  rcases hs with rfl | rfl | rfl | rfl | rfl
   · rw [LowerSyscallFraming.log64_exact, LowerSyscallFraming.log64_exact]
     rfl
   · rw [clock_call, clock_call]
@@ -2078,6 +2075,7 @@ theorem syscall_rebase (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt
           { SvmState.ofMemMeta mem host with stackSp := sp }).mem, _) = _
         rw [clock_memory_bump]
         rfl
+  · exact call_rebase_of_step (sysGetRent args.1) mem host sp (rent_step_stackSp args.1 sp _)
   · exact pda_call_rebase args mem host sp
   · exact invoke_call_rebase args mem host sp
 

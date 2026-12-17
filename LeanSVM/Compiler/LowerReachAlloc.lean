@@ -53,7 +53,7 @@ def checkAllocFrontier (layout : FrameLayoutCert) (fcert : AllocFrontierCert) (c
     | some n, some nf => checkNodeFrontier layout fcert rf ctx n nf | _, _ => false
 
 /-! ### 2. Small-Step `MonoStep` Stack-Pointer Lemmas -/
-private theorem evalPrim_rawStackAlloc_sp {ro : MonoRodata} {w : UInt64} {rest : List MonoVal}
+theorem evalPrim_rawStackAlloc_sp {ro : MonoRodata} {w : UInt64} {rest : List MonoVal}
     {mc mc' : MonoMach} {v : MonoVal} (h : evalPrim ro `LeanSVM.rawStackAlloc (.scalar w :: rest) mc = .val v mc') :
     mc'.sp = mc.sp - sourceAlign8 w := by
   have hMem : evalMemPrim ro `LeanSVM.rawStackAlloc (.scalar w :: rest) mc = .val v mc' := by
@@ -72,7 +72,7 @@ private theorem evalPrim_rawStackAlloc_sp {ro : MonoRodata} {w : UInt64} {rest :
     exact hMem.2 ▸ rfl
   · simp only [rtArgs, hLen, ↓reduceIte] at hMem
     cases hMem
-private theorem evalRhs_call_decl {m : MonoProgram} {ro : MonoRodata} {e : MonoEnv} {mc : MonoMach}
+theorem evalRhs_call_decl {m : MonoProgram} {ro : MonoRodata} {e : MonoEnv} {mc : MonoMach}
     {fn : Lean.Name} {args : List MonoAtom} {cb : MonoCode} {e' : MonoEnv}
     (h : evalRhs m ro e mc (.app fn args) = .call cb e') : ∃ d, findDecl m fn = some d ∧ d.body = cb := by
   simp only [evalRhs] at h
@@ -92,7 +92,7 @@ private theorem evalRhs_call_decl {m : MonoProgram} {ro : MonoRodata} {e : MonoE
       cases hB : bindAll MonoEnv.empty d.params xs with
       | none => simp [hB] at h
       | some _ => exact ⟨d, rfl, (RhsOut.call.inj (by simpa [hB] using h)).1⟩
-private theorem evalRhs_nonAlloc_sp {m : MonoProgram} {ro : MonoRodata} {e : MonoEnv}
+theorem evalRhs_nonAlloc_sp {m : MonoProgram} {ro : MonoRodata} {e : MonoEnv}
     {mc mc' : MonoMach} {rhs : MonoRhs} {v : MonoVal}
     (hNot : ∀ args, rhs = .app `LeanSVM.rawStackAlloc args → False)
     (h : evalRhs m ro e mc rhs = .val v mc') : mc'.sp = mc.sp := by
@@ -254,6 +254,16 @@ private theorem reachable_frontier_inv {layout : FrameLayoutCert} {fcert : Alloc
       rw [hRetD] at hStack hStepOk
       obtain ⟨fr, hFr, hFrD, hStack'⟩ := hStack
       exact ⟨_, fr, hNr, hCr, hFr, by rw [hSp, ← Option.some.inj (hStepOk.resolve_left (by simp)), ← hFrD], hStack'⟩
+
+/-- Exact static frontier delta (`mc.sp = x.initStackSp + nf.delta`) at any `ReachableAllocNode`. -/
+theorem reachable_frontier_delta {layout : FrameLayoutCert} {fcert : AllocFrontierCert}
+    {ctx : LowerCtx} {x : Input} {nid : Nat} {rk : List Nat} {ms : MonoState}
+    (hCert : checkAllocFrontier layout fcert ctx = true) (hr : ReachableAllocNode ctx x nid rk ms)
+    {code env k mc} (hms : ms = .running code env k mc) :
+    ∃ n nf, ctx.cert.nodes[nid]? = some n ∧ n.srcCode = code ∧ fcert.nodes[nid]? = some nf ∧
+      mc.sp = x.initStackSp + nf.delta :=
+  let ⟨n, nf, h1, h2, h3, h4, _⟩ := reachable_frontier_inv hCert hr _ _ _ _ hms
+  ⟨n, nf, h1, h2, h3, h4⟩
 /-! ### 4. Core M13b Theorems: `reachable_frontier`, `reachable_allocationReady`, & Legacy Bridge -/
 /-- M13b core theorem 1 (`reachable_frontier`): universal discharge of the node-indexed frontier
     obligation across helper calls, loops, sequential `stackAlloc`s, and duplicate fragments. -/
@@ -288,7 +298,7 @@ private theorem allocBuf_inFrameSlot {sp : Ptr} {maxBytes : Nat} {site : Site} {
   rw [show k = 8 * q + k % 8 from by omega, UInt64.ofNat_add]
   simp only [hSE, UInt64.add_assoc, show (8 * q + k % 8) % 8 = k % 8 from by omega]
 /-- M13b core theorem 2 (`reachable_allocationReady`): dynamic Mono allocation cursor matches
-    statically assigned IR frame address, strictly inside `lowerPrivate layout x` and
+    statically assigned IR frame address, strictly inside `frameSlotRegion layout x` and
     `backendPrivate`, strictly below `ACC_MEM_LO`, and disjoint from all active caller frames. -/
 theorem reachable_allocationReady {layout : FrameLayoutCert} {fcert : AllocFrontierCert}
     {ctx : LowerCtx} {x : Input} {nid : Nat} {rk : List Nat} {code env k mc n site d}
@@ -304,7 +314,7 @@ theorem reachable_allocationReady {layout : FrameLayoutCert} {fcert : AllocFront
     mc.sp - sourceAlign8 (UInt64.ofNat site.bytes) = allocPtr ∧ d ≤ layout.maxDepth ∧
     (∀ i < align8 site.bytes,
       inFrameSlot spFrame layout.maxFrameBytes (allocPtr + UInt64.ofNat i) ∧
-      lowerPrivate layout x (allocPtr + UInt64.ofNat i) ∧ backendPrivate (allocPtr + UInt64.ofNat i) ∧
+      frameSlotRegion layout x (allocPtr + UInt64.ofNat i) ∧ backendPrivate (allocPtr + UInt64.ofNat i) ∧
       (allocPtr + UInt64.ofNat i).toNat < ACC_MEM_LO.toNat ∧
       (∀ d' < d, ∀ alloc' base' total', alloc' ≤ layout.maxFrameBytes → total' ≤ layout.maxFrameBytes →
         ¬ inFrameSlot (x.initStackSp + UInt64.ofNat (4096 * d')) alloc' (allocPtr + UInt64.ofNat i) ∧
@@ -316,7 +326,8 @@ theorem reachable_allocationReady {layout : FrameLayoutCert} {fcert : AllocFront
   have hSiteOk := ((Bool.and_eq_true _ _).mp ((checkAllocFrontier_parts hCert).2.2 nid n nf hn hNf)).1
   unfold nodeSite? at hsite
   unfold checkStackAllocNode at hchk
-  simp only [hsite, hd, hchk, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hSiteOk
+  simp only [hsite, hd, hchk, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq,
+    beq_iff_eq] at hSiteOk
   have hFront : mc.sp = x.initStackSp + UInt64.ofNat (4096 * d) + signExt16 site.off +
       UInt64.ofNat (align8 site.bytes) := by simp only [hSp, hSiteOk.2, UInt64.add_assoc]
   have hFB : f.stackAllocBytes ≤ layout.maxFrameBytes ∧ layout.maxFrameBytes ≤ 4096 := by
@@ -331,7 +342,7 @@ theorem reachable_allocationReady {layout : FrameLayoutCert} {fcert : AllocFront
       cases hLook : lookupRank layout.helperRanks f.labelPrefix with
       | none => simp [hLook] at hH
       | some _ => exact (by simpa [hLook, checkFuncLayout] using hH : (_ ∧ _) ∧ _).1.2
-  have hObs := lowerPrivate_sub_observation hFB.2 hSpLo hSpHi
+  have hObs := frameSlotRegion_sub_observation hFB.2 hSpLo hSpHi
   refine ⟨hFront, by rw [hFront, alignment_word site.bytes hLaySites.size_bound, UInt64.add_sub_cancel],
     hSiteOk.1, fun i hi => ?_⟩
   have hSlotLo : -(f.stackAllocBytes : Int) ≤ site.off.toInt := hLaySites.2.2.1.2.1
@@ -409,9 +420,9 @@ theorem witness_m13b_repeated_alloc_and_helper (mem : UInt64 → UInt8) (host : 
       ReachableAllocNode wCtx x 2 [] (.running wAllocCode env2 [] mc2) ∧
       ReachableAllocNode wCtx x 7 [] (.running wAllocCode env7 [] mc7) ∧
       mc2.sp = x.initStackSp ∧ mc7.sp = x.initStackSp - 16 ∧
-      (∀ i < 16, lowerPrivate wLayout x (x.initStackSp + signExt16 (-16) + UInt64.ofNat i) ∧
+      (∀ i < 16, frameSlotRegion wLayout x (x.initStackSp + signExt16 (-16) + UInt64.ofNat i) ∧
         (x.initStackSp + signExt16 (-16) + UInt64.ofNat i).toNat < ACC_MEM_LO.toNat) ∧
-      (∀ i < 16, lowerPrivate wLayout x (x.initStackSp + signExt16 (-32) + UInt64.ofNat i) ∧
+      (∀ i < 16, frameSlotRegion wLayout x (x.initStackSp + signExt16 (-32) + UInt64.ofNat i) ∧
         (x.initStackSp + signExt16 (-32) + UInt64.ofNat i).toNat < ACC_MEM_LO.toNat) ∧
       ¬ AllocationReady wCtx x (.running wAllocCode env2 [] mc2) := by
   let x := LowerReachSafety.witnessInput mem host

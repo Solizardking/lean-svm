@@ -64,43 +64,6 @@ private theorem frame_sp_toNat {x : Input} {cert : FrameLayoutCert} {d : Nat}
   have : STACK_MEM_HI.toNat < 2 ^ 64 := by decide
   rw [UInt64.toNat_add, UInt64.toNat_ofNat', show (4096 * d) % 2 ^ 64 = 4096 * d from Nat.mod_eq_of_lt (by omega)]
   exact Nat.mod_eq_of_lt (by omega)
-private theorem sp_negOff_toNat {sp : Ptr} {off : Int16} {bound : Nat}
-    (hLo : STACK_MEM_LO.toNat + bound ≤ sp.toNat) (hB : bound ≤ 4096)
-    (hoLo : -(bound : Int) ≤ off.toInt) (hoHi : off.toInt ≤ -8) :
-    (sp + signExt16 off).toNat = sp.toNat - (-off.toInt).toNat := by
-  have hSE : (signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
-    rw [signExt16_ofInt]
-    change (off.toInt % (2 ^ 64 : Int)).toNat % 2 ^ 64 = 2 ^ 64 - (-off.toInt).toNat
-    rw [show off.toInt % (2 ^ 64 : Int) = off.toInt + (2 ^ 64 : Int) from by
-      rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]]
-    omega
-  let d := (-off.toInt).toNat
-  have : sp.toNat < 2 ^ 64 := sp.toNat_lt
-  rw [UInt64.toNat_add, hSE]
-  change (sp.toNat + (2 ^ 64 - d)) % 2 ^ 64 = sp.toNat - d
-  rw [show sp.toNat + (2 ^ 64 - d) = (sp.toNat - d) + 2 ^ 64 from by omega, Nat.add_mod_right,
-    Nat.mod_eq_of_lt (by omega)]
-/-- Any byte in `[sp - allocBytes, sp)` belongs to `inFrameSlot sp allocBytes`. -/
-theorem inFrameSlot_of_bounds {sp : Ptr} {allocBytes : Nat} {p : Ptr}
-    (hGe8 : 8 ≤ allocBytes) (hMax : allocBytes ≤ 4096) (hLo : STACK_MEM_LO.toNat + allocBytes ≤ sp.toNat)
-    (hpLo : sp.toNat - allocBytes ≤ p.toNat) (hpHi : p.toNat < sp.toNat) : inFrameSlot sp allocBytes p := by
-  let dist := sp.toNat - p.toNat
-  by_cases hDist : 8 ≤ dist
-  · let off : Int16 := Int16.ofInt (-(dist : Int))
-    have : off.toInt = -(dist : Int) := by
-      rw [Int16.toInt_ofInt]
-      have : (Int16.size : Int) = 65536 := by decide
-      exact Int.bmod_eq_of_le (by omega) (by omega)
-    refine ⟨off, 0, by omega, by omega, by decide, UInt64.toNat_inj.mp ?_⟩
-    rw [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero, sp_negOff_toNat hLo hMax (by omega) (by omega)]
-    omega
-  · let k := 8 - dist
-    have : ((-8 : Int16)).toInt = -8 := by decide
-    refine ⟨(-8 : Int16), k, by omega, by omega, by omega, UInt64.toNat_inj.mp ?_⟩
-    have : sp.toNat < 2 ^ 64 := sp.toNat_lt
-    rw [UInt64.toNat_add, sp_negOff_toNat (off := (-8 : Int16)) hLo hMax (by omega) (by omega),
-      UInt64.toNat_ofNat', show k % 2 ^ 64 = k from Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
-    omega
 /-- Every byte of the 5 Clock sysvar fields (`0, 8, 16, 24, 32`) lies in `inSpan b 40`. -/
 theorem clockField_inSpan {b : Ptr} {fieldOff k : Nat} (hNW : b.toNat + 40 ≤ 2 ^ 64)
     (hf : fieldOff = 0 ∨ fieldOff = 8 ∨ fieldOff = 16 ∨ fieldOff = 24 ∨ fieldOff = 32) (hk : k < 8) :
@@ -126,7 +89,7 @@ theorem clockBuf_admissible_and_private {fcert : FrameLayoutCert} {minSpillBase 
     let b := r10 + signExt16 off
     b ≠ 0 ∧ b.toNat < ACC_MEM_LO.toNat ∧ b.toNat % 8 = 0 ∧ b.toNat + 40 ≤ 2 ^ 64 ∧
     (∀ p, inSpan b 40 p → inFrameSlot r10 minSpillBase p ∧
-      inFrameSlot r10 fcert.maxFrameBytes p ∧ lowerPrivate fcert x p ∧ p.toNat < ACC_MEM_LO.toNat) := by
+      inFrameSlot r10 fcert.maxFrameBytes p ∧ frameSlotRegion fcert x p ∧ p.toNat < ACC_MEM_LO.toNat) := by
   obtain ⟨hOffLo, hOffHi, hOffMod⟩ := checkClockBuf_parts hBuf
   have hR10 := frame_sp_toNat hSpHi hd
   obtain ⟨hLoPos, hGap, hAccLt⟩ : 0 < STACK_MEM_LO.toNat ∧ STACK_MEM_HI.toNat < ACC_MEM_LO.toNat ∧
@@ -150,7 +113,7 @@ theorem srcClockBuf_admissible_and_private {fcert : FrameLayoutCert} {ccert : Cl
     (hMcHi : mc.sp.toNat ≤ x.initStackSp.toNat) (hMcAlign : mc.sp.toNat % 8 = 0) :
     let a := mc.sp - 40
     a ≠ 0 ∧ a.toNat < ACC_MEM_LO.toNat ∧ a.toNat % 8 = 0 ∧ a.toNat + 40 ≤ 2 ^ 64 ∧
-    (∀ p, inSpan a 40 p → lowerPrivate fcert x p) := by
+    (∀ p, inSpan a 40 p → frameSlotRegion fcert x p) := by
   obtain ⟨hLoPos, hGap, hAccLt⟩ : 0 < STACK_MEM_LO.toNat ∧ STACK_MEM_HI.toNat < ACC_MEM_LO.toNat ∧
       ACC_MEM_LO.toNat < 2 ^ 64 := by decide
   have h40 : (40 : UInt64).toNat = 40 := by decide
@@ -217,24 +180,94 @@ private theorem reach_saved_bounds {fcert : FrameLayoutCert} {p : Program} {ec :
     | tail _ hT =>
       obtain ⟨d', hd', hS, hTot⟩ := ih.2 fr hT
       exact ⟨d', Nat.lt_succ_of_lt hd', hS, hTot⟩
-/-- Layout-certificate discharge of `DisplacedClockReady` for any `SrcBumpReady` Mono state. -/
+private theorem clockNodes_bounds {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+    {ctx : LowerCtx} (hClock : checkClockLayout fcert ccert ctx = true) :
+    8 ≤ fcert.maxFrameBytes ∧ fcert.maxFrameBytes ≤ 4096 ∧
+    ∀ n ∈ ctx.cert.nodes.toList, ∀ off,
+      displacedClockOff? ctx n = some off →
+      ∃ d, n.callDepth? = some d ∧ d ≤ fcert.maxDepth ∧
+        -(fcert.maxFrameBytes : Int) ≤ off.toInt ∧ off.toInt + 40 ≤ -16 := by
+  obtain ⟨hGe8, hMaxF, hMinB, _, _, _, _, _, hNodes⟩ := checkClockLayout_parts hClock
+  refine ⟨hGe8, hMaxF, fun n hn off hoff => ?_⟩
+  obtain ⟨d, hd, hdLe, hBuf⟩ := hNodes n hn off hoff
+  obtain ⟨hLo, hHi, _⟩ := checkClockBuf_parts hBuf
+  exact ⟨d, hd, hdLe, by omega, hHi⟩
+
+/-- Every static IR displaced clock byte under `checkClockLayout` lies in `frameSlotRegion`. -/
+theorem irClockPrivate_of_checkClockLayout {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+    {ctx : LowerCtx} {x : Input} (hClock : checkClockLayout fcert ccert ctx = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat) :
+    ∀ a, irClockPrivate ctx x a → frameSlotRegion fcert x a := by
+  obtain ⟨hGe8, hMaxF, hNodes⟩ := clockNodes_bounds hClock
+  exact irClockPrivate_sub_frameSlotRegion hGe8 hMaxF hSpLo hSpHi hNodes
+
+/-- Frame-0 byte-interval classification for `irClockPrivate` under `checkClockLayout`. -/
+theorem irClockPrivate_cases_of_clock {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+    {ctx : LowerCtx} {x : Input} (hClock : checkClockLayout fcert ccert ctx = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    {a : Ptr} (ha : irClockPrivate ctx x a) :
+    x.initStackSp.toNat ≤ a.toNat ∨
+    ∃ n ∈ ctx.cert.nodes.toList, ∃ off,
+      n.callDepth? = some 0 ∧ displacedClockOff? ctx n = some off ∧
+      let cLo := (-off.toInt).toNat
+      40 ≤ cLo ∧ cLo ≤ fcert.maxFrameBytes ∧
+      x.initStackSp.toNat - cLo ≤ a.toNat ∧ a.toNat < x.initStackSp.toNat - (cLo - 40) := by
+  obtain ⟨_, hMaxF, hNodes⟩ := clockNodes_bounds hClock
+  exact irClockPrivate_cases hMaxF hSpLo hSpHi hNodes ha
+
+/-- Every source bump clock byte under `checkClockLayout` + `SrcBumpReady` lies in `frameSlotRegion`. -/
+theorem srcClockPrivate_of_bump {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+    {ctx : LowerCtx} {x : Input} (hClock : checkClockLayout fcert ccert ctx = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hBump : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+      SrcBumpReady ccert x s) :
+    ∀ a, srcClockPrivate ctx x a → frameSlotRegion fcert x a := by
+  obtain ⟨hGe8, hMaxF, _, _, hBumpB, _, _, _, _⟩ := checkClockLayout_parts hClock
+  intro a ⟨code, env, k, mc, _, _, hStar, _, _, _, ha⟩
+  obtain ⟨hMcLo, hMcHi, hMcAlign⟩ := hBump _ hStar code env k mc rfl
+  exact (srcClockBuf_admissible_and_private hGe8 hMaxF hBumpB hSpLo hSpHi hMcLo hMcHi hMcAlign).2.2.2.2
+    a ha
+
+/-- Combined compiler-scratch containment + observation bounds from `checkClockLayout` + `SrcBumpReady`. -/
+theorem lowerPrivate_sub_observation_of_clock {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+    {ctx : LowerCtx} {x : Input} (hLay : checkFrameLayout fcert ctx.target = true)
+    (hD : checkCertCallDepths fcert ctx = true) (hClock : checkClockLayout fcert ccert ctx = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hBump : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+      SrcBumpReady ccert x s) :
+    (∀ a, lowerPrivate ctx x a → frameSlotRegion fcert x a) ∧
+    (∀ a, lowerPrivate ctx x a → backendPrivate a) ∧
+    (∀ a, lowerPrivate ctx x a → a.toNat < ACC_MEM_LO.toNat) ∧
+    (∀ a, ACC_MEM_LO.toNat ≤ a.toNat → ¬ lowerPrivate ctx x a) :=
+  lowerPrivate_sub_observation hLay hD hSpLo hSpHi
+    (irClockPrivate_of_checkClockLayout hClock hSpLo hSpHi)
+    (srcClockPrivate_of_bump hClock hSpLo hSpHi hBump)
+
+/-- Layout-certificate discharge of `DisplacedClockReady` into compiler-scratch `lowerPrivate ctx`. -/
 theorem displacedClockReady_of_layout {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     {ctx : LowerCtx} {x : Input} {ms : MonoState} (hClock : checkClockLayout fcert ccert ctx = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
     (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
-    (hSpAlign : x.initStackSp.toNat % 8 = 0) (hBump : SrcBumpReady ccert x ms) :
-    DisplacedClockReady (lowerPrivate fcert) ctx x ms := by
+    (hSpAlign : x.initStackSp.toNat % 8 = 0)
+    (hs : MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) ms)
+    (hBump : SrcBumpReady ccert x ms) :
+    DisplacedClockReady (lowerPrivate ctx) ctx x ms := by
   obtain ⟨hGe8, hMaxF, hMinB, _, hBumpB, _, _, _, hNodes⟩ := checkClockLayout_parts hClock
-  intro code env k mc hms n hn _ off d hoff hd
+  intro code env k mc hms n hn hCode off d hoff hd
   obtain ⟨d', hd', hdLe, hBuf⟩ := hNodes n hn off hoff
   cases Option.some.inj (hd.symm.trans hd')
   obtain ⟨hMcLo, hMcHi, hMcAlign⟩ := hBump code env k mc hms
   have hS := srcClockBuf_admissible_and_private hGe8 hMaxF hBumpB hSpLo hSpHi hMcLo hMcHi hMcAlign
   have hI := clockBuf_admissible_and_private hMaxF hMinB hdLe hSpLo hSpHi hSpAlign hBuf
   exact ⟨hS.1, hS.2.1, hS.2.2.1, hS.2.2.2.1, hI.1, hI.2.1, hI.2.2.1, hI.2.2.2.1,
-    hS.2.2.2.2, fun p hp => (hI.2.2.2.2 p hp).2.2.1⟩
+    fun p hp => Or.inr (Or.inr ⟨code, env, k, mc, n, off, hms ▸ hs, hn, hCode, hoff, hp⟩),
+    fun p hp => Or.inr (Or.inl ⟨n, hn, d, off, hd, hoff, hp⟩)⟩
 /-- M13c core theorem 1 (`reachable_displacedClockReady`): proves `DisplacedClockReady`,
-    mutual disjointness of both 40-byte clock buffers, admissibility, privacy in `lowerPrivate`
+    mutual disjointness of both 40-byte clock buffers, admissibility, privacy in `frameSlotRegion`
     and `x.privateRegion`, own-spill separation, and caller-frame separation. -/
 theorem reachable_displacedClockReady {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     {ctx : LowerCtx} {ec : FuncCert} {hs : List FuncCert} {x : Input}
@@ -245,22 +278,24 @@ theorem reachable_displacedClockReady {fcert : FrameLayoutCert} {ccert : ClockLa
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
     (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
     (hSpAlign : x.initStackSp.toNat % 8 = 0) (hPriv : ∀ a, backendPrivate a → x.privateRegion a)
-    (hr : Reach ctx.target ec hs x f fc d saved loc ir env) (hBump : SrcBumpReady ccert x ms) :
+    (hr : Reach ctx.target ec hs x f fc d saved loc ir env)
+    (hReach : MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) ms)
+    (hBump : SrcBumpReady ccert x ms) :
     let b1 := ir.stackPtr + signExt16 ccert.buf1Off
     let b2 := ir.stackPtr + signExt16 ccert.buf2Off
-    DisplacedClockReady (lowerPrivate fcert) ctx x ms ∧ spansDisjoint b1 40 b2 40 ∧
+    DisplacedClockReady (lowerPrivate ctx) ctx x ms ∧ spansDisjoint b1 40 b2 40 ∧
     (∀ b, (b = b1 ∨ b = b2) →
       b ≠ 0 ∧ b.toNat < ACC_MEM_LO.toNat ∧ b.toNat % 8 = 0 ∧ b.toNat + 40 ≤ 2 ^ 64 ∧
-      (∀ p, inSpan b 40 p → lowerPrivate fcert x p ∧ x.privateRegion p ∧ p.toNat < ACC_MEM_LO.toNat ∧
+      (∀ p, inSpan b 40 p → frameSlotRegion fcert x p ∧ x.privateRegion p ∧ p.toNat < ACC_MEM_LO.toNat ∧
         ¬ inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) p ∧
         ∀ fr ∈ saved, ¬ inFrameSpill fr.1 fr.2.1 fr.2.2 p ∧ ¬ inFrameSlot fr.1 fcert.maxFrameBytes p)) := by
   obtain ⟨_, hMaxF, hMinB, _, _, hBuf1, hBuf2, hDisj, _⟩ := checkClockLayout_parts hClock
   have hd : d ≤ fcert.maxDepth := reach_depth_bound hLay hr
   have hSp : ir.stackPtr = x.initStackSp + UInt64.ofNat (4096 * d) := by rw [reach_stackPtr hr, mul_4096_eq]
   have hR10 := frame_sp_toNat hSpHi hd
-  have hObs := lowerPrivate_sub_observation hMaxF hSpLo hSpHi
+  have hObs := frameSlotRegion_sub_observation hMaxF hSpLo hSpHi
   obtain ⟨hFcTot, hSaved⟩ := reach_saved_bounds hCert hr
-  refine ⟨displacedClockReady_of_layout hClock hSpLo hSpHi hSpAlign hBump,
+  refine ⟨displacedClockReady_of_layout hClock hSpLo hSpHi hSpAlign hReach hBump,
     by rw [hSp]
        exact clockBufs_disjoint (by omega) (by omega) hBuf1 hBuf2 hDisj, fun b hb => ?_⟩
   obtain ⟨off, rfl, hBuf⟩ : ∃ off, b = ir.stackPtr + signExt16 off ∧ checkClockBuf ccert.minSpillBase off = true :=
@@ -285,8 +320,8 @@ theorem reachable_clock {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
     (hSpAlign : x.initStackSp.toNat % 8 = 0)
     (hBump : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
-      SrcBumpReady ccert x s) : ReachableClockAt (lowerPrivate fcert) ctx x :=
-  fun s hs => displacedClockReady_of_layout hClock hSpLo hSpHi hSpAlign (hBump s hs)
+      SrcBumpReady ccert x s) : ReachableClockAt (lowerPrivate ctx) ctx x :=
+  fun s hs => displacedClockReady_of_layout hClock hSpLo hSpHi hSpAlign hs (hBump s hs)
 
 /-! ### 3. Concrete Depth-1 Displaced-Clock Witness & Negative Rejection Tests -/
 
@@ -413,11 +448,11 @@ theorem witness_m13c_depth1 (mem : UInt64 → UInt8) (host : Host) :
     displacedClockOff? witnessClockCtx witnessClockNode = some (-56 : Int16) ∧ spansDisjoint b1 40 b2 40 ∧
     (∀ b, (b = b1 ∨ b = b2) →
       b ≠ 0 ∧ b.toNat < ACC_MEM_LO.toNat ∧ b.toNat % 8 = 0 ∧ b.toNat + 40 ≤ 2 ^ 64 ∧
-      (∀ p, inSpan b 40 p → lowerPrivate witnessFrameLayout x p ∧ x.privateRegion p ∧
+      (∀ p, inSpan b 40 p → frameSlotRegion witnessFrameLayout x p ∧ x.privateRegion p ∧
         p.toNat < ACC_MEM_LO.toNat ∧ ¬ inFrameSpill sp1 (fcBase hc1) (fcTotal hc1) p ∧
         ¬ inFrameSpill (STACK_MEM_LO + 4096) (fcBase ec) (fcTotal ec) p ∧
         ¬ inFrameSlot (STACK_MEM_LO + 4096) witnessFrameLayout.maxFrameBytes p)) ∧
-    ReachableClockAt (lowerPrivate witnessFrameLayout) witnessClockCtx x := by
+    ReachableClockAt (lowerPrivate witnessClockCtx) witnessClockCtx x := by
   intro x sp1 ec hc1 b1 b2
   let ir0 := initFuncIRState witnessClockEntry [ACC_MEM_LO] mem (STACK_MEM_LO + 4096) 0 ByteArray.empty
   let ir1 := initFuncIRState witnessClockHelper [ACC_MEM_LO] ir0.mem (ir0.stackPtr + 4096) 0 ByteArray.empty
@@ -430,7 +465,7 @@ theorem witness_m13c_depth1 (mem : UInt64 → UInt8) (host : Host) :
   have hChk : checkClockLayout witnessFrameLayout witnessClockLayout witnessClockCtx = true := by decide +kernel
   have hRes := reachable_displacedClockReady (fcert := witnessFrameLayout) (ccert := witnessClockLayout)
     (ctx := witnessClockCtx) (ec := ec) (hs := [hc1]) (x := x) (ms := MonoState.init witnessMonoProg x)
-    (by decide) (by decide) hChk (by decide) hLo hHi hAlign (fun _ h => h) hReach
+    (by decide) (by decide) hChk (by decide) hLo hHi hAlign (fun _ h => h) hReach (.refl _)
     (witness_star_bump mem host _ (.refl _))
   refine ⟨by decide +kernel, hRes.2.1, fun b hb => ?_, reachable_clock (fcert := witnessFrameLayout)
     (ccert := witnessClockLayout) (ctx := witnessClockCtx) hChk hLo hHi hAlign (witness_star_bump mem host)⟩

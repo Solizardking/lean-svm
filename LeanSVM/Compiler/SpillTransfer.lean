@@ -3,6 +3,7 @@
 import LeanSVM.Compiler.SpillSafeProofs
 import LeanSVM.Compiler.LowerProofs
 import LeanSVM.Compiler.ProgramRefinement
+import LeanSVM.Compiler.ProgramBlockRefinement
 import LeanSVM.Verify.Hygiene
 namespace LeanSVM.Compiler.SpillTransfer
 open LeanSVM.SBPF LeanSVM.Compiler LeanSVM.Compiler.Proofs
@@ -191,12 +192,16 @@ def spillBinTransfer (op : BinOp) (a b : SpillVal) : SpillVal :=
   | _, _ => match op, spillAddr a, spillAddr b with
     | .add64, .inputPtr l h, .const c => if 0 ≤ 0x400000000 + l && 0x400000000 + h + c.toNat < 2 ^ 64 then
         .inputPtr (l + c.toNat) (h + c.toNat) else .unknown
+    | .add64, .inputPtr l1 h1, .range l2 h2 =>
+        if 0 ≤ l2 && 0 ≤ 0x400000000 + l1 && 0x400000000 + h1 + h2 < 2 ^ 64 then
+          .inputPtr (l1 + l2) (h1 + h2) else .unknown
     | .add64, .range l h, .const c => if 0 ≤ l && l ≤ h && h + c.toNat < 2 ^ 64 then
         spillBin .add64 (.range l h) (.const c) else .unknown
     | .sub64, .inputPtr l h, .const c => if (c.toNat : Int) ≤ 0x400000000 + l && 0x400000000 + h < 2 ^ 64 then
         .inputPtr (l - c.toNat) (h - c.toNat) else .unknown
     | .sub64, .range l h, .const c => if (c.toNat : Int) ≤ l && h < 2 ^ 64 then
         .range (l - c.toNat) (h - c.toNat) else .unknown
+    | .and64, .range _ h, .const _ => .range 0 h
     | _, _, _ => .unknown
 theorem spillBinTransfer_sound (sp frameLo : Int) (op : BinOp) (a b : SpillVal) (w z : UInt64)
     (hA : a.Models sp frameLo w) (hB : b.Models sp frameLo z) :
@@ -219,10 +224,21 @@ theorem spillBinTransfer_sound (sp frameLo : Int) (op : BinOp) (a b : SpillVal) 
     all_goals rename_i ha hb
     all_goals rw [ha] at hA
     all_goals rw [hb] at hB
+    all_goals dsimp only at hA hB
+    all_goals try (
+      simp only [SpillVal.Models, spillAddr, evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64,
+        Bool.false_eq_true, ↓reduceIte, UInt64.toNat_and]
+      have hAnd : (w.toNat &&& z.toNat) ≤ w.toNat := Nat.and_le_left
+      omega)
     all_goals split
     all_goals try exact trivial
     all_goals rename_i hCond
     all_goals simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+    all_goals try (
+      simp only [SpillVal.Models, spillAddr, evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64,
+        Bool.false_eq_true, ↓reduceIte]
+      rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+      omega)
     all_goals subst hB
     all_goals try exact spillBin_bounded_sound sp frameLo _ _ z w hCond.1.1 hCond.1.2 hCond.2 hA
     all_goals simp only [SpillVal.Models, spillAddr, evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64,
@@ -414,6 +430,145 @@ theorem spillRegionDisjointFromSpills_not_inFrameSpill (spInt frameLo : Int)
   rw [hLhs, hRhs] at hEqNat
   have hD := hDisj i hi
   omega
+/-! ## 3b. Branch Condition Refinement (`spillRefineVal`, `spillRefineBranch`) -/
+private def refineLoHi (x y rl rh : Int) : CmpOp → Int × Int
+  | .eq  => (max x rl, min y rh)
+  | .ult => (x, min y (rh - 1))
+  | .ule => (x, min y rh)
+  | .ugt => (max x (rl + 1), y)
+  | .uge => (max x rl, y)
+  | _    => (x, y)
+def spillRefineVal (cur rhs : SpillVal) (op : CmpOp) : SpillVal :=
+  match cur with
+  | .unknown | .range .. | .const .. =>
+    let (x, y) := spillRange cur
+    let (rl, rh) := spillRange rhs
+    let (lo, hi) := refineLoHi x y rl rh op
+    if hi < lo then .bot
+    else if lo == hi && 0 ≤ lo && hi < 2 ^ 64 then .const (UInt64.ofNat lo.toNat)
+    else .range lo hi
+  | _ => cur
+def spillRefineVar (env : SpillEnv) (op : CmpOp) (lhs : VReg) (rhs : SpillVal) : SpillEnv :=
+  env.set lhs (spillRefineVal (env.get lhs) rhs op)
+def spillRefineBranch (env : SpillEnv) (t : Term) (taken : Bool) : SpillEnv :=
+  match t with
+  | .br cond _ _ _ _ => spillRefineVar env (if taken then .ne else .eq) cond (.const 0)
+  | .brCmp op l r _ _ _ _ =>
+      let op' := if taken then op else op.invert
+      let vl := env.get l
+      let vr := env.get r
+      (env.set l (spillRefineVal vl vr op')).set r (spillRefineVal vr vl op'.flip)
+  | .brCmpImm op l imm _ _ _ _ =>
+      spillRefineVar env (if taken then op else op.invert) l (.const (signExt32 imm))
+  | _ => env
+private theorem evalU64_invert (op : CmpOp) (a b : UInt64) : op.invert.evalU64 a b = !(op.evalU64 a b) := by
+  cases op
+  all_goals simp only [CmpOp.invert, CmpOp.evalU64]
+  all_goals try simp [bne, Bool.not_not]
+  all_goals (apply Bool.eq_iff_iff.mpr
+             simp [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, Int64.lt_iff_toInt_lt, Int64.le_iff_toInt_le]
+             try omega)
+private theorem evalU64_flip (op : CmpOp) (a b : UInt64) : op.flip.evalU64 b a = op.evalU64 a b := by
+  cases op
+  all_goals simp only [CmpOp.flip, CmpOp.evalU64]
+  all_goals try (apply Bool.eq_iff_iff.mpr
+                 simp
+                 try omega)
+  · simp [eq_comm]
+  · simp [ne_comm]
+private theorem refineLoHi_sound {x y rl rh : Int} {op : CmpOp} {w z : UInt64}
+    (hx : x ≤ (w.toNat : Int) ∧ (w.toNat : Int) ≤ y)
+    (hz : rl ≤ (z.toNat : Int) ∧ (z.toNat : Int) ≤ rh)
+    (hCmp : op.evalU64 w z = true) :
+    (refineLoHi x y rl rh op).1 ≤ (w.toNat : Int) ∧ (w.toNat : Int) ≤ (refineLoHi x y rl rh op).2 := by
+  cases op
+  all_goals simp only [CmpOp.evalU64] at hCmp
+  all_goals simp only [refineLoHi]
+  all_goals try simp only [beq_iff_eq, decide_eq_true_eq, gt_iff_lt, ge_iff_le,
+    UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] at hCmp
+  all_goals try (have := congrArg UInt64.toNat hCmp
+                 omega)
+  all_goals omega
+theorem spillRefineVal_sound (sp frameLo : Int) (cur rhs : SpillVal) (op : CmpOp) (w z : UInt64)
+    (hCur : cur.Models sp frameLo w) (hRhs : rhs.Models sp frameLo z)
+    (hCmp : op.evalU64 w z = true) :
+    (spillRefineVal cur rhs op).Models sp frameLo w := by
+  have ⟨hx, hy⟩ := spillRange_models sp frameLo cur w hCur
+  have ⟨hrl, hrh⟩ := spillRange_models sp frameLo rhs z hRhs
+  have hwLt : w.toNat < 2 ^ 64 := w.toNat_lt
+  have hBd := refineLoHi_sound ⟨hx, hy⟩ ⟨hrl, hrh⟩ hCmp
+  unfold spillRefineVal
+  split
+  all_goals try exact hCur
+  all_goals dsimp only
+  all_goals split
+  all_goals try omega
+  all_goals split
+  all_goals try (simp only [SpillVal.Models, spillAddr]
+                 omega)
+  all_goals (
+    rename_i hEq
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hEq
+    simp only [SpillVal.Models, spillAddr]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    omega)
+private theorem spillEnvModels_update (sp frameLo : Int) (env : SpillEnv) (st : IRState)
+    (d : VReg) (av : SpillVal) (hMod : SpillEnvModels sp frameLo env st)
+    (hVal : av.Models sp frameLo (st.vregs d)) :
+    SpillEnvModels sp frameLo (env.set d av) st := by
+  refine ⟨hMod.1, fun r => ?_⟩
+  by_cases hrd : r = d
+  · subst hrd
+    simpa [SpillEnv.set, SpillEnv.get, SpillEnv.getList] using hVal
+  · simp only [SpillEnv.set, SpillEnv.get, SpillEnv.getList, beq_false_of_ne (Ne.symm hrd),
+      Bool.false_eq_true, ↓reduceIte]
+    exact hMod.2 r
+theorem spillRefineVar_sound (sp frameLo : Int) (env : SpillEnv) (st : IRState)
+    (op : CmpOp) (lhs : VReg) (rhs : SpillVal) (z : UInt64)
+    (hMod : SpillEnvModels sp frameLo env st) (hRhs : rhs.Models sp frameLo z)
+    (hCmp : op.evalU64 (st.vregs lhs) z = true) :
+    SpillEnvModels sp frameLo (spillRefineVar env op lhs rhs) st :=
+  spillEnvModels_update sp frameLo env st lhs _ hMod
+    (spillRefineVal_sound sp frameLo (env.get lhs) rhs op (st.vregs lhs) z (hMod.2 lhs) hRhs hCmp)
+theorem spillRefineBranch_sound (sp frameLo : Int) (env : SpillEnv) (t : Term) (st : IRState)
+    (taken : Bool) (hMod : SpillEnvModels sp frameLo env st)
+    (hCond : match t with
+      | .br cond _ _ _ _ => (st.vregs cond != 0) = taken
+      | .brCmp op l r _ _ _ _ => op.evalU64 (st.vregs l) (st.vregs r) = taken
+      | .brCmpImm op l imm _ _ _ _ => op.evalU64 (st.vregs l) (signExt32 imm) = taken
+      | _ => True) :
+    SpillEnvModels sp frameLo (spillRefineBranch env t taken) st := by
+  cases t with
+  | br cond tB tA eB eA =>
+    simp only [spillRefineBranch]
+    cases taken
+    · have hEq : CmpOp.eq.evalU64 (st.vregs cond) 0 = true := by
+        simp only [CmpOp.evalU64, beq_iff_eq]
+        simpa using hCond
+      exact spillRefineVar_sound sp frameLo env st .eq cond (.const 0) 0 hMod rfl hEq
+    · have hNe : CmpOp.ne.evalU64 (st.vregs cond) 0 = true := by
+        simp only [CmpOp.evalU64]
+        simpa using hCond
+      exact spillRefineVar_sound sp frameLo env st .ne cond (.const 0) 0 hMod rfl hNe
+  | brCmp op l r tB tA eB eA =>
+    simp only [spillRefineBranch]
+    have hOp : (if taken then op else op.invert).evalU64 (st.vregs l) (st.vregs r) = true := by
+      cases taken
+      · simp [evalU64_invert, hCond]
+      · simpa using hCond
+    have h1 := spillEnvModels_update sp frameLo env st l _ hMod
+      (spillRefineVal_sound sp frameLo _ _ _ _ _ (hMod.2 l) (hMod.2 r) hOp)
+    exact spillEnvModels_update sp frameLo _ st r _ h1
+      (spillRefineVal_sound sp frameLo _ _ _ _ _ (hMod.2 r) (hMod.2 l) (by rwa [evalU64_flip]))
+  | brCmpImm op l imm tB tA eB eA =>
+    simp only [spillRefineBranch]
+    have hOp : (if taken then op else op.invert).evalU64 (st.vregs l) (signExt32 imm) = true := by
+      cases taken
+      · simp [evalU64_invert, hCond]
+      · simpa using hCond
+    exact spillRefineVar_sound sp frameLo env st _ l (.const (signExt32 imm)) (signExt32 imm) hMod rfl hOp
+  | jmp _ _ | ret _ | unreach => exact hMod
 /-! ## 4. Block-Entry / CFG Edge Transfer (`checkSpillEdge`, `spillBlockEntry_sound`) -/
 def bindSpillParams (env : SpillEnv) (params args : Array VReg) : SpillEnv :=
   (params.toList.zip (args.toList.map env.get)).foldl (fun acc kv => acc.set kv.1 kv.2) env
@@ -590,7 +745,7 @@ theorem writtenAfterStmt_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int
     (hW : SpillWrittenModels D ir.stackPtr w) (hEval : evalIRStmt s ir = some ir') :
     SpillWrittenModels (ProgramRefinement.stmtNextDirty D ir s) ir'.stackPtr
       (writtenAfterStmt spLo spHi frameLo sa env w s) := by
-  have hSp := evalIRStmt_sp_local s ir ir' hEval
+  have hSp := ProgramBlockRefinement.evalIRStmt_sp s ir ir' hEval
   rw [hSp]
   cases s with
   | store sz b o _ | storeImm sz b o _ =>
@@ -600,14 +755,6 @@ theorem writtenAfterStmt_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int
     exact storeSpan_writtenInsert hLo hHi hEnv.1
       (spillFrameSlotRange_sound sp spLo spHi frameLo sa o ir hLo hHi hEnv.1) hW
   | _ => exact hW
-where
-  evalIRStmt_sp_local (st : Stmt) (s0 s1 : IRState) (h : evalIRStmt st s0 = some s1) :
-      s1.stackPtr = s0.stackPtr := by
-    cases st
-    all_goals simp only [evalIRStmt] at h
-    all_goals (repeat' split at h)
-    all_goals (try cases h)
-    all_goals rfl
 /-- Call soundness: entering a callee frame preserves `SpillEnvModels` under `checkSpillCallSummary`. -/
 theorem spillCall_sound (callerSp calleeSpInt frameLo : Int) (callerEnv postEnv : SpillEnv)
     (dst? : Option VReg) (args : Array VReg) (summary : SpillCallSummary) (callerSt : IRState)

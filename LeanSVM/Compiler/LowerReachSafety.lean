@@ -51,12 +51,9 @@ private theorem sp_negOff_byte_toNat {sp : Ptr} {off : Int16} {k bound : Nat}
   have hkMod : k % 2 ^ 64 = k := Nat.mod_eq_of_lt (by omega)
   rw [UInt64.toNat_add, hMid, UInt64.toNat_ofNat', hkMod]
   exact Nat.mod_eq_of_lt (by omega)
-private theorem mul_4096_eq (d : Nat) :
-    (4096 : UInt64) * UInt64.ofNat d = UInt64.ofNat (4096 * d) :=
-  UInt64.toNat_inj.mp (by
-    rw [UInt64.toNat_mul, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
-    change (4096 * (d % 2 ^ 64)) % 2 ^ 64 = (4096 * d) % 2 ^ 64
-    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod])
+theorem mul_4096_eq (d : Nat) :
+    (4096 : UInt64) * UInt64.ofNat d = UInt64.ofNat (4096 * d) := by
+  rw [mul_4096_u64, Nat.mul_comm]
 private theorem sp_step_4096 (sp0 : Ptr) (d : Nat) :
     sp0 + UInt64.ofNat (4096 * d) + 4096 = sp0 + UInt64.ofNat (4096 * (d + 1)) :=
   UInt64.toNat_inj.mp (by
@@ -64,7 +61,7 @@ private theorem sp_step_4096 (sp0 : Ptr) (d : Nat) :
     change ((sp0.toNat + 4096 * d % 2 ^ 64) % 2 ^ 64 + 4096) % 2 ^ 64 =
       (sp0.toNat + 4096 * (d + 1) % 2 ^ 64) % 2 ^ 64
     omega)
-private theorem frame_sp_toNat {x : Input} {cert : FrameLayoutCert} {d : Nat}
+theorem frame_sp_toNat {x : Input} {cert : FrameLayoutCert} {d : Nat}
     (hSpHi : x.initStackSp.toNat + 4096 * cert.maxDepth ≤ STACK_MEM_HI.toNat) (hd : d ≤ cert.maxDepth) :
     (x.initStackSp + UInt64.ofNat (4096 * d)).toNat = x.initStackSp.toNat + 4096 * d := by
   have hStackHiLt : STACK_MEM_HI.toNat < 2 ^ 64 := by decide
@@ -159,27 +156,6 @@ private theorem checkFuncLayout_bounds {cert : FrameLayoutCert} {r : Nat} {f : F
     r ≤ cert.maxDepth ∧ f.stackAllocBytes ≤ cert.maxFrameBytes := by
   simp only [checkFuncLayout, Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.1
-private theorem checkFrameLayout_parts {cert : FrameLayoutCert} {p : Program}
-    (h : checkFrameLayout cert p = true) :
-    cert.maxDepth < maxCallDepth ∧ cert.maxFrameBytes ≤ 4096 ∧
-    checkFuncLayout cert cert.entryRank p.entry = true ∧
-    ∀ hf ∈ p.helpers.toList, ∃ r, lookupRank cert.helperRanks hf.labelPrefix = some r ∧
-      checkFuncLayout cert r hf = true := by
-  simp only [checkFrameLayout, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  refine ⟨h.1.1.1, h.1.1.2, h.1.2, fun hf hMem => ?_⟩
-  cases hLook : lookupRank cert.helperRanks hf.labelPrefix with
-  | none => simpa [hLook] using h.2 hf hMem
-  | some r => exact ⟨r, rfl, by simpa [hLook] using h.2 hf hMem⟩
-private theorem checkFuncLayout_call {cert : FrameLayoutCert} {r : Nat} {f : Func} {b : Block}
-    {dst : Option VReg} {fnLabel : String} {args : Array VReg}
-    (hFunc : checkFuncLayout cert r f = true) (hb : b ∈ f.blocks.toList)
-    (hs : Stmt.call dst fnLabel args ∈ b.stmts.toList) :
-    ∃ r', lookupRank cert.helperRanks fnLabel = some r' ∧ r' < r := by
-  simp only [checkFuncLayout, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hFunc
-  have hStmt := List.all_eq_true.mp (hFunc.2 b hb) (.call dst fnLabel args) hs
-  cases hLook : lookupRank cert.helperRanks fnLabel with
-  | none => simp [hLook] at hStmt
-  | some r' => exact ⟨r', rfl, by simpa [hLook] using hStmt⟩
 private theorem signExt16_shift_4096 (off0 : Int16) (hLo : -(4096 : Int) ≤ off0.toInt)
     (hHi : off0.toInt ≤ -8) :
     signExt16 (Int16.ofInt (4096 + off0.toInt)) = (4096 : UInt64) + signExt16 off0 := by

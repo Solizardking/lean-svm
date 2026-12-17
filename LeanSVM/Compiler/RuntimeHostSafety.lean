@@ -929,7 +929,7 @@ private theorem acc_spanVis (k len : Nat) (hk : k ≤ 1024) (hl : len ≤ 1024) 
     have hoM : off % 2 ^ 64 = off := Nat.mod_eq_of_lt (by omega)
     rw [UInt64.toNat_add, UInt64.toNat_add, hAL, hOf, hOf, hkM, hoM]
     omega)
-private theorem zeroIx_readU64 {irMem : Memory} {ixPtr : Ptr}
+theorem zeroIx_readU64 {irMem : Memory} {ixPtr : Ptr}
     (hZeroIx : ∀ off < 40, irMem (ixPtr + UInt64.ofNat off) = 0)
     (k : UInt64) (hk : k.toNat + 8 ≤ 40) : memReadU64 irMem (ixPtr + k) = 0 := by
   have hB : ∀ i : UInt64, i.toNat < 8 → irMem (ixPtr + k + i) = 0 := fun i hi => by

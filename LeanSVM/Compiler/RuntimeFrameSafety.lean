@@ -194,7 +194,7 @@ private def LocInFunc (f : Func) : Location → Prop
   | .block _ => True
   | .stmts ss => ∀ s ∈ ss, ∃ b ∈ f.blocks.toList, s ∈ b.stmts.toList
 
-private theorem checkFrameLayout_parts {cert p} (h : checkFrameLayout cert p = true) :
+theorem checkFrameLayout_parts {cert p} (h : checkFrameLayout cert p = true) :
     cert.maxDepth < maxCallDepth ∧
     cert.maxFrameBytes ≤ 4096 ∧
     checkFuncLayout cert cert.entryRank p.entry = true ∧
@@ -213,7 +213,7 @@ private theorem checkFrameLayout_parts {cert p} (h : checkFrameLayout cert p = t
     rw [hLook] at hHf
     exact ⟨r, rfl, hHf⟩
 
-private theorem checkFuncLayout_call {cert r f b dst fnLabel args}
+theorem checkFuncLayout_call {cert r f b dst fnLabel args}
     (hFunc : checkFuncLayout cert r f = true) (hb : b ∈ f.blocks.toList)
     (hs : Stmt.call dst fnLabel args ∈ b.stmts.toList) :
     ∃ r', lookupRank cert.helperRanks fnLabel = some r' ∧ r' < r := by

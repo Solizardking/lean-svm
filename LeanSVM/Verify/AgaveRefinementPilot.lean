@@ -351,30 +351,12 @@ private theorem rustJmp32_refines (c : JmpCond) (a b : UInt64) :
     rustSbpfJmpCond32 c a b = evalJmpCond32 c a.toUInt32 b.toUInt32 := by
   cases c with | eq | ne | gt | ge | lt | le | sgt | sge | slt | sle | set => rfl
 
-private theorem testBit_255 (m : Nat) : Nat.testBit 255 m = decide (m < 8) := by
-  by_cases h : m < 8
-  · have h8 : m = 0 ∨ m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7 := by omega
-    rcases h8 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-    all_goals decide
-  · have hGe : 255 < 2 ^ m := Nat.lt_of_lt_of_le (by decide : 255 < 2 ^ 8)
-      (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega))
-    rw [Nat.testBit_lt_two_pow hGe, decide_eq_false h]
-
-private theorem u16_255_getLsbD (m : Nat) : (UInt16.toBitVec 255).getLsbD m = decide (m < 8) := by
-  change (BitVec.ofNat 16 255).getLsbD m = decide (m < 8)
-  rw [BitVec.getLsbD_ofNat, testBit_255]
-  cases hm : decide (m < 8)
-  · simp
-  · have : m < 16 := Nat.lt_trans (of_decide_eq_true hm) (by decide)
-    simp [this]
-
-private theorem u32_255_getLsbD (m : Nat) : (UInt32.toBitVec 255).getLsbD m = decide (m < 8) := by
-  change (BitVec.ofNat 32 255).getLsbD m = decide (m < 8)
-  rw [BitVec.getLsbD_ofNat, testBit_255]
-  cases hm : decide (m < 8)
-  · simp
-  · have : m < 32 := Nat.lt_trans (of_decide_eq_true hm) (by decide)
-    simp [this]
+private theorem bv_255_getLsbD {w : Nat} (hw : 8 ≤ w) (m : Nat) :
+    (BitVec.ofNat w 255).getLsbD m = decide (m < 8) := by
+  rw [BitVec.getLsbD_ofNat, show (255 : Nat) = 2 ^ 8 - 1 from rfl, Nat.testBit_two_pow_sub_one]
+  by_cases hm : m < 8
+  · simp [hm, Nat.lt_of_lt_of_le hm hw]
+  · simp [hm]
 
 private theorem u64_byte_getLsbD (v : UInt64) (s : Nat) (i : Nat) (hi : i < 64) :
     ((v >>> UInt64.ofNat s).toUInt8.toUInt64).toBitVec.getLsbD i =
@@ -426,7 +408,9 @@ private theorem rustEndian_refines (isBe : Bool) (w : EndianWidth) (v : UInt64) 
       BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_zero,
       BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', BitVec.getLsbD_shiftLeft,
       BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth,
-      h8_64, h32_64, h8_32, h16_32, h24_32, h8_16, u16_255_getLsbD, u32_255_getLsbD]
+      h8_64, h32_64, h8_32, h16_32, h24_32, h8_16,
+      UInt16.toBitVec_ofNat 255, UInt32.toBitVec_ofNat 255,
+      bv_255_getLsbD (w := 16) (by decide), bv_255_getLsbD (w := 32) (by decide)]
   all_goals
     rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   all_goals

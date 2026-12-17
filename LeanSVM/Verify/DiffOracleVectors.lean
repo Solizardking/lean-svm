@@ -241,8 +241,9 @@ def sbpfBranchMemVectors : List Vec := [
   halts "c1_call_local_ret" (w 0x85 0 1 0 1 ++ sbpfExit ++ mov 0 33 ++ sbpfExit) 1 4 33,
   faults "c2_call_depth_64_exceeded" (w 0x85 0 1 0 1 ++ sbpfExit ++ w 0x85 0 1 0 (-3 : Int32).toUInt32 ++ sbpfExit)
     "CallDepthExceeded" 2 64 0,
-  faults "c3_call_reg_outside_text" (mov 3 800 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
-    "CallOutsideTextSegment(800)" 1 2 0,
+  ("c3_call_reg_outside_text",
+    .sbpf { bytes := mov 3 800 ++ w callRegOpc 3 0 0 0 ++ sbpfExit, watchRegs := [0, 10] },
+    sbpfExactRegs "ok" "fault:CallOutsideTextSegment(800)" 1 2 0 [(0, 0), (10, 0x3000)]),
   ("c4_call_reg_preserves_callee_saved",
     .sbpf {
       bytes := mov 6 42 ++ mov 3 56 ++ w callRegOpc 3 0 0 0 ++ w (alu64RegOpc .mov) 0 1 0 0 ++
@@ -260,12 +261,13 @@ def sbpfBranchMemVectors : List Vec := [
     .sbpf { bytes := lddw 3 8 0 ++ w callRegOpc 3 0 0 0 ++ sbpfExit, watchRegs := [0, 10] },
     sbpfExactRegs "ok" "fault:DecodeError(UnknownOpcode)" 1 3 0 [(0, 0), (10, 0x3000)]),
   ("c8_call_reg_truncated_tail_slot",
-    .sbpf { bytes := mov 3 16 ++ w callRegOpc 3 0 0 0 ++ ByteArray.mk #[0x95, 0, 0, 0] },
-    sbpfExact "err:UnalignedProgramLength" "fault:CallOutsideTextSegment(16)" 1 2 0),
+    .sbpf { bytes := mov 3 16 ++ w callRegOpc 3 0 0 0 ++ ByteArray.mk #[0x95, 0, 0, 0], watchRegs := [0, 10] },
+    sbpfExactRegs "err:UnalignedProgramLength" "fault:CallOutsideTextSegment(16)" 1 2 0 [(0, 0), (10, 0x3000)]),
   halts "c9_call_reg_exact_last_slot"
     (mov 3 24 ++ w callRegOpc 3 0 0 0 ++ sbpfExit ++ sbpfExit) 2 4 0,
-  faults "c10_call_reg_one_past_last_slot"
-    (mov 3 24 ++ w callRegOpc 3 0 0 0 ++ sbpfExit) "CallOutsideTextSegment(24)" 1 2 0,
+  ("c10_call_reg_one_past_last_slot",
+    .sbpf { bytes := mov 3 24 ++ w callRegOpc 3 0 0 0 ++ sbpfExit, watchRegs := [0, 10] },
+    sbpfExactRegs "ok" "fault:CallOutsideTextSegment(24)" 1 2 0 [(0, 0), (10, 0x3000)]),
   halts "m1_stack_last_word" (w (stImmOpc .b8) 1 0 0 7 ++ w (ldxOpc .b8) 0 1 0 0 ++ sbpfExit) 2 3 7
     (regs := [(1, 0x2ff8)]),
   faults "m2_stack_straddles_end" (w (stImmOpc .b8) 1 0 0 7 ++ sbpfExit) "AccessViolation(store,12284,8)" 0 1 0

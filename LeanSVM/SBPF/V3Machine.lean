@@ -78,83 +78,6 @@ def evalEndian (isBe : Bool) (width : EndianWidth) (v : UInt64) : UInt64 :=
   else match width with
     | .w16 => v.toUInt16.toUInt64 | .w32 => v.toUInt32.toUInt64 | .w64 => v
 
-def hasSlotBoundary (bytes : ByteArray) (slot rem target : Nat) : Bool :=
-  match rem with
-  | 0 => false
-  | rem' + 1 =>
-    if slot == target then true else if slot > target then false
-    else match decodeV3InsnAt bytes slot with
-      | .ok (_, adv) => hasSlotBoundary bytes (slot + adv) rem' target
-      | .error _ => false
-
-private theorem decodeV3InsnAt_adv_pos (bytes : ByteArray) (slot : Nat) (insn : V3Insn) (adv : Nat)
-    (h : decodeV3InsnAt bytes slot = .ok (insn, adv)) : 0 < adv := by
-  unfold decodeV3InsnAt decodeV3ExtWord at h
-  dsimp only at h
-  repeat' split at h
-  all_goals cases h
-  all_goals omega
-
-private theorem hasSlotBoundary_of_gt (bytes : ByteArray) (slot fuel t : Nat) (h : t < slot) :
-    hasSlotBoundary bytes slot fuel t = false := by
-  cases fuel with
-  | zero => rfl
-  | succ fuel => simp [hasSlotBoundary, Nat.ne_of_gt h, h]
-
-private theorem hasSlotStart_eq_hasSlotBoundary (bytes : ByteArray) (t : Nat) (ht : t * 8 < bytes.size) :
-    ∀ rem slot fuel decoded, decodeAllV3 bytes slot rem = .ok decoded → t + 1 ≤ slot + fuel →
-      hasSlotStart decoded t = hasSlotBoundary bytes slot fuel t := by
-  intro rem
-  induction rem with
-  | zero =>
-    intro slot fuel decoded hDec _
-    unfold decodeAllV3 at hDec
-    split at hDec
-    next => cases hDec
-    next hEnd =>
-      cases hDec
-      exact (hasSlotBoundary_of_gt bytes slot fuel t (by omega)).symm
-  | succ rem ih =>
-    intro slot fuel decoded hDec hFuel
-    unfold decodeAllV3 at hDec
-    split at hDec
-    next hEnd =>
-      cases hDec
-      exact (hasSlotBoundary_of_gt bytes slot fuel t (by omega)).symm
-    next =>
-      cases hI : decodeV3InsnAt bytes slot with
-      | error _ => simp [hI, bind, Except.bind] at hDec
-      | ok r =>
-        obtain ⟨insn, adv⟩ := r
-        cases hR : decodeAllV3 bytes (slot + adv) rem with
-        | error _ => simp [hI, hR, bind, Except.bind] at hDec
-        | ok rest =>
-          simp only [hI, hR, bind, Except.bind, pure, Except.pure, Except.ok.injEq] at hDec
-          subst hDec
-          have hAdv := decodeV3InsnAt_adv_pos bytes slot insn adv hI
-          cases fuel with
-          | zero =>
-            have hRest := ih (slot + adv) 0 rest hR (by omega)
-            simp [hasSlotStart, hasSlotBoundary] at hRest ⊢
-            exact ⟨by omega, hRest⟩
-          | succ fuel =>
-            have hRest := ih (slot + adv) fuel rest hR (by omega)
-            simp only [hasSlotStart, List.any_cons, hasSlotBoundary, hI] at hRest ⊢
-            rw [hRest]
-            by_cases hEq : slot = t
-            · simp [hEq]
-            · by_cases hGt : slot > t
-              · simp [hEq, hGt, hasSlotBoundary_of_gt bytes (slot + adv) fuel t (by omega)]
-              · simp [hEq, hGt]
-
-/-- **THEOREM (`slotStartTable_eq_hasSlotBoundary`)**: on a cleanly decoded program, the verifier's `O(1)`
-    instruction-start table agrees with the VM's linear `hasSlotBoundary` scan at every in-bounds slot. -/
-theorem slotStartTable_eq_hasSlotBoundary (bytes : ByteArray) (decoded : List (Nat × V3Insn × Nat)) (t : Nat)
-    (hDec : decodeAllV3 bytes 0 (bytes.size / 8) = .ok decoded) (ht : t < bytes.size / 8) :
-    (slotStartTable (bytes.size / 8) decoded)[t]?.getD false = hasSlotBoundary bytes 0 (t + 1) t :=
-  (slotStartTable_eq_hasSlotStart _ decoded t ht).trans
-    (hasSlotStart_eq_hasSlotBoundary bytes t (by omega) _ 0 (t + 1) decoded hDec (by omega))
-
 def v3Jump (vs : V3MachineState) (adv : Nat) (tgt : String) : V3MachineState :=
   match decodeDelta16 tgt >>= fun off => addSlotDelta vs.pc adv off.toInt with
   | some tpc => { vs with pc := tpc }
@@ -251,10 +174,10 @@ def v3StepAt (bytes : ByteArray) (vs : V3MachineState) (insn : V3Insn) (adv : Na
     if vs.frames.length + 1 ≥ maxCallDepth then { vs with status := .fault .callDepthExceeded }
     else
       let va := vs.regs dst
+      let vs' := v3PushFrame vs (vs.pc + adv) vs.pc
       let tSlot := ((va - vs.textBase) / 8).toNat
-      if (tSlot + 1) * 8 ≤ bytes.size then
-        v3PushFrame vs (vs.pc + adv) tSlot
-      else { vs with status := .fault (.callOutsideTextSegment va) }
+      if (tSlot + 1) * 8 ≤ bytes.size then { vs' with pc := tSlot }
+      else { vs' with status := .fault (.callOutsideTextSegment va) }
 
 def v3MachineStep? (bytes : ByteArray) (vs : V3MachineState) : Option V3MachineState :=
   match vs.status with

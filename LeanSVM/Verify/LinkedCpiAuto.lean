@@ -16,8 +16,6 @@
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
   Clean default-budget kernel proofs with zero warnings.
 -/
-import LeanSVM.Verify.HandlerFootprint
-import LeanSVM.Verify.MonadPres
 import LeanSVM.Verify.TypedCpi
 import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.Hygiene
@@ -549,6 +547,34 @@ theorem parseIxOnly (input : Ptr) : SwapCpiFree (Input.parseIxOnly input) := by
   refine bind (numAccounts input) fun _ =>
     bind (skipAccounts _ _) fun _ =>
     bind (rawLoadU64 _) fun _ => pure _
+
+theorem writeMeta (p : Ptr) (a : AccountView) (w sg : UInt8) :
+    SwapCpiFree (CPI.writeMeta p a w sg) :=
+  bind (storeU64 _ _ _) fun _ => bind (storeU8 _ _ _) fun _ => storeU8 _ _ _
+
+theorem writeInstruction (ix pk mp nm dp dl : Ptr) :
+    SwapCpiFree (CPI.writeInstruction ix pk mp nm dp dl) :=
+  bind (storeU64 _ _ _) fun _ => bind (storeU64 _ _ _) fun _ =>
+    bind (storeU64 _ _ _) fun _ => bind (storeU64 _ _ _) fun _ => storeU64 _ _ _
+
+theorem writeAccountInfo (p : Ptr) (a : AccountView) : SwapCpiFree (CPI.writeAccountInfo p a) := by
+  unfold CPI.writeAccountInfo
+  exact bind (dataLen a) fun _ => bind (rawLoadU8 _) fun _ => bind (rawLoadU8 _) fun _ =>
+    bind (rawLoadU8 _) fun _ => bind (storeU64 _ _ _) fun _ => bind (storeU64 _ _ _) fun _ =>
+    bind (storeU64 _ _ _) fun _ => bind (storeU64 _ _ _) fun _ => bind (storeU64 _ _ _) fun _ =>
+    bind (storeU64 _ _ _) fun _ => bind (storeU8 _ _ _) fun _ => bind (storeU8 _ _ _) fun _ => storeU8 _ _ _
+
+theorem writeMetasList (p : Ptr) (es : List (AccountView × UInt8 × UInt8)) :
+    SwapCpiFree (LeanSVM.Verify.writeMetasList p es) := by
+  induction es generalizing p with
+  | nil => exact solanaPure ()
+  | cons e _ ih => exact bind (writeMeta p e.1 e.2.1 e.2.2) fun _ => ih (p + 16)
+
+theorem writeInfosList (p : Ptr) (vs : List AccountView) :
+    SwapCpiFree (LeanSVM.Verify.writeInfosList p vs) := by
+  induction vs generalizing p with
+  | nil => exact solanaPure ()
+  | cons a _ ih => exact bind (writeAccountInfo p a) fun _ => ih (p + 56)
 
 end SwapCpiFree
 
@@ -1274,35 +1300,12 @@ theorem cpiDirectDiffValid_writeU8_slot0 {pid : Pubkey} {mem : UInt64 → UInt8}
   have hNoWrap := hB.2.2
   have hLo := u64_add_toNat_noWrap (a := ACC_MEM_LO) (b := 8) (by decide)
   have h8 : (8 : UInt64).toNat = 8 := rfl
-  have hEq : s =
-      { mem := marshalCpiCalleeMem pid mem inv, stackSp := STACK_MEM_HI, slot := inv.slot,
-        epochStartTimestamp := inv.epochStartTimestamp, epoch := inv.epoch,
-        leaderScheduleEpoch := inv.leaderScheduleEpoch, unixTimestamp := inv.unixTimestamp, rent := inv.rent,
-        callerProgramId := pubkeyToBytes pid, txDataAllocated := inv.txDataAllocated,
-        cpiHandler := defaultCpiHandler, linkedCalleeProgs := [],
-        cpiBaselineMem := some (marshalCpiCalleeMem pid mem inv),
-        cpiBaselineSlots := cpiBaselineSlotsOf (cpiCalleeAccSpecs mem inv),
-        cpiReturnDataHandler := fun _ _ => none,
-        callerSlotPrivileges := pinCpiCallerSlots fun p =>
-          (List.range (cpiCalleeAccSpecs mem inv).length |>.find?
-            fun i => p == accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) i + ABI.accLamportsOffset).bind fun i =>
-            match (cpiCalleeAccSpecs mem inv)[i]? with
-            | some spec => if spec.isDup then none else some (spec.isSigner != 0, spec.isWritable != 0)
-            | none => none,
-        callerSlotOrigDataLens := origDataLensOfSpecs ACC_MEM_LO (cpiCalleeAccSpecs mem inv) } := by
-    have hm := hMar
-    unfold marshalCpiCalleeState marshalCpiCalleeStateWith at hm
-    cases hb : cpiCalleeMarshalBoundsBool mem inv with
-    | false => simp [hb] at hm
-    | true =>
-      simp only [hb, ↓reduceIte, Option.some.injEq] at hm
-      exact hm.symm
+  obtain ⟨hBM, hBS⟩ := marshalCpiCalleeStateWith_baseline hMar
   have hBase : s.cpiBaselineMem.getD s.mem = s.mem := by
-    rw [hEq]
+    rw [hBM]
     rfl
   have hSlots : s.cpiBaselineSlots = [(ACC_MEM_LO + 8, true)] := by
-    rw [hEq]
-    dsimp only
+    rw [hBS]
     simp [cpiBaselineSlotsOf, hSpec0, cpiCalleeAccSpec, hP0, hW]
   have hPtr : AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) 0) =
       ACC_MEM_LO + 8 + ABI.accDataOffset := by

@@ -1,15 +1,14 @@
-/- LeanSVM.Verify.OpContractAuto — Per-opcode contracts, trace lifting (`TxStep`/`dispatch_inv`/`dispatch_frame`/
-   `refines_stutter`), linked CPI (`CalleeTxView`/`LinkedCpiSpec`/`Unsigned`/`composedTxStep_opSpec`), exit lifts
-   (`opContractFwd_exitTrace`/`_exitStep`/`_exitStepLamports`/`exitTrace_snoc`), and counter + CPI self-test. -/
+/- LeanSVM.Verify.OpContractAuto — Opcode specs, trace lifting (`TxStep`/`dispatch_inv`/`dispatch_frame`/
+   `refines_stutter`), linked CPI (`CalleeTxView`/`LinkedCpiSpec`/`Unsigned`/`ComposedLinkedTxStep`/
+   `composeLinkedStep`), exit lifts (`opContractFwd_exitTrace`..), and counter + CPI witnesses. -/
 import LeanSVM.Verify.CpiChainStepAuto
 import LeanSVM.Verify.ConstructiveTokenOpsAuto
 import LeanSVM.Verify.CalleeLinkDepth
 import LeanSVM.Verify.LinkedCpiAuto
-
 set_option autoImplicit false
 namespace LeanSVM.Verify.OpContractAuto
 open LeanSVM LeanSVM.Verify LinkedCpiAuto CpiInvokeAuto CpiChainStepAuto CalleeLinkDepth ConstructiveChainAuto
-open ConstructiveExitAuto ConstructiveTokenOpsAuto TxCommitFrame TxCommitAuto
+open ConstructiveExitAuto ConstructiveTokenOpsAuto TxCommitFrame TxCommitAuto AccountFrameAuto
 
 /-! ### 1. Opcode contracts -/
 def executeChainTxnWithLinkedCpi (c : Chain) (progId : Pubkey) (prog : SvmProgram) (ms : List TxAccMeta)
@@ -28,8 +27,8 @@ structure OpContract (progId : Pubkey) (dispatch : SvmProgram) (op : UInt8) wher
   frame : ∀ {c ms sg ix hCpi linked t}, AgaveTxBounds c ms sg ix → byteArrayRead ix 0 = op →
     dispatch ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix progId hCpi linked) = .ok () t →
     ∀ k, ¬ Foot ms k → (commitTx c ms sg t).acctOrEmpty k = c.acctOrEmpty k
-structure OpContractFwd (progId : Pubkey) (dispatch : SvmProgram) (op : UInt8)
-    extends OpContract progId dispatch op where
+structure OpContractFwd (progId : Pubkey) (dispatch : SvmProgram) (op : UInt8) extends
+    OpContract progId dispatch op where
   complete : ∀ {c ms sg ix hCpi linked}, AgaveTxBounds c ms sg ix → byteArrayRead ix 0 = op →
     Enabled c ms sg ix hCpi linked →
     ∃ t, dispatch ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix progId hCpi linked) = .ok () t
@@ -41,8 +40,8 @@ theorem OpContractFwd.forward (F : OpContractFwd progId dispatch op) (bounds : A
       executeChainTxnWithLinkedCpi c progId dispatch ms sg ix hCpi linked = commitTx c ms sg t ∧
       F.Spec c ms sg ix hCpi linked (commitTx c ms sg t) ∧
       ∀ k, ¬ F.Foot ms k → (commitTx c ms sg t).acctOrEmpty k = c.acctOrEmpty k :=
-  have ⟨t, run⟩ := F.complete bounds hOp enabled
-  ⟨t, run, by simp only [executeChainTxnWithLinkedCpi, run], F.sound bounds hOp run, F.frame bounds hOp run⟩
+  have ⟨t, r⟩ := F.complete bounds hOp enabled
+  ⟨t, r, by simp only [executeChainTxnWithLinkedCpi, r], F.sound bounds hOp r, F.frame bounds hOp r⟩
 
 /-! ### 2. Whole-trace lifting -/
 inductive TxStep (progId : Pubkey) (dispatch : SvmProgram) (Adm : TxPred) : Chain → Chain → Prop where
@@ -54,39 +53,33 @@ def Committed (K : ∀ op, OpContract progId dispatch op) (Adm : TxPred) (x y : 
     ∀ k, ¬ (K (byteArrayRead ix 0)).Foot ms k → y.acctOrEmpty k = x.acctOrEmpty k
 variable {Adm : TxPred} (K : ∀ op, OpContract progId dispatch op)
 theorem TxStep.committed (step : TxStep progId dispatch Adm c c') : c' = c ∨ Committed K Adm c c' := by
-  cases step with
-  | tx ms sg ix hCpi linked bounds adm =>
+  cases step with | tx ms sg ix hCpi linked bounds adm =>
     unfold executeChainTxnWithLinkedCpi
     split
-    · next run => exact .inr ⟨_, _, _, _, _, adm, (K _).sound bounds rfl run, (K _).frame bounds rfl run⟩
+    · next r => exact .inr ⟨_, _, _, _, _, adm, (K _).sound bounds rfl r, (K _).frame bounds rfl r⟩
     · exact .inl rfl
 theorem OpContract.dispatch_inv {Inv : Chain → Prop} (pres : ∀ x y, Committed K Adm x y → Inv x → Inv y)
     (trace : Star (TxStep progId dispatch Adm) c c') (start : Inv c) : Inv c' := by
-  induction trace with
-  | refl => exact start
-  | snoc _ step ih => exact (step.committed K).elim (fun same => same ▸ ih) (pres _ _ · ih)
-theorem OpContract.dispatch_frame {k : Pubkey}
-    (clean : ∀ x ms sg ix hCpi linked, Adm x ms sg ix hCpi linked → ¬ (K (byteArrayRead ix 0)).Foot ms k)
-    (trace : Star (TxStep progId dispatch Adm) c c') : c'.acctOrEmpty k = c.acctOrEmpty k :=
-  OpContract.dispatch_inv K (Inv := fun y => y.acctOrEmpty k = c.acctOrEmpty k)
-    (fun _ _ ⟨_, _, _, _, _, adm, _, frame⟩ inv => (frame k (clean _ _ _ _ _ _ adm)).trans inv) trace rfl
+  induction trace with | refl => exact start | snoc _ s ih => exact (s.committed K).elim (· ▸ ih) (pres _ _ · ih)
+theorem OpContract.dispatch_frame {k : Pubkey} (trace : Star (TxStep progId dispatch Adm) c c')
+    (clean : ∀ x ms sg ix hCpi linked, Adm x ms sg ix hCpi linked → ¬ (K (byteArrayRead ix 0)).Foot ms k) :
+    c'.acctOrEmpty k = c.acctOrEmpty k := OpContract.dispatch_inv K (Inv := fun y => y.acctOrEmpty k = c.acctOrEmpty k)
+  (fun _ _ ⟨_, _, _, _, _, adm, _, fr⟩ inv => (fr k (clean _ _ _ _ _ _ adm)).trans inv) trace rfl
 theorem OpContract.refines_stutter {α : Type} {R : Chain → α → Prop} {AStep : α → α → Prop}
     (sim : ∀ x y a, Committed K Adm x y → R x a → ∃ a', R y a' ∧ Stutter AStep a a')
     (trace : Star (TxStep progId dispatch Adm) c c') {a : α} (start : R c a) :
     ∃ a', R c' a' ∧ Star (Stutter AStep) a a' := by
-  induction trace with
-  | refl => exact ⟨a, start, .refl a⟩
-  | snoc _ step ih =>
+  induction trace with | refl => exact ⟨a, start, .refl a⟩ | snoc _ s ih =>
     obtain ⟨b, rel, path⟩ := ih
-    obtain ⟨b', rel', move⟩ := (step.committed K).elim (fun same => same ▸ ⟨b, rel, .inl rfl⟩) (sim _ _ b · rel)
-    exact ⟨b', rel', path.snoc move⟩
+    obtain ⟨b', rel', mv⟩ := (s.committed K).elim (fun e => e ▸ ⟨b, rel, .inl rfl⟩) (sim _ _ b · rel)
+    exact ⟨b', rel', path.snoc mv⟩
 theorem OpContractFwd.txStep (F : OpContractFwd progId dispatch op) (bounds : AgaveTxBounds c ms sg ix)
     (hOp : byteArrayRead ix 0 = op) (adm : Adm c ms sg ix hCpi linked) (enabled : F.Enabled c ms sg ix hCpi linked) :
     ∃ t, dispatch ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix progId hCpi linked) = .ok () t ∧
       TxStep progId dispatch Adm c (commitTx c ms sg t) ∧ F.Spec c ms sg ix hCpi linked (commitTx c ms sg t) ∧
       ∀ k, ¬ F.Foot ms k → (commitTx c ms sg t).acctOrEmpty k = c.acctOrEmpty k :=
-  let ⟨t, run, exec, spec, frame⟩ := F.forward bounds hOp enabled
-  ⟨t, run, exec ▸ .tx c ms sg ix hCpi linked bounds adm, spec, frame⟩
+  let ⟨t, r, ex, sp, fr⟩ := F.forward bounds hOp enabled
+  ⟨t, r, ex ▸ .tx c ms sg ix hCpi linked bounds adm, sp, fr⟩
 
 /-! ### 3. Linked CPI composition -/
 abbrev calleeTx (m : Memory) (i : CpiInvocation) (p : Pubkey) (h : VerifyCpiHandler) (l : List (List UInt8)) :=
@@ -94,8 +87,8 @@ abbrev calleeTx (m : Memory) (i : CpiInvocation) (p : Pubkey) (h : VerifyCpiHand
 abbrev calleeCommit (m : Memory) (i : CpiInvocation) (t : SvmState) :=
   commitTx (calleeViewChain m i) (calleeViewMetas m i) (calleeViewSigners m i) t
 /-- **Representation relation**: CPI callee frame `s` represents top-level tx `(c, ms, sg, ix)` of `pid`. -/
-structure CalleeTxView (pid : Pubkey) (s : SvmState) (c : Chain) (ms : List TxAccMeta)
-    (sg : List Pubkey) (ix : ByteArray) : Prop where
+structure CalleeTxView (pid : Pubkey) (s : SvmState) (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey)
+    (ix : ByteArray) : Prop where
   bounds : AgaveTxBounds c ms sg ix
   state : eraseCpiFrame s = serializeTxWithLinkedCpi c ms sg ix pid s.cpiHandler s.linkedCalleeProgs
 theorem CalleeTxView.of_marshal {mem : Memory} {inv : CpiInvocation} {innerCpi : VerifyCpiHandler}
@@ -137,34 +130,124 @@ theorem LinkedCpiSpec.contract {K : OpContract C.programId callee op} (L : Linke
   let ⟨_, _, m, _, run, eq⟩ := calleeLinkedProgramCpiHandler_callee_ok _ _ _ _ _ _ (L.target adm) ok
   eq ▸ L.effect ⟨adm, _, _, _, m⟩ run
 theorem LinkedCpiSpec.depthContract {K : OpContract C.programId callee op} (L : LinkedCpiSpec C Admit callee op K)
-    {reg : ProgramRegistry} (registered : reg C.programId = some callee) (d : Nat)
-    (fallback : VerifyCpiHandler) (stack : List Pubkey) (linked : List (List UInt8)) :
-    CpiContract (depthCpiHandler reg (d + 1) fallback stack linked) Admit C.Effect :=
-  fun mem inv _ ok adm =>
-    let key : memReadPubkey mem inv.progKeyPtr = C.programId :=
-      (isProgInv_iff_readPubkey C.programId { mem := mem } inv).mp (L.target adm)
-    let ⟨_, _, _, m, run, eq, _⟩ :=
-      depthCpiHandler_callee_ok reg d fallback stack linked mem _ inv callee (key ▸ registered) ok
-    eq ▸ L.effect ⟨adm, _, _, _, key ▸ m⟩ run
-theorem LinkedCpiSpec.liftCall {call : CpiCallArgs} {u t : SvmState} {handler : VerifyCpiHandler}
-    (ok : SignedCpiCallSpec call u t) (law : CpiContract handler Admit C.Effect)
-    (installed : u.cpiHandler = handler) (admitted : Admit u.mem (call.inv u)) :
-    C.Effect u.mem (proposal call u) (call.inv u) := ok.lift (installed ▸ law) admitted
-theorem composedTxStep_opSpec {n budget : Nat} {b : TxSlotBundle c ms sg ix caller n} {handler : VerifyCpiHandler}
-    {entry : SvmProgram} {dirty : List Nat} {finish : SvmState} {Rel : Chain → Chain → Prop} {JointInv : Chain → Prop}
-    (step : ComposedTxStep b handler entry dirty budget finish c' Rel JointInv) {opA : UInt8}
-    (A : OpContract caller entry opA) (hOp : byteArrayRead ix 0 = opA) :
+    {reg : ProgramRegistry} (registered : reg C.programId = some callee) (d : Nat) (fallback : VerifyCpiHandler)
+    (stack : List Pubkey) (linked : List (List UInt8)) :
+    CpiContract (depthCpiHandler reg (d + 1) fallback stack linked) Admit C.Effect := fun mem inv _ ok adm =>
+  let key : memReadPubkey mem inv.progKeyPtr = C.programId :=
+    (isProgInv_iff_readPubkey C.programId { mem := mem } inv).mp (L.target adm)
+  let ⟨_, _, _, m, run, eq, _⟩ :=
+    depthCpiHandler_callee_ok reg d fallback stack linked mem _ inv callee (key ▸ registered) ok
+  eq ▸ L.effect ⟨adm, _, _, _, key ▸ m⟩ run
+section LinkedComposition
+variable {n budget k₁ k₃ : Nat} {dirty d₁ d₂ d₃ : List Nat} {b : TxSlotBundle c ms sg ix caller n}
+  {handler : VerifyCpiHandler} {entry : SvmProgram} {finish t : SvmState}
+  {Rel : Chain → Chain → Prop} {JointInv : Chain → Prop}
+/-- Linked counterpart of `ComposedTxStep` supporting arbitrary `linkedCalleeProgs` (`.committed` writeback). -/
+structure ComposedLinkedTxStep (b : TxSlotBundle c ms sg ix caller n) (handler : VerifyCpiHandler)
+    (linked : List (List UInt8)) (entry : SvmProgram) (dirty : List Nat) (budget : Nat) (finish : SvmState)
+    (c' : Chain) (Rel : Chain → Chain → Prop) (JointInv : Chain → Prop) : Prop where
+  run : entry ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix caller handler linked) = .ok () finish
+  executed : executeChainTxnWithLinkedCpi c caller entry ms sg ix handler linked = c'
+  committed : c' = commitTx c ms sg finish
+  frame : StepFrame (b.inDirtySlots dirty) budget (serializeTxWithLinkedCpi c ms sg ix caller handler linked) finish
+  accounts : CommittedAccounts b dirty finish c'
+  relation : Rel c c'
+  invariant : JointInv c → JointInv c'
+theorem composedTxStep_toLinked (step : ComposedTxStep b handler entry dirty budget finish c' Rel JointInv) :
+    ComposedLinkedTxStep b handler [] entry dirty budget finish c' Rel JointInv :=
+  ⟨step.run, by simp only [executeChainTxnWithLinkedCpi, show entry ACC_MEM_LO
+    (serializeTxWithLinkedCpi c ms sg ix caller handler []) = .ok () finish from step.run, step.committed],
+    step.committed, step.frame, step.accounts, step.relation, step.invariant⟩
+theorem composedLinkedTxStep_opSpec {linked : List (List UInt8)}
+    (step : ComposedLinkedTxStep b handler linked entry dirty budget finish c' Rel JointInv) {opA : UInt8}
+    (A : OpContract caller entry opA) (hOp : byteArrayRead ix 0 = opA) : A.Spec c ms sg ix handler linked c' ∧
+    ∀ k, ¬ A.Foot ms k → c'.acctOrEmpty k = c.acctOrEmpty k :=
+  step.committed ▸ ⟨A.sound b.hB hOp step.run, A.frame b.hB hOp step.run⟩
+theorem composedTxStep_opSpec (step : ComposedTxStep b handler entry dirty budget finish c' Rel JointInv)
+    {opA : UInt8} (A : OpContract caller entry opA) (hOp : byteArrayRead ix 0 = opA) :
     A.Spec c ms sg ix handler [] c' ∧ ∀ k, ¬ A.Foot ms k → c'.acctOrEmpty k = c.acctOrEmpty k :=
-  let run : entry ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix caller handler []) = .ok () finish := step.run
-  step.committed ▸ ⟨A.sound b.hB hOp run, A.frame b.hB hOp run⟩
+  composedLinkedTxStep_opSpec (composedTxStep_toLinked step) A hOp
+theorem cpiModeOf_committed {pid : Pubkey} {s : SvmState} {inv : CpiInvocation} (prog : isProgInv pid s.mem inv)
+    (mem : pubkeyToBytes pid ∈ s.linkedCalleeProgs) : cpiModeOf s inv = .committed := by
+  simp [cpiModeOf, (memReadBytes_32_eq_pubkeyToBytes_mem ..).trans
+    (congrArg pubkeyToBytes ((isProgInv_iff_readPubkey pid s inv).mp prog)), mem]
+theorem marshal_linkedCalleeProgs {call : CpiCallArgs} {program : AccountView} {ixS : ByteSlice}
+    {es : List MetaEntry} {vs : List AccountView} {s u : SvmState}
+    (h : marshal call program ixS es vs s = .ok () u) : u.linkedCalleeProgs = s.linkedCalleeProgs :=
+  ((SwapCpiFree.bind (SwapCpiFree.writeInfosList call.infosPtr vs) fun _ => SwapCpiFree.bind
+    (SwapCpiFree.writeMetasList (call.ixPtr + 40) es) fun _ => SwapCpiFree.writeInstruction call.ixPtr program.keyPtr
+      (call.ixPtr + 40) (UInt64.ofNat es.length) ixS.ptr ixS.len).preserves_cfg h).2
+theorem unsigned_of_wire {call : CpiCallArgs} {s u : SvmState} {program : AccountView} {ixS : ByteSlice}
+    {es : List MetaEntry} {vs : List AccountView} (wire : CpiInvokeSpec s u call program ixS es vs)
+    (progH : AccountHeader program) (room : s.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (target : accKey s program = C.programId) (sender : s.callerProgramId = pubkeyToBytes caller)
+    (unsigned : call.seedsLen = 0) (pre : C.Pre u.mem (call.inv u)) : Unsigned C caller u.mem (call.inv u) :=
+  have k := (wire.programKey progH room).trans target
+  ⟨⟨congrArg Pubkey.w0 k, congrArg Pubkey.w1 k, congrArg Pubkey.w2 k, congrArg Pubkey.w3 k⟩,
+    wire.caller.trans sender, unsigned, pre⟩
+theorem composeLinkedStep {linked : List (List UInt8)} {Admit : Memory → CpiInvocation → Prop} {γ : Type}
+    {pre : Ptr → SolanaM γ} {request : γ → SignedInvoke} {post : γ → SolanaM Unit} {a : γ}
+    (meaning : ChainInterpretation C α β) (contract : CpiContract handler Admit C.Effect)
+    (preRun : pre ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix caller handler linked) = .ok a s)
+    (invoke : (request a).run s = .ok () t) (postRun : post a t = .ok () finish)
+    (preFrame : StepFrame (b.inDirtySlots d₁) k₁ (serializeTxWithLinkedCpi c ms sg ix caller handler linked) s)
+    (postFrame : StepFrame (b.inDirtySlots d₃) k₃ t finish) (installed : s.cpiHandler = handler)
+    (layout : (request a).Layout s) (headers : ∀ x ∈ (request a).program :: (request a).views, AccountHeader x)
+    (adm : ∀ u, (request a).Wire s u → SignedCpiCallSpec ((request a).call s) u t →
+      Admit u.mem (((request a).call s).inv u))
+    (slots : ∀ u, (request a).Wire s u → SlotBinding b C d₂ u.mem (((request a).call s).inv u))
+    (covers : CoversNew b (d₁ ++ d₂ ++ d₃))
+    (input : ∀ u, (request a).Wire s u → meaning.before c = meaning.input u.mem (((request a).call s).inv u))
+    (output : ∀ u, (request a).Wire s u → SignedCpiCallSpec ((request a).call s) u t →
+      u.linkedCalleeProgs = s.linkedCalleeProgs →
+      C.Post u.mem (proposal ((request a).call s) u) (((request a).call s).inv u) →
+      CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish (commitTx c ms sg finish) → meaning.after (commitTx c ms sg finish) =
+        meaning.output u.mem (proposal ((request a).call s) u) (((request a).call s).inv u))
+    (stable : ∀ y, meaning.transition (meaning.before c) (meaning.after y) →
+      CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish y → JointInv c → JointInv y) :
+    ComposedLinkedTxStep b handler linked (callerEntry pre request post) (d₁ ++ d₂ ++ d₃)
+      (k₁ + (request a).reserve.toNat + k₃) finish (commitTx c ms sg finish)
+      (fun x y => meaning.transition (meaning.before x) (meaning.after y)) JointInv := by
+  obtain ⟨u, prep, wire, ok, raw⟩ := invokeSigned_spec layout.aligned layout.fit layout.room
+    (fun x hx => headers x (List.mem_cons_of_mem _ hx)) invoke
+  have eff := contract _ _ _ ((wire.handler.trans installed).symm ▸ ok.success) (adm u wire ok)
+  have mid : MemStackOr s t (b.inDirtySlots d₂) := fun p out => by
+    have ab := Nat.le_of_not_gt fun h => out (.inl h)
+    have cl : ¬ C.DirtyByte u.mem (((request a).call s).inv u) p := fun ⟨i, hi, info, atM, reg⟩ =>
+      let ⟨j, hj, nd, k, l⟩ := slots u wire i hi info atM
+      out (.inr ⟨j, hj, nd, by simpa only [k, AccountView.keyPtr, UInt64.add_sub_cancel, l] using reg⟩)
+    rw [ok.writeback]
+    split
+    · next acc => exact (eff.2 p _ ab acc cl).trans (wire.above p (Nat.le_trans preFrame.spLe ab))
+    · exact wire.above p (Nat.le_trans preFrame.spLe ab)
+  have w {xs} (sub : ∀ i, i ∈ xs → i ∈ d₁ ++ d₂ ++ d₃) {p} :
+      b.inDirtySlots xs p → b.inDirtySlots _ p := fun ⟨j, hj, nd, i⟩ => ⟨j, sub _ hj, nd, i⟩
+  have mem := (((preFrame.to_memStackOr (Nat.le_refl _)).trans mid).trans (postFrame.to_memStackOr
+    (Nat.le_trans raw.spLe preFrame.spLe))).weaken fun _ => (Or.elim · (Or.elim ·
+      (w fun _ => List.mem_append_left _ ∘ List.mem_append_left _)
+      (w fun _ => List.mem_append_left _ ∘ List.mem_append_right _)) (w fun _ => List.mem_append_right _))
+  have reads : CommittedAccounts b (d₁ ++ d₂ ++ d₃) finish (commitTx c ms sg finish) :=
+    ⟨fun j hw => commitTx_writable_at_slot c ms sg finish hw.2 (Nat.lt_of_lt_of_le j.isLt b.hLen) rfl
+      (b.hNonDup j hw.1), fun pk clean => match wr : metaIsWritable ms pk with
+      | false => commitTx_readOnly_eq _ _ _ _ wr
+      | true => b.commitTx_untouched_of_memStackOr (serializeTxWithLinkedCpi_mem ..) mem
+          (fun i nd key => clean i nd key wr) (covers pk clean)⟩
+  have run := callerEntry_ok_iff.mpr ⟨a, s, t, preRun, invoke, postRun⟩
+  have hLnk := marshal_linkedCalleeProgs (s := { s with stackSp := s.stackSp - (request a).reserve }) prep
+  have stepRel : meaning.transition (meaning.before c) (meaning.after (commitTx c ms sg finish)) :=
+    (input u wire).symm ▸ (output u wire ok hLnk eff.1 reads).symm ▸ meaning.refine _ _ _ eff.1
+  exact ⟨run, by simp only [executeChainTxnWithLinkedCpi, run], rfl, ⟨mem, (preFrame.stack.trans raw.stack).trans
+    postFrame.stack, postFrame.slotEq.trans (raw.slotEq.trans preFrame.slotEq)⟩, reads, stepRel,
+    stable _ stepRel reads⟩
+end LinkedComposition
 structure LinkedCpiSpecFwd (C : CalleeContract) (Admit : Memory → CpiInvocation → Prop) (callee : SvmProgram)
-    (op : UInt8) (F : OpContractFwd C.programId callee op) : Prop
-    extends LinkedCpiSpec C Admit callee op F.toOpContract where
+    (op : UInt8) (F : OpContractFwd C.programId callee op) : Prop extends
+    LinkedCpiSpec C Admit callee op F.toOpContract where
   live : ∀ {mem inv}, Admit mem inv → ∃ s, cpiMetasResolveOk mem inv = true ∧
-    marshalCpiCalleeState C.programId mem inv = some s ∧
-    F.Enabled (calleeViewChain mem inv) (calleeViewMetas mem inv) (calleeViewSigners mem inv)
-      (calleeViewIx mem inv) s.cpiHandler s.linkedCalleeProgs ∧
-    ∀ sPost, callee ACC_MEM_LO (calleeTx mem inv C.programId s.cpiHandler s.linkedCalleeProgs) = .ok () sPost →
+    marshalCpiCalleeState C.programId mem inv = some s ∧ F.Enabled (calleeViewChain mem inv)
+      (calleeViewMetas mem inv) (calleeViewSigners mem inv) (calleeViewIx mem inv) s.cpiHandler
+      s.linkedCalleeProgs ∧ ∀ sPost, callee ACC_MEM_LO
+        (calleeTx mem inv C.programId s.cpiHandler s.linkedCalleeProgs) = .ok () sPost →
       ∃ t, callee ACC_MEM_LO s = .ok () t ∧ cpiDirectDiffValid (t.cpiBaselineMem.getD s.mem) t.mem
         (pubkeyToBytes C.programId) s.cpiBaselineSlots = true
 theorem LinkedCpiSpecFwd.handler_complete {F : OpContractFwd C.programId callee op}
@@ -224,7 +307,7 @@ omit S hOp enabled env
 private def counter : SvmProgram := fun input => do
   let (acct, ix, _) ← Input.parse1 input
   SolanaM.require (ix.len ≥ 1) 2
-  if (← loadU8 ix.ptr) != 0 then SolanaM.fail 1 else
+  SolanaM.require ((← loadU8 ix.ptr) == 0) 1
   requireWritable acct
   SolanaM.require ((← acct.dataLen) ≥ 1) 3
   storeU8 acct.dataPtr 0 ((← loadU8 acct.dataPtr) + 1)
@@ -238,15 +321,10 @@ private theorem counter_run (bounds : AgaveTxBounds c ms sg ix) {s : SvmState}
     (hMem : s.mem = (serializeTx c ms sg ix pid).mem) :
     counter ACC_MEM_LO s = .ok () t ↔ (byteArrayRead ix 0 = 0 ∧ Ready c ms ix) ∧ t = bump s (cell c ms sg) := by
   have hv := validSerializedInput_of_mem_eq hMem (serializeTx_valid_input_of_bounds c ms sg ix pid bounds)
-  have fail {b : Bool} {m : SolanaM Unit} {u u' : SvmState} :
-      (if b = true then SolanaM.fail 1 else m) u = .ok () u' ↔ b = false ∧ m u = .ok () u' := by
-    cases b with | false => simp | true => simp [SolanaM.fail]
-  have wrIff {acc : AccountView} {err : UInt64} {u : Unit} {x x' : SvmState} :
-      requireWritable acc err x = .ok u x' ↔ x.readU8 (acc + ABI.accIsWritableOffset) ≠ 0 ∧ x' = x :=
-    match u with | () => requireWritable_ok_iff acc err x x'
-  have ixLen : (UInt64.ofNat ix.size).toNat = ix.size :=
-    Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_add_left ix.size _) (Nat.le_add_right _ 32)) bounds.2.2)
-  have one : UInt64.toNat 1 = 1 := rfl
+  have wrIff {acc : AccountView} {err : UInt64} {u : Unit} {x x' : SvmState} : requireWritable acc err x = .ok u x' ↔
+    x.readU8 (acc + ABI.accIsWritableOffset) ≠ 0 ∧ x' = x := match u with | () => requireWritable_ok_iff acc err x x'
+  have ixLen : (UInt64.ofNat ix.size).toNat = ix.size := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt
+    (Nat.le_trans (Nat.le_add_left ix.size _) (Nat.le_add_right _ 32)) bounds.2.2)
   let p0 := accPtr ACC_MEM_LO (txAccSpecs c ms sg) 0
   have facts : ∀ m rest, ms = m :: rest →
       (s.readU8 (p0 + ABI.accIsWritableOffset) ≠ 0 ↔ metaIsWritable ms m.key = true) ∧
@@ -262,23 +340,24 @@ private theorem counter_run (bounds : AgaveTxBounds c ms sg ix) {s : SvmState}
       Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_add_right _ _) (bounds.2.1 m List.mem_cons_self))]
   constructor
   · intro run
-    obtain ⟨⟨a, ixs, p⟩, _, parsed, body⟩ := (bind_ok_iff ..).mp run
+    obtain ⟨⟨_, _, _⟩, _, parsed, body⟩ := (bind_ok_iff ..).mp run
     obtain ⟨rfl, len, rfl, rfl, rfl⟩ := hv.parse1_ok parsed
     simp only [bind_ok_iff, AccountView.dataLen, rawLoadU64_ok_iff, require_ok_iff, loadU8_ok_iff, wrIff,
-      storeU8_ok_iff, fail, decide_eq_true_eq, bne_eq_false_iff_eq, ge_iff_le, UInt64.le_iff_toNat_le, ixLen,
-      txAccSpecs_length, one] at body len
-    obtain ⟨⟨⟩, _, ⟨guard, rfl⟩, _, _, ⟨rfl, rfl⟩, op0, ⟨⟩, _, ⟨wr, rfl⟩, _, _, ⟨rfl, rfl⟩, ⟨⟩, _, ⟨size, rfl⟩,
-      _, _, ⟨rfl, rfl⟩, rfl⟩ := body
+      storeU8_ok_iff, decide_eq_true_eq, beq_iff_eq, ge_iff_le, UInt64.le_iff_toNat_le, ixLen, txAccSpecs_length,
+      show UInt64.toNat 1 = 1 from rfl] at body len
+    obtain ⟨⟨⟩, _, ⟨guard, rfl⟩, _, _, ⟨rfl, rfl⟩, ⟨⟩, _, ⟨op0, rfl⟩, ⟨⟩, _, ⟨wr, rfl⟩, _, _, ⟨rfl, rfl⟩,
+      ⟨⟩, _, ⟨size, rfl⟩, _, _, ⟨rfl, rfl⟩, rfl⟩ := body
     obtain ⟨m, rest, rfl⟩ : ∃ m rest, ms = m :: rest :=
       match ms, len with | [], h => (Nat.not_lt_zero 0 h).elim | m :: r, _ => ⟨m, r, rfl⟩
     have ⟨fw, fl, fi⟩ := facts m rest rfl
     exact ⟨⟨(fi guard).symm.trans op0, guard, m, rest, rfl, fw.mp wr, fl ▸ size⟩, rfl⟩
   · rintro ⟨⟨op0, pos, m, rest, rfl, wr, size⟩, rfl⟩
-    obtain ⟨fw, fl, fi⟩ := facts m rest rfl
+    have ⟨fw, fl, fi⟩ := facts m rest rfl
     refine (bind_ok_iff ..).mpr ⟨_, _, hv.parse1_valid (by simp [txAccSpecs_length]), ?_⟩
     simp only [bind_ok_iff, AccountView.dataLen, rawLoadU64_ok_iff, require_ok_iff, loadU8_ok_iff, wrIff,
-      storeU8_ok_iff, fail, decide_eq_true_eq, bne_eq_false_iff_eq, ge_iff_le, UInt64.le_iff_toNat_le, ixLen, one]
-    exact ⟨(), _, ⟨pos, rfl⟩, _, _, ⟨rfl, rfl⟩, (fi pos).trans op0, (), _, ⟨fw.mpr wr, rfl⟩,
+      storeU8_ok_iff, decide_eq_true_eq, beq_iff_eq, ge_iff_le, UInt64.le_iff_toNat_le, ixLen,
+      show UInt64.toNat 1 = 1 from rfl]
+    exact ⟨(), _, ⟨pos, rfl⟩, _, _, ⟨rfl, rfl⟩, (), _, ⟨(fi pos).trans op0, rfl⟩, (), _, ⟨fw.mpr wr, rfl⟩,
       _, _, ⟨rfl, rfl⟩, (), _, ⟨fl ▸ size, rfl⟩, _, _, ⟨rfl, rfl⟩, rfl⟩
 private theorem counter_commit {m : TxAccMeta} {rest : List TxAccMeta} (bounds : AgaveTxBounds c (m :: rest) sg ix)
     (wr : metaIsWritable (m :: rest) m.key = true) (size : 0 < (c.acctOrEmpty m.key).data.size) {s : SvmState}
@@ -296,28 +375,32 @@ private theorem counter_commit {m : TxAccMeta} {rest : List TxAccMeta} (bounds :
   rw [show cell c (m :: rest) sg = b.dataPtr 0 from u64_add_0 _]
   refine ⟨⟨rb.owner_eq, rb.executable_eq, rb.data_size_eq⟩, ?_,
     fun k hne => hView k fun hm => hne (by simpa [dirtyKeys, TxSlotBundle.key, TxSlotBundle.accMeta] using hm)⟩
-  have size0 : 0 < (b.acct ⟨0, Nat.zero_lt_one⟩).data.size := size
-  rw [count, ← show b.key ⟨0, Nat.zero_lt_one⟩ = m.key from rfl, rb.data_eq, byteArrayRead_readByteArray t _ _ 0 size0,
-    show UInt64.ofNat 0 = 0 from rfl, u64_add_0]
+  rw [count, ← show b.key ⟨0, Nat.zero_lt_one⟩ = m.key from rfl, rb.data_eq,
+    byteArrayRead_readByteArray t _ _ 0 (by exact size), show UInt64.ofNat 0 = 0 from rfl, u64_add_0]
   have hInit := serializeTx_data_byte c (m :: rest) sg ix pid bounds.2.1 bounds.2.2 (k := 0)
     (Nat.zero_lt_succ _) rfl (i := 0) size
   rw [show UInt64.ofNat 0 = 0 from rfl, u64_add_0] at hInit
   exact (mem_writeU8_same ..).trans (congrArg (· + 1) ((congrFun hMem (b.dataPtr 0)).trans hInit))
+private theorem counter_step (bounds : AgaveTxBounds c ms sg ix)
+    (run : counter ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix pid hCpi linked) = .ok () t) :
+    ∃ m rest, ms = m :: rest ∧ AcctShape (c.acctOrEmpty m.key) ((commitTx c ms sg t).acctOrEmpty m.key) ∧
+      count (commitTx c ms sg t) m.key = count c m.key + 1 ∧
+      ∀ k, k ≠ m.key → (commitTx c ms sg t).acctOrEmpty k = c.acctOrEmpty k := by
+  obtain ⟨⟨_, _, m, rest, rfl, wr, size⟩, rfl⟩ := (counter_run bounds (serializeTxWithLinkedCpi_mem ..)).mp run
+  exact ⟨m, rest, rfl, counter_commit bounds wr size (serializeTxWithLinkedCpi_mem _ _ _ _ pid hCpi linked)⟩
 private def counterContract (pid : Pubkey) (op : UInt8) : OpContractFwd pid counter op where
   Enabled := fun c ms _ ix _ _ => op = 0 ∧ Ready c ms ix
   Foot := fun ms k => ms.head?.map TxAccMeta.key = some k
   Spec := fun c ms _ _ _ _ y => ∀ k, ms.head?.map TxAccMeta.key = some k →
     AcctShape (c.acctOrEmpty k) (y.acctOrEmpty k) ∧ count y k = count c k + 1
-  sound {c ms sg ix hCpi linked _} bounds _ run k first := by
-    obtain ⟨⟨_, _, m, rest, rfl, wr, size⟩, rfl⟩ := (counter_run bounds (serializeTxWithLinkedCpi_mem ..)).mp run
-    have hc := counter_commit bounds wr size (serializeTxWithLinkedCpi_mem _ _ _ _ pid hCpi linked)
-    exact Option.some.inj first ▸ ⟨hc.1, hc.2.1⟩
-  frame {c ms sg ix hCpi linked _} bounds _ run k out := by
-    obtain ⟨⟨_, _, m, rest, rfl, wr, size⟩, rfl⟩ := (counter_run bounds (serializeTxWithLinkedCpi_mem ..)).mp run
-    exact (counter_commit bounds wr size (serializeTxWithLinkedCpi_mem _ _ _ _ pid hCpi linked)).2.2 k fun h =>
-      out (by simp [h])
-  complete bounds hOp enabled := ⟨_, (counter_run bounds
-    (serializeTxWithLinkedCpi_mem ..)).mpr ⟨⟨hOp.trans enabled.1, enabled.2⟩, rfl⟩⟩
+  sound bounds _ run _ first := by
+    obtain ⟨_, _, rfl, sp, cnt, _⟩ := counter_step bounds run
+    exact Option.some.inj first ▸ ⟨sp, cnt⟩
+  frame bounds _ run k out := by
+    obtain ⟨_, _, rfl, _, _, fr⟩ := counter_step bounds run
+    exact fr k fun h => out (by simp [h])
+  complete bounds hOp en :=
+    ⟨_, (counter_run bounds (serializeTxWithLinkedCpi_mem ..)).mpr ⟨⟨hOp.trans en.1, en.2⟩, rfl⟩⟩
 private theorem counter_rejects (bounds : AgaveTxBounds c ms sg ix) (bad : byteArrayRead ix 0 ≠ 0) :
     counter ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix pid hCpi linked) ≠ .ok () t :=
   fun run => bad ((counter_run bounds (serializeTxWithLinkedCpi_mem ..)).mp run).1.1
@@ -327,24 +410,19 @@ private theorem counter_lifts {a k : Pubkey} (ne : k ≠ a)
       Star (Stutter fun n n' : UInt8 => n' = n + 1) (count c a) (count c' a) := by
   let K : ∀ op, OpContract pid counter op := fun op => (counterContract pid op).toOpContract
   obtain ⟨_, rfl, path⟩ := OpContract.refines_stutter K (R := fun y n => count y a = n)
-    (AStep := fun n n' => n' = n + 1) (fun _ _ _ ⟨_, _, _, _, _, adm, spec, _⟩ rel =>
-      ⟨_, rfl, .inr (rel ▸ (spec a adm).2)⟩) trace rfl
+    (AStep := fun n n' => n' = n + 1)
+    (fun _ _ _ ⟨_, _, _, _, _, adm, spec, _⟩ rel => ⟨_, rfl, .inr (rel ▸ (spec a adm).2)⟩) trace rfl
   exact ⟨OpContract.dispatch_inv K (Inv := fun y => (y.acctOrEmpty a).data.size = (c.acctOrEmpty a).data.size)
     (fun _ _ ⟨_, _, _, _, _, adm, spec, _⟩ inv => (spec a adm).1.size.trans inv) trace rfl,
-    OpContract.dispatch_frame K (fun _ _ _ _ _ _ adm foot => ne (Option.some.inj (foot.symm.trans adm))) trace, path⟩
+    OpContract.dispatch_frame K trace fun _ _ _ _ _ _ adm foot => ne (Option.some.inj (foot.symm.trans adm)), path⟩
 
 private abbrev dK0 : Pubkey := Pubkey.mk 1 0 0 0
 private abbrev dK1 : Pubkey := Pubkey.mk 2 0 0 0
 private abbrev dMs : List TxAccMeta := [⟨dK0, true⟩, ⟨dK1, true⟩]
-private def demoChain (pid : Pubkey) : Chain where
-  accts k := if k = dK0 then some ⟨dK0, pid, 1, ⟨#[0]⟩, false⟩
-    else if k = dK1 then some ⟨dK1, pid, 1, ⟨#[7]⟩, false⟩ else none
-  keysConsistent := fun k a h => by
-    split at h
-    · next eq => exact (congrArg ChainAcct.key (Option.some.inj h)).symm.trans eq.symm
-    · split at h
-      · next eq => exact (congrArg ChainAcct.key (Option.some.inj h)).symm.trans eq.symm
-      · cases h
+private def chainOf (xs : List ChainAcct) : Chain where
+  accts k := xs.find? (·.key == k)
+  keysConsistent := fun _ _ h => beq_iff_eq.mp (List.find?_some (p := fun a : ChainAcct => a.key == _) h)
+private def demoChain (pid : Pubkey) : Chain := chainOf [⟨dK0, pid, 1, ⟨#[0]⟩, false⟩, ⟨dK1, pid, 1, ⟨#[7]⟩, false⟩]
 private theorem demoSetup (pid : Pubkey) (c : Chain) (ix : ByteArray) (s0 : (c.acctOrEmpty dK0).data.size = 1)
     (s1 : (c.acctOrEmpty dK1).data.size = 1) (pix : ix.size ≤ PACKET_DATA_SIZE) : LocalTxSetup c dMs [] ix pid :=
   ⟨fun m hm => (List.mem_cons.mp hm).elim (· ▸ s0 ▸ by decide) (List.mem_singleton.mp · ▸ s1 ▸ by decide),
@@ -387,12 +465,19 @@ private structure CounterLayout (mem : Memory) (inv : CpiInvocation) (info : Cpi
   ok : cpiMetasResolveOk mem inv = true ∧ cpiCalleeMarshalBoundsBool mem inv = true
   op : 0 < inv.dataLen.toNat ∧ mem inv.dataPtr = 0 ∧ 0 < info.dataLen.toNat ∧
     info.dataPtr.toNat + info.dataLen.toNat ≤ 2 ^ 64 ∧ ¬ inSpan info.lamportsPtr 8 info.dataPtr
-  res : resolveCpiInfos mem inv = some [info] ∧ cpiMetaInfo mem inv 0 = some info
+  res : resolveCpiInfos mem inv = some [info]
   rw : cpiMetaAllowsWrite mem inv info = true ∧ memEq32 mem info.ownerPtr inv.progKeyPtr = true
   pool : ∀ other ∈ cpiInfoPool inv, cpiMetaAllowsWrite mem inv other = true → other = info
   spans : ∀ p, STACK_MEM_HI.toNat ≤ p.toNat → (inSpanNat info.ownerPtr 32 p ∨ inSpanNat (info.infoPtr + 16) 8 p ∨
-    inSpanNat (info.lamportsPtr + 8) 8 p ∨ inSpanNat info.dataPtr info.dataLen.toNat p ∨
-    inSpan info.lamportsPtr 8 p) → inSlotFull (info.keyPtr - ABI.accKeyOffset) info.dataLen.toNat p
+    inSpanNat (info.lamportsPtr + 8) 8 p ∨ inSpanNat info.dataPtr info.dataLen.toNat p ∨ inSpan info.lamportsPtr 8 p) →
+    inSlotFull (info.keyPtr - ABI.accKeyOffset) info.dataLen.toNat p
+private theorem cpiMetaInfo0 {info : CpiAccountInfo} (h : resolveCpiInfos mem inv = some [info]) :
+    cpiMetaInfo mem inv 0 = some info := by
+  have hm : 0 < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
+    rw [decodeCpiMetas_length, ← resolveCpiInfos_length h]
+    exact Nat.zero_lt_one
+  rw [cpiMetaInfo, List.getElem?_eq_getElem hm]
+  exact resolveCpiInfos_getElem h hm Nat.zero_lt_one
 private def counterCallee (pid auth : Pubkey) : CalleeContract :=
   { programId := pid, authority := auth, authorityMeta := 0, dirtyMetas := [0],
     Pre := fun mem inv => ∃ info, CounterLayout mem inv info,
@@ -402,8 +487,8 @@ private theorem counterLinkedSpec {pid auth : Pubkey} {Admit : Memory → CpiInv
     LinkedCpiSpecFwd (counterCallee pid auth) Admit counter 0 (counterContract pid 0) where
   target a := (hAdm a).1
   opcode a := let ⟨_, L⟩ := (hAdm a).2
-    (by rw [calleeViewIx, memBytes, byteArrayRead_readByteArray _ _ _ 0 L.op.1,
-      show UInt64.ofNat 0 = 0 from rfl, u64_add_0] : byteArrayRead (calleeViewIx _ _) 0 = _).trans L.op.2.1
+    (by rw [calleeViewIx, memBytes, byteArrayRead_readByteArray _ _ _ 0 L.op.1, show UInt64.ofNat 0 = 0 from rfl,
+      u64_add_0] : byteArrayRead (calleeViewIx _ _) 0 = _).trans L.op.2.1
   sim {mem inv s t} frame run := by
     obtain ⟨_, _, _, marshal⟩ := frame.2
     have v := CalleeTxView.of_marshal marshal
@@ -413,15 +498,14 @@ private theorem counterLinkedSpec {pid auth : Pubkey} {Admit : Memory → CpiInv
       (counter_run v.bounds (serializeTxWithLinkedCpi_mem ..)).mpr ⟨pre, rfl⟩⟩
   wire {mem inv s t sPost} frame same spec _ := by
     obtain ⟨info, L⟩ := (hAdm frame.1).2
-    have hSp0 := spec (cpiInfoKey mem info) (by simp [calleeViewMetas, cpiResolved, L.res.1, L.rw.1])
-    have hB := calleeView_writeback_slot0_byte same L.res.1 L.rw.1 L.rw.2 L.op.2.2.2.1 L.op.2.2.1 L.op.2.2.2.2
-      hSp0.1.size
+    have hSp0 := spec (cpiInfoKey mem info) (by simp [calleeViewMetas, cpiResolved, L.res, L.rw.1])
+    have hB := calleeView_writeback_slot0_byte same L.res L.rw.1 L.rw.2 L.op.2.2.2.1 L.op.2.2.1 L.op.2.2.2.2 hSp0.1.size
     have hC0 : count (calleeViewChain mem inv) (cpiInfoKey mem info) = mem info.dataPtr := by
-      simp [count, Chain.acctOrEmpty, calleeViewChain, cpiResolved, L.res.1, memBytes,
+      simp [count, Chain.acctOrEmpty, calleeViewChain, cpiResolved, L.res, memBytes,
         byteArrayRead_readByteArray _ _ _ 0 L.op.2.2.1, show (UInt64.ofNat 0 : UInt64) = 0 from rfl]
-    exact ⟨⟨info, L.res.2, (hB.trans hSp0.2).trans (congrArg (· + 1) hC0)⟩, fun _ _ high _ clean =>
+    exact ⟨⟨info, cpiMetaInfo0 L.res, (hB.trans hSp0.2).trans (congrArg (· + 1) hC0)⟩, fun _ _ high _ clean =>
       commitCpiCalleeWritable_outside_single L.pool
-        (fun p hp h => ⟨0, List.mem_cons_self, info, L.res.2, L.spans p hp h⟩) high clean⟩
+        (fun p hp h => ⟨0, List.mem_cons_self, info, cpiMetaInfo0 L.res, L.spans p hp h⟩) high clean⟩
   live {mem inv} admitted := by
     obtain ⟨info, L⟩ := (hAdm admitted).2
     cases hMar : marshalCpiCalleeState pid mem inv with
@@ -430,20 +514,36 @@ private theorem counterLinkedSpec {pid auth : Pubkey} {Admit : Memory → CpiInv
       have v := CalleeTxView.of_marshal hMar
       refine ⟨s, L.ok.1, hMar, ⟨rfl, ?_⟩, fun sPost top => ?_⟩
       · refine ⟨by simpa [calleeViewIx, memBytes_size] using L.op.1, ⟨cpiInfoKey mem info, true⟩, [], ?_⟩
-        simp [calleeViewMetas, metaIsWritable, Chain.acctOrEmpty, calleeViewChain, cpiResolved, L.res.1,
-          L.rw.1, memBytes_size, L.op.2.2.1]
+        simp [calleeViewMetas, metaIsWritable, Chain.acctOrEmpty, calleeViewChain, cpiResolved, L.res, L.rw.1,
+          memBytes_size, L.op.2.2.1]
       · obtain ⟨pre, _⟩ := (counter_run v.bounds (serializeTxWithLinkedCpi_mem ..)).mp top
         refine ⟨bump s (AccountView.dataPtr (accPtr ACC_MEM_LO (cpiCalleeAccSpecs mem inv) 0)),
           (counter_run v.bounds (v.mem (pid := pid))).mpr ⟨pre, ?_⟩,
-          cpiDirectDiffValid_writeU8_slot0 L.res.1 hMar L.rw.1 L.rw.2 (hAdm admitted).1 _⟩
+          cpiDirectDiffValid_writeU8_slot0 L.res hMar L.rw.1 L.rw.2 (hAdm admitted).1 _⟩
         symm
-        rw [cell, u64_add_0, ← canonSpec_accPtr, calleeView_canon L.res.1, canonSpec_accPtr]
-private theorem counterLinkedAdmitted (pid auth caller : Pubkey) :
-    LinkedCpiSpecFwd (counterCallee pid auth) ((counterCallee pid auth).Admitted caller) counter 0
-      (counterContract pid 0) := counterLinkedSpec fun h => ⟨h.1, h.2.2.2⟩
-private theorem counterLinkedUnsigned (pid auth caller : Pubkey) :
-    LinkedCpiSpecFwd (counterCallee pid auth) (Unsigned (counterCallee pid auth) caller) counter 0
-      (counterContract pid 0) := counterLinkedSpec fun h => ⟨h.1, h.2.2.2⟩
+        rw [cell, u64_add_0, ← canonSpec_accPtr, calleeView_canon L.res, canonSpec_accPtr]
+private theorem counterLinkedAdmitted (pid auth caller : Pubkey) : LinkedCpiSpecFwd (counterCallee pid auth)
+    ((counterCallee pid auth).Admitted caller) counter 0 (counterContract pid 0) :=
+  counterLinkedSpec fun h => ⟨h.1, h.2.2.2⟩
+private theorem counterLinkedUnsigned (pid auth caller : Pubkey) : LinkedCpiSpecFwd (counterCallee pid auth)
+    (Unsigned (counterCallee pid auth) caller) counter 0 (counterContract pid 0) :=
+  counterLinkedSpec fun h => ⟨h.1, h.2.2.2⟩
+private def uCaller : SvmProgram := fun input => do
+  let (acct, _, prog, ix, _) ← Input.parse3 input
+  SolanaM.require (ix.len ≥ 1) 2
+  invokeSigned 112 prog ⟨ix.ptr, 1⟩ [(acct, 1, 0)] [acct] 0 0
+private theorem unsigned_linked_witness : let dCallee := Pubkey.mk 3 0 0 0
+    let ms := [⟨dK0, true⟩, ⟨dK1, true⟩, ⟨dCallee, false⟩]
+    let linked := [pubkeyToBytes dCallee]
+    let c0 := chainOf [⟨dK0, dCallee, 1, ⟨#[0]⟩, false⟩, ⟨dK1, Pubkey.mk 4 0 0 0, 1, ⟨#[7]⟩, false⟩,
+      ⟨dCallee, Pubkey.zero, 1, .empty, true⟩]
+    let s0 := serializeTxWithLinkedCpi c0 ms [] ⟨#[0]⟩ (Pubkey.mk 4 0 0 0)
+      (calleeLinkedProgramCpiHandler dCallee counter defaultCpiHandler) linked
+    let p := accPtr ACC_MEM_LO (txAccSpecs c0 ms []) 0
+    s0.linkedCalleeProgs = linked ∧ linked ≠ [] ∧ (match uCaller ACC_MEM_LO s0 with
+      | .ok () t => (match t.cpiTrace with | [inv] => inv.seedsLen == 0 | _ => false) &&
+          ((t.readU64 (p + ABI.accDataLenOffset)).toNat == 1) && (t.mem (AccountView.dataPtr p + 0) == 1)
+      | .err _ _ => false) = true := ⟨rfl, by decide, by decide +kernel⟩
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "LeanSVM.Verify.OpContractAuto.")

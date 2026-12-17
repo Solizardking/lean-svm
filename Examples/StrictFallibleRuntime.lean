@@ -618,7 +618,7 @@ theorem runtime_of_graph (r : CertifiedCompileResult) (points : List Point)
     (hro : r.optProg.rodata = ByteArray.empty) :
     RuntimeAdmissibility r.optProg r.entryCert r.helperCerts runtimeInput := by
   have hr := @covered r.optProg r.entryCert r.helperCerts runtimeInput points he hc hn
-  constructor
+  apply RuntimeAdmissibility.ofGlobal
   · decide
   · have hi := hg _ he
     simpa only [rootPoint, initFuncIRState, bindParallelVals_stackPtr] using hi.2.2.2.1

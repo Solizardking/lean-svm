@@ -39,10 +39,13 @@ structure HostMemoryContract (priv : Ptr → Prop) (env : Host) (a : Args) (m₁
   windowsDisjoint : ∀ w ∈ cpiWindows m₂ (pOf env m₁ m₂ a) env (invocation m₁ env a),
     ∀ addr, priv addr → w.contains addr = false
 abbrev HostSafe (p : Program) (ec : FuncCert) (hs : List FuncCert) (x : Input) : Prop :=
-  ∀ f fc d saved dst sym args ss ir env,
-    Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
-    ∀ mem rv mem' env', MemAgreeOutside x.privateRegion ir.mem mem → SpillFrame x.privateRegion x.privateRegion
-      (fun m => solanaSyscallSem.call sym (evalCallArgs ir args) m env) ir.mem mem rv mem' env'
+  ∀ f fc d saved dst sym args ss D ir env,
+    ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env →
+    (∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → D a) →
+    (∀ a, D a → x.privateRegion a) →
+    ∀ mem rv mem' env', MemAgreeOutside D ir.mem mem →
+      SpillFrame D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved)
+        (fun m => solanaSyscallSem.call sym (evalCallArgs ir args) m env) ir.mem mem rv mem' env'
 /-! ### 2. Syscall `SpillFrame` Theorems -/
 theorem clock_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
     (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
@@ -638,15 +641,17 @@ theorem createPda_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irM
               fun addr hF => wb_out (SvmState.ofMemMeta machMem md) a.2.2.2.1 addr _ 32 hDigLen hWrap hSep hF⟩
           · simp only [hZ, ↓reduceIte] at hCall
             cases hCall
-theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (irMem machMem : Memory)
-    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside priv irMem machMem)
+theorem invokeSigned_spillFrame_sub (S F priv : Ptr → Prop) (hS : ∀ a, S a → priv a)
+    (hF : ∀ a, F a → priv a) (a : Args) (env : Host) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
     (hc : HostMemoryContract priv env a irMem machMem) :
-    SpillFrame priv priv (fun m => solanaSyscallSem.call "sol_invoke_signed_c" a m env) irMem machMem rv mem' env' :=
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_invoke_signed_c" a m env) irMem machMem rv mem' env' :=
   sfOf fun hCall => by
+  have hAgPriv : MemAgreeOutside priv irMem machMem := fun addr hNP => hAgree addr fun h => hNP (hS addr h)
   let inv := invocation irMem env a
   let p1 := cpiProp env irMem inv
   let p2 := cpiProp env machMem inv
-  obtain ⟨hRc, hProp⟩ := hc.handler irMem machMem inv hAgree hc.inputsVisible
+  obtain ⟨hRc, hProp⟩ := hc.handler irMem machMem inv hAgPriv hc.inputsVisible
   have hR1 : CpiReady irMem p1 env a := by
     have hC := hCall
     simp only [solanaSyscallSem] at hC
@@ -670,7 +675,7 @@ theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (i
       callee := hc.invEq ▸ Prod.ext (hRc.symm.trans (by simpa [inv] using congrArg Prod.fst hR1.callee)) rfl,
       committed := by rw [← hc.invEq]
                       have hPK : memReadBytes machMem inv.progKeyPtr 32 = memReadBytes irMem inv.progKeyPtr 32 :=
-                        (eqReadBytes hAgree hc.inputsVisible.1).symm
+                        (eqReadBytes hAgPriv hc.inputsVisible.1).symm
                       have hM : cpiModeOf (SvmState.ofMemMeta machMem env) inv =
                           cpiModeOf (SvmState.ofMemMeta irMem env) inv := by
                         simp only [cpiModeOf, SvmState.ofMemMeta, hPK]
@@ -682,21 +687,37 @@ theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (i
       lengths := hc.invEq ▸ hc.dataLensEq ▸ hR1.lengths, budget := hc.invEq ▸ hc.dataIncEq ▸ hR1.budget }
   have hInvEq := hc.invEq
   have ⟨h1, h2, hObs⟩ := invoke_calls_agree (fun _ => priv) (dummyIn priv irMem env) irMem machMem p1 p2 env a
-    hR1 hR2 hAgree hProp hInvEq (hInvEq ▸ hc.windowsEq) (hInvEq ▸ hc.dataIncEq)
+    hR1 hR2 hAgPriv hProp hInvEq (hInvEq ▸ hc.windowsEq) (hInvEq ▸ hc.dataIncEq)
     (by simp only [cpiReturn, ← hInvEq, hc.retDataEq])
   dsimp only at h1 h2 hObs
   rw [h1] at hCall
   cases hCall
-  refine ⟨_, by rw [show cpiHost irMem p1 env (invocation irMem env a) =
-                      cpiHost machMem p2 env (invocation machMem env a) from hObs.2.1]
-                exact h2, hObs.2.2, fun addr hP => ?_⟩
-  have hAny : ((cpiWindows machMem p2 env (invocation machMem env a)).any (·.contains addr)) = false :=
-    Bool.eq_false_iff.mpr fun h => by
+  have hNoWin : ∀ addr, priv addr →
+      ((cpiWindows machMem p2 env (invocation machMem env a)).any (·.contains addr)) = false :=
+    fun addr hP => Bool.eq_false_iff.mpr fun h => by
       obtain ⟨w, hw, hcW⟩ := List.any_eq_true.mp h
       rw [← hInvEq] at hw
       rw [hc.windowsDisjoint w hw addr hP] at hcW
       cases hcW
-  simp only [cpiMemory, hAny, Bool.false_eq_true, ↓reduceIte]
+  refine ⟨_, by rw [show cpiHost irMem p1 env (invocation irMem env a) =
+                      cpiHost machMem p2 env (invocation machMem env a) from hObs.2.1]
+                exact h2, fun addr hNotS => ?_, fun addr hAddrF => ?_⟩
+  · by_cases hP : priv addr
+    · have hAny2 := hNoWin addr hP
+      have hAny1 : ((cpiWindows irMem p1 env (invocation irMem env a)).any (·.contains addr)) = false := by
+        show ((cpiWindows irMem p1 env inv).any (·.contains addr)) = false
+        rw [hc.windowsEq, hInvEq]
+        exact hAny2
+      simp only [cpiMemory, hAny1, hAny2, Bool.false_eq_true, ↓reduceIte]
+      exact hAgree addr hNotS
+    · exact hObs.2.2 addr hP
+  · simp only [cpiMemory, hNoWin addr (hF addr hAddrF), Bool.false_eq_true, ↓reduceIte]
+theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside priv irMem machMem)
+    (hc : HostMemoryContract priv env a irMem machMem) :
+    SpillFrame priv priv (fun m => solanaSyscallSem.call "sol_invoke_signed_c" a m env) irMem machMem rv mem' env' :=
+  invokeSigned_spillFrame_sub priv priv priv (fun _ h => h) (fun _ h => h)
+    a env irMem machMem rv mem' env' hAgree hc
 /-! ### 4. `defaultCpiHandler_respects_private`, Negative Privacy & `reach_host_spillFrame` -/
 theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsPrivate priv defaultCpiHandler :=
   RuntimeCpiPrivacy.defaultCpiHandler_respects_private priv
@@ -776,19 +797,35 @@ abbrev HostSafePriv (p : Program) (ec : FuncCert) (hs : List FuncCert) (priv : P
     Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
     ∀ machMem, MemAgreeOutside priv ir.mem machMem → HostRespectsPrivate priv env.cpiHandler →
       SyscallArgsSafe priv sym (evalCallArgs ir args) env ir.mem machMem
+private theorem bytesVisible_mono {S P : Ptr → Prop} (hSub : ∀ a, S a → P a) :
+    ∀ {p n}, BytesVisible P p n → BytesVisible S p n
+  | _, 0, h => h
+  | p, _ + 1, ⟨h0, hr⟩ => ⟨fun h => h0 (hSub p h), bytesVisible_mono hSub hr⟩
+private theorem slicesVisible_mono {S P : Ptr → Prop} (hSub : ∀ a, S a → P a) {st} :
+    ∀ {p n}, SlicesVisible P st p n → SlicesVisible S st p n
+  | _, 0, h => h
+  | _, _ + 1, ⟨hw0, hw1, hb, hr⟩ =>
+    ⟨fun q hq h => hw0 q hq (hSub q h), fun q hq h => hw1 q hq (hSub q h),
+      bytesVisible_mono hSub hb, slicesVisible_mono hSub hr⟩
+private theorem bufSep_mono {F P : Ptr → Prop} (hSub : ∀ a, F a → P a) {p n}
+    (hSep : BufferSeparated p n P) : BufferSeparated p n F :=
+  fun a ha hf => hSep a ha (hSub a hf)
 /-- Polymorphic M12 `HostSafe` discharge over any privacy predicate `priv` across all 17 syscalls. -/
 theorem reach_host_spillFrame_priv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
     {priv : Ptr → Prop} (hPriv : x.privateRegion = priv)
     (hResp : HostRespectsPrivate priv x.hostState.cpiHandler) (hSafe : HostSafePriv p ec hs priv x) :
     HostSafe p ec hs x := by
-  intro f fc d saved dst sym args ss ir env hr mem rv mem' env' hAg
-  rw [hPriv] at hAg ⊢
-  have hs := hSafe f fc d saved dst sym args ss ir env hr mem hAg ((reach_host_handlers hr).1 ▸ hResp)
+  intro f fc d saved dst sym args ss D ir env hr hAct hDPriv mem rv mem' env' hAg
+  have hSub : ∀ a, D a → priv a := hPriv ▸ hDPriv
+  have hF : ∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → priv a := fun a ha => hSub a (hAct a ha)
+  have hAgPriv : MemAgreeOutside priv ir.mem mem := fun a hNP => hAg a fun h => hNP (hSub a h)
+  have hs := hSafe f fc d saved dst sym args ss ir env hr.toReach mem hAgPriv
+    ((reach_host_handlers hr.toReach).1 ▸ hResp)
   unfold SyscallArgsSafe at hs
   by_cases h1 : sym = "sol_log_"
   · subst h1
     simp only [↓reduceIte] at hs
-    exact log_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact log_spillFrame _ _ _ _ _ _ _ _ _ hAg (bytesVisible_mono hSub hs)
   simp only [h1, ↓reduceIte] at hs
   by_cases h2 : sym = "sol_log_64_"
   · subst h2
@@ -801,72 +838,85 @@ theorem reach_host_spillFrame_priv {p : Program} {ec : FuncCert} {hs : List Func
   by_cases h4 : sym = "sol_memcpy_"
   · subst h4
     simp only [↓reduceIte] at hs
-    exact memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun h0 hd => ⟨bytesVisible_mono hSub (hs h0 hd).1, (hs h0 hd).2.1, bufSep_mono hF (hs h0 hd).2.2⟩)
   simp only [h4, ↓reduceIte] at hs
   by_cases h5 : sym = "sol_memset_"
   · subst h5
     simp only [↓reduceIte] at hs
-    exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg hs
+    exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg (fun a ha => hs a (hF a ha))
   simp only [h5, ↓reduceIte] at hs
   by_cases h6 : sym = "sol_memcmp_"
   · subst h6
     simp only [↓reduceIte] at hs
-    exact memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun hm => ⟨bytesVisible_mono hSub (hs hm).1, bytesVisible_mono hSub (hs hm).2.1, bufSep_mono hF (hs hm).2.2⟩)
   simp only [h6, ↓reduceIte] at hs
   by_cases h7 : sym = "sol_sha256"
   · subst h7
     simp only [↓reduceIte] at hs
-    exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun hv => ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩)
   simp only [h7, ↓reduceIte] at hs
   by_cases h8 : sym = "sol_keccak256"
   · subst h8
     simp only [↓reduceIte] at hs
-    exact keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun hv => ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩)
   simp only [h8, ↓reduceIte] at hs
   by_cases h9 : sym = "sol_blake3"
   · subst h9
     simp only [↓reduceIte] at hs
-    exact blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun hv => ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩)
   simp only [h9, ↓reduceIte] at hs
   by_cases h10 : sym = "sol_secp256k1_recover"
   · subst h10
     simp only [↓reduceIte] at hs
-    exact secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 a4 =>
+      ⟨bytesVisible_mono hSub (hs a1 a2 a3 a4).1, bytesVisible_mono hSub (hs a1 a2 a3 a4).2.1,
+       (hs a1 a2 a3 a4).2.2.1, bufSep_mono hF (hs a1 a2 a3 a4).2.2.2⟩)
   simp only [h10, ↓reduceIte] at hs
   by_cases h11 : sym = "sol_get_clock_sysvar"
   · subst h11
     simp only [↓reduceIte] at hs
-    exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
   simp only [h11, ↓reduceIte] at hs
   by_cases h12 : sym = "sol_get_rent_sysvar"
   · subst h12
     simp only [↓reduceIte] at hs
-    exact rent_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact rent_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
   simp only [h12, ↓reduceIte] at hs
   by_cases h13 : sym = "sol_set_return_data"
   · subst h13
     simp only [↓reduceIte] at hs
-    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 hs
+    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 (fun h1 h2 => bytesVisible_mono hSub (hs h1 h2))
   simp only [h13, ↓reduceIte] at hs
   by_cases h14 : sym = "sol_get_return_data"
   · subst h14
     simp only [↓reduceIte] at hs
-    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2 hs
+    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2
+      (fun hp => ⟨(hs hp).1, bufSep_mono hF (hs hp).2.1, (hs hp).2.2.1, bufSep_mono hF (hs hp).2.2.2⟩)
   simp only [h14, ↓reduceIte] at hs
   by_cases h15 : sym = "sol_create_program_address"
   · subst h15
     simp only [↓reduceIte] at hs
-    exact createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1,
+        fun hz => ⟨((hs hg).2.2 hz).1, bufSep_mono hF ((hs hg).2.2 hz).2⟩⟩)
   simp only [h15, ↓reduceIte] at hs
   by_cases h16 : sym = "sol_try_find_program_address"
   · subst h16
     simp only [↓reduceIte] at hs
-    exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+    exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg
+      (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1, (hs hg).2.2.1,
+        bufSep_mono hF (hs hg).2.2.2.1, fun hf => (hs hg).2.2.2.2 (hF _ hf)⟩)
   simp only [h16, ↓reduceIte] at hs
   by_cases h17 : sym = "sol_invoke_signed_c"
   · subst h17
     simp only [↓reduceIte] at hs
-    exact invokeSigned_spillFrame _ _ _ _ _ _ _ _ hAg hs
+    exact invokeSigned_spillFrame_sub D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv hSub hF
+      _ _ _ _ _ _ _ hAg hs
   simp only [h17, ↓reduceIte] at hs
 theorem reach_host_spillFrame {cert : FrameLayoutCert} {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
     (_hLay : checkFrameLayout cert p = true) (_hCert : checkCertFrames cert ec hs = true)

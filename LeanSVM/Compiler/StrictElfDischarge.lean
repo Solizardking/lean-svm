@@ -97,9 +97,54 @@ theorem cpi_syscallArgsSafe_of_contract (priv : Ptr → Prop)
 /-! ## 2. Bundled `FullReplayCertificate` -/
 
 /-- Per-frame backend spill-private region for direct-ABI replay. -/
-abbrev directSpillPriv (fcert : FrameLayoutCert) (mr : MachineReplay)
+abbrev directSpillPriv (p : Program) (fcert : FrameLayoutCert) (mr : MachineReplay)
     (initStackSp : UInt64) : Ptr → Prop :=
-  frameSpillPrivate fcert mr.entryReplay.fc (mr.helperReplays.map (·.fc)) initStackSp
+  frameSpillPrivate p fcert mr.entryReplay.fc (mr.helperReplays.map (·.fc)) initStackSp
+
+/-- Shared M10 (`FrameSafe`), M11b (`AccessSafe` via `reach_access_disjoint_frameSpills`),
+    and M12 (`HostSafe`) discharge into `RuntimeAdmissibility`. -/
+theorem runtimeAdmissibility_of_frameSpill {p : Program} {ec : FuncCert} {hs : List FuncCert}
+    {fcert : FrameLayoutCert} {scert : SpillProgCert} {entryParam : VReg}
+    {x : Input} {s : SvmState}
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hProg : checkSpillProgFrame fcert ec hs (sbpfInitStackSp.toNat : Int) scert p = true)
+    (hParams : p.entry.params = #[entryParam])
+    (hEnv : scert.entry.summary.calleeEntry = ⟨[(entryParam, .inputPtr 0 0)]⟩)
+    (hContract : RuntimeInputContract x s) (hSp : x.initStackSp = sbpfInitStackSp)
+    (hPriv : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hRodata : RodataMirror x.initMem x.rodataBase p.rodata)
+    (hRoBound : x.rodataBase.toNat + p.rodata.size ≤ STACK_MEM_LO.toNat)
+    (hCpiPriv : HostRespectsPrivate (frameSpillPrivate p fcert ec hs x.initStackSp)
+      x.hostState.cpiHandler)
+    (hSysRo : SyscallPreservesRodata p x)
+    (hHost : HostSafePriv p ec hs (frameSpillPrivate p fcert ec hs x.initStackSp) x) :
+    RuntimeAdmissibility p ec hs x := by
+  have hL := hLay
+  have hC := hCert
+  simp only [checkFrameLayout, checkCertFrames, Bool.and_eq_true, decide_eq_true_eq] at hL hC
+  have hBounds := sbpfInitStackSp_frame_bounds hL.1.1.2 hL.1.1.1
+  have hInitSpill : SpillTransfer.SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo
+      scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) :=
+    hEnv ▸ initEntry_models hParams rfl (hContract.ptrEq ▸ ⟨by decide, by decide⟩)
+  obtain ⟨hAccess, hFrame⟩ := reach_access_disjoint_frameSpills hLay hCert
+    (hSp ▸ hBounds.1) (hSp ▸ hBounds.2) (hSp ▸ hProg) hPriv
+    hInitSpill hRodata hRoBound hSysRo
+  exact
+    { aligned := hSp ▸ sbpfInitStackSp_geometry.2.2,
+      stack_lo := by
+        have hLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat := hSp ▸ hBounds.1
+        have hEF := hC.1
+        omega,
+      stack_hi := hSp ▸ sbpfInitStackSp_geometry.2.1,
+      stack_min := hSp ▸ (show 4096 ≤ sbpfInitStackSp.toNat from by decide),
+      account_lo := hContract.ptrEq ▸ Nat.le_refl _,
+      account_visible := fun a ha => hPriv ▸ frameSpillPrivate_account_visible hL.1.1.2
+        hCert (hSp ▸ hBounds.1) (hSp ▸ hBounds.2) ha,
+      rodata := hRodata,
+      frame := hFrame,
+      access := hAccess,
+      host := reach_host_spillFrame_priv hPriv hCpiPriv hHost }
 
 /-- Static/computable replay certificate bundling M7c (`LowerProgramReplay`), M7a (`OptProgramReplay`),
     M6 (`MachineReplay`), M8 (`ElfReplay` + `SHA256Trace`), M10 (`FrameLayoutCert`),
@@ -132,7 +177,6 @@ structure FullReplayCertificate where
   hSpillProgFrame : checkSpillProgFrame frameCert machineReplay.entryReplay.fc
     (machineReplay.helperReplays.map (·.fc)) (sbpfInitStackSp.toNat : Int)
     spillCert optReplay.optProg = true
-  hSpillEntrySp : spillCert.entry.sp = (sbpfInitStackSp.toNat : Int)
   entryParam : VReg
   hSpillEntryParams : optReplay.optProg.entry.params = #[entryParam]
   hSpillEntryEnv : spillCert.entry.summary.calleeEntry = ⟨[(entryParam, .inputPtr 0 0)]⟩
@@ -142,12 +186,12 @@ structure FullReplayCertificate where
     SyscallPreservesRodata optReplay.optProg x
   hostSafe : ∀ (x : Input) (s : SvmState),
     RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
-    x.privateRegion = directSpillPriv frameCert machineReplay x.initStackSp →
-    HostRespectsPrivate (directSpillPriv frameCert machineReplay x.initStackSp)
+    x.privateRegion = directSpillPriv optReplay.optProg frameCert machineReplay x.initStackSp →
+    HostRespectsPrivate (directSpillPriv optReplay.optProg frameCert machineReplay x.initStackSp)
       x.hostState.cpiHandler →
     HostSafePriv optReplay.optProg machineReplay.entryReplay.fc
       (machineReplay.helperReplays.map (·.fc))
-      (directSpillPriv frameCert machineReplay x.initStackSp) x
+      (directSpillPriv optReplay.optProg frameCert machineReplay x.initStackSp) x
 
 namespace FullReplayCertificate
 
@@ -194,47 +238,18 @@ theorem toArtifactBinding (c : FullReplayCertificate) :
     and M12 (`HostSafe` via `reach_host_spillFrame_priv`) into `RuntimeAdmissibility`. -/
 theorem toRuntimeAdmissibility (c : FullReplayCertificate) {x : Input} {s : SvmState}
     (hContract : RuntimeInputContract x s) (hSp : x.initStackSp = sbpfInitStackSp)
-    (hPriv : x.privateRegion = directSpillPriv c.frameCert c.machineReplay x.initStackSp)
+    (hPriv : x.privateRegion = directSpillPriv c.optReplay.optProg c.frameCert c.machineReplay
+      x.initStackSp)
     (hRodata : RodataMirror x.initMem x.rodataBase c.optReplay.optProg.rodata)
     (hRoBound : x.rodataBase.toNat + c.optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat)
-    (hCpiPriv : HostRespectsPrivate (directSpillPriv c.frameCert c.machineReplay x.initStackSp)
-      x.hostState.cpiHandler) :
+    (hCpiPriv : HostRespectsPrivate (directSpillPriv c.optReplay.optProg c.frameCert
+      c.machineReplay x.initStackSp) x.hostState.cpiHandler) :
     RuntimeAdmissibility c.optReplay.optProg c.machineReplay.entryReplay.fc
-      (c.machineReplay.helperReplays.map (·.fc)) x := by
-  have hL := c.hFrameLayout
-  simp only [checkFrameLayout, Bool.and_eq_true, decide_eq_true_eq] at hL
-  have hC := c.hCertFrames
-  simp only [checkCertFrames, Bool.and_eq_true, decide_eq_true_eq] at hC
-  have hBounds := sbpfInitStackSp_frame_bounds hL.1.1.2 hL.1.1.1
-  have hInitSpill : SpillTransfer.SpillEnvModels c.spillCert.entry.sp c.spillCert.frameLo
-      c.spillCert.entry.summary.calleeEntry
-      (initFuncIRState c.optReplay.optProg.entry [x.ptr] x.initMem x.initStackSp
-        x.rodataBase c.optReplay.optProg.rodata) := by
-    rw [c.hSpillEntryEnv]
-    exact initEntry_models c.hSpillEntryParams (hSp ▸ c.hSpillEntrySp.symm)
-      (by
-        rw [hContract.ptrEq]
-        exact ⟨by decide, by decide⟩)
-  obtain ⟨hAccess, hFrame⟩ := reach_access_disjoint_frameSpills c.hFrameLayout c.hCertFrames
-    (hSp ▸ hBounds.1) (hSp ▸ hBounds.2) (hSp ▸ c.hSpillProgFrame) hPriv
-    hInitSpill hRodata hRoBound (c.syscallPreservesRodata x s hContract hSp hRoBound)
-  exact
-    { aligned := hSp ▸ sbpfInitStackSp_geometry.2.2,
-      stack_lo := by
-        have hLo : STACK_MEM_LO.toNat + c.frameCert.maxFrameBytes ≤ x.initStackSp.toNat :=
-          hSp ▸ hBounds.1
-        have hEF := hC.1
-        omega,
-      stack_hi := hSp ▸ sbpfInitStackSp_geometry.2.1,
-      stack_min := hSp ▸ (show 4096 ≤ sbpfInitStackSp.toNat from by decide),
-      account_lo := hContract.ptrEq ▸ Nat.le_refl _,
-      account_visible := fun a ha => hPriv ▸ frameSpillPrivate_account_visible hL.1.1.2
-        c.hCertFrames (hSp ▸ hBounds.1) (hSp ▸ hBounds.2) ha,
-      rodata := hRodata,
-      frame := hFrame,
-      access := hAccess,
-      host := reach_host_spillFrame_priv hPriv hCpiPriv
-        (c.hostSafe x s hContract hSp hPriv hCpiPriv) }
+      (c.machineReplay.helperReplays.map (·.fc)) x :=
+  runtimeAdmissibility_of_frameSpill c.hFrameLayout c.hCertFrames c.hSpillProgFrame
+    c.hSpillEntryParams c.hSpillEntryEnv hContract hSp hPriv hRodata hRoBound hCpiPriv
+    (c.syscallPreservesRodata x s hContract hSp hRoBound)
+    (c.hostSafe x s hContract hSp hPriv hCpiPriv)
 
 end FullReplayCertificate
 
@@ -252,11 +267,12 @@ def StrictDischargeSpec (c : FullReplayCertificate) (progId : Pubkey) (dispatch 
     TransactionRefinement progId dispatch c.lowerReplay.monoProg c.lowerReplay.rodata ∧
     ∀ (x : Input) (s post : SvmState) (rc : UInt64),
       RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
-      x.privateRegion = directSpillPriv c.frameCert c.machineReplay x.initStackSp →
+      x.privateRegion = directSpillPriv c.optReplay.optProg c.frameCert c.machineReplay
+        x.initStackSp →
       RodataMirror x.initMem x.rodataBase c.optReplay.optProg.rodata →
       x.rodataBase.toNat + c.optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat →
-      HostRespectsPrivate (directSpillPriv c.frameCert c.machineReplay x.initStackSp)
-        x.hostState.cpiHandler →
+      HostRespectsPrivate (directSpillPriv c.optReplay.optProg c.frameCert c.machineReplay
+        x.initStackSp) x.hostState.cpiHandler →
       CertifiedEndToEnd.LowerEvidence.RefinementConditions
         c.toLowerEvidence c.lowerReplay.target (abiObservationInput x) →
       SolanaM.runEntry (dispatch x.ptr) s = (rc, post) →
@@ -410,8 +426,8 @@ def witnessFullCert : FullReplayCertificate :=
     frameCert := { maxDepth := 0, maxFrameBytes := 64, entryRank := 0, helperRanks := [] },
     hFrameLayout := by decide, hCertFrames := by decide,
     spillCert := ⟨0x200000000,
-      ⟨0x200001000, [(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .const 0⟩⟩, []⟩,
-    hSpillProgFrame := by decide, hSpillEntrySp := by decide,
+      ⟨[(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .const 0, []⟩, []⟩, []⟩,
+    hSpillProgFrame := by decide,
     entryParam := 0, hSpillEntryParams := rfl, hSpillEntryEnv := rfl,
     syscallPreservesRodata := fun _ _ _ _ _ => noSyscalls_preservesRodata (by decide),
     hostSafe := fun x _ _ _ _ _ => noSyscalls_hostContract_priv _ (by decide) x }
@@ -428,8 +444,8 @@ theorem witness_concrete_tx_halts (progId : Pubkey) :
     let emptyChain : Chain := { accts := fun _ => none }
     let s := serializeTxWithCpiSp emptyChain [] [] ByteArray.empty progId defaultCpiHandler
       sbpfInitStackSp
-    let priv := directSpillPriv witnessFullCert.frameCert witnessFullCert.machineReplay
-      sbpfInitStackSp
+    let priv := directSpillPriv witnessFullCert.optReplay.optProg witnessFullCert.frameCert
+      witnessFullCert.machineReplay sbpfInitStackSp
     let x := Input.ofSvmState ACC_MEM_LO s s.stackSp 0 priv
     ∃ (a : LoadedArtifact) (z : Output),
       a.elfBytes = witnessElf ∧ ArtifactBinding a witnessInsns ByteArray.empty ∧
@@ -439,7 +455,7 @@ theorem witness_concrete_tx_halts (progId : Pubkey) :
   intro emptyChain s priv x
   obtain ⟨_, a, _, hBytes, _, _, hBind, _, _, hRef⟩ := witness_strict_discharge progId
   have hPrivAcc : ∀ addr : UInt64, priv addr → addr.toNat < ACC_MEM_LO.toNat := fun addr hP =>
-    Nat.lt_trans (frameSpillPrivate_subset_backendPrivate (by decide) (by decide)
+    Nat.lt_trans (frameSpillPrivate_subset_backendPrivate (p := witnessProg) (by decide) (by decide)
       (by decide) (by decide) hP).2 (by decide)
   have hContract := RuntimeInputContract.of_serializeTxWithCpiSp emptyChain [] [] ByteArray.empty
     progId defaultCpiHandler sbpfInitStackSp 0 priv sbpfInitStackSp_geometry
@@ -476,7 +492,8 @@ theorem cpiHostWitness_reachable (progId : Pubkey) :
     let s := serializeTxWithCpiSp emptyChain [] [] ByteArray.empty progId defaultCpiHandler
       sbpfInitStackSp
     let x := Input.ofSvmState ACC_MEM_LO s s.stackSp 0
-      (frameSpillPrivate cpiHostWitnessFrameCert cpiHostWitnessFuncCert [] s.stackSp)
+      (frameSpillPrivate cpiHostWitnessProg cpiHostWitnessFrameCert cpiHostWitnessFuncCert []
+        s.stackSp)
     ∃ ir env, Reach cpiHostWitnessProg cpiHostWitnessFuncCert [] x cpiHostWitnessFunc
       cpiHostWitnessFuncCert 0 []
       (.stmts [.syscall (some 2) "sol_invoke_signed_c" #[0, 1, 1, 1, 1]]) ir env := by
@@ -494,12 +511,15 @@ theorem cpiHostWitness_hostSafe :
     ∀ (x : Input) (s : SvmState),
       RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
       x.privateRegion =
-        frameSpillPrivate cpiHostWitnessFrameCert cpiHostWitnessFuncCert [] x.initStackSp →
+        frameSpillPrivate cpiHostWitnessProg cpiHostWitnessFrameCert cpiHostWitnessFuncCert []
+          x.initStackSp →
       HostRespectsPrivate
-        (frameSpillPrivate cpiHostWitnessFrameCert cpiHostWitnessFuncCert [] x.initStackSp)
+        (frameSpillPrivate cpiHostWitnessProg cpiHostWitnessFrameCert cpiHostWitnessFuncCert []
+          x.initStackSp)
         x.hostState.cpiHandler →
       HostSafePriv cpiHostWitnessProg cpiHostWitnessFuncCert []
-        (frameSpillPrivate cpiHostWitnessFrameCert cpiHostWitnessFuncCert [] x.initStackSp) x := by
+        (frameSpillPrivate cpiHostWitnessProg cpiHostWitnessFrameCert cpiHostWitnessFuncCert []
+          x.initStackSp) x := by
   intro x s hContract _ _ _ f fc d saved dst sym args ss ir env hr machMem hAgree hResp
   obtain ⟨hHf, b, hb, hsMem⟩ := (reach_to_irReach hr).loc_in_prog
   have hF : f = cpiHostWitnessFunc := by
@@ -515,14 +535,19 @@ theorem cpiHostWitness_hostSafe :
   · cases hAbs
   · cases hSys
     have hNoPriv : ∀ a,
-        ¬ frameSpillPrivate cpiHostWitnessFrameCert cpiHostWitnessFuncCert [] x.initStackSp a := by
+        ¬ frameSpillPrivate cpiHostWitnessProg cpiHostWitnessFrameCert cpiHostWitnessFuncCert []
+          x.initStackSp a := by
       intro a ha
-      rcases ha with hIn | ⟨_, _, _, _, hMem, _⟩
-      · obtain ⟨_, _, hLo, hHi, _, _⟩ := hIn
+      obtain ⟨_, hc, u, ⟨_, _, hMem⟩, hIn⟩ := ha
+      cases u with
+      | zero =>
+        simp only [nodeCerts, List.mem_singleton] at hMem
+        subst hMem
+        obtain ⟨_, _, hLo, hHi, _, _⟩ := hIn
         have hB : (fcBase cpiHostWitnessFuncCert : Int) = 40 := rfl
         have hT : (fcTotal cpiHostWitnessFuncCert : Int) = 40 := rfl
         omega
-      · cases hMem
+      | succ i => simp [nodeCerts, cpiHostWitnessProg] at hMem
     have hMemEq : ir.mem = machMem := funext fun a => hAgree a (hNoPriv a)
     subst hMemEq
     simp only [SyscallArgsSafe, String.reduceEq, ↓reduceIte]
@@ -563,7 +588,7 @@ def evilMatcherFuncCert : FuncCert :=
                totalStackBytes := 24, spillCount := 1, usesScratch := false } }
 def evilMatcherSpillCert : SpillProgCert :=
   ⟨0x200000000,
-    ⟨0x200001000, [(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .unknown⟩⟩, []⟩
+    ⟨[(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .unknown, []⟩, []⟩, []⟩
 
 theorem evilMatcher_rejected_legacy :
     checkSpillProg { evilMatcherSpillCert with frameLo := 0x300000000 } evilMatcherProg = false := by
@@ -577,7 +602,7 @@ theorem evilMatcher_accepted_frame :
 theorem evilMatcher_access_and_frame {x : Input} {s : SvmState}
     (hContract : RuntimeInputContract x s) (hSp : x.initStackSp = sbpfInitStackSp)
     (hPriv : x.privateRegion =
-      frameSpillPrivate evilMatcherFrameCert evilMatcherFuncCert [] x.initStackSp)
+      frameSpillPrivate evilMatcherProg evilMatcherFrameCert evilMatcherFuncCert [] x.initStackSp)
     (hMir : RodataMirror x.initMem x.rodataBase evilMatcherProg.rodata)
     (hRo : x.rodataBase.toNat + evilMatcherProg.rodata.size ≤ STACK_MEM_LO.toNat) :
     AccessSafe evilMatcherProg evilMatcherFuncCert [] x ∧
@@ -586,63 +611,73 @@ theorem evilMatcher_access_and_frame {x : Input} {s : SvmState}
       x.initStackSp.toNat + 4096 * evilMatcherFrameCert.maxDepth ≤ STACK_MEM_HI.toNat := by
     rw [hSp]
     decide
-  have hInit : SpillTransfer.SpillEnvModels evilMatcherSpillCert.entry.sp
+  have hInit : SpillTransfer.SpillEnvModels (x.initStackSp.toNat : Int)
       evilMatcherSpillCert.frameLo evilMatcherSpillCert.entry.summary.calleeEntry
       (initFuncIRState evilMatcherProg.entry [x.ptr] x.initMem x.initStackSp
         x.rodataBase evilMatcherProg.rodata) :=
-    initEntry_models rfl (hSp ▸ rfl) (hContract.ptrEq ▸ ⟨by decide, by decide⟩)
+    initEntry_models rfl rfl (hContract.ptrEq ▸ ⟨by decide, by decide⟩)
   exact reach_access_disjoint_frameSpills (by decide) (by decide) hB.1 hB.2
     (hSp ▸ evilMatcher_accepted_frame) hPriv hInit hMir hRo
     (noSyscalls_preservesRodata (by decide))
 
 private theorem evilMatcher_slot_outside_priv {m : Nat} (hm : m ≤ 16) :
-    ¬ frameSpillPrivate evilMatcherFrameCert evilMatcherFuncCert [] sbpfInitStackSp
+    ¬ frameSpillPrivate evilMatcherProg evilMatcherFrameCert evilMatcherFuncCert [] sbpfInitStackSp
       (sbpfInitStackSp - UInt64.ofNat m) := by
   intro h
-  rcases h with ⟨off, k, hLo, hHi, hk, hEq⟩ | ⟨_, _, _, _, hMem, _⟩
-  · have hSp : sbpfInitStackSp.toNat = 0x200001000 := by decide
-    have hTot : (fcTotal evilMatcherFuncCert : Int) = 24 := rfl
-    have hBase : (fcBase evilMatcherFuncCert : Int) = 16 := rfl
-    have hM : (sbpfInitStackSp - UInt64.ofNat m).toNat = sbpfInitStackSp.toNat - m := by
-      have hmLt : UInt64.ofNat m ≤ sbpfInitStackSp := UInt64.le_iff_toNat_le.mpr (by
-        rw [UInt64.toNat_ofNat']
-        omega)
-      rw [UInt64.toNat_sub_of_le _ _ hmLt, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-    have hSE : (Proofs.signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
-      unfold Proofs.signExt16
-      have hMod : (Int64.ofInt off.toInt).toUInt64.toNat =
-          (off.toInt % (2 ^ 64 : Int)).toNat := rfl
-      rw [hMod, show off.toInt % (2 ^ 64 : Int) = off.toInt + 2 ^ 64 from by
-        rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]]
-      omega
-    have hByte := congrArg UInt64.toNat hEq
-    have hMid : (sbpfInitStackSp + Proofs.signExt16 off).toNat =
-        sbpfInitStackSp.toNat - (-off.toInt).toNat := by
-      rw [UInt64.toNat_add, hSE]
-      change (sbpfInitStackSp.toNat + (2 ^ 64 - (-off.toInt).toNat)) % 2 ^ 64 = _
-      rw [show sbpfInitStackSp.toNat + (2 ^ 64 - (-off.toInt).toNat) =
-        (sbpfInitStackSp.toNat - (-off.toInt).toNat) + 2 ^ 64 from by omega,
-        Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-    have hkM : (UInt64.ofNat k).toNat = k := by
+  obtain ⟨d, hc, u, ⟨hd, hu, hMem⟩, hSpill⟩ := h
+  have hD0 : d = 0 := Nat.eq_zero_of_le_zero hd
+  subst hD0
+  simp only [reachNodesAtDepth, List.mem_singleton] at hu
+  subst hu
+  simp only [nodeCerts, List.mem_singleton] at hMem
+  subst hMem
+  have hSp0 : sbpfInitStackSp + 4096 * UInt64.ofNat 0 = sbpfInitStackSp := rfl
+  rw [hSp0] at hSpill
+  obtain ⟨off, k, hLo, hHi, hk, hEq⟩ := hSpill
+  have hSp : sbpfInitStackSp.toNat = 0x200001000 := by decide
+  have hTot : (fcTotal evilMatcherFuncCert : Int) = 24 := rfl
+  have hBase : (fcBase evilMatcherFuncCert : Int) = 16 := rfl
+  have hM : (sbpfInitStackSp - UInt64.ofNat m).toNat = sbpfInitStackSp.toNat - m := by
+    have hmLt : UInt64.ofNat m ≤ sbpfInitStackSp := UInt64.le_iff_toNat_le.mpr (by
       rw [UInt64.toNat_ofNat']
-      exact Nat.mod_eq_of_lt (by omega)
-    rw [hM, UInt64.toNat_add, hMid, hkM, Nat.mod_eq_of_lt (by omega)] at hByte
+      omega)
+    rw [UInt64.toNat_sub_of_le _ _ hmLt, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have hSE : (Proofs.signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
+    unfold Proofs.signExt16
+    have hMod : (Int64.ofInt off.toInt).toUInt64.toNat =
+        (off.toInt % (2 ^ 64 : Int)).toNat := rfl
+    rw [hMod, show off.toInt % (2 ^ 64 : Int) = off.toInt + 2 ^ 64 from by
+      rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]]
     omega
-  · cases hMem
+  have hByte := congrArg UInt64.toNat hEq
+  have hMid : (sbpfInitStackSp + Proofs.signExt16 off).toNat =
+      sbpfInitStackSp.toNat - (-off.toInt).toNat := by
+    rw [UInt64.toNat_add, hSE]
+    change (sbpfInitStackSp.toNat + (2 ^ 64 - (-off.toInt).toNat)) % 2 ^ 64 = _
+    rw [show sbpfInitStackSp.toNat + (2 ^ 64 - (-off.toInt).toNat) =
+      (sbpfInitStackSp.toNat - (-off.toInt).toNat) + 2 ^ 64 from by omega,
+      Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+  have hkM : (UInt64.ofNat k).toNat = k := by
+    rw [UInt64.toNat_ofNat']
+    exact Nat.mod_eq_of_lt (by omega)
+  rw [hM, UInt64.toNat_add, hMid, hkM, Nat.mod_eq_of_lt (by omega)] at hByte
+  omega
 
 theorem evilMatcher_abi_slot_reachable (progId : Pubkey) :
     let emptyChain : Chain := { accts := fun _ => none }
     let s := serializeTxWithCpiSp emptyChain [] [] ByteArray.empty progId defaultCpiHandler
       sbpfInitStackSp
-    let priv := frameSpillPrivate evilMatcherFrameCert evilMatcherFuncCert [] sbpfInitStackSp
+    let priv := frameSpillPrivate evilMatcherProg evilMatcherFrameCert evilMatcherFuncCert []
+      sbpfInitStackSp
     let x := Input.ofSvmState ACC_MEM_LO s s.stackSp 0 priv
     ¬ priv (sbpfInitStackSp - 8) ∧ ¬ priv (sbpfInitStackSp - 16) ∧
     priv (sbpfInitStackSp - 24) ∧
     ∃ ir env, Reach evilMatcherProg evilMatcherFuncCert [] x evilMatcherFunc
       evilMatcherFuncCert 0 [] (.stmts [.loadStack .b8 2 (-8), .load .b8 3 1 0]) ir env := by
   intro emptyChain s priv x
-  have h24 : priv (sbpfInitStackSp - 24) := Or.inl
-    ⟨(-24 : Int16), 0, by decide, by decide, by decide, by decide⟩
+  have h24 : priv (sbpfInitStackSp - 24) :=
+    ⟨0, evilMatcherFuncCert, 0, ⟨Nat.le_refl _, List.mem_cons_self .., List.mem_cons_self ..⟩,
+      (-24 : Int16), 0, by decide, by decide, by decide, by decide⟩
   have hb0 : Reach evilMatcherProg evilMatcherFuncCert [] x evilMatcherFunc
       evilMatcherFuncCert 0 [] (.block 0)
       (initFuncIRState evilMatcherProg.entry [x.ptr] x.initMem x.initStackSp

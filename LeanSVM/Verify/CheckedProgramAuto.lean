@@ -409,7 +409,7 @@ theorem constant_checked_refines_nonvacuous
     privateRegion := fun _ => False }
   have hAdm : RuntimeAdmissibility constantCheckedArtifact.result.optProg
       constantCheckedArtifact.result.entryCert constantCheckedArtifact.result.helperCerts x := by
-    constructor
+    apply RuntimeAdmissibility.ofGlobal
     · change (STACK_MEM_LO + 4096).toNat % 8 = 0
       decide
     · change STACK_MEM_LO.toNat +

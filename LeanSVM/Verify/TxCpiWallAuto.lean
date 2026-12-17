@@ -2,6 +2,7 @@
   LeanSVM.Verify.TxCpiWallAuto: Direct-mode CPI write-wall slot bridge and `commitTx` wrappers.
 -/
 import LeanSVM.Verify.TxCpiFrameAuto
+import LeanSVM.Verify.TxCommitAuto
 
 set_option autoImplicit false
 
@@ -10,7 +11,7 @@ namespace LeanSVM.Verify.TxCpiWallAuto
 open LeanSVM hiding addU64At subU64At requireNonDup requireSigner requireWritable requireKeyEq requireKeyNe getClockSlot
 open LeanSVM.Verify LeanSVM.Verify.SymExec LeanSVM.Verify.MathSpecs LeanSVM.Verify.CpiInvokeAuto
 open LeanSVM.Verify.CpiCallerFrame LeanSVM.Verify.CpiCallerTransport LeanSVM.Verify.LinkedCpiAuto
-open LeanSVM.Verify.AgaveAuto LeanSVM.Verify.TxCpiFrameAuto
+open LeanSVM.Verify.AgaveAuto LeanSVM.Verify.TxCpiFrameAuto LeanSVM.Verify.TxCommitAuto
 
 /-! ### 1. Direct-Mode CPI Write-Wall & Slot-Call Readiness -/
 
@@ -118,13 +119,18 @@ structure CpiSlotCallReady (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey) 
         info.lamportsPtr = p + 72 ∧ info.ownerPtr = AccountView.ownerPtr p ∧
         info.dataPtr = AccountView.dataPtr p ∧ info.dataLen = s.readU64 (p + 80) ∧
         m0.pubkeyPtr = AccountView.keyPtr p
-  infoBound : ∀ info ∈ (call.inv s).infos, ∃ k < call.infosLen.toNat, (call.inv s).infos[k]? = some info
 
-private theorem u64_sub_lt_add {x p : Ptr} {p0 w : Nat} (hp : p.toNat = p0)
-    (hlt : (x - p).toNat < w) (hnw : p0 + w ≤ 2 ^ 64) : p0 ≤ x.toNat ∧ x.toNat < p0 + w := by
-  have := x.toNat_lt
-  rw [UInt64.toNat_sub, hp] at hlt
-  omega
+private theorem decodeCpiInfos_length (mem : Ptr → UInt8) (ip : Ptr) :
+    ∀ n, (decodeCpiInfos mem ip n).length = n
+  | 0 => rfl
+  | k + 1 => by simp [decodeCpiInfos, decodeCpiInfos_length mem (ip + 56) k]
+
+theorem cpiCallArgs_info_bound {call : CpiCallArgs} {s : SvmState} {info : CpiAccountInfo}
+    (h : info ∈ (call.inv s).infos) : ∃ k < call.infosLen.toNat, (call.inv s).infos[k]? = some info := by
+  obtain ⟨k, hk, hGet⟩ := List.getElem_of_mem h
+  have hLen : (call.inv s).infos.length = call.infosLen.toNat :=
+    decodeCpiInfos_length s.mem call.infosPtr call.infosLen.toNat
+  exact ⟨k, hLen ▸ hk, (List.getElem?_eq_getElem hk).trans (congrArg some hGet)⟩
 
 private theorem inSpan_lamports8 {x lp p : Ptr} (hLP : lp = p + 72)
     (h72 : (p + 72).toNat = p.toNat + 72) (hNW : p.toNat + 88 < 2 ^ 64) (hL8 : x - (lp + 8) < 8) :
@@ -132,25 +138,7 @@ private theorem inSpan_lamports8 {x lp p : Ptr} (hLP : lp = p + 72)
   have hLP72 : lp.toNat = p.toNat + 72 := (congrArg UInt64.toNat hLP).trans h72
   have h8 : (8 : UInt64).toNat = 8 := rfl
   have hLP8 : (lp + 8).toNat = p.toNat + 80 := (u64_add_toNat_noWrap (by omega)).trans (by omega)
-  rw [inSpan, h8]
-  exact u64_sub_lt_add (w := 8) rfl (UInt64.lt_iff_toNat_lt.mp hL8) (by omega)
-
-private theorem find?_of_getElem? {α : Type} {l : List α} {p : α → Bool} {i : Nat} {a : α}
-    (hGet : l[i]? = some a) (hPred : p a = true)
-    (hPrev : ∀ j < i, ∀ b, l[j]? = some b → p b = false) : l.find? p = some a := by
-  induction l generalizing i with
-  | nil => simp at hGet
-  | cons x xs ih =>
-    cases i with
-    | zero =>
-      simp only [List.getElem?_cons_zero, Option.some.injEq] at hGet
-      subst hGet
-      simp [hPred]
-    | succ k =>
-      simp only [List.getElem?_cons_succ] at hGet
-      have hF := hPrev 0 (Nat.zero_lt_succ k) x rfl
-      simp only [List.find?_cons, hF]
-      exact ih hGet fun j hj b hb => hPrev (j + 1) (Nat.succ_lt_succ hj) b hb
+  exact (WSpan.iff_inSpan (by omega)).mp (Rec.iff_sub.mpr (UInt64.lt_iff_toNat_lt.mp hL8))
 
 /-! ### 2. Slot-Indexed Direct-Mode CPI Bridge & Writable Readback -/
 
@@ -179,7 +167,7 @@ theorem cpi_changed_byte_of_slots {x}
             (p.toNat + 88 ≤ x.toNat ∧
               x.toNat < p.toNat + 88 + (c.acctOrEmpty (ms[j]'hk).key).data.size + 10240)))) := by
   obtain ⟨info, hMem, -, hMAW, hWall⟩ := cpi_wall_direct hRun hUnl hx
-  obtain ⟨k, hK, hGet⟩ := hR.infoBound info (cpiActiveInfos_mem hMem)
+  obtain ⟨k, hK, hGet⟩ := cpiCallArgs_info_bound (cpiActiveInfos_mem hMem)
   obtain ⟨hk, hnd, -, m0, info', hM0, hGet', hI56, hKP, hLP, hOP, hDP, hDL, _⟩ := hR.slotValid k hK
   rw [hGet] at hGet'
   cases hGet'
@@ -194,12 +182,16 @@ theorem cpi_changed_byte_of_slots {x}
   have hSlotLt := hF.slot_lt
   have hSH := STACK_MEM_HI.toNat_lt
   have h8 : (8 : UInt64).toNat = 8 := rfl
+  have ofSub {b : Ptr} {n : Nat} (hnw : b.toNat + n ≤ 2 ^ 64) (h : (x - b).toNat < n) :
+      b.toNat ≤ x.toNat ∧ x.toNat < b.toNat + n :=
+    (WSpan.iff_inSpanNat hnw).mp (Rec.iff_sub.mpr h)
   have hLP72 : info.lamportsPtr.toNat = (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 72 :=
     (congrArg UInt64.toNat hLP).trans hF.off72
   have ofLam : x - info.lamportsPtr < 8 →
       (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 72 ≤ x.toNat ∧
-      x.toNat < (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 80 := fun hLam =>
-    u64_sub_lt_add hLP72 (UInt64.lt_iff_toNat_lt.mp hLam) (by omega)
+      x.toNat < (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 80 := fun hLam => by
+    have hB := ofSub (by omega) (UInt64.lt_iff_toNat_lt.mp hLam)
+    exact ⟨by omega, by omega⟩
   rcases hWall with hLam | ⟨hOwn, hIn⟩
   · exact .inr (.inl (ofLam hLam))
   · rcases hIn with hLam | ⟨-, hCells⟩
@@ -208,15 +200,16 @@ theorem cpi_changed_byte_of_slots {x}
       · have : (32 : UInt64).toNat = 32 := rfl
         have hOP40 : info.ownerPtr.toNat = (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 40 :=
           (congrArg UInt64.toNat hOP).trans hF.off40
-        exact .inr (.inr ⟨hOwn, hProp, .inl (u64_sub_lt_add hOP40 (UInt64.lt_iff_toNat_lt.mp hO) (by omega))⟩)
+        have hB := ofSub (by omega) (UInt64.lt_iff_toNat_lt.mp hO)
+        exact .inr (.inr ⟨hOwn, hProp, .inl ⟨by omega, by omega⟩⟩)
       · have : (16 : UInt64).toNat = 16 := rfl
-        have hB := u64_sub_lt_add (u64_add_toNat_noWrap (a := info.infoPtr) (b := 16) (by omega))
-          (UInt64.lt_iff_toNat_lt.mp hS) (by omega)
+        have hIP16 := u64_add_toNat_noWrap (a := info.infoPtr) (b := 16) (by omega)
+        have hB := ofSub (by omega) (UInt64.lt_iff_toNat_lt.mp hS)
         exact .inl ⟨by omega, hS⟩
       · have hLP8 : (info.lamportsPtr + 8).toNat = (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 80 :=
           (u64_add_toNat_noWrap (a := info.lamportsPtr) (b := 8) (by omega)).trans (by omega)
-        have hB := u64_sub_lt_add hLP8 (UInt64.lt_iff_toNat_lt.mp hD) (by omega)
-        exact .inr (.inr ⟨hOwn, hProp, .inr (.inl ⟨hB.1, hB.2, hD⟩)⟩)
+        have hB := ofSub (by omega) (UInt64.lt_iff_toNat_lt.mp hD)
+        exact .inr (.inr ⟨hOwn, hProp, .inr (.inl ⟨by omega, by omega, hD⟩)⟩)
       · have : ABI.maxPermittedDataIncrease.toNat = 10240 := rfl
         have hDLt := (congrArg UInt64.toNat hDL).trans hF.dataLen_toNat
         have hAdd : (info.dataLen + ABI.maxPermittedDataIncrease).toNat = info.dataLen.toNat + 10240 :=
@@ -228,8 +221,8 @@ theorem cpi_changed_byte_of_slots {x}
         rw [hAdd, hDLt] at hDataLt
         have hDP88 : info.dataPtr.toNat = (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots k)).toNat + 88 :=
           (congrArg UInt64.toNat hDP).trans hF.off88
-        have hB := u64_sub_lt_add hDP88 hDataLt (by omega)
-        exact .inr (.inr ⟨hOwn, hProp, .inr (.inr ⟨hB.1, by omega⟩)⟩)
+        have hB := ofSub (by omega) hDataLt
+        exact .inr (.inr ⟨hOwn, hProp, .inr (.inr ⟨by omega, by omega⟩)⟩)
 
 /-- A direct-mode CPI preserving core headers preserves `TxInv`. -/
 theorem cpi_preserves_txInv
@@ -435,11 +428,14 @@ private theorem cpi_writable_slot_prep
   rw [hM0] at hM0'
   cases hM0'
   have hFind : (call.inv s).infos.find? (fun x => memEq32 s.mem x.keyPtr m0.pubkeyPtr) = some info := by
-    refine find?_of_getElem? hInfo ((memEq32_iff_memReadPubkey ..).mpr (by rw [hKP, hMPK])) fun t ht b hb => ?_
+    obtain ⟨hILen, hIEq⟩ := List.getElem?_eq_some_iff.mp hInfo
+    refine List.find?_eq_some_iff_getElem.mpr
+      ⟨(memEq32_iff_memReadPubkey ..).mpr (by rw [hKP, hMPK]), idx, hILen, hIEq, fun t ht => ?_⟩
     obtain ⟨htk, htnd, -, _, _, _, hbt, -, hbtKP, -⟩ := hR.slotValid t (Nat.lt_trans ht hIdx)
-    rw [hb] at hbt
+    rw [List.getElem?_eq_getElem (Nat.lt_trans ht hILen)] at hbt
     cases hbt
-    cases hEq : memEq32 s.mem b.keyPtr m0.pubkeyPtr
+    rw [Bool.not_eq_true']
+    cases hEq : memEq32 s.mem (call.inv s).infos[t].keyPtr m0.pubkeyPtr
     · rfl
     · have hE := (memEq32_iff_memReadPubkey ..).mp hEq
       rw [memReadPubkey_eq_readPubkey, memReadPubkey_eq_readPubkey, hbtKP, hMPK] at hE
@@ -502,30 +498,6 @@ theorem cpi_writeback_writable_slot :
     fun _ h => by simpa only [hDP] using hOk.writeback_owned_u32 hActive hMAW hOwn32 hNW hDNW (hDL ▸ h),
     fun _ h => by simpa only [hDP] using hOk.writeback_owned_u64 hActive hMAW hOwn32 hNW hDNW (hDL ▸ h)⟩
 
-theorem cpi_writeback_writable_slot.readU8 (off : UInt64)
-    (hFit : off.toNat < (c.acctOrEmpty (ms[slots idx]'(hR.slotValid idx hIdx).1).key).data.size) :
-    ∃ info, cpiMetaInfo s.mem (call.inv s) idx = some info ∧
-      post.readU8 (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots idx)) + off) =
-        proposal call s (info.dataPtr + off) :=
-  let ⟨info, hMeta, hW⟩ := cpi_writeback_writable_slot hR hRun hIdx hWrt hOwn
-  ⟨info, hMeta, hW.readU8 off hFit⟩
-
-theorem cpi_writeback_writable_slot.readU32 (off : UInt64)
-    (hFit : off.toNat + 4 ≤ (c.acctOrEmpty (ms[slots idx]'(hR.slotValid idx hIdx).1).key).data.size) :
-    ∃ info, cpiMetaInfo s.mem (call.inv s) idx = some info ∧
-      post.readU32 (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots idx)) + off) =
-        memReadU32 (proposal call s) (info.dataPtr + off) :=
-  let ⟨info, hMeta, hW⟩ := cpi_writeback_writable_slot hR hRun hIdx hWrt hOwn
-  ⟨info, hMeta, hW.readU32 off hFit⟩
-
-theorem cpi_writeback_writable_slot.readU64 (off : UInt64)
-    (hFit : off.toNat + 8 ≤ (c.acctOrEmpty (ms[slots idx]'(hR.slotValid idx hIdx).1).key).data.size) :
-    ∃ info, cpiMetaInfo s.mem (call.inv s) idx = some info ∧
-      post.readU64 (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c ms sg) (slots idx)) + off) =
-        memReadU64 (proposal call s) (info.dataPtr + off) :=
-  let ⟨info, hMeta, hW⟩ := cpi_writeback_writable_slot hR hRun hIdx hWrt hOwn
-  ⟨info, hMeta, hW.readU64 off hFit⟩
-
 end WritableReadback
 end SlotBridge
 
@@ -550,7 +522,7 @@ theorem commit_acct_kept {k oldAcct} (hB : AgaveTxBounds c ms sg ix) (hOld : c.a
     fun j hj hk hnd => ⟨fun x hx => (hKeep j hj hk hnd x (.inl hx)).trans (congrFun hMem x),
       fun x hx => (hKeep j hj hk hnd x (.inr (.inl hx))).trans (congrFun hMem x),
       fun x hx => (hKeep j hj hk hnd x (.inr (.inr hx))).trans (congrFun hMem x)⟩
-  exact ⟨a', ha, by rw [Chain.acctOrEmpty, ha], hO, hD, hE⟩
+  exact ⟨a', ha, acctOrEmpty_eq ha, hO, hD, hE⟩
 
 /-- Full-account `commitTx` preservation for one key over `serializeTxWithLinkedCpi`. -/
 theorem commit_slot_kept {k oldAcct} (hB : AgaveTxBounds c ms sg ix) (hOld : c.accts k = some oldAcct)
@@ -563,7 +535,7 @@ theorem commit_slot_kept {k oldAcct} (hB : AgaveTxBounds c ms sg ix) (hOld : c.a
   have hMem := serializeTxWithLinkedCpi_mem c ms sg ix progId hCpi linked
   have hAc := commitTx_acct_unchanged_of_mem_agree c ms sg ix progId t k oldAcct hB hOld
     fun j hj hk hnd x hx => (hKeep j hj hk hnd x hx).trans (congrFun hMem x)
-  exact ⟨hAc, by rw [Chain.acctOrEmpty, hAc]⟩
+  exact ⟨hAc, acctOrEmpty_eq hAc⟩
 
 /-- Full-account `commitTx` preservation for every existing account when memory above stack agrees. -/
 theorem commit_all_unchanged_above_stack
@@ -586,14 +558,15 @@ structure WritableSlotCommit (c : Chain) (ms : List TxAccMeta) (sg : List Pubkey
   lookup : (commitTx c ms sg t).accts (ms[j]'hj).key =
     some (readChainAcctFromSlot t (ms[j]'hj).key
       (accPtr ACC_MEM_LO (txAccSpecs c ms sg) j) (c.acctOrEmpty (ms[j]'hj).key).executable)
-  acct : (commitTx c ms sg t).acctOrEmpty (ms[j]'hj).key =
-    readChainAcctFromSlot t (ms[j]'hj).key
-      (accPtr ACC_MEM_LO (txAccSpecs c ms sg) j) (c.acctOrEmpty (ms[j]'hj).key).executable
 
 namespace WritableSlotCommit
 variable {j : Nat} {hj : j < ms.length} (h : WritableSlotCommit c ms sg t j hj)
 include h
 
+theorem acct : (commitTx c ms sg t).acctOrEmpty (ms[j]'hj).key =
+    readChainAcctFromSlot t (ms[j]'hj).key
+      (accPtr ACC_MEM_LO (txAccSpecs c ms sg) j) (c.acctOrEmpty (ms[j]'hj).key).executable :=
+  acctOrEmpty_eq h.lookup
 theorem owner : ((commitTx c ms sg t).acctOrEmpty (ms[j]'hj).key).owner =
     readPubkey t (AccountView.ownerPtr (accPtr ACC_MEM_LO (txAccSpecs c ms sg) j)) :=
   congrArg ChainAcct.owner h.acct
@@ -633,13 +606,8 @@ end WritableSlotCommit
 
 theorem commit_writable_slot {j : Nat} (hj : j < ms.length)
     (hnd : ((txAccSpecs c ms sg)[j]'(txAcc_len hj)).isDup = false)
-    (hw : metaIsWritable ms (ms[j]'hj).key = true) : WritableSlotCommit c ms sg t j hj := by
-  have hLk := commitTx_writable_at_slot c ms sg t hw hj rfl hnd
-  have hAcc : (commitTx c ms sg t).acctOrEmpty (ms[j]'hj).key =
-      match (commitTx c ms sg t).accts (ms[j]'hj).key with
-      | some a => a | none => { key := (ms[j]'hj).key, owner := Pubkey.zero, lamports := 0, data := .empty } := rfl
-  rw [hLk] at hAcc
-  exact ⟨hLk, hAcc⟩
+    (hw : metaIsWritable ms (ms[j]'hj).key = true) : WritableSlotCommit c ms sg t j hj :=
+  ⟨commitTx_writable_at_slot c ms sg t hw hj rfl hnd⟩
 
 end CommitLinked
 

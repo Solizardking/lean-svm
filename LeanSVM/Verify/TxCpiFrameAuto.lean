@@ -14,7 +14,7 @@ namespace LeanSVM.Verify.TxCpiFrameAuto
 open LeanSVM hiding addU64At subU64At requireNonDup requireSigner requireWritable requireKeyEq requireKeyNe getClockSlot
 open LeanSVM.Verify LeanSVM.Verify.SymExec LeanSVM.Verify.MathSpecs LeanSVM.Verify.CpiInvokeAuto
 open LeanSVM.Verify.CpiCallerFrame LeanSVM.Verify.CpiCallerTransport LeanSVM.Verify.LinkedCpiAuto
-open LeanSVM.Verify.AgaveAuto
+open LeanSVM.Verify.AgaveAuto LeanSVM.Verify.AccountFrameAuto
 
 /-! ### 1. Config-Preserving Action Framing (`CfgEq`, `ActPost`, `ActFrame`) -/
 
@@ -28,12 +28,14 @@ theorem range_disj_of_le {a1 a2 b1 b2 : Nat} {x : Ptr} (h : a2 ≤ b1 ∨ b2 ≤
     Range a1 a2 x → ¬ Range b1 b2 x := fun ⟨_, _⟩ ⟨_, _⟩ => by omega
 
 /-- Wrap-aware `n`-byte record span starting at `b`. -/
-def Rec (b : Ptr) (n : Nat) (x : Ptr) : Prop := (x - b).toNat < n
+abbrev Rec := WSpan
 
-theorem off_rec {m c x : Ptr} {k n : Nat} (le : c.toNat + k ≤ n) (h : WSpan (m + c) k x) : Rec m n x := by
-  have := m.toNat_lt
-  simp only [WSpan, UInt64.toNat_add, UInt64.toNat_sub, Rec] at h ⊢
-  omega
+theorem Rec.iff_sub {b : Ptr} {n : Nat} {x : Ptr} : Rec b n x ↔ (x - b).toNat < n := by
+  unfold Rec WSpan
+  rw [UInt64.toNat_sub, Nat.add_comm]
+
+theorem off_rec {m c x : Ptr} {k n : Nat} (le : c.toNat + k ≤ n) (h : WSpan (m + c) k x) : Rec m n x :=
+  h.of_shift.mono le
 
 /-- Runtime CPI and privilege configuration preserved by non-CPI execution. -/
 def CfgEq (s t : SvmState) : Prop :=
@@ -45,28 +47,28 @@ theorem CfgEq.refl (s : SvmState) : CfgEq s s := ⟨rfl, rfl, rfl, rfl, rfl⟩
 theorem CfgEq.trans {s u t : SvmState} (a : CfgEq s u) (b : CfgEq u t) : CfgEq s t :=
   ⟨b.1.trans a.1, b.2.1.trans a.2.1, b.2.2.1.trans a.2.2.1, b.2.2.2.1.trans a.2.2.2.1, b.2.2.2.2.trans a.2.2.2.2⟩
 
-/-- Postcondition bundle combining write footprint, stack budget, and `CfgEq`. -/
-structure ActPost (W : Ptr → Prop) (k : Nat) (s t : SvmState) : Prop where
-  fr : SymFrame W s t
-  sp : StackStep s t k
+/-- Postcondition bundle extending `StepFrame` with `CfgEq`. -/
+structure ActPost (W : Ptr → Prop) (k : Nat) (s t : SvmState) : Prop extends StepFrame W k s t where
   cfg : CfgEq s t
 
 namespace ActPost
 variable {W V : Ptr → Prop} {k k₁ k₂ : Nat} {s u v t : SvmState}
 
+theorem fr (p : ActPost W k s t) : SymFrame W s t := p.toStepFrame.toSymFrame
+theorem sp (p : ActPost W k s t) : StackStep s t k := p.stack
 theorem refl (W : Ptr → Prop) (k : Nat) (s : SvmState) : ActPost W k s s :=
-  ⟨SymFrame.refl W s, StackStep.refl s k, CfgEq.refl s⟩
+  ⟨StepFrame.refl W k s, CfgEq.refl s⟩
 theorem mono (p : ActPost W k₁ s t) (hw : ∀ x, W x → V x) (hk : k₁ ≤ k₂) : ActPost V k₂ s t :=
-  ⟨p.fr.weaken hw, p.sp.mono hk, p.cfg⟩
-theorem start (p : ActPost W k₁ s t) (hk : k₁ ≤ k₂) : ActPost W k₂ s t := p.mono (fun _ x => x) hk
+  ⟨p.toStepFrame.mono hw hk, p.cfg⟩
+theorem start (p : ActPost W k₁ s t) (hk : k₁ ≤ k₂) : ActPost W k₂ s t := ⟨p.toStepFrame.relax hk, p.cfg⟩
 theorem trans (p₁ : ActPost W k₁ s u) (p₂ : ActPost V k₂ u t) : ActPost (fun x => W x ∨ V x) (k₁ + k₂) s t :=
-  ⟨p₁.fr.trans p₂.fr, p₁.sp.trans p₂.sp, p₁.cfg.trans p₂.cfg⟩
+  ⟨p₁.toStepFrame.trans p₂.toStepFrame, p₁.cfg.trans p₂.cfg⟩
 theorem trans_same (p₁ : ActPost W k₁ s u) (p₂ : ActPost W k₂ u t) : ActPost W (k₁ + k₂) s t :=
-  ⟨p₁.fr.trans_same p₂.fr, p₁.sp.trans p₂.sp, p₁.cfg.trans p₂.cfg⟩
+  ⟨p₁.toStepFrame.trans_same p₂.toStepFrame, p₁.cfg.trans p₂.cfg⟩
 theorem sp_eq (p : ActPost W 0 u v) : v.stackSp = u.stackSp :=
-  UInt64.toNat_inj.mp (Nat.le_antisymm p.sp.2 (Nat.sub_zero u.stackSp.toNat ▸ p.sp.1))
+  UInt64.toNat_inj.mp (Nat.le_antisymm p.spLe (Nat.sub_zero u.stackSp.toNat ▸ p.stack.1))
 theorem mem_out (pv : ActPost W k u v) {x : Ptr} (hW : ¬ W x) (hSp : u.stackSp.toNat ≤ x.toNat) :
-    v.mem x = u.mem x := pv.fr.mem x fun b => b.elim (fun h => by omega) hW
+    v.mem x = u.mem x := pv.mem x fun b => b.elim (fun h => by omega) hW
 theorem eq_mem_range (pv : ActPost W k u v) {p : Ptr} {n : Nat} (hSp : u.stackSp.toNat ≤ p.toNat)
     (hd : ∀ x, p.toNat ≤ x.toNat ∧ x.toNat < p.toNat + n → ¬ W x) (x : Ptr)
     (hx : p.toNat ≤ x.toNat ∧ x.toNat < p.toNat + n) : v.mem x = u.mem x := pv.mem_out (hd x hx) (Nat.le_trans hSp hx.1)
@@ -77,12 +79,12 @@ theorem memEq_u64 {u v : SvmState} {p : Ptr} (hNW : p.toNat + 8 ≤ 2 ^ 64)
     hEq x ⟨hx.1, hx.2⟩).trans (memReadU64_eq_readU64 v p).symm)
 theorem eq_u64 (pv : ActPost W k u v) {p : Ptr} (hNW : p.toNat + 8 ≤ 2 ^ 64) (hSp : u.stackSp.toNat ≤ p.toNat)
     (hd : ∀ x, inSpan p 8 x → ¬ W x) : memReadU64 v.mem p = memReadU64 u.mem p :=
-  memEq_u64 hNW fun x hx => pv.mem_out (hd x ⟨hx.1, hx.2⟩) (Nat.le_trans hSp hx.1)
+  (memReadU64_eq_readU64 v p).trans ((pv.readU64_preserved hSp hNW hd).trans (memReadU64_eq_readU64 u p).symm)
 theorem readU64_above (pv : ActPost W k u v) {p : Ptr} (hNW : p.toNat + 8 ≤ 2 ^ 64)
     (hSp : u.stackSp.toNat ≤ STACK_MEM_HI.toNat) (hp : STACK_MEM_HI.toNat ≤ p.toNat)
     (hd : ∀ x, W x → x.toNat < STACK_MEM_HI.toNat) : v.readU64 p = u.readU64 p :=
-  readU64_eq_of_memEqRange hNW fun x hx => pv.mem_out
-    (fun hw => absurd (hd x hw) (Nat.not_lt_of_ge (Nat.le_trans hp hx.1))) (Nat.le_trans hSp (Nat.le_trans hp hx.1))
+  pv.readU64_preserved (Nat.le_trans hSp hp) hNW fun _ hx hw =>
+    absurd (hd _ hw) (Nat.not_lt_of_ge (Nat.le_trans hp hx.1))
 
 end ActPost
 
@@ -95,11 +97,10 @@ variable {α β : Type} {W V : Ptr → Prop} {k k₁ k₂ : Nat}
 
 theorem of_parts {m : SolanaM α}
     (h : ∀ s r t, k ≤ s.stackSp.toNat → m s = .ok r t → SymFrame W s t ∧ StackStep s t k ∧ CfgEq s t) :
-    ActFrame W k m := fun s r t hr e => match h s r t hr e with | ⟨f, st, cg⟩ => ⟨f, st, cg⟩
+    ActFrame W k m := fun s r t hr e => match h s r t hr e with | ⟨f, st, cg⟩ => ⟨StepFrame.of_symexec f st, cg⟩
 private theorem actW {p : Ptr} {w : Nat} {m : SolanaM Unit} (sub : ∀ x, WSpan p w x → W x)
-    (h : ∀ s t, m s = .ok () t → SymFrame (WSpan p w) s t ∧ t.stackSp = s.stackSp ∧ CfgEq s t) :
-    ActFrame W 0 m :=
-  fun s ⟨⟩ t _ e => match h s t e with | ⟨f, sp, cg⟩ => ⟨f.weaken sub, StackStep.of_sp_eq 0 sp, cg⟩
+    (h : ∀ s t, m s = .ok () t → StepFrame (WSpan p w) 0 s t ∧ CfgEq s t) :
+    ActFrame W 0 m := fun _ ⟨⟩ _ _ e => match h _ _ e with | ⟨sf, cg⟩ => ⟨sf.weaken sub, cg⟩
 theorem mono {m : SolanaM α} (h : ActFrame W k₁ m) (hw : ∀ x, W x → V x) (hk : k₁ ≤ k₂) : ActFrame V k₂ m :=
   fun s r t hr e => (h s r t (Nat.le_trans hk hr) e).mono hw hk
 theorem start {m : SolanaM α} (h : ActFrame W k₁ m) (hk : k₁ ≤ k₂) : ActFrame W k₂ m := h.mono (fun _ x => x) hk
@@ -109,7 +110,7 @@ theorem bind {m : SolanaM α} {f : α → SolanaM β} (h1 : ActFrame W k₁ m) (
     ActFrame W (k₁ + k₂) (m >>= f) := fun s r t hr e => by
   obtain ⟨a, s1, e1, e2⟩ := (bind_ok_iff ..).mp e
   have p1 := h1 s a s1 (by omega) e1
-  have := p1.sp.1
+  have := p1.stack.1
   exact p1.trans_same (h2 a s1 r t (by omega) e2)
 theorem bind_union {m : SolanaM α} {f : α → SolanaM β} (h1 : ActFrame W k₁ m) (h2 : ∀ a, ActFrame V k₂ (f a)) :
     ActFrame (fun x => W x ∨ V x) (k₁ + k₂) (m >>= f) :=
@@ -123,19 +124,21 @@ theorem dite {c : Prop} [Decidable c] {a : c → SolanaM α} {b : ¬ c → Solan
   if hc : c then by simpa only [dite_eq_left hc] using (h1 hc).start (Nat.le_max_left _ _)
   else by simpa only [dite_eq_right hc] using (h2 hc).start (Nat.le_max_right _ _)
 theorem storeU8 (p o : UInt64) (v : UInt8) (sub : ∀ x, WSpan (p + o) 1 x → W x) : ActFrame W 0 (storeU8 p o v) :=
-  actW sub fun _ _ e => ⟨SymFrame.of_storeU8 e, (storeU8_ok_iff p o v () _ _).mp e ▸ ⟨rfl, CfgEq.refl _⟩⟩
+  actW sub fun _ _ e => ⟨StepFrame.of_storeU8 e, (storeU8_ok_iff p o v () _ _).mp e ▸ CfgEq.refl _⟩
 theorem storeU16 (p o : UInt64) (v : UInt16) (sub : ∀ x, WSpan (p + o) 2 x → W x) : ActFrame W 0 (storeU16 p o v) :=
-  actW sub fun _ _ e => ⟨SymFrame.of_storeU16 e, (storeU16_ok_iff p o v () _ _).mp e ▸ ⟨rfl, CfgEq.refl _⟩⟩
+  actW sub fun _ _ e => ⟨StepFrame.of_storeU16 e, (storeU16_ok_iff p o v () _ _).mp e ▸ CfgEq.refl _⟩
 theorem storeU32 (p o : UInt64) (v : UInt32) (sub : ∀ x, WSpan (p + o) 4 x → W x) : ActFrame W 0 (storeU32 p o v) :=
-  actW sub fun _ _ e => ⟨SymFrame.of_storeU32 e, (storeU32_ok_iff p o v () _ _).mp e ▸ ⟨rfl, CfgEq.refl _⟩⟩
+  actW sub fun _ _ e => ⟨StepFrame.of_storeU32 e, (storeU32_ok_iff p o v () _ _).mp e ▸ CfgEq.refl _⟩
 theorem storeU64 (p o v : UInt64) (sub : ∀ x, WSpan (p + o) 8 x → W x) : ActFrame W 0 (storeU64 p o v) :=
-  actW sub fun _ _ e => ⟨SymFrame.of_storeU64 e, (storeU64_ok_iff p o v () _ _).mp e ▸ ⟨rfl, CfgEq.refl _⟩⟩
+  actW sub fun _ _ e => ⟨StepFrame.of_storeU64 e, (storeU64_ok_iff p o v () _ _).mp e ▸ CfgEq.refl _⟩
 theorem setLamports (acc : AccountView) (v : UInt64) (sub : ∀ x, WSpan (acc + ABI.accLamportsOffset) 8 x → W x) :
     ActFrame W 0 (AccountView.setLamports acc v) :=
-  actW sub fun _ _ e => ⟨SymFrame.of_rawStoreU64 e, (rawStoreU64_ok_iff _ v () _ _).mp e ▸ ⟨rfl, CfgEq.refl _⟩⟩
+  actW sub fun _ _ e =>
+    ⟨StepFrame.of_symexec (SymFrame.of_rawStoreU64 e) ((rawStoreU64_ok_iff _ v () _ _).mp e ▸ StackStep.refl _ 0),
+     (rawStoreU64_ok_iff _ v () _ _).mp e ▸ CfgEq.refl _⟩
 theorem pubkeyCopy (d q : Ptr) (sub : ∀ x, WSpan d 32 x → W x) : ActFrame W 0 (LeanSVM.pubkeyCopy d q) :=
   fun _ ⟨⟩ _ _ e => by
-  refine ⟨(SymFrame.of_pubkeyCopy e).weaken sub, PeelFrameAuto.pubkeyCopy_stackStep 0 e, ?_⟩
+  refine ⟨StepFrame.of_symexec ((SymFrame.of_pubkeyCopy e).weaken sub) (PeelFrameAuto.pubkeyCopy_stackStep 0 e), ?_⟩
   unfold LeanSVM.pubkeyCopy rawLoadU64 rawStoreU64 at e
   simp only [Bind.bind, SolanaM.bind] at e
   cases e
@@ -159,7 +162,8 @@ decreasing_by
 
 theorem zeroWords (b o n : UInt64) (sub : ∀ x, WSpan (b + o) (n.toNat * 8) x → W x) :
     ActFrame W 0 (CPI.zeroWords b o n) := fun _ ⟨⟩ _ _ e =>
-  ⟨(SymFrame.of_zeroWords e).weaken sub, PeelFrameAuto.zeroWords_stackStep 0 e, zeroWords_cfg b o n _ _ e⟩
+  ⟨StepFrame.of_symexec ((SymFrame.of_zeroWords e).weaken sub) (PeelFrameAuto.zeroWords_stackStep 0 e),
+   zeroWords_cfg b o n _ _ e⟩
 
 private theorem sysGetClock_cfg {b rc s t} (h : sysGetClock b s = .ok rc t) : CfgEq s t := by
   unfold sysGetClock at h
@@ -174,21 +178,22 @@ private theorem sysGetClock_cfg {b rc s t} (h : sysGetClock b s = .ok rc t) : Cf
 theorem clockWrap {k : Ptr → UInt64 → SolanaM α} (hk : ∀ b rc, PureM (k b rc)) :
     ActFrame W 40 (stackAlloc 40 >>= fun buf => sysGetClock buf >>= k buf) := fun s a t hr e => by
   obtain ⟨buf, s0, alloc, run⟩ := (bind_ok_iff ..).mp e
+  have h40a : ((40 : UInt64) + 7 &&& 0xFFFFFFFFFFFFFFF8) = 40 := by decide
+  have h40 : (40 : UInt64).toNat = 40 := rfl
+  have f0 := StepFrame.of_stackAlloc (W := fun _ => False) (h40a ▸ h40 ▸ hr) alloc
   obtain ⟨rfl, rfl⟩ := (stackAlloc_ok_iff ..).mp alloc
-  rw [show ((40 : UInt64) + 7 &&& 0xFFFFFFFFFFFFFFF8) = 40 by decide] at run
+  rw [h40a] at run
   obtain ⟨rc, s1, cRun, -, fr, st, rest⟩ := SymExec.step_sysGetClock run
   cases hk _ _ _ _ _ rest
-  have h40 : (40 : UInt64).toNat = 40 := rfl
   have sub := u64_sub_toNat_noWrap (a := s.stackSp) (b := 40) (by omega)
-  have st1 : (s.stackSp - 40).toNat ≤ t.stackSp.toNat := Nat.sub_zero (s.stackSp - 40).toNat ▸ st.1
-  have st2 : t.stackSp.toNat ≤ (s.stackSp - 40).toNat := st.2
-  have hc : CfgEq s { s with stackSp := s.stackSp - 40 } := ⟨rfl, rfl, rfl, rfl, rfl⟩
-  refine ⟨⟨fun x hx => fr.mem x fun b => b.elim (fun bl => hx (.inl (by
-    change x.toNat < (s.stackSp - 40).toNat at bl
-    omega))) fun sp => hx (.inl (by
-    have := x.toNat_lt
-    unfold WSpan at sp
-    omega)), by omega, fr.slotEq⟩, ⟨by omega, by omega⟩, hc.trans (sysGetClock_cfg cRun)⟩
+  have := s.stackSp.toNat_lt
+  have f1 := (f0.trans (StepFrame.of_symexec fr st)).weaken_below (W₂ := W) fun x hx =>
+    hx.elim False.elim fun sp => .inl (by
+      have hsp := (WSpan.iff_inSpanNat (by omega)).mp sp
+      unfold inSpanNat at hsp
+      omega)
+  exact ⟨f1, (show CfgEq s { s with stackSp := s.stackSp - 40 } from ⟨rfl, rfl, rfl, rfl, rfl⟩).trans
+    (sysGetClock_cfg cRun)⟩
 
 end ActFrame
 
@@ -235,15 +240,15 @@ theorem notHdr_rec {s₀ : SvmState} {specs : List SerializedAccSpec} {ixLen : U
     (hv : ValidSerializedInput s₀ ACC_MEM_LO specs ixLen) {j m : Nat} (hj : j < specs.length)
     (hnd : (specs[j]'hj).isDup = false) (hm : m ≤ (specs[j]'hj).dataLen.toNat) {x : Ptr}
     (hx : Rec (AccountView.dataPtr (accPtr ACC_MEM_LO specs j)) m x) : ¬ CallerHeaderByte ACC_MEM_LO specs x := by
-  have := hdr_add_toNat hv hj hnd (o := ABI.accDataOffset) (by decide)
+  have h88 := hdr_add_toNat hv hj hnd (o := ABI.accDataOffset) (by decide)
   have := nonDup_stride_ge hv hj hnd
   have := accOffsetNat_add_stride_le_total hj
   have := hv.accPtr_toNat (Nat.le_of_lt hj)
   have := hv.noWrap
-  have := x.toNat_lt
   have e88 : ABI.accDataOffset.toNat = 88 := rfl
-  change (x - (accPtr ACC_MEM_LO specs j + ABI.accDataOffset)).toNat < m at hx
-  rw [UInt64.toNat_sub] at hx
+  change Rec (accPtr ACC_MEM_LO specs j + ABI.accDataOffset) m x at hx
+  have hx' := (WSpan.iff_inSpanNat (by omega)).mp hx
+  unfold inSpanNat at hx'
   exact CallerHeaderByte.not_body hv hj hnd (.inr ⟨by omega, by omega⟩)
 
 theorem notHdr_lam {s₀ : SvmState} {specs : List SerializedAccSpec} {ixLen : UInt64}
@@ -280,25 +285,21 @@ theorem valid {u} (hI : TxInv c ms sg ix progId hCpi linked u) :
   validSerializedInput_reread hI.valid0 hI.hdr
 theorem of_post {W k u v} (hI : TxInv c ms sg ix progId hCpi linked u) (p : ActPost W k u v)
     (hW : ∀ x, W x → ¬ CallerHeaderByte ACC_MEM_LO (txAccSpecs c ms sg) x) : TxInv c ms sg ix progId hCpi linked v :=
-  ⟨hI.bounds, Nat.le_trans p.sp.2 hI.hi, hI.cfg.trans p.cfg, fun x hx =>
+  ⟨hI.bounds, Nat.le_trans p.spLe hI.hi, hI.cfg.trans p.cfg, fun x hx =>
     have := CallerHeaderByte.input_le hI.valid0 hx
     have : STACK_MEM_HI.toNat ≤ ACC_MEM_LO.toNat := by decide
     have := hI.hi
-    (p.fr.mem x fun b => b.elim (fun h => by omega) (fun hw => hW x hw hx)).trans (hI.hdr x hx)⟩
+    (p.mem x fun b => b.elim (fun h => by omega) (fun hw => hW x hw hx)).trans (hI.hdr x hx)⟩
 
 theorem slotCert {u} (hI : TxInv c ms sg ix progId hCpi linked u)
     {k : Nat} (hk : k < ms.length) (hnd : ((txAccSpecs c ms sg)[k]'(txAcc_len hk)).isDup = false) :
-    CallerSlotConsistent u (accPtr ACC_MEM_LO (txAccSpecs c ms sg) k) false := by
-  have cert : CallerSlotCert (serializeTxWithLinkedCpi c ms sg ix progId hCpi linked)
-      (txAccSpecs c ms sg) (UInt64.ofNat ix.size) k false := by
-    refine ⟨hI.valid0, txAccSpecs_length c ms sg ▸ hI.bounds.1, txAcc_len hk, hnd, fun j hj hd => ?_,
-      rfl, fun j hj hd => ?_⟩
-    · rw [(txAccSpecs_nonDup_fields c ms sg (Nat.lt_trans hj hk) hd).1, (txAccSpecs_nonDup_fields c ms sg hk hnd).1]
-      exact txAccSpecs_nonDup_key_ne c ms sg (Nat.lt_trans hj hk) hk (Nat.ne_of_lt hj) hd hnd
-    · change (origDataLensOfSpecs ACC_MEM_LO (txAccSpecs c ms sg) (accPtr ACC_MEM_LO (txAccSpecs c ms sg) j)).getD _ = _
-      rw [hI.valid0.origDataLensOfSpecs_accPtr hj hd]
-      rfl
-  exact cert.of_mem_eq hI.cfg.2.2.2.1 hI.hdr
+    CallerSlotConsistent u (accPtr ACC_MEM_LO (txAccSpecs c ms sg) k) false :=
+  let b : TxSlotBundle c ms sg ix progId ms.length :=
+    ⟨hI.bounds, Nat.le_refl _, fun i => i.val == k, fun i hi => by
+      simp only [beq_iff_eq] at hi
+      simpa only [hi] using hnd⟩
+  (callerSlotCert_of_serialized (m := false) b (i := ⟨k, hk⟩) (beq_self_eq_true k) rfl).of_mem_eq
+    hI.cfg.2.2.2.1 hI.hdr
 
 theorem slotHdrFacts {u} (hI : TxInv c ms sg ix progId hCpi linked u)
     {j : Nat} (hj : j < ms.length) (hnd : ((txAccSpecs c ms sg)[j]'(txAcc_len hj)).isDup = false) :
@@ -334,13 +335,9 @@ theorem slotHdrFacts {u} (hI : TxInv c ms sg ix progId hCpi linked u)
 theorem nonDup_of_marker {u} (hI : TxInv c ms sg ix progId hCpi linked u) {idx : Nat} (hidx : idx < ms.length)
     (hMark : u.mem (accPtr ACC_MEM_LO (txAccSpecs c ms sg) idx) = ABI.nonDupMarker) :
     ((txAccSpecs c ms sg)[idx]'(txAcc_len hidx)).isDup = false := by
-  cases hD : ((txAccSpecs c ms sg)[idx]'(txAcc_len hidx)).isDup
-  · rfl
-  · have h0 := hI.hdr (accPtr ACC_MEM_LO (txAccSpecs c ms sg) idx)
-      (.inr (.inr ⟨idx, txAcc_len hidx, by simp [hD]⟩))
-    have hSlot := hI.valid0.slotsValid idx (txAcc_len hidx)
-    simp only [ValidAccSlot, hD, ↓reduceIte, SvmState.readU8] at hSlot
-    exact absurd (hMark.symm.trans (h0.trans hSlot.1)) hSlot.2.symm
+  rw [← accPtr_rereadSpecs (s := u) idx] at hMark
+  have h := nonDup_of_marker_on_validInput hI.valid (rereadSpecs_length.symm ▸ txAcc_len hidx) hMark
+  rwa [rereadSpecs_getElem] at h
 
 theorem requireNonDup_at {u t} (hI : TxInv c ms sg ix progId hCpi linked u) {idx : Nat} (hidx : idx < ms.length)
     {err : UInt64} (hReq : AccountView.requireNonDup (accPtr ACC_MEM_LO (txAccSpecs c ms sg) idx) err u = .ok () t) :
@@ -350,14 +347,6 @@ theorem requireNonDup_at {u t} (hI : TxInv c ms sg ix progId hCpi linked u) {idx
 end TxInv
 
 /-! ### 3. Indexed CPI Decoders, Scalar Marshal Frames, and Trail-Loop Spec -/
-
-theorem ptr_add_nat (p : Ptr) (a b : Nat) (h : p.toNat + a + b < 2 ^ 64) :
-    p + UInt64.ofNat a + UInt64.ofNat b = p + UInt64.ofNat (a + b) := UInt64.toNat_inj.mp (by
-  have : (p + UInt64.ofNat a).toNat = p.toNat + a := u64_add_ofNat_toNat_noWrap (by omega)
-  have : (p + UInt64.ofNat a + UInt64.ofNat b).toNat = (p + UInt64.ofNat a).toNat + b :=
-    u64_add_ofNat_toNat_noWrap (by omega)
-  have : (p + UInt64.ofNat (a + b)).toNat = p.toNat + (a + b) := u64_add_ofNat_toNat_noWrap (by omega)
-  omega)
 
 theorem ptr_mul_nat (p i : Ptr) (stride bound : Nat) (hi : i.toNat < bound) (hS : stride < 2 ^ 64)
     (hp : p.toNat + bound * stride < 2 ^ 64) :
@@ -374,6 +363,10 @@ theorem ptr_mul_nat (p i : Ptr) (stride bound : Nat) (hi : i.toNat < bound) (hS 
       rw [u64_add_toNat_noWrap (by omega), hm]
     exact ⟨UInt64.toNat_inj.mp (ha.trans (u64_add_ofNat_toNat_noWrap (by omega)).symm), ha⟩
 
+private theorem ptr_step (p : Ptr) (s j : Nat) :
+    p + UInt64.ofNat s + UInt64.ofNat (j * s) = p + UInt64.ofNat ((j + 1) * s) := by
+  rw [UInt64.add_assoc, ← UInt64.ofNat_add, Nat.add_comm, ← Nat.succ_mul]
+
 theorem decodeCpiMetas_at (mem : Ptr → UInt8) (mp : Ptr) {n i : Nat} (hi : i < n) (hNW : mp.toNat + n * 16 < 2 ^ 64) :
     (decodeCpiMetas mem mp n)[i]? = some
       { pubkeyPtr := memReadU64 mem (mp + UInt64.ofNat (i * 16))
@@ -385,10 +378,9 @@ theorem decodeCpiMetas_at (mem : Ptr → UInt8) (mp : Ptr) {n i : Nat} (hi : i <
   | 0, _ + 1 => simp [decodeCpiMetas]
   | j + 1, k + 1 =>
     have : (mp + 16).toNat = mp.toNat + 16 := u64_add_toNat_noWrap (by omega)
-    have e : mp + 16 + UInt64.ofNat (j * 16) = mp + UInt64.ofNat ((j + 1) * 16) :=
-      (ptr_add_nat mp 16 (j * 16) (by omega)).trans (congrArg (mp + UInt64.ofNat ·) (by omega))
     simp only [decodeCpiMetas, List.getElem?_cons_succ,
-      decodeCpiMetas_at mem (mp + 16) (Nat.lt_of_succ_lt_succ hi) (by omega), e]
+      decodeCpiMetas_at mem (mp + 16) (Nat.lt_of_succ_lt_succ hi) (by omega),
+      show mp + 16 + UInt64.ofNat (j * 16) = mp + UInt64.ofNat ((j + 1) * 16) from ptr_step mp 16 j]
 
 theorem decodeCpiInfos_at (mem : Ptr → UInt8) (ip : Ptr) {n i : Nat} (hi : i < n) (hNW : ip.toNat + n * 56 < 2 ^ 64) :
     (decodeCpiInfos mem ip n)[i]? = some
@@ -406,10 +398,9 @@ theorem decodeCpiInfos_at (mem : Ptr → UInt8) (ip : Ptr) {n i : Nat} (hi : i <
   | 0, _ + 1 => simp [decodeCpiInfos]
   | j + 1, k + 1 =>
     have : (ip + 56).toNat = ip.toNat + 56 := u64_add_toNat_noWrap (by omega)
-    have e : ip + 56 + UInt64.ofNat (j * 56) = ip + UInt64.ofNat ((j + 1) * 56) :=
-      (ptr_add_nat ip 56 (j * 56) (by omega)).trans (congrArg (ip + UInt64.ofNat ·) (by omega))
     simp only [decodeCpiInfos, List.getElem?_cons_succ,
-      decodeCpiInfos_at mem (ip + 56) (Nat.lt_of_succ_lt_succ hi) (by omega), e]
+      decodeCpiInfos_at mem (ip + 56) (Nat.lt_of_succ_lt_succ hi) (by omega),
+      show ip + 56 + UInt64.ofNat (j * 56) = ip + UInt64.ofNat ((j + 1) * 56) from ptr_step ip 56 j]
 
 def InfoSlot (specs : List SerializedAccSpec) (u : SvmState) (minIdx : Nat) (info : CpiAccountInfo) : Prop :=
   info.infoPtr.toNat < STACK_MEM_HI.toNat ∧ ∃ j, ∃ hj : j < specs.length, minIdx ≤ j ∧ (specs[j]'hj).isDup = false ∧
@@ -421,7 +412,7 @@ private theorem actPost_range_lt {n m : Nat} {p : Ptr} {s t : SvmState} (hm : m 
     (hSl : t.slot = s.slot) (hCfg : CfgEq s t) (hMem : ∀ x : Ptr, ¬ inSpanNat p m x → t.mem x = s.mem x) :
     ActPost (Range p.toNat (p.toNat + n)) 0 s t :=
   ⟨⟨fun x hx => hMem x fun ⟨h1, h2⟩ => hx (.inr ⟨h1, Nat.lt_of_lt_of_le h2 (Nat.add_le_add_left hm p.toNat)⟩),
-    hSp ▸ Nat.le_refl _, hSl⟩, ⟨hSp ▸ Nat.sub_le _ _, hSp ▸ Nat.le_refl _⟩, hCfg⟩
+    StackStep.of_sp_eq 0 hSp, hSl⟩, hCfg⟩
 
 theorem writeMeta_post {p : Ptr} {a : AccountView} {w sg : UInt8} {s t : SvmState}
     (hp : p.toNat + 16 ≤ 2 ^ 64) (h : CPI.writeMeta p a w sg s = .ok () t) :

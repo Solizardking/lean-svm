@@ -164,21 +164,7 @@ def packSlotMasks (fs : List NarrowFact) (ptr : VReg) (off : Int16) : List UInt6
     | _ => none
 
 theorem bit_of_mask1 {w : UInt64} (h : w &&& 1 = w) : w = 0 ∨ w = 1 := by
-  have hnat : w.toNat < 2 := by
-    have h1 := congrArg UInt64.toNat h
-    rw [UInt64.toNat_and] at h1
-    have h2 : w.toNat &&& (1 : UInt64).toNat = w.toNat % 2 := by
-      exact Nat.and_two_pow_sub_one_eq_mod w.toNat 1
-    rw [h2] at h1
-    have hlt := Nat.mod_lt w.toNat (by decide : 0 < 2)
-    omega
-  by_cases hz : w.toNat = 0
-  · left
-    exact UInt64.toNat_inj.mp hz
-  · right
-    apply UInt64.toNat_inj.mp
-    change w.toNat = 1
-    omega
+  grind
 
 theorem bit_ne_zero_eq_one {w : UInt64} (h : w &&& 1 = w) (hne : w ≠ 0) : w = 1 := by
   rcases bit_of_mask1 h with rfl | rfl

@@ -58,15 +58,39 @@ def memCopyBytes (mem : UInt64 → UInt8) (dst src : UInt64) (len : Nat) : UInt6
     let off := (a - dst).toNat
     if off < len then mem (src + UInt64.ofNat off) else mem a
 
+/-- Fill `len` bytes starting at `dst` with `v` inside a raw byte map `mem` (O(1) lookup). -/
+def memFillBytes (mem : UInt64 → UInt8) (dst : UInt64) (v : UInt8) (len : Nat) : UInt64 → UInt8 :=
+  fun a =>
+    if (a - dst).toNat < len then v else mem a
+
 /-- Zero `len` bytes starting at `dst` inside a raw byte map `mem` (O(1) lookup). -/
 def memZeroBytes (mem : UInt64 → UInt8) (dst : UInt64) (len : Nat) : UInt64 → UInt8 :=
-  fun a =>
-    if (a - dst).toNat < len then 0 else mem a
+  memFillBytes mem dst 0 len
 
 /-- Read `n` consecutive bytes starting at `addr` from a raw byte map `mem`. -/
 def memReadBytes (mem : UInt64 → UInt8) (addr : UInt64) : Nat → List UInt8
   | 0 => []
   | k + 1 => mem addr :: memReadBytes mem (addr + 1) k
+
+/-- `(memReadBytes mem addr n).reverse ++ acc` in constant stack. -/
+def memReadBytesRev (mem : UInt64 → UInt8) : UInt64 → Nat → List UInt8 → List UInt8
+  | _, 0, acc => acc
+  | addr, k + 1, acc => memReadBytesRev mem (addr + 1) k (mem addr :: acc)
+
+theorem memReadBytesRev_eq (mem : UInt64 → UInt8) : ∀ (n : Nat) (addr : UInt64) (acc : List UInt8),
+    memReadBytesRev mem addr n acc = (memReadBytes mem addr n).reverse ++ acc
+  | 0, _, _ => rfl
+  | k + 1, addr, acc => by
+    rw [memReadBytesRev, memReadBytesRev_eq mem k, memReadBytes, List.reverse_cons, List.append_assoc]
+    rfl
+
+/-- Tail-recursive `memReadBytes`: accumulate in reverse, reverse once. -/
+def memReadBytesTR (mem : UInt64 → UInt8) (addr : UInt64) (n : Nat) : List UInt8 :=
+  (memReadBytesRev mem addr n []).reverse
+
+@[csimp] theorem memReadBytes_eq_TR : @memReadBytes = @memReadBytesTR := by
+  funext mem addr n
+  rw [memReadBytesTR, memReadBytesRev_eq, List.append_nil, List.reverse_reverse]
 
 /-- Returns `true` iff all 32 bytes at `ptr` are zero (canonical Solana System Program ID `1111...1111`). -/
 def memIsZero32 (mem : UInt64 → UInt8) (ptr : UInt64) : Bool :=
@@ -1610,9 +1634,19 @@ end SolanaM
 @[noinline] def sysLogComputeUnits (s : SvmState) : SvmStep Unit :=
   .ok () s
 
+/-- `a` is the byte `k` past `dst` exactly when its wrapping offset from `dst` is `k`. -/
+private theorem eq_add_ofNat_iff (a dst : UInt64) {k : Nat} (hk : k < 2 ^ 64) :
+    a = dst + UInt64.ofNat k ↔ (a - dst).toNat = k := by
+  have := a.toNat_lt
+  have := dst.toNat_lt
+  rw [← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_ofNat']
+  omega
+
 /-- Copy `len` bytes from `src` to `dst` via `sol_memcpy_(dst, src, len)`.
     Matches Agave `sol_memcpy_` (`SyscallError::CopyOverlapping`): traps/errors whenever
-    `len ≠ 0` and `[dst, dst + len)` overlaps `[src, src + len)`! -/
+    `len ≠ 0` and `[dst, dst + len)` overlaps `[src, src + len)`!
+    Ranges that do not wrap past `2^64` are copied as one `memCopyBytes` snapshot overlay (O(1) per
+    later read), a wrapping range keeps the byte-at-a-time `loop` (`sysMemcpy_eq_loop`). -/
 @[noinline] def sysMemcpy (dst src len : UInt64) (s : SvmState) : SvmStep Unit :=
   if len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat) then
     .err Err.invalidInstructionData s
@@ -1623,7 +1657,66 @@ end SolanaM
       | n + 1 =>
         let off := (len.toNat - (n + 1)).toUInt64
         loop n (st.writeU8 (dst + off) (st.readU8 (src + off)))
-    .ok () (loop len.toNat s)
+    if dst.toNat + len.toNat ≤ 2 ^ 64 && src.toNat + len.toNat ≤ 2 ^ 64 then
+      .ok () { s with mem := memCopyBytes s.mem dst src len.toNat }
+    else .ok () (loop len.toNat s)
+
+/-- On disjoint non-wrapping ranges the byte-at-a-time copy is the `memCopyBytes` snapshot overlay. -/
+private theorem sysMemcpy_loop_eq_overlay (dst src len : UInt64) (s : SvmState)
+    (hg : ¬(len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat)) = true)
+    (hDst : dst.toNat + len.toNat ≤ 2 ^ 64) (hSrc : src.toNat + len.toNat ≤ 2 ^ 64) :
+    sysMemcpy.loop dst src len len.toNat s = { s with mem := memCopyBytes s.mem dst src len.toNat } := by
+  have hd : len.toNat = 0 ∨ dst.toNat + len.toNat ≤ src.toNat ∨ src.toNat + len.toNat ≤ dst.toNat := by
+    by_cases hl : len = 0
+    · exact .inl (hl ▸ rfl)
+    · simp [hl] at hg
+      omega
+  have h : ∀ (n : Nat) (st : SvmState), n ≤ len.toNat → sysMemcpy.loop dst src len n st =
+      { st with mem := fun a => if len.toNat - n ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat
+          then st.mem (src + UInt64.ofNat (a - dst).toNat) else st.mem a } := by
+    intro n
+    induction n with
+    | zero =>
+      intro st _
+      have : ∀ a : UInt64, ¬ (len.toNat ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat) := by omega
+      simp [sysMemcpy.loop, this]
+    | succ n ih =>
+      intro st hn
+      rw [sysMemcpy.loop, ih _ (by omega)]
+      congr 1
+      funext a
+      have hk := eq_add_ofNat_iff a dst (k := len.toNat - (n + 1)) (Nat.lt_of_le_of_lt (Nat.sub_le ..) len.toNat_lt)
+      simp only [SvmState.writeU8, SvmState.readU8, beq_iff_eq, Nat.toUInt64, hk]
+      split
+      next hw =>
+        have hne : src + UInt64.ofNat (a - dst).toNat ≠ dst + UInt64.ofNat (len.toNat - (n + 1)) := by
+          rw [Ne, ← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_ofNat',
+            UInt64.toNat_ofNat']
+          omega
+        rw [ite_eq_right (fun h => absurd h hne), ite_eq_left (by omega)]
+      · split
+        next he => rw [ite_eq_left (by omega), he]
+        · rw [ite_eq_right (by omega)]
+  rw [h _ _ (Nat.le_refl _)]
+  unfold memCopyBytes
+  simp
+
+/-- **THEOREM (`sysMemcpy` = byte-at-a-time reference)**: the snapshot overlay never changes the
+    result of the original `sysMemcpy.loop` definition, for every `dst` / `src` / `len` / state. -/
+theorem sysMemcpy_eq_loop (dst src len : UInt64) (s : SvmState) :
+    sysMemcpy dst src len s =
+      if len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat) then
+        .err Err.invalidInstructionData s
+      else .ok () (sysMemcpy.loop dst src len len.toNat s) := by
+  unfold sysMemcpy
+  split
+  · rfl
+  next hg =>
+    split
+    next hw =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hw
+      rw [sysMemcpy_loop_eq_overlay dst src len s hg hw.1 hw.2]
+    · rfl
 
 /-- Overlapping ranges ALWAYS trap in `sysMemcpy`, matching Agave `sol_memcpy_` (`CopyOverlapping`). -/
 theorem sysMemcpy_overlap_traps (dst src len : UInt64) (s : SvmState)
@@ -1637,16 +1730,50 @@ theorem sysMemcpy_overlap_traps (dst src len : UInt64) (s : SvmState)
   have h2 : ¬(src.toNat + len.toNat ≤ dst.toNat) := by omega
   simp [hBne, h1, h2]
 
-/-- Fill `len` bytes at `dst` with `val` via `sol_memset_(dst, val, len)`. -/
+/-- Byte-at-a-time reference fill of `sol_memset_`: writes offsets `len - i .. len - 1` in order. -/
+def sysMemset.loop (dst val len : UInt64) (i : Nat) (st : SvmState) : SvmState :=
+  match i with
+  | 0 => st
+  | n + 1 =>
+    let off := (len.toNat - (n + 1)).toUInt64
+    sysMemset.loop dst val len n (st.writeU8 (dst + off) val.toUInt8)
+
+/-- Fill `len` bytes at `dst` with `val` via `sol_memset_(dst, val, len)`, as one `memFillBytes`
+    overlay (O(1) per later read, exact also when `[dst, dst + len)` wraps: `sysMemset_eq_loop`). -/
 @[noinline] def sysMemset (dst val len : UInt64) (s : SvmState) : SvmStep Unit :=
-  let rec loop (i : Nat) (st : SvmState) : SvmState :=
-    match i with
-    | 0 => st
-    | n + 1 =>
-      let off := (len.toNat - (n + 1)).toUInt64
-      loop n (st.writeU8 (dst + off) val.toUInt8)
   if dst == 0 && len != 0 then .err Err.invalidInstructionData s
-  else .ok () (loop len.toNat s)
+  else .ok () { s with mem := memFillBytes s.mem dst val.toUInt8 len.toNat }
+
+/-- **THEOREM (`sysMemset` = byte-at-a-time reference)**: the `memFillBytes` overlay is exactly the
+    result of the original `sysMemset.loop` definition, for every `dst` / `val` / `len` / state. -/
+theorem sysMemset_eq_loop (dst val len : UInt64) (s : SvmState) :
+    sysMemset dst val len s =
+      if dst == 0 && len != 0 then .err Err.invalidInstructionData s
+      else .ok () (sysMemset.loop dst val len len.toNat s) := by
+  have h : ∀ (n : Nat) (st : SvmState), n ≤ len.toNat → sysMemset.loop dst val len n st =
+      { st with mem := fun a => if len.toNat - n ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat
+          then val.toUInt8 else st.mem a } := by
+    intro n
+    induction n with
+    | zero =>
+      intro st _
+      have : ∀ a : UInt64, ¬ (len.toNat ≤ (a - dst).toNat ∧ (a - dst).toNat < len.toNat) := by omega
+      simp [sysMemset.loop, this]
+    | succ n ih =>
+      intro st hn
+      rw [sysMemset.loop, ih _ (by omega)]
+      congr 1
+      funext a
+      have hk := eq_add_ofNat_iff a dst (k := len.toNat - (n + 1)) (Nat.lt_of_le_of_lt (Nat.sub_le ..) len.toNat_lt)
+      simp only [SvmState.writeU8, beq_iff_eq, Nat.toUInt64, hk]
+      split
+      · rw [ite_eq_left (by omega)]
+      · split
+        · rw [ite_eq_left (by omega)]
+        · rw [ite_eq_right (by omega)]
+  rw [h _ _ (Nat.le_refl _)]
+  unfold sysMemset memFillBytes
+  simp
 
 /-- Pure byte-wise lexicographic comparison matching Solana `sol_memcmp_`:
     scans `remaining` bytes starting at `offset`, returning `(lhs - rhs : UInt32)` (the exact
@@ -1748,6 +1875,41 @@ def SvmState.readSliceVec (s : SvmState) (valsPtr : UInt64) : Nat → List UInt8
     let ptr := s.readU64 valsPtr
     let len := s.readU64 (valsPtr + 8)
     s.readBytes ptr len.toNat ++ s.readSliceVec (valsPtr + 16) k
+
+theorem SvmState.readBytes_eq_memReadBytes (s : SvmState) : ∀ (n : Nat) (addr : UInt64),
+    s.readBytes addr n = memReadBytes s.mem addr n
+  | 0, _ => rfl
+  | k + 1, addr => congrArg (s.mem addr :: ·) (readBytes_eq_memReadBytes s k (addr + 1))
+
+/-- Tail-recursive `SvmState.readBytes`: accumulate in reverse, reverse once. -/
+def SvmState.readBytesTR (s : SvmState) (addr : UInt64) (n : Nat) : List UInt8 :=
+  memReadBytesTR s.mem addr n
+
+@[csimp] theorem SvmState.readBytes_eq_TR : @SvmState.readBytes = @SvmState.readBytesTR := by
+  funext s addr n
+  rw [readBytesTR, ← memReadBytes_eq_TR, readBytes_eq_memReadBytes]
+
+/-- `(s.readSliceVec valsPtr n).reverse ++ acc` in constant stack, pushing every slice byte onto `acc`. -/
+def SvmState.readSliceVecRev (s : SvmState) : UInt64 → Nat → List UInt8 → List UInt8
+  | _, 0, acc => acc
+  | valsPtr, k + 1, acc =>
+    s.readSliceVecRev (valsPtr + 16) k
+      (memReadBytesRev s.mem (s.readU64 valsPtr) (s.readU64 (valsPtr + 8)).toNat acc)
+
+theorem SvmState.readSliceVecRev_eq (s : SvmState) : ∀ (n : Nat) (valsPtr : UInt64) (acc : List UInt8),
+    s.readSliceVecRev valsPtr n acc = (s.readSliceVec valsPtr n).reverse ++ acc
+  | 0, _, _ => rfl
+  | k + 1, valsPtr, acc => by
+    rw [readSliceVecRev, readSliceVecRev_eq s k, memReadBytesRev_eq, readSliceVec, readBytes_eq_memReadBytes,
+      List.reverse_append, List.append_assoc]
+
+/-- Tail-recursive `SvmState.readSliceVec`: accumulate in reverse, reverse once. -/
+def SvmState.readSliceVecTR (s : SvmState) (valsPtr : UInt64) (n : Nat) : List UInt8 :=
+  (s.readSliceVecRev valsPtr n []).reverse
+
+@[csimp] theorem SvmState.readSliceVec_eq_TR : @SvmState.readSliceVec = @SvmState.readSliceVecTR := by
+  funext s valsPtr n
+  rw [readSliceVecTR, readSliceVecRev_eq, List.append_nil, List.reverse_reverse]
 
 theorem SvmState.writeBytes_mem_outside (s : SvmState) (addr : UInt64) (bs : List UInt8) (x : UInt64)
     (hnoWrap : addr.toNat + bs.length ≤ 2 ^ 64)
@@ -4081,7 +4243,6 @@ theorem sysInvokeSignedC_system_transfer_agave_preconditions :
   ⟨sysTransfer_rejects_nonempty, sysTransfer_rejects_foreign_owner,
    sysTransfer_rejects_unsigned, sysTransfer_accepts_valid⟩
 
-set_option maxRecDepth 20000 in
 /-- **THEOREM (`sysInvokeSignedC_system_allocate_agave_preconditions`)** (Issue #9):
     Under `defaultCpiHandler`, `SystemProgram::Allocate` rejects:
     1. Non-signer (`isSigner = 0`, Agave `MissingRequiredSignature`),
@@ -4095,14 +4256,28 @@ theorem sysInvokeSignedC_system_allocate_agave_preconditions :
     let infosPtr  : UInt64 := 0x200000100
     let acc       : UInt64 := 0x400000200
     let mkAlloc (ownerW0 : UInt64) (sig : UInt8) (prevAlloc : UInt64) : SvmState :=
-      let s0 := { (SvmState.empty.writeU64 (acc + 40) ownerW0).writeU8 (acc + 1) sig with txDataAllocated := prevAlloc }
-      let s0 := s0.writeU8 (acc + 2) 1
-      let s1 := ((((((s0.writeU64 infosPtr (acc + 8)).writeU64 (infosPtr + 8) (acc + 72)).writeU64
-        (infosPtr + 16) 0).writeU64 (infosPtr + 24) (acc + 88)).writeU64
-        (infosPtr + 32) (acc + 40)).writeU8 (infosPtr + 48) sig).writeU8 (infosPtr + 49) 1
-      let s1m := ((s1.writeU64 metasPtr (acc + 8)).writeU8 (metasPtr + 8) 1).writeU8 (metasPtr + 9) sig
-      ((((((s1m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 1).writeU64
-        (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 8
+      let mem : UInt64 → UInt8 := fun a =>
+        let page := a >>> 8
+        let off  := a &&& 0xFF
+        if page == 0x2000000 then
+          if off >= 64 && off < 72 then readLeU64Byte sysKeyPtr (off - 64)
+          else if off >= 72 && off < 80 then readLeU64Byte metasPtr (off - 72)
+          else if off >= 80 && off < 88 then readLeU64Byte 1 (off - 80)
+          else if off >= 88 && off < 96 then readLeU64Byte dataPtr (off - 88)
+          else if off >= 96 && off < 104 then readLeU64Byte 12 (off - 96)
+          else if off >= 128 && off < 132 then readLeU64Byte 8 (off - 128)
+          else if off >= 132 && off < 140 then readLeU64Byte 8 (off - 132)
+          else if off >= 192 && off < 208 then readMetaByte (acc + 8) 1 sig (off - 192)
+          else 0
+        else if page == 0x2000001 then
+          if off < 56 then readInfoByte acc 0 sig 1 off else 0
+        else if page == 0x4000002 then
+          if off == 1 then sig
+          else if off == 2 then 1
+          else if off >= 40 && off < 48 then readLeU64Byte ownerW0 (off - 40)
+          else 0
+        else 0
+      { SvmState.empty with mem := mem, txDataAllocated := prevAlloc }
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 0 0 0) with
       | .err 1 _ => true | _ => false) = true ∧
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 7 1 0) with

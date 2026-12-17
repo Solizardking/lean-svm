@@ -2,6 +2,7 @@
 import LeanSVM.Verify.AccountFrameAuto
 import LeanSVM.Verify.TypedAccounts
 import LeanSVM.Verify.Hygiene
+import LeanSVM.Verify.MetaTacticCore
 set_option autoImplicit false
 namespace LeanSVM.Verify.AccountHeaderTactic
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.SymExec LeanSVM.Verify.AccountFrameAuto
@@ -216,12 +217,9 @@ end AcctBindLemmas
 /-! ### 4. Pure `TacticM` Exported Tactics `svm_hdr_frame` and `svm_acct_bind` -/
 section Tactics
 open Lean Elab Tactic Meta
-private partial def stripMetaLets : Expr → Expr
-  | .mdata _ b => stripMetaLets b
-  | .letE _ _ v b _ => stripMetaLets (b.instantiate1 v)
-  | e => e
+open LeanSVM.Verify.MetaTacticCore
 private partial def isConjOf (p : Expr → Bool) (e : Expr) : Bool :=
-  let e := stripMetaLets e
+  let e := headZeta e
   if e.isAppOfArity ``And 2 then isConjOf p e.appFn!.appArg! && isConjOf p e.appArg! else p e
 private def eqRed (a b : Expr) : MetaM Bool :=
   if a == b then pure true else withTransparency .reducible (isDefEq a b)
@@ -259,13 +257,13 @@ private def parseHdrRead? (e : Expr) : MetaM (Option (Expr × Expr × Name)) := 
     for (c, pr) in tbl do if ← eqRed a1.appArg! (mkConst c) then return some (s, a1.appFn!.appArg!, pr)
   else if fn == ``SvmState.readU8 || fn == ``SvmState.mem then return some (s, a1, ``HdrEq.dupMarker_eq)
   return none
-private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : TacticM (Option Expr) := do
+private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : MetaM (Option Expr) := do
   let saved ← saveState
   try
     let mv ← mkFreshExprSyntheticOpaqueMVar expectedTy
     let mut used := false
     let mut ok := true
-    let gs ← withTransparency .reducible (mv.mvarId!.apply (← mkConstWithFreshMVarLevels nm))
+    let gs ← applyConstR mv.mvarId! nm
     for g in gs do
       if !used && !(← g.isAssigned) && (← eqRed (← instantiateMVars (← g.getType)) hTy) then
         g.assign hPf
@@ -273,9 +271,11 @@ private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : TacticM (Opt
     if used then
       for g in gs do
         if ok && !(← g.isAssigned) then
-          if !(← Tactic.run g (evalTactic (← `(tactic| first | rfl | assumption | decide | omega |
-              exact bundle_hdr_spanValid _ (by assumption))))).isEmpty then
-            ok := false
+          let closed ← tryBasicClose g <||>
+            tryCommit do
+              let [h] ← applyConstR g ``bundle_hdr_spanValid | return false
+              tryAssumption h
+          if !closed then ok := false
     let pf ← instantiateMVars mv
     if ok && used && !pf.hasSorry && !pf.hasMVar then return some pf
   catch _ => pure ()
@@ -379,12 +379,19 @@ private partial def solveConj (leaf : Expr → TacticM Bool) : TacticM Bool := d
     let ok ← withMainContext do
       let tgt := (← instantiateMVars (← getMainTarget)).consumeMData
       if tgt.isLet then
-        evalTactic (← `(tactic| dsimp only))
-        return (← getGoals).isEmpty || (← solveConj leaf)
+        let g ← getMainGoal
+        match ← dsimpTargetOnly? g with
+        | none =>
+          replaceMainGoal []
+          return true
+        | some g' =>
+          if g' == g then return false
+          replaceMainGoal [g']
+          return ← solveConj leaf
       if tgt.isAppOfArity ``And 2 then
-        evalTactic (← `(tactic| constructor))
+        replaceMainGoal (← applyConstR (← getMainGoal) ``And.intro)
         return ← solveConj leaf
-      if ← withTransparency .reducible (← getMainGoal).assumptionCore then
+      if ← withTransparency .reducible (tryAssumption (← getMainGoal)) then
         replaceMainGoal []
         return true
       leaf tgt
@@ -533,9 +540,12 @@ elab "svm_acct_bind" : tactic => focus do
       try match (← withTransparency .reducible (simpGoal (← getMainGoal) ctx)).1 with
         | none => replaceMainGoal []
                   return true
-        | some (_, g') => replaceMainGoal [g']
-                          evalTactic (← `(tactic| first | rfl | assumption))
-                          return (← getGoals).isEmpty
+        | some (_, g') =>
+          if ← tryReflOrAssumption g' then
+            replaceMainGoal []
+            return true
+          replaceMainGoal [g']
+          return false
       catch _ => return false
     unless closed do throwError "svm_acct_bind: could not close account-binding goal"
   catch e => restoreState saved
@@ -590,6 +600,11 @@ example (s0 s1 : SvmState) (p len : UInt64) (hv : SpanValid p 88)
     svm_hdr_frame
   · guard_target = a = b
     exact hStr
+example (b : TxSlotBundle c metas signers ix progId k) (i : Fin k) (hnd : b.nonDup i = true)
+    (s1 : SvmState) (d : List Nat) (h1 : MemStackOr b.sPre s1 (b.inDirtyDataSlots d)) :
+    let pair := ((fun p => p) (b.slotPtr i.val), b.slotPtr i.val)
+    HdrEq b.sPre s1 pair.1 ∧ accOwner s1 pair.2 = accOwner b.sPre pair.2 := by
+  svm_hdr_frame
 end SelfTest
 end LeanSVM.Verify.AccountHeaderTactic
 open Lean Elab Command in

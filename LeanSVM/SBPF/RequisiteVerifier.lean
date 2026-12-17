@@ -100,31 +100,41 @@ def checkInsnOperands (slot : Nat) : V3Insn → Except VerifyError Unit
 def hasSlotStart (decoded : List (Nat × V3Insn × Nat)) (tSlot : Nat) : Bool :=
   decoded.any (fun p => p.1 == tSlot)
 
-def checkRelativeTarget (numSlots : Nat) (decoded : List (Nat × V3Insn × Nat))
-    (slot adv : Nat) (delta : Int) : Except VerifyError Unit :=
+/-- Relative-target check over an abstract instruction-start predicate `hasTarget` (only ever queried
+    at in-bounds slots `< numSlots`). -/
+def checkRelativeTargetWith (hasTarget : Nat → Bool) (numSlots slot adv : Nat) (delta : Int) :
+    Except VerifyError Unit :=
   let targetInt : Int := ((slot + adv : Nat) : Int) + delta
   if targetInt < 0 || targetInt ≥ (numSlots : Int) then
     .error (.jumpOutOfBounds slot targetInt)
   else
     let tSlot := targetInt.toNat
-    if !hasSlotStart decoded tSlot then
+    if !hasTarget tSlot then
       .error (.jumpToMiddleOfLddw slot tSlot)
     else
       .ok ()
 
 /-- Verify that every relative jump or internal `callLocal` lands in-bounds on an instruction start. -/
-def checkInsnJumpTarget (numSlots : Nat) (decoded : List (Nat × V3Insn × Nat))
-    (slot adv : Nat) : V3Insn → Except VerifyError Unit
+def checkInsnJumpTargetWith (hasTarget : Nat → Bool) (numSlots slot adv : Nat) :
+    V3Insn → Except VerifyError Unit
   | .core (.ja tgt) | .core (.jccReg _ _ _ tgt) | .core (.jccImm _ _ _ tgt)
   | .jmp32Reg _ _ _ tgt | .jmp32Imm _ _ _ tgt =>
     match decodeDelta16 tgt with
-    | some off => checkRelativeTarget numSlots decoded slot adv off.toInt
+    | some off => checkRelativeTargetWith hasTarget numSlots slot adv off.toInt
     | none => .error (.jumpOutOfBounds slot (-1))
   | .core (.callLocal tgt) =>
     match decodeDelta32 tgt with
-    | some dlt => checkRelativeTarget numSlots decoded slot adv dlt.toInt
+    | some dlt => checkRelativeTargetWith hasTarget numSlots slot adv dlt.toInt
     | none => .error (.jumpOutOfBounds slot (-1))
   | _ => .ok ()
+
+def checkRelativeTarget (numSlots : Nat) (decoded : List (Nat × V3Insn × Nat)) :
+    Nat → Nat → Int → Except VerifyError Unit :=
+  checkRelativeTargetWith (hasSlotStart decoded) numSlots
+
+def checkInsnJumpTarget (numSlots : Nat) (decoded : List (Nat × V3Insn × Nat)) :
+    Nat → Nat → V3Insn → Except VerifyError Unit :=
+  checkInsnJumpTargetWith (hasSlotStart decoded) numSlots
 
 /-- Terminating instructions allowed at the end of `.text` so execution cannot fall off the end. -/
 def isTerminatingInsn : V3Insn → Bool
@@ -134,14 +144,75 @@ def isTerminatingInsn : V3Insn → Bool
     sym == "abort" || sym == s!"hash:{hashSyscallName "abort"}"
   | _ => false
 
-def checkAllDecoded (bytes : ByteArray) (numSlots : Nat) (allDecoded : List (Nat × V3Insn × Nat)) :
+/-- Per-instruction register / operand / jump-target checks over an abstract `hasTarget` predicate. -/
+def checkAllDecodedWith (bytes : ByteArray) (numSlots : Nat) (hasTarget : Nat → Bool) :
     List (Nat × V3Insn × Nat) → Except VerifyError Unit
   | [] => .ok ()
   | (slot, insn, adv) :: rest => do
     checkRawRegs bytes slot insn
     checkInsnOperands slot insn
-    checkInsnJumpTarget numSlots allDecoded slot adv insn
-    checkAllDecoded bytes numSlots allDecoded rest
+    checkInsnJumpTargetWith hasTarget numSlots slot adv insn
+    checkAllDecodedWith bytes numSlots hasTarget rest
+
+def checkAllDecoded (bytes : ByteArray) (numSlots : Nat) (allDecoded : List (Nat × V3Insn × Nat)) :
+    List (Nat × V3Insn × Nat) → Except VerifyError Unit :=
+  checkAllDecodedWith bytes numSlots (hasSlotStart allDecoded)
+
+/-! ### `O(1)` Instruction-Start Table (`O(N)` jump-target checking behind `@[csimp]`) -/
+
+/-- Instruction-start table: entry `t < numSlots` is `hasSlotStart decoded t`. -/
+def slotStartTable (numSlots : Nat) (decoded : List (Nat × V3Insn × Nat)) : Array Bool :=
+  decoded.foldl (fun tbl p => tbl.setIfInBounds p.1 true) (Array.replicate numSlots false)
+
+theorem slotStartTable_eq_hasSlotStart (numSlots : Nat) (decoded : List (Nat × V3Insn × Nat)) (t : Nat)
+    (ht : t < numSlots) : (slotStartTable numSlots decoded)[t]?.getD false = hasSlotStart decoded t := by
+  have hGen : ∀ (l : List (Nat × V3Insn × Nat)) (tbl : Array Bool), t < tbl.size →
+      (l.foldl (fun tbl p => tbl.setIfInBounds p.1 true) tbl)[t]?.getD false =
+        (tbl[t]?.getD false || l.any (fun p => p.1 == t)) := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons p l ih =>
+      intro tbl hT
+      rw [List.foldl_cons, ih _ (by simpa using hT), List.any_cons, Array.getElem?_setIfInBounds]
+      by_cases hp : p.1 = t
+      · simp [hp, hT]
+      · simp [hp, show (p.1 == t) = false from by simpa using hp]
+  simpa [slotStartTable, hasSlotStart, ht] using hGen decoded (Array.replicate numSlots false) (by simpa using ht)
+
+/-- `checkAllDecoded` with the instruction-start table built once (`O(N)` instead of `O(N^2)`). -/
+def checkAllDecodedFast (bytes : ByteArray) (numSlots : Nat) (allDecoded : List (Nat × V3Insn × Nat)) :
+    List (Nat × V3Insn × Nat) → Except VerifyError Unit :=
+  let tbl := slotStartTable numSlots allDecoded
+  checkAllDecodedWith bytes numSlots (fun t => tbl[t]?.getD false)
+
+theorem checkRelativeTargetWith_congr (f g : Nat → Bool) (numSlots : Nat)
+    (hfg : ∀ t, t < numSlots → f t = g t) :
+    checkRelativeTargetWith f numSlots = checkRelativeTargetWith g numSlots := by
+  funext slot adv delta
+  unfold checkRelativeTargetWith
+  dsimp only
+  split
+  next => rfl
+  next hIn =>
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hIn
+    rw [hfg _ (by omega)]
+
+theorem checkInsnJumpTargetWith_congr (f g : Nat → Bool) (numSlots : Nat)
+    (hfg : ∀ t, t < numSlots → f t = g t) :
+    checkInsnJumpTargetWith f numSlots = checkInsnJumpTargetWith g numSlots := by
+  funext slot adv insn
+  unfold checkInsnJumpTargetWith
+  rw [checkRelativeTargetWith_congr f g numSlots hfg]
+
+@[csimp] theorem checkAllDecoded_eq_fast : @checkAllDecoded = @checkAllDecodedFast := by
+  funext bytes numSlots allDecoded rest
+  unfold checkAllDecoded checkAllDecodedFast
+  induction rest with
+  | nil => rfl
+  | cons p rest ih =>
+    rw [checkAllDecodedWith, checkAllDecodedWith, ih, checkInsnJumpTargetWith_congr _ _ numSlots
+      fun t ht => (slotStartTable_eq_hasSlotStart numSlots allDecoded t ht).symm]
 
 /-- Static sBPF v3 bytecode verifier matching `solana-sbpf`'s `RequisiteVerifier`. -/
 def verifyProgram (bytes : ByteArray) : Except VerifyError Unit := do

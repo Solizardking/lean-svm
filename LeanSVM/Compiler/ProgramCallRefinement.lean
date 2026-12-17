@@ -461,11 +461,8 @@ theorem forLoop_push (f : Nat → Loc × Loc) (l : List Nat) (acc : Array (Loc �
     simp
 
 theorem movesLoop (alloc : AllocResult) (args : Array VReg) :
-    (Id.run do
-      let mut ms : Array (Loc × Loc) := Array.emptyWithCapacity (min args.size 5)
-      for i in [0:min args.size 5] do
-        ms := ms.push (.reg (#[Reg.r1, Reg.r2, Reg.r3, Reg.r4, Reg.r5] : Array Reg)[i]!, getLoc alloc args[i]!)
-      return ms) = callArgMoveArray alloc args.toList := by
+    callArgMoves alloc args = callArgMoveArray alloc args.toList := by
+  unfold callArgMoves
   simp only [Std.Legacy.Range.forIn_eq_forIn_range']
   show forIn _ _ _ = _
   rw [forLoop_push (fun i => (Loc.reg (#[Reg.r1, Reg.r2, Reg.r3, Reg.r4, Reg.r5] : Array Reg)[i]!,
@@ -744,8 +741,8 @@ theorem memset_call (dst val len a4 a5 : UInt64) (m : UInt64 → UInt8) (md : Sv
   have hM := memset_loop_meta dst val len len.toNat (SvmState.ofMemMeta m md)
   by_cases hc : (dst == 0 && len != 0) = true
   · have hp : dst = 0 ∧ ¬ len = 0 := by simpa using hc
-    simp [solanaSyscallSem, sysMemset, hp.1, hp.2]
-  · simp only [solanaSyscallSem, sysMemset, hc]
+    simp [solanaSyscallSem, sysMemset_eq_loop, hp.1, hp.2]
+  · simp only [solanaSyscallSem, sysMemset_eq_loop, hc]
     simp only [Bool.false_eq_true, ite_false]
     rw [hM]
     simp [SvmState.toMeta_ofMemMeta]

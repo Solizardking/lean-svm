@@ -3,6 +3,7 @@ import LeanSVM.Verify.TypedStruct
 import LeanSVM.Verify.TypedProgram
 import LeanSVM.Verify.MathSpecs
 import LeanSVM.Verify.Hygiene
+import LeanSVM.Verify.MetaTacticCore
 
 /-!
 Forward symbolic execution of `SolanaM`. Build a successful run and its postcondition
@@ -480,16 +481,22 @@ private theorem pubkeyEq_eq {p q : Ptr} {s : SvmState} :
   (pubkeyEq_ok_iff p q _ s s).mpr ⟨rfl, rfl⟩
 
 open Lean Elab Tactic Meta
+open LeanSVM.Verify.MetaTacticCore
 
 /-- Discharge routine execution preconditions, including boolean guard equalities. -/
-private def dischargeSideConditions : TacticM Unit := do
-  evalTactic (← `(tactic| all_goals try first
-    | rfl
-    | assumption
-    | decide
-    | omega
-    | (simp only [decide_eq_true_eq, beq_iff_eq, bne_iff_ne, Bool.and_eq_true] <;>
-        first | assumption | omega)))
+private def dischargeSideConditions (gs : List MVarId) : MetaM (List MVarId) := do
+  let simpCtx ← simpOnlyCtx #[``decide_eq_true_eq, ``beq_iff_eq, ``bne_iff_ne, ``Bool.and_eq_true]
+  let mut rem : Array MVarId := #[]
+  for g in gs do
+    if ← g.isAssigned then continue
+    let closed ← tryBasicClose g <||>
+      tryCommit do
+        let (res, _) ← simpTarget g simpCtx
+        match res with
+        | none => return true
+        | some g' => tryAssumption g' <||> tryOmega g'
+    if !closed then rem := rem.push g
+  return rem.toList
 
 private def asExecOk (target : Expr) : MetaM Expr := do
   if target.isAppOfArity ``ExecOk 4 then return target
@@ -533,22 +540,32 @@ private def executionRule (e : Expr) : Option Name :=
   | _ => none
 
 private def solveExecutionEquation (action : Expr) : TacticM Unit := withMainContext do
-  if (← observing? (evalTactic (← `(tactic| assumption)))).isSome then return
+  let g ← getMainGoal
+  if ← tryAssumption g then
+    replaceMainGoal []
+    return
   if let some rule := executionRule action then
-    evalTactic (← `(tactic| apply $(mkIdent rule):ident))
-    dischargeSideConditions
+    let gs ← g.applyConst rule
+    replaceMainGoal (← dischargeSideConditions gs)
     return
   let head := action.getAppFn
   if #[``Pure.pure, ``SolanaM.pure, ``rawStoreU8, ``rawStoreU16, ``rawStoreU32, ``rawStoreU64,
       ``storeU8, ``storeU16, ``storeU32, ``storeU64].any head.isConstOf then
-    evalTactic (← `(tactic| rfl))
-    return
+    if ← tryRefl g then
+      replaceMainGoal []
+      return
+    throwError "svm_step: `rfl` failed for {action}"
   if (← synthInstance? (← mkAppM ``PureOp #[action])).isSome then
     -- Pubkey getters reduce to loadPubkeyAt, whose exact equation uses address associativity.
     if let some unfolded ← unfoldDefinition? action then
       if let some rule := executionRule unfolded then
-        if (← observing? (evalTactic (← `(tactic| apply $(mkIdent rule):ident)))).isSome then return
-    evalTactic (← `(tactic| rfl))
+        if let some gs ← tryApplyConst g rule then
+          replaceMainGoal gs
+          return
+    if ← tryRefl g then
+      replaceMainGoal []
+      return
+    throwError "svm_step: `rfl` failed for pure op {action}"
   else
     throwError "svm_step has no success rule for {action}"
 

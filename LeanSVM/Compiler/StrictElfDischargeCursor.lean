@@ -21,60 +21,14 @@ open LowerReachSafety LowerReachAlloc LowerReachClock LowerReachEndToEnd StrictE
 /-- Per-frame backend spill-private region induced by `FrameLayoutCert` and `MachineReplay`. -/
 abbrev cursorSpillPriv (fcert : FrameLayoutCert) (mr : MachineReplay) (initStackSp : UInt64) : Ptr → Prop :=
   frameSpillPrivate fcert mr.entryReplay.fc (mr.helperReplays.map (·.fc)) initStackSp
-/-- Syscall-argument safety predicate over `Reach` parameterized by any privacy predicate `priv`. -/
-abbrev HostSafePriv (p : Program) (ec : FuncCert) (hs : List FuncCert) (priv : Ptr → Prop) (x : Input) : Prop :=
-  ∀ f fc d saved dst sym args ss ir env,
-    Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
-    ∀ machMem, MemAgreeOutside priv ir.mem machMem → HostRespectsPrivate priv env.cpiHandler →
-      SyscallArgsSafe priv sym (evalCallArgs ir args) env ir.mem machMem
-/-- Polymorphic M12 `HostSafe` discharge over any privacy predicate `priv` (e.g. `frameSpillPrivate`). -/
-theorem reach_host_spillFrame_priv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
-    {priv : Ptr → Prop} (hPriv : x.privateRegion = priv)
-    (hResp : HostRespectsPrivate priv x.hostState.cpiHandler) (hSafe : HostSafePriv p ec hs priv x) :
-    HostSafe p ec hs x := by
-  intro f fc d saved dst sym args ss ir env hr mem rv mem' env' hAg
-  rw [hPriv] at hAg ⊢
-  have hs := hSafe f fc d saved dst sym args ss ir env hr mem hAg ((reach_host_handlers hr).1 ▸ hResp)
-  unfold SyscallArgsSafe at hs
-  split at hs
-  · exact log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg
-  · exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg hs
-  · exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
-  · exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
-  · exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
-  · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 hs
-  · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2 hs
-  · exact invokeSigned_spillFrame _ _ _ _ _ _ _ _ hAg hs
-  · exact False.elim hs
-private def NoSysLoc (f : Func) : Location → Prop
-  | .block _ => True
-  | .stmts ss => ∀ s ∈ ss, ∃ b ∈ f.blocks.toList, s ∈ b.stmts.toList
-private theorem reach_noSyscalls_inv {p ec hs x f fc d saved loc ir env}
-    (hNoSys : noSyscallsProg p = true) (hr : Reach p ec hs x f fc d saved loc ir env) :
-    noSyscallsFunc f = true ∧ NoSysLoc f loc := by
-  have hP : noSyscallsFunc p.entry = true ∧ ∀ hf ∈ p.helpers.toList, noSyscallsFunc hf = true := by
-    simpa only [noSyscallsProg, Bool.and_eq_true, List.all_eq_true] using hNoSys
-  induction hr with
-  | entry => exact ⟨hP.1, trivial⟩
-  | body _ hb ih => exact ⟨ih.1, fun _ hs => ⟨_, List.mem_of_find?_eq_some hb, hs⟩⟩
-  | plain _ _ ih | syscall _ _ ih | resume _ _ _ _ ih =>
-    exact ⟨ih.1, fun s hs => ih.2 s (List.mem_cons_of_mem _ hs)⟩
-  | callee _ hFind _ _ _ _ => exact ⟨hP.2 _ (List.mem_of_find?_eq_some hFind), trivial⟩
-  | jump _ _ _ _ _ _ ih => exact ⟨ih.1, trivial⟩
-/-- Any syscall-free program vacuously discharges M12 `SyscallArgsSafe` for any privacy region. -/
-theorem noSyscalls_hostContract_priv {p : Program} {ec : FuncCert} {hs : List FuncCert}
-    (priv : Ptr → Prop) (hNoSys : noSyscallsProg p = true) (x : Input) : HostSafePriv p ec hs priv x := by
-  intro f fc d saved dst sym args ss ir env hr
-  obtain ⟨hFunc, hLoc⟩ := reach_noSyscalls_inv hNoSys hr
-  obtain ⟨b, hb, hsMem⟩ := hLoc _ (List.mem_cons_self ..)
-  cases List.all_eq_true.mp (List.all_eq_true.mp hFunc b hb) (.syscall dst sym args) hsMem
 /-- Per-input source-level cursor obligations required by `cursorConditions_of_replay`. -/
 structure CursorSourceObligations (b : CursorReplayBundle) (ctx : LowerCtx) (x : Input) : Prop where
   track : MonoTrackable ctx x
   bump : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s → SrcBumpReady b.clock x s
-  acc : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s → BoundaryAddrsInAccountMem ctx s
+  acc : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+    BoundaryAddrsInAccountMem b.loads ctx x s
   extra : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
-    ExtraSyscallSafe b.loads (lowerPrivate b.frame x) s
+    ExtraSyscallSafe b.loads (lowerPrivate ctx x) s
 
 /-! ## 2. Bundled `FullCursorReplayCertificate` -/
 /-- Complete cursor-scratch replay certificate bundling M7c (`LowerProgramReplay .cursorScratch`),
@@ -109,10 +63,12 @@ structure FullCursorReplayCertificate where
   entryParam : VReg
   hSpillEntryParams : optReplay.optProg.entry.params = #[entryParam]
   hSpillEntryEnv : spillCert.entry.summary.calleeEntry = ⟨[(entryParam, .inputPtr 0 0)]⟩
-  syscallPreservesRodata : ∀ roBase : UInt64,
-    roBase.toNat + optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat →
-    SyscallPreservesRodata optReplay.optProg roBase
-  hostSafe : ∀ (x : Input),
+  syscallPreservesRodata : ∀ (x : Input) (s : SvmState),
+    RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
+    x.rodataBase.toNat + optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat →
+    SyscallPreservesRodata optReplay.optProg x
+  hostSafe : ∀ (x : Input) (s : SvmState),
+    RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
     x.privateRegion = cursorSpillPriv cursorBundle.frame machineReplay x.initStackSp →
     HostRespectsPrivate (cursorSpillPriv cursorBundle.frame machineReplay x.initStackSp) x.hostState.cpiHandler →
     HostSafePriv optReplay.optProg machineReplay.entryReplay.fc (machineReplay.helperReplays.map (·.fc))
@@ -170,7 +126,7 @@ theorem toRuntimeAdmissibility (c : FullCursorReplayCertificate) {x : Input} {s 
       (hIn.contract.ptrEq ▸ ⟨by decide, by decide⟩)
   obtain ⟨hAccess, hFrame⟩ := reach_access_disjoint_frameSpills c.hFrameLayout c.hCertFrames
     (hIn.spEq ▸ hB.1) (hIn.spEq ▸ hB.2) (hIn.spEq ▸ c.hSpillProgFrame) hIn.privEq
-    hInitSpill hIn.rodata hIn.roBound (c.syscallPreservesRodata x.rodataBase hIn.roBound)
+    hInitSpill hIn.rodata hIn.roBound (c.syscallPreservesRodata x s hIn.contract hIn.spEq hIn.roBound)
   exact
     { aligned := hIn.spEq ▸ sbpfInitStackSp_geometry.2.2,
       stack_lo := by have hLo := hIn.spEq ▸ hB.1
@@ -182,11 +138,12 @@ theorem toRuntimeAdmissibility (c : FullCursorReplayCertificate) {x : Input} {s 
       account_visible := fun a ha => hIn.privEq ▸ frameSpillPrivate_account_visible hL.1.1.2
         c.hCertFrames (hIn.spEq ▸ hB.1) (hIn.spEq ▸ hB.2) ha,
       rodata := hIn.rodata, frame := hFrame, access := hAccess,
-      host := reach_host_spillFrame_priv hIn.privEq hIn.cpiPriv (c.hostSafe x hIn.privEq hIn.cpiPriv) }
+      host := reach_host_spillFrame_priv hIn.privEq hIn.cpiPriv
+        (c.hostSafe x s hIn.contract hIn.spEq hIn.privEq hIn.cpiPriv) }
 /-- Discharge all five M13a-d `CursorObligations` via `LowerReachEndToEnd.cursorConditions_of_replay`. -/
 theorem toCursorObligations (c : FullCursorReplayCertificate) {x : Input}
     (hSp : x.initStackSp = sbpfInitStackSp) (hSrc : CursorSourceObligations c.cursorBundle c.lowerReplay.ctx x) :
-    CursorObligations (lowerPrivate c.cursorBundle.frame) c.lowerReplay.ctx x := by
+    CursorObligations (lowerPrivate c.lowerReplay.ctx) c.lowerReplay.ctx x := by
   have hL := c.hFrameLayout
   simp only [checkFrameLayout, Bool.and_eq_true, decide_eq_true_eq] at hL
   have hB := sbpfInitStackSp_frame_bounds hL.1.1.2 hL.1.1.1
@@ -197,7 +154,7 @@ theorem toCheckedCursorRuntimeObligations (c : FullCursorReplayCertificate) (dis
     (hCorr : SourceCorrespondence dispatch c.lowerReplay.monoProg c.lowerReplay.rodata)
     {x : Input} {s : SvmState} (hIn : CursorRuntimeInput c x s)
     (hSrc : CursorSourceObligations c.cursorBundle c.lowerReplay.ctx (abiObservationInput x)) :
-    CheckedCursorRuntimeObligations c.toCheckedArtifact dispatch (lowerPrivate c.cursorBundle.frame) x s :=
+    CheckedCursorRuntimeObligations c.toCheckedArtifact dispatch (lowerPrivate c.lowerReplay.ctx) x s :=
   checkedCursorRuntimeObligations_of_replay rfl hCorr
     (c.toCursorObligations (x := abiObservationInput x) hIn.spEq hSrc)
     (c.toRuntimeAdmissibility hIn) hIn.contract.inputRep
@@ -216,9 +173,9 @@ def StrictCursorDischargeSpec (c : FullCursorReplayCertificate) (progId : Pubkey
       SolanaM.runEntry (dispatch x.ptr) s = (rc, post) →
       RuntimeAdmissibility c.optReplay.optProg c.machineReplay.entryReplay.fc
         (c.machineReplay.helperReplays.map (·.fc)) x ∧
-      CursorObligations (lowerPrivate c.cursorBundle.frame) c.lowerReplay.ctx (abiObservationInput x) ∧
+      CursorObligations (lowerPrivate c.lowerReplay.ctx) c.lowerReplay.ctx (abiObservationInput x) ∧
       (SourceCorrespondence dispatch c.lowerReplay.monoProg c.lowerReplay.rodata →
-        CheckedCursorRuntimeObligations art dispatch (lowerPrivate c.cursorBundle.frame) x s) ∧
+        CheckedCursorRuntimeObligations art dispatch (lowerPrivate c.lowerReplay.ctx) x s) ∧
       ∃ z, MachineHalts c.machineReplay.whole c.optReplay.optProg.rodata x z ∧
         z.retCode = rc ∧ observeHost z.finalHost = observeHost post.toMeta ∧
         (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = post.mem addr) ∧
@@ -241,7 +198,7 @@ theorem fullCursorReplay_to_checkedArtifact (c : FullCursorReplayCertificate) (p
   let xa := abiObservationInput x
   have hContractAbi := runtimeInputContract_abiObservation hIn.contract
   obtain ⟨y, hy, hrep⟩ := hSource xa s hContractAbi.inputRep hContractAbi rc post hr
-  have hl := c.lowerReplay.cursor_sound_checked (lowerPrivate c.cursorBundle.frame) xa
+  have hl := c.lowerReplay.cursor_sound_checked (lowerPrivate c.lowerReplay.ctx) xa
     hObs.scratch hObs.access (fun st hst => c.hRegFacts ▸ hObs.frontier st hst) hObs.clock
   obtain ⟨z, hz, hobs⟩ := compose_validated_lower_and_machine_cursor_obs (spillPriv := fun _ => x.privateRegion) hl
     (c.hOptLink ▸ c.optReplay.validate) (c.hMachLink ▸ c.machineReplay.validateMachineProgram)
@@ -250,7 +207,7 @@ theorem fullCursorReplay_to_checkedArtifact (c : FullCursorReplayCertificate) (p
     rwa [show c.machineReplay.whole = certifiedInsns c.optReplay.optProg c.machineReplay.entryReplay.fc
       (c.machineReplay.helperReplays.map (·.fc)) from c.hMachLink ▸ c.machineReplay.hWhole]
   have hsep : ∀ addr, ¬ xa.privateRegion addr →
-      ¬ CombinedPrivate (lowerPrivate c.cursorBundle.frame) (fun _ => x.privateRegion) xa addr :=
+      ¬ CombinedPrivate (lowerPrivate c.lowerReplay.ctx) (fun _ => x.privateRegion) xa addr :=
     fun addr hv hp => hp.elim (fun h => hv (Or.inl (hObs.privSub addr h).1.2)) (fun h => hv (Or.inr h))
   have hout : CursorObsEq xa ⟨rc, post.mem, post.toMeta⟩ z :=
     (ObsEq.cursor ⟨hrep.1.symm, hrep.2.1.symm, MemAgreeOutside.symm hrep.2.2⟩).trans
@@ -336,7 +293,7 @@ def cursorWitnessShaChunk : SHA256Chunk :=
     Verify.sha256CompressBlocks _ (Verify.sha256Pad cursorWitnessElf.data.toList) Verify.sha256InitState,
     sha256Pad_length _, rfl⟩
 def cursorWitnessBundle : CursorReplayBundle :=
-  ⟨⟨0, 128, 0, []⟩, ⟨#[⟨0, none⟩, ⟨-8, none⟩, ⟨-8, none⟩]⟩, ⟨-56, -96, 40, 112⟩, ⟨[], [], []⟩⟩
+  ⟨⟨0, 128, 0, []⟩, ⟨#[⟨0, none⟩, ⟨-8, none⟩, ⟨-8, none⟩]⟩, ⟨-56, -96, 40, 112⟩, ⟨[], [], [], [], []⟩⟩
 /-- Complete kernel-checked `FullCursorReplayCertificate` for `allocOkEntry` (`stackAllocBytes = 16`). -/
 def witnessFullCursorCert : FullCursorReplayCertificate :=
   let dig := ByteArray.mk (Verify.sha256StateToBytes cursorWitnessShaChunk.finalState).toArray
@@ -345,8 +302,8 @@ def witnessFullCursorCert : FullCursorReplayCertificate :=
    cursorWitness_readback, dig, ⟨cursorWitnessShaChunk, rfl, rfl, rfl⟩, cursorWitnessElf.size,
    CertificateSHA256.toHex dig, rfl, rfl, cursorWitnessBundle, by decide +kernel, by decide, by decide,
    ⟨0x200000000, ⟨0x200001000, [(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .const 0⟩⟩, []⟩,
-   by decide, by decide, 0, rfl, rfl, fun _ _ => noSyscalls_preservesRodata (by decide),
-   fun x _ _ => noSyscalls_hostContract_priv _ (by decide) x⟩
+   by decide, by decide, 0, rfl, rfl, fun x _ _ _ _ => noSyscalls_preservesRodata (by decide),
+   fun x _ _ _ _ _ => noSyscalls_hostContract_priv _ (by decide) x⟩
 /-- Non-vacuous master discharge of `fullCursorReplay_to_checkedArtifact` (zero premises). -/
 theorem witness_cursor_strict_discharge (progId : Pubkey) :
     StrictCursorDischargeSpec witnessFullCursorCert progId allocOkEntry :=
@@ -422,7 +379,7 @@ theorem witness_cursor_concrete_tx_halts (progId : Pubkey) :
     let post := { s with stackSp := s.stackSp - sourceAlign8 8 }
     ∃ (a : LoadedArtifact) (z : Output),
       CheckedCursorRuntimeObligations witnessFullCursorCert.toCheckedArtifact allocOkEntry
-        (lowerPrivate cursorWitnessBundle.frame) x s ∧
+        (lowerPrivate cursorWitnessLowerReplay.ctx) x s ∧
       a.elfBytes = cursorWitnessElf ∧ ArtifactBinding a cursorWitnessInsns ByteArray.empty ∧
       MachineHalts cursorWitnessInsns ByteArray.empty x z ∧ z.retCode = 0 ∧
       observeHost z.finalHost = observeHost post.toMeta ∧

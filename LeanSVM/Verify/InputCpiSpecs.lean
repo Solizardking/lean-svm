@@ -1220,7 +1220,7 @@ theorem WritesWithin.cpiWriteAccountInfo (infoPtr : Ptr) (acc : AccountView)
 
 /-! #### Shared SPL Token v1 Transfer Core (`splTransferStep` — unified for Op 3 & Op 12!) -/
 
-private theorem isSplTokenV1Inv_flags {mem : UInt64 → UInt8} {inv : CpiInvocation}
+theorem isSplTokenV1Inv_flags {mem : UInt64 → UInt8} {inv : CpiInvocation}
     (hProg : isSplTokenV1Inv mem inv) :
     ((memReadU64 mem inv.progKeyPtr ||| memReadU64 mem (inv.progKeyPtr + 8) |||
       memReadU64 mem (inv.progKeyPtr + 16) ||| memReadU64 mem (inv.progKeyPtr + 24)) == 0) = false ∧

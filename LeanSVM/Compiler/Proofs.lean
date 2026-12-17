@@ -3478,7 +3478,7 @@ theorem emitParallelLocMoves_regSwap_sound (a b : Reg) (st : MachState)
       simp [Array.eraseIdx!, haa]
     rw [emitParallelLocMovesLoop, hne1]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind1]
+    rw [readyMoveIdx, hfind1]
     dsimp only
     rw [h0_1]
     dsimp only
@@ -3495,7 +3495,7 @@ theorem emitParallelLocMoves_regSwap_sound (a b : Reg) (st : MachState)
       simp [Array.eraseIdx!]
     rw [emitParallelLocMovesLoop, hne2]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind2]
+    rw [readyMoveIdx, hfind2]
     dsimp only
     rw [h0_2, herase2]
     change emitParallelLocMovesLoop 22 #[] Reg.r0 Reg.r5
@@ -3637,7 +3637,8 @@ theorem emitParallelLocMoves_stackSwap_sound (s1 s2 : Int16) (st : MachState)
         #[(Loc.stack s2, Loc.reg Reg.r0)] := by
       simp [Array.eraseIdx!, h11]
     rw [emitParallelLocMovesLoop, hne1]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind1]; dsimp only
+    rw [readyMoveIdx, hfind1]
+    dsimp only
     change emitParallelLocMovesLoop 23
         (((#[(Loc.stack s1, Loc.stack s2), (Loc.stack s2, Loc.stack s1)]).eraseIdx! 0).map
           (fun p => if (p.2 == Loc.stack s1) = true then (p.1, Loc.reg Reg.r0) else p))
@@ -3650,7 +3651,8 @@ theorem emitParallelLocMoves_stackSwap_sound (s1 s2 : Int16) (st : MachState)
         (fun m => !(#[(Loc.stack s2, Loc.reg Reg.r0)]).any (fun p => p.2 == m.1)) = some 0 := by
       simp [Array.findIdx?, Array.findIdx?.loop, Array.any, Array.anyM, Array.anyM.loop, h0s2]
     rw [emitParallelLocMovesLoop, hne2]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hfind2]; dsimp only
+    rw [readyMoveIdx, hfind2]
+    dsimp only
     have herase2 : (#[(Loc.stack s2, Loc.reg Reg.r0)]).eraseIdx! 0 = #[] := by simp [Array.eraseIdx!]
     rw [herase2]
     change emitParallelLocMovesLoop 22 #[] Reg.r0 Reg.r5
@@ -5069,6 +5071,188 @@ theorem removeDeadHelpers_sound (prog : Program) :
     rw [Array.toList_filter]
     exact List.mem_filter.mpr ⟨hm, List.contains_iff_mem.mpr (expandReachableLabels_complete prog h.labelPrefix hreach)⟩
 
+private theorem addUniqueLabels_mem (acc xs : List String) :
+    ∀ y, y ∈ addUniqueLabels acc xs → y ∈ acc ∨ y ∈ xs := by
+  induction xs generalizing acc with
+  | nil => exact fun _ h => .inl h
+  | cons x tl ih =>
+    intro y hy
+    unfold addUniqueLabels at hy
+    rw [List.foldl_cons] at hy
+    rcases ih _ y hy with h | h
+    · split at h
+      · exact .inl h
+      · rcases List.mem_cons.mp h with h | h
+        · exact .inr (h ▸ List.mem_cons_self)
+        · exact .inl h
+    · exact .inr (List.mem_cons_of_mem x h)
+
+/-- Every label collected by `expandReachableLabels` from reachable labels is reachable. -/
+private theorem expandReachableLabels_sound (prog : Program) (fuel : Nat) (acc : List String)
+    (hacc : ∀ y, y ∈ acc → CallReachable prog y) :
+    ∀ y, y ∈ expandReachableLabels prog.helpers.toList fuel acc → CallReachable prog y := by
+  induction fuel generalizing acc with
+  | zero => exact hacc
+  | succ fuel ih =>
+    unfold expandReachableLabels
+    dsimp only
+    split
+    · exact hacc
+    · refine ih _ ?_
+      have hstep : ∀ (hs : List Func) (a : List String), (∀ h, h ∈ hs → h ∈ prog.helpers.toList) →
+          (∀ y, y ∈ a → CallReachable prog y) →
+          ∀ y, y ∈ hs.foldl (fun a h =>
+            if a.contains h.labelPrefix then addUniqueLabels a h.calledLabels else a) a →
+            CallReachable prog y := by
+        intro hs
+        induction hs with
+        | nil => exact fun _ _ ha => ha
+        | cons h tl ihs =>
+          intro a hsub ha
+          rw [List.foldl_cons]
+          refine ihs _ (fun x hx => hsub x (List.mem_cons_of_mem h hx)) ?_
+          split
+          · rename_i hc
+            intro y hy
+            rcases addUniqueLabels_mem a h.calledLabels y hy with hy | hy
+            · exact ha y hy
+            · exact .step h y (hsub h List.mem_cons_self) (ha _ (List.contains_iff_mem.mp hc)) hy
+          · exact ha
+      exact hstep _ acc (fun _ h => h) hacc
+
+private theorem helperCallees_foldl (hs : List Func) (m : Std.HashMap String (List String))
+    (l : String) :
+    (l ∈ hs.foldl (fun m h => m.insert h.labelPrefix (h.calledLabels ++ m.getD h.labelPrefix [])) m ↔
+      l ∈ m ∨ ∃ h ∈ hs, h.labelPrefix = l) ∧
+    ∀ c, c ∈ (hs.foldl (fun m h =>
+        m.insert h.labelPrefix (h.calledLabels ++ m.getD h.labelPrefix [])) m).getD l [] ↔
+      c ∈ m.getD l [] ∨ ∃ h ∈ hs, h.labelPrefix = l ∧ c ∈ h.calledLabels := by
+  induction hs generalizing m with
+  | nil => simp
+  | cons h tl ih =>
+    rw [List.foldl_cons]
+    refine ⟨?_, fun c => ?_⟩
+    · rw [(ih _).1, Std.HashMap.mem_insert]
+      simp only [beq_iff_eq, List.mem_cons, exists_eq_or_imp, or_assoc, or_left_comm]
+    · rw [(ih _).2, Std.HashMap.getD_insert]
+      by_cases hl : h.labelPrefix = l
+      · simp only [hl, beq_self_eq_true, ↓reduceIte, List.mem_append, List.mem_cons, exists_eq_or_imp,
+          true_and, or_assoc, or_comm]
+      · simp only [hl, beq_iff_eq, ↓reduceIte, List.mem_cons, exists_eq_or_imp, false_and, false_or]
+
+/-- What `eraseReachable` leaves is a sub-map that contains no worklist label and no callee of
+    an erased label. -/
+private theorem eraseReachable_closed (callees : Std.HashMap String (List String))
+    (work : List String) :
+    (∀ l, l ∈ eraseReachable callees work → l ∈ callees) ∧
+    (∀ l, l ∈ work → ¬l ∈ eraseReachable callees work) ∧
+    ∀ l next, callees[l]? = some next → ¬l ∈ eraseReachable callees work →
+      ∀ c, c ∈ next → ¬c ∈ eraseReachable callees work := by
+  induction callees, work using eraseReachable.induct with
+  | case1 callees =>
+    rw [eraseReachable]
+    refine ⟨fun _ h => h, fun _ h => (nomatch h), fun l next hl hn => ?_⟩
+    exact absurd (Std.HashMap.mem_iff_isSome_getElem?.mpr (hl ▸ rfl)) hn
+  | case2 callees lbl work hmem next ih =>
+    rw [eraseReachable, dite_eq_left hmem]
+    have hlbl : ¬lbl ∈ eraseReachable (callees.erase lbl) (next ++ work) := fun h =>
+      absurd (Std.HashMap.mem_erase.mp (ih.1 _ h)).1 (by simp)
+    refine ⟨fun l hl => (Std.HashMap.mem_erase.mp (ih.1 l hl)).2, fun l hl => ?_,
+      fun l nx hl hn c hc => ?_⟩
+    · rcases List.mem_cons.mp hl with hl | hl
+      · subst hl
+        exact hlbl
+      · exact ih.2.1 l (List.mem_append_right _ hl)
+    · by_cases heq : lbl = l
+      · subst heq
+        rw [Std.HashMap.getElem?_eq_some_getElem hmem] at hl
+        cases hl
+        exact ih.2.1 c (List.mem_append_left _ hc)
+      · refine ih.2.2 l nx ?_ hn c hc
+        simpa only [Std.HashMap.getElem?_erase, beq_eq_false_iff_ne.mpr heq, Bool.false_eq_true,
+          ↓reduceIte] using hl
+  | case3 callees lbl work hmem ih =>
+    rw [eraseReachable, dite_eq_right hmem]
+    refine ⟨ih.1, fun l hl => ?_, ih.2.2⟩
+    rcases List.mem_cons.mp hl with hl | hl
+    · exact hl ▸ fun h => hmem (ih.1 _ h)
+    · exact ih.2.1 l hl
+
+/-- Every label `eraseReachable` erases satisfies any property that holds on the worklist and is
+    closed under `callees`. -/
+private theorem eraseReachable_sound (P : String → Prop)
+    (callees : Std.HashMap String (List String)) (work : List String)
+    (hwork : ∀ l, l ∈ work → P l)
+    (hstep : ∀ l next, P l → callees[l]? = some next → ∀ c, c ∈ next → P c) :
+    ∀ l, l ∈ callees → ¬l ∈ eraseReachable callees work → P l := by
+  induction callees, work using eraseReachable.induct with
+  | case1 callees =>
+    rw [eraseReachable]
+    exact fun l h hn => absurd h hn
+  | case2 callees lbl work hmem next ih =>
+    rw [eraseReachable, dite_eq_left hmem]
+    intro l hl hn
+    by_cases heq : lbl = l
+    · exact heq ▸ hwork lbl List.mem_cons_self
+    · refine ih (fun x hx => ?_) (fun x nx hx hxs => ?_) l
+        (Std.HashMap.mem_erase.mpr ⟨beq_eq_false_iff_ne.mpr heq, hl⟩) hn
+      · rcases List.mem_append.mp hx with hx | hx
+        · exact hstep lbl _ (hwork lbl List.mem_cons_self)
+            (Std.HashMap.getElem?_eq_some_getElem hmem) x hx
+        · exact hwork x (List.mem_cons_of_mem _ hx)
+      · rw [Std.HashMap.getElem?_erase] at hxs
+        split at hxs
+        · cases hxs
+        · exact hstep x nx hx hxs
+  | case3 callees lbl work hmem ih =>
+    rw [eraseReachable, dite_eq_right hmem]
+    exact ih (fun l hl => hwork l (List.mem_cons_of_mem _ hl)) hstep
+
+/-- Compiled code runs the worklist form. `removeDeadHelpers` and its theorems are unchanged. -/
+@[csimp] theorem removeDeadHelpers_eq_fast : @removeDeadHelpers = @removeDeadHelpersFast := by
+  funext prog
+  unfold removeDeadHelpers removeDeadHelpersFast
+  dsimp only
+  congr 1
+  apply Array.toList_inj.mp
+  rw [Array.toList_filter, Array.toList_filter]
+  refine List.filter_congr fun h hh => ?_
+  have hfold := fun l => helperCallees_foldl prog.helpers.toList {} l
+  simp only [Array.foldl_toList, Std.HashMap.not_mem_empty, Std.HashMap.getD_empty, List.not_mem_nil,
+    false_or] at hfold
+  change ∀ l, (l ∈ helperCallees prog.helpers ↔ _) ∧
+    ∀ c, c ∈ (helperCallees prog.helpers).getD l [] ↔ _ at hfold
+  have hclosed := eraseReachable_closed (helperCallees prog.helpers) prog.entry.calledLabels
+  have hmem : h.labelPrefix ∈ helperCallees prog.helpers := (hfold _).1.mpr ⟨h, hh, rfl⟩
+  have hiff : ¬h.labelPrefix ∈ eraseReachable (helperCallees prog.helpers) prog.entry.calledLabels ↔
+      CallReachable prog h.labelPrefix := by
+    constructor
+    · refine eraseReachable_sound (CallReachable prog) _ _ (fun l hl => .direct l hl)
+        (fun l next hl hnext c hc => ?_) _ hmem
+      have hc' : c ∈ (helperCallees prog.helpers).getD l [] := by
+        rwa [Std.HashMap.getD_eq_getD_getElem?, hnext]
+      rcases ((hfold l).2 c).mp hc' with ⟨hf, hfm, rfl, hcall⟩
+      exact .step hf c hfm hl hcall
+    · generalize h.labelPrefix = lbl
+      intro hreach
+      induction hreach with
+      | direct l hl => exact hclosed.2.1 l hl
+      | step hf l hfm _ hcall ih =>
+        have hin : hf.labelPrefix ∈ helperCallees prog.helpers := (hfold _).1.mpr ⟨hf, hfm, rfl⟩
+        refine hclosed.2.2 _ _ (Std.HashMap.getElem?_eq_some_getElem hin) ih l ?_
+        have hl := ((hfold hf.labelPrefix).2 l).mpr ⟨hf, hfm, rfl, hcall⟩
+        rwa [Std.HashMap.getD_eq_getD_getElem?, Std.HashMap.getElem?_eq_some_getElem hin] at hl
+  have hspec : (expandReachableLabels prog.helpers.toList prog.helpers.toList.length
+      (addUniqueLabels [] prog.entry.calledLabels)).contains h.labelPrefix = true ↔
+      CallReachable prog h.labelPrefix := by
+    rw [List.contains_iff_mem]
+    refine ⟨expandReachableLabels_sound prog _ _ (fun y hy => ?_) _,
+      expandReachableLabels_complete prog _⟩
+    rcases addUniqueLabels_mem [] _ y hy with hy | hy
+    · exact nomatch hy
+    · exact .direct y hy
+  rw [Bool.eq_iff_iff, hspec, ← hiff, Bool.not_eq_true', Std.HashMap.contains_eq_false_iff_not_mem]
+
 /-! ## 14. sBPF v3 Opcode Soundness, Div/Mod Trap Safety & Certified Translation Validation -/
 
 /-- All distinct sBPF v3 opcode encodings emitted by `ISA.assemble` (SIMD-0178 + SIMD-0189 + SIMD-0377),
@@ -5333,7 +5517,7 @@ theorem checkProgramCFG_sound (prog : Program) (h : checkProgramCFG prog = true)
         (∀ s ∈ blk.stmts.toList, stmtImmWellFormed s = true) ∧
         (∀ e ∈ blk.term.edges, ∃ tb, findBlock? f.blocks.toList e.1 = some tb ∧ e.2.size = tb.params.size)) := by
     intro f hf
-    unfold checkBlocksCFG at hf
+    unfold checkBlocksCFG checkBlocksCFGWith at hf
     simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hf
     rcases hf with ⟨⟨⟨⟨hpsz, _⟩, _⟩, hblk0⟩, hall⟩
     refine ⟨hpsz, hblk0, fun blk hblk => ?_⟩
@@ -5442,7 +5626,7 @@ theorem checkAllocCert_bridges_emitStmt_binOp (f : Func) (alloc : AllocResult)
       (∀ u ∈ liveAfter, u ≠ dst →
         vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
         readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) := by
-  unfold checkAllocCert at hcert
+  unfold checkAllocCert checkAllocCertWith at hcert
   dsimp only at hcert
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
   have hblkOk := hcert.2 blk hblk
@@ -5536,7 +5720,7 @@ theorem checkAllocCert_stack_frame_sound (f : Func) (alloc : AllocResult)
           off.toInt ≤ -(alignedBaseStack f.stackAllocBytes : Int) - 8 ∧
           -(alloc.totalStackBytes : Int) ≤ off.toInt ∧
           off.toInt % 8 = 0) := by
-  unfold checkAllocCert at hcert
+  unfold checkAllocCert checkAllocCertWith at hcert
   dsimp only at hcert
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
   refine ⟨hcert.1.1.1.1.1.1.1, hcert.1.1.1.1.1.1.2, ?_⟩
@@ -6223,7 +6407,7 @@ private theorem checkAllocCert_extract_stmt (f : Func) (alloc : AllocResult)
         vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true) ∧
       (∀ d, stmt.defReg? = some d → ∀ u ∈ liveAfter, u ≠ d →
         locsConflict (getLoc alloc d) (getLoc alloc u) = false) := by
-  unfold checkAllocCert at hcert; dsimp only at hcert
+  unfold checkAllocCert checkAllocCertWith at hcert; dsimp only at hcert
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
   have hstmtsOk := (hcert.2 blk hblk).2
   cases hbw : checkStmtsBackward (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc

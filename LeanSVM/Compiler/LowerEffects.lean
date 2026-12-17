@@ -256,7 +256,7 @@ private theorem memset_loop (region : UInt64 → Prop) (dst val len : UInt64)
 /-- Memset writes identical bytes on both sides and never reads private memory. -/
 theorem respects_memset (region : UInt64 → Prop) : Respects region "sol_memset_" := by
   intro t m₁ m₂ h rv m₁' h' hm hc
-  simp only [solanaSyscallSem, sysMemset] at hc ⊢
+  simp only [solanaSyscallSem, sysMemset_eq_loop] at hc ⊢
   by_cases hg : (t.1 == 0 && t.2.2.1 != 0) = true
   · simp [hg] at hc
   · simp only [hg, Bool.false_eq_true, ite_false] at hc ⊢
@@ -342,11 +342,15 @@ theorem concrete_related : StateRel memsetCtx memsetNode [] concreteInput concre
     rcases hp with rfl | rfl | rfl
     all_goals exact ⟨_, rfl, rfl⟩
 
+/-- The one-byte `sysMemset` overlay of the concrete run, as the byte written at address 16. -/
+private theorem concrete_fill : memFillBytes (fun _ => 0) 16 7 1 = fun a => if a == 16 then 7 else 0 :=
+  congrArg (fun r => match r with | .ok _ s | .err _ s => s.mem) (sysMemset_eq_loop 16 7 1 { mem := fun _ => 0 })
+
 theorem concrete_runs :
     MonoStep memsetCtx.source memsetCtx.rodata concreteSource
       (.running (.ret 4) (concreteEnv.bind 4 (.scalar 0)) []
         ⟨fun a => if a == 16 then 7 else 0, {}, 0⟩) :=
-  .letVal rfl
+  .letVal (concrete_fill ▸ rfl)
 
 /-- Applying the universal simulation to an inhabited relation and an actual successful syscall. -/
 theorem concrete_simulated :
@@ -381,6 +385,7 @@ theorem reachable_memset_checked : checkMonoProgram reachableMemset = true := by
 
 theorem reachable_memset_source_halts :
     MonoHalts reachableMemset [] concreteInput concreteOutput := by
+  rw [show concreteOutput = ⟨0, memFillBytes (fun _ => 0) 16 7 1, {}⟩ from concrete_fill ▸ rfl]
   refine .step (.letVal rfl) ?_
   refine .step (.letVal rfl) ?_
   refine .step (.letVal rfl) ?_
@@ -392,7 +397,7 @@ theorem reachable_memset_ir_halts : IRHalts reachableMemsetIR concreteInput conc
   simp [reachableMemsetIR, concreteInput, concreteState, concreteOutput,
     evalIRProgBlocks, evalIRProgBlocks.evalIRProgStmts, evalIRStmt, evalIRTerm,
     initFuncIRState, findBlock?, bindParallelVals, IRState.setVReg, evalCallArgs,
-    solanaSyscallSem, sysMemset, sysMemset.loop, SvmState.writeU8,
+    solanaSyscallSem, sysMemset_eq_loop, sysMemset.loop, SvmState.writeU8,
     SvmState.ofMemMeta, SvmState.toMeta]
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerEffects."

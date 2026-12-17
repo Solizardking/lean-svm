@@ -306,13 +306,6 @@ end SingleObligationLifts
 
 section TwoProg
 variable {C : Type} {CoreStep ModStep ExtStep : C → C → Prop} {Inv : C → Prop}
-theorem star_single {R : C → C → Prop} {a b : C} (h : R a b) : Star R a b :=
-  Star.snoc (Star.refl a) h
-theorem star_trans {R : C → C → Prop} {a b c : C} (h1 : Star R a b) (h2 : Star R b c) :
-    Star R a c := by
-  induction h2 with
-  | refl => exact h1
-  | snoc _ hStep ih => exact Star.snoc ih hStep
 theorem twoProgStep_preserves (hCore : ∀ c1 c2, CoreStep c1 c2 → Inv c1 → Inv c2)
     (hMod : ∀ c1 c2, ModStep c1 c2 → Inv c1 → Inv c2)
     (hExt : ∀ c1 c2, ExtStep c1 c2 → Inv c1 → Inv c2)

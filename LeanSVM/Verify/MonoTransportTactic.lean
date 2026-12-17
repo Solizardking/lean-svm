@@ -12,6 +12,7 @@
 -/
 import LeanSVM.Verify.SeparationFrameTactic
 import LeanSVM.Verify.ProgramTrace
+import LeanSVM.Verify.MetaTacticCore
 
 set_option autoImplicit false
 
@@ -228,6 +229,7 @@ end TransportCombinators
 
 section Tactics
 open Lean Elab Tactic Meta
+open LeanSVM.Verify.MetaTacticCore
 
 private partial def resolveEnv (env : Array Expr) : Expr → Expr
   | .mdata _ e => resolveEnv env e
@@ -512,15 +514,24 @@ private partial def runMonoConj : TacticM Bool := tryWithBacktrack do
   let mut go := true
   while go && !(← getGoals).isEmpty do
     go := false
-    if let .letE _ ty _ _ _ := (← instantiateMVars (← getMainTarget)).consumeMData then
-      if ← isProp ty then replaceMainGoal [(← (← getMainGoal).intro1).2]
-      else evalTactic (← `(tactic| dsimp only))
-      go := true
+    if let .letE _ ty v b _ := (← instantiateMVars (← getMainTarget)).consumeMData then
+      let g ← getMainGoal
+      if ← isProp ty then
+        replaceMainGoal [(← g.intro1).2]
+        go := true
+      else if b.consumeMData.isLet then
+        replaceMainGoal [← g.replaceTargetDefEq (b.instantiate1 v).headBeta]
+        go := true
+      else
+        match ← dsimpTargetOnly? g with
+        | none => replaceMainGoal []
+        | some g' =>
+          replaceMainGoal [g']
+          go := g' != g
   if (← getGoals).isEmpty then return true
   let tgt := (← instantiateMVars (← getMainTarget)).consumeMData
   if tgt.isAppOfArity ``And 2 then
-    evalTactic (← `(tactic| constructor))
-    for g in ← getGoals do
+    for g in ← applyConstR (← getMainGoal) ``And.intro do
       setGoals [g]
       unless ← runMonoConj do return false
     setGoals []
@@ -584,6 +595,21 @@ example (_s1 _s2 : String) (hEq : _s1 = _s2) (a b c : Nat) (h1 : a ≤ b) (h2 : 
   · svm_mono_bfs
   · guard_target = _s1 = _s2
     exact hEq
+
+example {S : Type} (R : S → S → Prop) [TracePreorder R] (s0 s1 s2 : S)
+    (h01 : R s0 s1) (h12 : R s1 s2) :
+    let pair := (s0, s2)
+    let pick := true
+    (match pick with | true => R pair.1 pair.2 | false => R pair.2 pair.1) ∧
+      (let f := fun p : S × S => p.1
+       R (f pair) pair.2) := by
+  svm_mono_bfs
+
+example (a b c : Nat) (hab : a < b) (hbc : b ≤ c) :
+    let x := a
+    have _hle : x ≤ b := Nat.le_of_lt hab
+    x ≤ c := by
+  svm_mono_bfs
 
 end SelfTest
 

@@ -394,13 +394,14 @@ private def auditAxioms (env : Environment) (root : Name) (clean : Std.HashSet N
   let clean := if disallowed.isEmpty then visited.fold (fun acc c => acc.insert c) clean else clean
   return (disallowed, clean)
 
-/-- Audit all prefixes with one environment fold and one shared clean dependency cache.
-    Prefix order, overlapping prefixes, private user names, and diagnostics follow `auditNamespace`. -/
-def auditNamespaces (prefixes : List String) (allowEmpty : Bool := false) : MetaM Unit := do
+/-- Audit all prefixes with one constant fold and one shared clean dependency cache: over the current
+    module's own constants (`env.constants.map₂`) when `localOnly`, else over the whole environment. -/
+private def auditPrefixes (localOnly : Bool) (prefixes : List String) (allowEmpty : Bool) : MetaM Unit := do
   let env := (← getEnv).setExporting false
   let prefixes := prefixes.toArray
-  let buckets := env.constants.fold
-    (init := Array.replicate prefixes.size (#[] : Array (Name × Name × Expr))) fun buckets n info => Id.run do
+  let init := Array.replicate prefixes.size (#[] : Array (Name × Name × Expr))
+  let step : Array (Array (Name × Name × Expr)) → Name → ConstantInfo → Array (Array (Name × Name × Expr)) :=
+    fun buckets n info => Id.run do
       let .thmInfo val := info | return buckets
       let userName := (Lean.privateToUserName? n).getD n
       let userString := userName.toString
@@ -409,6 +410,7 @@ def auditNamespaces (prefixes : List String) (allowEmpty : Bool := false) : Meta
         if userString.startsWith prefixes[i]! then
           buckets := buckets.modify i (·.push (n, userName, val.type))
       return buckets
+  let buckets := if localOnly then env.constants.map₂.foldl step init else env.constants.fold step init
   let mut clean : Std.HashSet Name := {}
   for i in [:prefixes.size] do
     let nsPrefix := prefixes[i]!
@@ -432,6 +434,17 @@ def auditNamespaces (prefixes : List String) (allowEmpty : Bool := false) : Meta
       throwError ("Statement hygiene / axiom audit FAILED:\n" ++ String.intercalate "\n" issues.toList)
     IO.println (s!"[Hygiene & Axiom Audit PASSED] {checked} theorems under `{nsPrefix}`: " ++
       "0 unconstrained existentials, strictly [propext, Classical.choice, Quot.sound].")
+
+/-- Audit all prefixes with one environment fold and one shared clean dependency cache.
+    Prefix order, overlapping prefixes, private user names, and diagnostics follow `auditNamespace`. -/
+def auditNamespaces (prefixes : List String) (allowEmpty : Bool := false) : MetaM Unit :=
+  auditPrefixes false prefixes allowEmpty
+
+/-- `auditNamespace` restricted to theorems declared in the current module: folds only the module-local
+    constants, never the imported environment. Theorems under `nsPrefix` from imported modules are NOT
+    audited, so use `auditNamespace` for prefixes that span modules. -/
+def auditCurrentModule (nsPrefix : String) (allowEmpty : Bool := false) : MetaM Unit :=
+  auditPrefixes true [nsPrefix] allowEmpty
 
 /-- Audit every `thmInfo` constant (public AND private) whose user name starts with `nsPrefix`
     for vacuous/unused existentials AND non-standard axioms (outside the three standard axioms).
@@ -798,20 +811,25 @@ private def expectAccepted (label : String) (stx : Syntax) : TermElabM Unit := d
     synthesizeSyntheticMVarsNoPostponing
     addTheorem (base ++ `Unconstrained.witness)
       (← instantiateMVars existsType) (← instantiateMVars existsValue)
-    let expectFailure (nsPrefix detail : String) : MetaM Unit := do
+    let expectFailure (audit : String → MetaM Unit) (nsPrefix detail : String) : MetaM Unit := do
       let failure ← try
-          auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Clean.", nsPrefix]
+          audit nsPrefix
           pure none
         catch e => pure (some (← e.toMessageData.toString))
-      let some message := failure | throwError "auditNamespaces accepted {nsPrefix}"
+      let some message := failure | throwError "audit accepted {nsPrefix}"
       unless (message.splitOn detail).length > 1 do
-        throwError "auditNamespaces: expected {detail}, got {message}"
-    expectFailure "LeanSVM.Verify.Hygiene.BatchTest.BadAxiom." "DISALLOWED AXIOMS [sorryAx]"
-    expectFailure "LeanSVM.Verify.Hygiene.BatchTest.Unconstrained." "UNCONSTRAINED existential"
-    expectFailure "LeanSVM.Verify.Hygiene.BatchTest.Empty." "0 theorems matched prefix"
+        throwError "audit of {nsPrefix}: expected {detail}, got {message}"
+    let batch (nsPrefix : String) := auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Clean.", nsPrefix]
+    expectFailure batch "LeanSVM.Verify.Hygiene.BatchTest.BadAxiom." "DISALLOWED AXIOMS [sorryAx]"
+    expectFailure batch "LeanSVM.Verify.Hygiene.BatchTest.Unconstrained." "UNCONSTRAINED existential"
+    expectFailure batch "LeanSVM.Verify.Hygiene.BatchTest.Empty." "0 theorems matched prefix"
     auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Clean.",
       "LeanSVM.Verify.Hygiene.BatchTest.Clean.first", "LeanSVM.Verify.Hygiene.BatchTest.Clean."]
     auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Empty."] (allowEmpty := true)
+    auditCurrentModule "LeanSVM.Verify.Hygiene.BatchTest.Clean."
+    expectFailure (auditCurrentModule ·) "LeanSVM.Verify.Hygiene.BatchTest.BadAxiom." "DISALLOWED AXIOMS [sorryAx]"
+    -- Imported theorems are never scanned, so an imported-only prefix must match nothing.
+    expectFailure (auditCurrentModule ·) "Nat.add_comm" "0 theorems matched prefix"
     let custom := base ++ `custom
     addDecl (.axiomDecl { name := custom, levelParams := [], type := eq, isUnsafe := false })
     let cycle := base ++ `Cycle

@@ -36,6 +36,8 @@ import LeanSVM.Compiler.SpillSafe
 import LeanSVM.Compiler.ProgramRefinement
 import LeanSVM.Compiler.OptimizeEndToEnd
 import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.ParGuard
+import LeanSVM.Compiler.ProgramCopy
 
 namespace LeanSVM.Compiler
 
@@ -146,22 +148,98 @@ private def firstFailingStepDiag (funcName : String) (trace : List (OptStep × O
       else go (idx + 1) rest
   go 0 trace
 
-/-- Compile a Lean 4 Solana entrypoint and enforce the full formally verified certificate chain:
-    1. `OptimizeProofs.certifyLoweredProg = true` (post-lowering IR/ABI well-formedness)
-    2. `OptimizeProofs.validateOptProgram = true` (whole-program SSA optimizer soundness)
-    3. `ProgramRefinement.validateProgramRefinement = true` (RegAlloc + CodeGen soundness)
-    4. ELF header, loadable segment, and `.text` check against an independent re-assembly of the
-       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning.
+/-- Stage 3 of `certifyLoweredProgram`: program CFG validation, per-function allocation validation
+    and whole-program refinement validation, returning the entry and helper certificates. -/
+def validateTranslation (entryName : Name) (optProg : Program) :
+    Except String (FuncCert × List FuncCert) := do
+  validateProgramCFG optProg
+  let entryCert := buildFuncCert optProg.entry
+  validateFuncAlloc optProg.entry entryCert.alloc
+  let helperCerts := optProg.helpers.toList.map buildFuncCert
+  for (hc, hf) in List.zip helperCerts optProg.helpers.toList do
+    validateFuncAlloc hf hc.alloc
+  if !validateProgramRefinement optProg entryCert helperCerts then
+    throw s!"[lean-svm] Whole-program refinement validation failed for {entryName} (validateProgramRefinement = false)"
+  return (entryCert, helperCerts)
 
-Strict mode discharges spill privacy through explicit runtime admissibility.
-Compatibility retains the conservative static pointer analysis. Both check the call graph. -/
-def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (checkSpills : Bool := true) :
+/-- Runtime form of `validateTranslation`: `validateProgramRefinement` already contains the CFG and
+    allocation checks, so on acceptance each runs once and the liveness certificates are computed
+    once. Only a rejected program replays the staged checks to report the exact diagnostic. -/
+def validateTranslationFast (entryName : Name) (optProg : Program) :
+    Except String (FuncCert × List FuncCert) :=
+  let entryCert := buildFuncCert optProg.entry
+  let helperCerts := optProg.helpers.toList.map buildFuncCert
+  if validateProgramRefinement optProg entryCert helperCerts then .ok (entryCert, helperCerts)
+  else validateTranslation entryName optProg
+
+/-- A function accepted by `validateFuncRefinementFull` under its own `buildFuncCert` passes
+    `validateFuncAlloc`. -/
+private theorem validateFuncAlloc_of_full (helpers : List Func) (f : Func)
+    (h : validateFuncRefinementFull helpers f (buildFuncCert f).alloc (buildFuncCert f).inCert
+      (buildFuncCert f).outCert = true) :
+    validateFuncAlloc f (buildFuncCert f).alloc = .ok () := by
+  unfold validateFuncRefinementFull validateFuncRefinementFullWith at h
+  simp only [Bool.and_eq_true] at h
+  have hAlloc : checkAllocCert f (buildFuncCert f).alloc (buildFuncCert f).inCert
+      (buildFuncCert f).outCert = true := h.1.1.1.1.2
+  unfold validateFuncAlloc
+  exact ite_eq_left hAlloc
+
+/-- The helper allocation loop of `validateTranslation` succeeds on helpers accepted by
+    `validateFuncRefinementFull`. -/
+private theorem helperAllocs_ok (helpers hs : List Func)
+    (h : ((hs.map buildFuncCert).zip hs).all (fun (hc, hf) =>
+      validateFuncRefinementFull helpers hf hc.alloc hc.inCert hc.outCert) = true) :
+    (forIn ((hs.map buildFuncCert).zip hs) PUnit.unit fun x _ => do
+      validateFuncAlloc x.snd x.fst.alloc
+      pure (ForInStep.yield PUnit.unit) : Except String PUnit) = .ok PUnit.unit := by
+  induction hs with
+  | nil => rfl
+  | cons hf tl ih =>
+    simp only [List.map_cons, List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at h
+    simp only [List.map_cons, List.zip_cons_cons, List.forIn_cons,
+      validateFuncAlloc_of_full helpers hf h.1]
+    exact ih h.2
+
+@[csimp] theorem validateTranslation_eq_fast : @validateTranslation = @validateTranslationFast := by
+  funext entryName optProg
+  unfold validateTranslationFast
+  dsimp only
+  split
+  · rename_i hRef
+    have hParts := hRef
+    unfold validateProgramRefinement at hParts
+    simp only [Bool.and_eq_true] at hParts
+    have hCfg : validateProgramCFG optProg = .ok () := ite_eq_left hParts.1.1.1.1.1.2
+    unfold validateTranslation
+    simp only [hRef, hCfg, validateFuncAlloc_of_full _ _ hParts.1.2,
+      helperAllocs_ok _ _ hParts.2]
+    rfl
+  · rfl
+
+/-- Certificates returned by `validateTranslation` passed `validateProgramRefinement`. -/
+theorem validateTranslation_valid {entryName : Name} {optProg : Program}
+    {certs : FuncCert × List FuncCert} (h : validateTranslation entryName optProg = .ok certs) :
+    validateProgramRefinement optProg certs.1 certs.2 = true := by
+  unfold validateTranslation at h
+  dsimp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · rename_i hRef
+          cases h
+          simpa only [Bool.not_eq_true, Bool.not_eq_false'] using hRef
+
+/-- Stages 1b to 3b of `compileEntrypointCertifiedCore` on an already lowered program: everything
+    after lowering and the spill / call-graph gate. It does not depend on that gate, which is what
+    lets the runtime evaluate the two concurrently (`compileEntrypointCertifiedCorePar`). -/
+def certifyLoweredProgram (entryName : Name) (prog : Program) :
     Except String CertifiedCompileResult := do
-  -- Stage 1: LCNF Mono → SbfIR
-  let prog ← lowerEntrypoint env entryName
-  if let some err := (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) then
-    throw err
-
   -- Stage 1b: Post-Lowering Structural & ABI Certification (`certifyLoweredProg`)
   let lowerValid := certifyLoweredProg prog
   if !lowerValid then
@@ -187,16 +265,7 @@ def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (check
     optCert.entryTrace.length + optCert.helperTraces.foldl (fun acc tr => acc + tr.length) 0
 
   -- Stage 3: Certified Translation Validation (`validateProgramCFG` + `validateProgramRefinement`)
-  validateProgramCFG optProg
-  let entryCert := buildFuncCert optProg.entry
-  validateFuncAlloc optProg.entry entryCert.alloc
-  let helperCerts := optProg.helpers.toList.map buildFuncCert
-  for (hc, hf) in List.zip helperCerts optProg.helpers.toList do
-    validateFuncAlloc hf hc.alloc
-
-  let refinementValid := validateProgramRefinement optProg entryCert helperCerts
-  if !refinementValid then
-    throw s!"[lean-svm] Whole-program refinement validation failed for {entryName} (validateProgramRefinement = false)"
+  let (entryCert, helperCerts) ← validateTranslation entryName optProg
 
   -- Stage 3b: Certified sBPF v3 CodeGen (directly covered by `validateProgramRefinement` & `StaticProgramEquiv`)
   -- NOTE: Intentionally skips unverified whole-pass `SBPF.peepholeOptimize` so the shipped `.so`
@@ -243,8 +312,57 @@ def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (check
     lowerValid       := lowerValid
     optValid         := optValid
     optStepsCount    := optStepsCount
-    refinementValid  := refinementValid
+    refinementValid  := true
   }
+
+/-- Compile a Lean 4 Solana entrypoint and enforce the full formally verified certificate chain:
+    1. `OptimizeProofs.certifyLoweredProg = true` (post-lowering IR/ABI well-formedness)
+    2. `OptimizeProofs.validateOptProgram = true` (whole-program SSA optimizer soundness)
+    3. `ProgramRefinement.validateProgramRefinement = true` (RegAlloc + CodeGen soundness)
+    4. ELF header, loadable segment, and `.text` check against an independent re-assembly of the
+       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning.
+
+Strict mode discharges spill privacy through explicit runtime admissibility.
+Compatibility retains the conservative static pointer analysis. Both check the call graph. -/
+def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (checkSpills : Bool := true) :
+    Except String CertifiedCompileResult := do
+  -- Stage 1: LCNF Mono → SbfIR
+  let prog ← lowerEntrypoint env entryName
+  if let some err := (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) then
+    throw err
+  -- Stages 1b to 3b
+  certifyLoweredProgram entryName prog
+
+/-- Runtime form of `compileEntrypointCertifiedCore` (`aeyakovenko/lean-svm#91`): `prog` is lowered
+    once, the spill / call-graph gate runs on a worker thread and `certifyLoweredProgram` runs on
+    the calling thread meanwhile. The join reports a gate diagnostic before any later-stage
+    failure, exactly like the sequential specification. The worker receives a private copy, so
+    the program the calling thread keeps using never becomes a shared (atomically counted) object. -/
+def compileEntrypointCertifiedCorePar (env : Environment) (entryName : Name)
+    (checkSpills : Bool := true) : Except String CertifiedCompileResult :=
+  match lowerEntrypoint env entryName with
+  | .error err => .error err
+  | .ok prog =>
+    let priv := prog.privateCopy
+    ParGuard.guardedPar
+      (fun _ => if checkSpills then validateTraceSpillSafe priv else checkCallGraph priv)
+      (fun _ => certifyLoweredProgram entryName prog)
+
+/-- Compiled code runs the overlapped form. The specification and its theorems are unchanged. -/
+@[csimp] theorem CertifyPar.core_eq_par :
+    @compileEntrypointCertifiedCore = @compileEntrypointCertifiedCorePar := by
+  funext env entryName checkSpills
+  unfold compileEntrypointCertifiedCore compileEntrypointCertifiedCorePar
+  dsimp only [bind, Except.bind]
+  cases lowerEntrypoint env entryName with
+  | error err => rfl
+  | ok prog =>
+    dsimp only
+    rw [ParGuard.guardedPar_eq, ProgramCopy.privateCopy_eq]
+    unfold ParGuard.guarded
+    cases (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) with
+    | some err => rfl
+    | none => rfl
 
 end LeanSVM.Compiler
 
@@ -416,7 +534,7 @@ theorem compileEntrypointCertifiedCore_facts
     (r.insns = r.prePeepholeInsns ∧ r.elfBytes = r.prePeepholeElf ∧ r.lowerValid = true ∧
       r.optValid = true ∧ r.refinementValid = true ∧
       r.insns = CertifiedEmission.certifiedInsns r.optProg r.entryCert r.helperCerts) := by
-  unfold compileEntrypointCertifiedCore at h
+  unfold compileEntrypointCertifiedCore certifyLoweredProgram at h
   dsimp only [bind, Except.bind, pure, Except.pure] at h
   cases hLow : lowerEntrypoint env entryName with
   | error _ =>
@@ -449,70 +567,52 @@ theorem compileEntrypointCertifiedCore_facts
       | true =>
         rw [hOC] at h
         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-        cases hCfg : validateProgramCFG (OptimizeProofs.optimizeProgramWithCert prog).1 with
+        cases hCerts : validateTranslation entryName (OptimizeProofs.optimizeProgramWithCert prog).1 with
         | error _ =>
-          rw [hCfg] at h
+          rw [hCerts] at h
           cases h
-        | ok _ =>
-          rw [hCfg] at h
+        | ok certs =>
+          rw [hCerts] at h
           dsimp only at h
-          cases hValE : validateFuncAlloc (OptimizeProofs.optimizeProgramWithCert prog).1.entry
-              (buildFuncCert (OptimizeProofs.optimizeProgramWithCert prog).1.entry).alloc with
-          | error _ =>
-            rw [hValE] at h
-            cases h
-          | ok _ =>
-            rw [hValE] at h
-            dsimp only at h
-            split at h
-            · cases h
-            · cases hRef : validateProgramRefinement (OptimizeProofs.optimizeProgramWithCert prog).1
-                  (buildFuncCert (OptimizeProofs.optimizeProgramWithCert prog).1.entry)
-                  ((OptimizeProofs.optimizeProgramWithCert prog).1.helpers.toList.map buildFuncCert) with
-              | false =>
-                rw [hRef] at h
-                simp at h
-              | true =>
-                rw [hRef] at h
-                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+          have hRef := validateTranslation_valid hCerts
+          split at h
+          · cases h
+          · cases hValS : validateSbpfProgram entryName.toString _
+              (OptimizeProofs.optimizeProgramWithCert prog).1.rodata.size with
+            | error _ =>
+              rw [hValS] at h
+              cases h
+            | ok _ =>
+              rw [hValS] at h
+              dsimp only at h
+              cases hElf : emitElf _ (OptimizeProofs.optimizeProgramWithCert prog).1.rodata with
+              | error _ =>
+                rw [hElf] at h
+                cases h
+              | ok elfPair =>
+                rw [hElf] at h
+                dsimp only at h
                 split at h
                 · cases h
-                · cases hValS : validateSbpfProgram entryName.toString _
-                    (OptimizeProofs.optimizeProgramWithCert prog).1.rodata.size with
-                  | error _ =>
-                    rw [hValS] at h
-                    cases h
+                · rename_i text _
+                  cases hCheck : verifyCertifiedRodata elfPair.1 text.bytes
+                      (OptimizeProofs.optimizeProgramWithCert prog).1 prog.rodataTables with
+                  | error _ => simp [hCheck, Except.mapError] at h
                   | ok _ =>
-                    rw [hValS] at h
-                    dsimp only at h
-                    cases hElf : emitElf _ (OptimizeProofs.optimizeProgramWithCert prog).1.rodata with
-                    | error _ =>
-                      rw [hElf] at h
-                      cases h
-                    | ok elfPair =>
-                      rw [hElf] at h
-                      dsimp only at h
-                      split at h
-                      · cases h
-                      · rename_i text _
-                        cases hCheck : verifyCertifiedRodata elfPair.1 text.bytes
-                            (OptimizeProofs.optimizeProgramWithCert prog).1 prog.rodataTables with
-                        | error _ => simp [hCheck, Except.mapError] at h
-                        | ok _ =>
-                          rw [hCheck] at h
-                          have hRo : checkRodataCert
-                              (OptimizeProofs.optimizeProgramWithCert prog).1 prog.rodataTables = true := by
-                            unfold verifyCertifiedRodata validateRodataCert at hCheck
-                            cases hrc : checkRodataCert
-                                (OptimizeProofs.optimizeProgramWithCert prog).1 prog.rodataTables with
-                            | false =>
-                              rw [hrc] at hCheck
-                              cases hCheck
-                            | true => rfl
-                          cases h
-                          refine ⟨⟨hLC, hOC, hRef,
-                            OptimizeProofs.validateOptProgram_solana_sound prog _ _ hOC⟩, hRo,
-                            rfl, rfl, rfl, rfl, rfl, ?_⟩
-                          exact CertifiedEmission.emission_loop_eq_foldl _ _ _ ‹_›
+                    rw [hCheck] at h
+                    have hRo : checkRodataCert
+                        (OptimizeProofs.optimizeProgramWithCert prog).1 prog.rodataTables = true := by
+                      unfold verifyCertifiedRodata validateRodataCert at hCheck
+                      cases hrc : checkRodataCert
+                          (OptimizeProofs.optimizeProgramWithCert prog).1 prog.rodataTables with
+                      | false =>
+                        rw [hrc] at hCheck
+                        cases hCheck
+                      | true => rfl
+                    cases h
+                    refine ⟨⟨hLC, hOC, hRef,
+                      OptimizeProofs.validateOptProgram_solana_sound prog _ _ hOC⟩, hRo,
+                      rfl, rfl, rfl, rfl, rfl, ?_⟩
+                    exact CertifiedEmission.emission_loop_eq_foldl _ _ _ ‹_›
 
 end LeanSVM.Compiler.Proofs

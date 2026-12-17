@@ -28,32 +28,7 @@ instance : LawfulBEq Block where
   eq_of_beq h := of_decide_eq_true h
   rfl := decide_eq_true rfl
 
-private theorem reg_eq_of_beq {a b : Reg} (h : (a == b) = true) : a = b := by
-  cases a; cases b; exact congrArg Reg.mk (eq_of_beq h)
-
-private theorem reg_beq_refl (a : Reg) : (a == a) = true := by
-  cases a; exact beq_self_eq_true _
-
-instance : LawfulBEq Loc where
-  eq_of_beq {a b} h := by
-    cases a with
-    | reg r1 =>
-      cases b with
-      | reg r2 => exact congrArg Loc.reg (reg_eq_of_beq h)
-      | stack _ | imm _ => cases h
-    | stack o1 =>
-      cases b with
-      | stack o2 => exact congrArg Loc.stack (eq_of_beq h)
-      | reg _ | imm _ => cases h
-    | imm v1 =>
-      cases b with
-      | imm v2 => exact congrArg Loc.imm (eq_of_beq h)
-      | reg _ | stack _ => cases h
-  rfl {a} := by
-    cases a with
-    | reg r => exact reg_beq_refl r
-    | stack o => exact beq_self_eq_true o
-    | imm v => exact beq_self_eq_true v
+local instance : LawfulBEq Loc := locLawfulBEq
 
 /-! ## 1. Formal SbfIR Operational Semantics -/
 
@@ -2888,7 +2863,7 @@ theorem validateIrFunc_sound (f : Func) (h : validateIrFunc f = true) :
       (∀ s ∈ blk.stmts.toList, stmtImmWellFormed s = true ∧ isIntraIRStmt s = true) ∧
       (∀ tgt args, (tgt, args) ∈ blk.term.edges →
         ∃ tb, findBlock? f.blocks.toList tgt = some tb ∧ args.size = tb.params.size) := by
-  unfold validateIrFunc checkBlocksCFG at h
+  unfold validateIrFunc checkBlocksCFG checkBlocksCFGWith at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
   rcases h with ⟨⟨⟨⟨⟨hP, hNoDup⟩, hSSA⟩, hB0⟩, hBlks⟩, hIntra⟩
   refine ⟨hP, hNoDup, hSSA, hB0, ?_⟩
@@ -3977,7 +3952,7 @@ theorem validateBlockCodegen_sound (f : Func) (alloc : AllocResult)
     unfold findBlock? at hFindBlk
     exact List.mem_of_find?_eq_some hFindBlk
   have hCertCopy := hCert
-  unfold checkAllocCert at hCertCopy; dsimp only at hCertCopy
+  unfold checkAllocCert checkAllocCertWith at hCertCopy; dsimp only at hCertCopy
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hCertCopy
   have hCfg := hCertCopy.1.1.1.2
   have hBlkCert := hCertCopy.2 blk hBlkMem
@@ -4065,7 +4040,7 @@ theorem validateBlockCodegen_sound (f : Func) (alloc : AllocResult)
         simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hEdgeCoalesce
         -- Extract `listNoDup tb.params.toList = true` from `hCfg`
         have hTbMem : tb ∈ alloc.orderedBlocks.toList := List.mem_of_find?_eq_some hFindTb
-        unfold checkBlocksCFG at hCfg
+        unfold checkBlocksCFG checkBlocksCFGWith at hCfg
         simp only [Bool.and_eq_true, List.all_eq_true] at hCfg
         have hTbNoDup : listNoDup tb.params.toList = true := (hCfg.2 tb hTbMem).1.1
         refine ⟨by rw [bindBlockParams, bindParallelVals_mem, hMem2, hRefOut.mem_eq],

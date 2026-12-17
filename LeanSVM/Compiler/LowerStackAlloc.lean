@@ -707,6 +707,229 @@ def prevAllocSites (rf : RegFactsCert) (ctx : LowerCtx) (f : Func) (n : LowerNod
       | none => none
     else none
 
+/-- Successor table of `f`: each block ID maps to the successors of the first block carrying it,
+    matching `f.blocks.find?`. -/
+def succTable (f : Func) : Std.HashMap BlockId (Array BlockId) :=
+  f.blocks.foldl (fun t b => t.insertIfNew b.id b.term.succs) ∅
+
+private theorem succTable_fold (k : BlockId) (l : List Block)
+    (t : Std.HashMap BlockId (Array BlockId)) :
+    (l.foldl (fun t b => t.insertIfNew b.id b.term.succs) t)[k]? =
+      t[k]?.or ((l.find? fun b => b.id == k).map (·.term.succs)) := by
+  induction l generalizing t with
+  | nil => simp only [List.foldl_nil, List.find?_nil, Option.map_none, Option.or_none]
+  | cons b l ih =>
+    rw [List.foldl_cons, ih, Std.HashMap.getElem?_insertIfNew, List.find?_cons]
+    by_cases hb : b.id = k
+    · subst hb
+      simp only [beq_self_eq_true, Std.HashMap.mem_iff_isSome_getElem?]
+      cases t[b.id]?
+      all_goals rfl
+    · simp only [beq_eq_false_iff_ne.mpr hb, Bool.false_eq_true, false_and, ite_false]
+
+private theorem succTable_getElem? (f : Func) (k : BlockId) :
+    (succTable f)[k]? = (f.blocks.find? fun b => b.id == k).map (·.term.succs) := by
+  rw [succTable, ← Array.foldl_toList, succTable_fold, Std.HashMap.getElem?_empty,
+    Option.none_or, Array.find?_toList]
+
+private theorem succTable_getD (f : Func) (k : BlockId) :
+    ((succTable f).getD k #[]).toList =
+      match f.blocks.find? (fun b => b.id == k) with
+      | some b => b.term.succs.toList
+      | none => [] := by
+  rw [Std.HashMap.getD_eq_getD_getElem?, succTable_getElem?]
+  cases f.blocks.find? fun b => b.id == k with
+  | none => rfl
+  | some b => rfl
+
+private theorem succTable_contains (f : Func) (k : BlockId) :
+    (succTable f).contains k = f.blocks.any fun b => b.id == k := by
+  rw [Std.HashMap.contains_eq_isSome_getElem?, succTable_getElem?, Option.isSome_map,
+    Array.isSome_find?]
+
+/-- `blockReachesAux` over the successor table `adj`, where `seen` holds every visited or queued
+    block. -/
+def blockReachesFast (adj : Std.HashMap BlockId (Array BlockId)) (target : BlockId) :
+    Nat → List BlockId → Std.HashSet BlockId → Bool
+  | 0, _, _ => true
+  | _, [], _ => false
+  | fuel + 1, cur :: rest, seen =>
+    let succs := (adj.getD cur #[]).toList
+    if succs.contains target then true
+    else
+      let fresh := succs.eraseDups.filter fun s => !seen.contains s && adj.contains s
+      blockReachesFast adj target fuel (fresh ++ rest) (seen.insertMany fresh)
+
+theorem blockReachesFast_eq (f : Func) (target : BlockId) (fuel : Nat)
+    (work visited : List BlockId) (seen : Std.HashSet BlockId)
+    (hseen : ∀ j, seen.contains j = (visited.contains j || work.contains j)) :
+    blockReachesFast (succTable f) target fuel work seen =
+      blockReachesAux f target fuel work visited := by
+  induction fuel generalizing work visited seen with
+  | zero => rfl
+  | succ fuel ih =>
+    cases work with
+    | nil => rfl
+    | cons cur rest =>
+      have hfilt : (fun s => !seen.contains s && (succTable f).contains s) = fun s =>
+          !(cur :: visited).contains s && !rest.contains s && f.blocks.any fun b => b.id == s := by
+        funext s
+        simp only [hseen s, succTable_contains, List.contains_cons, Bool.not_or, Bool.and_assoc,
+          Bool.and_left_comm]
+      simp only [blockReachesFast, blockReachesAux, succTable_getD, hfilt]
+      refine ite_congr rfl (fun _ => rfl) fun _ => ih _ _ _ fun j => ?_
+      simp only [Std.HashSet.contains_insertMany_list, hseen j, List.contains_cons,
+        List.contains_append, Bool.or_assoc, Bool.or_left_comm, Bool.or_comm]
+
+/-- `blockReachesAvoidingAux` over the successor table `adj`, where `seen` holds every visited or
+    queued block other than `avoid`. -/
+def blockReachesAvoidingFast (adj : Std.HashMap BlockId (Array BlockId)) (target avoid : BlockId) :
+    Nat → List BlockId → Std.HashSet BlockId → Bool
+  | 0, _, _ => true
+  | _, [], _ => false
+  | fuel + 1, cur :: rest, seen =>
+    if cur == avoid then blockReachesAvoidingFast adj target avoid fuel rest seen
+    else if cur == target then true
+    else
+      let fresh := (adj.getD cur #[]).toList.eraseDups.filter fun s =>
+        s != avoid && !seen.contains s && adj.contains s
+      blockReachesAvoidingFast adj target avoid fuel (fresh ++ rest) (seen.insertMany fresh)
+
+theorem blockReachesAvoidingFast_eq (f : Func) (target avoid : BlockId) (fuel : Nat)
+    (work visited : List BlockId) (seen : Std.HashSet BlockId)
+    (hseen : ∀ j, j ≠ avoid → seen.contains j = (visited.contains j || work.contains j)) :
+    blockReachesAvoidingFast (succTable f) target avoid fuel work seen =
+      blockReachesAvoidingAux f target avoid fuel work visited := by
+  induction fuel generalizing work visited seen with
+  | zero => rfl
+  | succ fuel ih =>
+    cases work with
+    | nil => rfl
+    | cons cur rest =>
+      have hfilt : (fun s => s != avoid && !seen.contains s && (succTable f).contains s) =
+          fun s => s != avoid && !(cur :: visited).contains s && !rest.contains s &&
+            f.blocks.any fun b => b.id == s := by
+        funext s
+        by_cases hs : s = avoid
+        · simp only [hs, bne_self_eq_false, Bool.false_and]
+        · simp only [hseen s hs, succTable_contains, List.contains_cons, Bool.not_or,
+            Bool.and_assoc, Bool.and_left_comm]
+      simp only [blockReachesAvoidingFast, blockReachesAvoidingAux, succTable_getD, hfilt]
+      refine ite_congr rfl (fun hcur => ih _ _ _ fun j hj => ?_) fun _ =>
+        ite_congr rfl (fun _ => rfl) fun _ => ih _ _ _ fun j hj => ?_
+      · rw [hseen j hj, List.contains_cons, beq_eq_false_iff_ne.mpr (beq_iff_eq.mp hcur ▸ hj),
+          Bool.false_or]
+      · simp only [Std.HashSet.contains_insertMany_list, hseen j hj, List.contains_cons,
+          List.contains_append, Bool.or_assoc, Bool.or_left_comm, Bool.or_comm]
+
+/-- Source shape of a `rawStackAlloc` binding, the only one `nodeSiteWithFacts?` accepts. -/
+def isStackAllocBind : MonoCode → Bool
+  | .letBind _ (.app fn [_, _]) _ => fn == `LeanSVM.rawStackAlloc
+  | _ => false
+
+private theorem nodeSiteWithFacts?_eq_none {fs : List RegFact} {ctx : LowerCtx} {n : LowerNode}
+    (h : isStackAllocBind n.srcCode = false) : nodeSiteWithFacts? fs ctx n = none := by
+  unfold nodeSiteWithFacts?
+  split
+  next heq =>
+    rw [heq] at h
+    dsimp only [isStackAllocBind] at h
+    simp only [bne, h, Bool.not_false, ↓reduceIte]
+  next => rfl
+
+/-- Cross-block case of `locStrictlyBefore` (`a` before `b`, `a ≠ b`) over the successor table
+    `adj`. -/
+def blockBeforeFast (adj : Std.HashMap BlockId (Array BlockId)) (fuel : Nat) (b a : BlockId) : Bool :=
+  blockReachesFast adj b fuel [a] (.ofList [a]) &&
+    (adj.contains 0 && !blockReachesAvoidingFast adj b a fuel [0] (.ofList [0])) &&
+    !blockReachesFast adj a fuel [b] (.ofList [b])
+
+/-- `prevAllocSites` with one successor table per call, `O(B + E)` traversals, and the
+    cross-block precedence verdict computed once per block that holds a candidate site. -/
+def prevAllocSitesFast (rf : RegFactsCert) (ctx : LowerCtx) (f : Func) (n : LowerNode) :
+    List (VReg × Int16 × Nat) :=
+  let adj := succTable f
+  let fuel := f.blocks.size + 1
+  let b := n.irLoc.blockId
+  let before := blockBeforeFast adj fuel b
+  let acyclic := !blockReachesFast adj b fuel [b] (.ofList [b])
+  let cand := fun (m : LowerNode) =>
+    isStackAllocBind m.srcCode && m.irLoc.helperLabel? == n.irLoc.helperLabel?
+  let nodes := ctx.cert.nodes.toList
+  let memo : Std.HashMap BlockId Bool := nodes.foldl (fun t m =>
+    if cand m && m.irLoc.blockId != b && !t.contains m.irLoc.blockId then
+      t.insert m.irLoc.blockId (before m.irLoc.blockId)
+    else t) ∅
+  nodes.filterMap fun m =>
+    if cand m && (if m.irLoc.blockId == b then m.irLoc.stmtIdx < n.irLoc.stmtIdx && acyclic
+        else match memo[m.irLoc.blockId]? with
+          | some v => v
+          | none => before m.irLoc.blockId) then
+      match nodeSiteWithFacts? (atLoc ctx.target rf m.irLoc) ctx m with
+      | some site =>
+        if 0 < site.bytes && site.bytes ≤ 4096 &&
+            site.off.toInt + (align8 site.bytes : Int) ≤ 0 then
+          some (site.dst, site.off, align8 site.bytes)
+        else none
+      | none => none
+    else none
+
+private theorem memo_lookup (g : BlockId → Bool) (p : LowerNode → Bool) (l : List LowerNode)
+    (t : Std.HashMap BlockId Bool) (ht : ∀ k v, t[k]? = some v → v = g k) (k : BlockId) :
+    (match (l.foldl (fun t m => if p m && !t.contains m.irLoc.blockId then
+        t.insert m.irLoc.blockId (g m.irLoc.blockId) else t) t)[k]? with
+      | some v => v
+      | none => g k) = g k := by
+  induction l generalizing t with
+  | nil =>
+    cases h : t[k]? with
+    | none => simp only [List.foldl_nil, h]
+    | some v => simp only [List.foldl_nil, h, ht k v h]
+  | cons m l ih =>
+    refine ih _ fun k v hk => ?_
+    dsimp only at hk
+    split at hk
+    · rw [Std.HashMap.getElem?_insert] at hk
+      split at hk
+      next heq => exact beq_iff_eq.mp heq ▸ (Option.some.inj hk).symm
+      next => exact ht k v hk
+    · exact ht k v hk
+
+private theorem blockReaches_eq_fast (f : Func) (src dst : BlockId) :
+    blockReaches f src dst =
+      blockReachesFast (succTable f) dst (f.blocks.size + 1) [src] (.ofList [src]) :=
+  (blockReachesFast_eq f dst _ [src] [] _ fun _ => by
+    rw [Std.HashSet.contains_ofList, List.contains_nil, Bool.false_or]).symm
+
+private theorem blockDominates_eq_fast (f : Func) (dom target : BlockId) :
+    blockDominates f dom target = ((succTable f).contains 0 &&
+      !blockReachesAvoidingFast (succTable f) target dom (f.blocks.size + 1) [0] (.ofList [0])) := by
+  rw [blockDominates, succTable_contains, ← Array.isSome_find?]
+  cases h : f.blocks.find? fun b => b.id == 0 with
+  | none => rfl
+  | some entry =>
+    dsimp only
+    rw [beq_iff_eq.mp (Array.find?_some (p := fun b : Block => b.id == 0) h), Option.isSome_some,
+      Bool.true_and, blockReachesAvoidingFast_eq f target dom _ [0] [] _ fun _ _ => by
+        rw [Std.HashSet.contains_ofList, List.contains_nil, Bool.false_or]]
+
+@[csimp] theorem prevAllocSites_eq_fast : @prevAllocSites = @prevAllocSitesFast := by
+  funext rf ctx f n
+  unfold prevAllocSites prevAllocSitesFast
+  dsimp only
+  congr 1
+  funext m
+  by_cases hs : isStackAllocBind m.srcCode = true
+  · refine ite_congr (congrArg (· = true) ?_) (fun _ => rfl) fun _ => rfl
+    rw [locStrictlyBefore, hs, Bool.true_and]
+    congr 1
+    refine ite_congr rfl (fun hb => ?_) fun _ => ?_
+    · rw [beq_iff_eq.mp hb, blockReaches_eq_fast]
+    · rw [blockReaches_eq_fast, blockDominates_eq_fast, blockReaches_eq_fast]
+      exact (memo_lookup (blockBeforeFast (succTable f) (f.blocks.size + 1) n.irLoc.blockId) _ _ _
+        (fun _ _ h => nomatch Std.HashMap.getElem?_empty ▸ h) _).symm
+  · simp only [nodeSiteWithFacts?_eq_none ((Bool.not_eq_true _).mp hs), ite_self]
+
 /-- An allocation site either starts at frame top (`off = -align8 bytes`) or stacks immediately
     below a strictly earlier `rawStackAlloc` site in the same function
     (`prev.off = off + align8 bytes`). -/
@@ -978,7 +1201,7 @@ private theorem certified_spill_bound {f : Func} {alloc : AllocResult}
     {r : Int16} (hr : getLoc alloc v = .stack r) :
     r.toInt ≤ -(alignedBaseStack f.stackAllocBytes : Int) - 8 := by
   have hcert := hc
-  unfold checkAllocCert at hcert
+  unfold checkAllocCert checkAllocCertWith at hcert
   dsimp only at hcert
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
   have valid (h : vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc v = true) :
@@ -1233,7 +1456,7 @@ theorem return_only_spilled_parameter :
     let f : Func := { witnessFunc with params := #[5], blocks := #[{ id := 0, stmts := #[], term := .ret 5 }] }
     let a : AllocResult := ⟨(∅ : Std.HashMap VReg Loc).insert 5 (.stack (-72)), f.blocks, 72, 1, false⟩
     checkAllocCert f a [] [] = true ∧ getLoc a 5 = .stack (-72) := by
-  simp +decide [checkAllocCert, vregLocValid, getLoc, Term.edges, Term.directUses]
+  simp +decide [checkAllocCert, checkAllocCertWith, vregLocValid, getLoc, Term.edges, Term.directUses]
 
 theorem clock_accepted : checkStackAlloc witnessFunc clockSite (.stackAddr 1 (-40)) = true := by
   decide

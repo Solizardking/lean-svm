@@ -4,6 +4,7 @@
   Instruction Set Architecture, exact 8-byte little-endian machine code encoder,
   Murmur3-32 static syscall hasher, and built-in disassembler.
 -/
+import Std.Data.HashMap
 
 namespace LeanSVM.SBPF
 
@@ -205,6 +206,22 @@ def alu32ImmOpc (op : AluOp) : UInt8 :=
 /-- Opcode for unary 64-bit negation (`dst = -dst`): `0x87` (`NEG64`). -/
 def neg64Opc : UInt8 := 0x87
 
+/-- Opcode for unary 32-bit negation (`dst = -(dst as i32) as u32`): `0x84` (`NEG32`). -/
+def neg32Opc : UInt8 := 0x84
+
+/-- Opcode for register-indirect call (`callx dst` in sBPF v3, SIMD-0377): `0x8d` (`CALL_REG`). -/
+def callRegOpc : UInt8 := 0x8d
+
+/-- Opcode for little-endian truncation/conversion (`LE`, width in `imm ∈ {16, 32, 64}`): `0xd4`. -/
+def leOpc : UInt8 := 0xd4
+
+/-- Opcode for big-endian byte-swap/conversion (`BE`, width in `imm ∈ {16, 32, 64}`): `0xdc`. -/
+def beOpc : UInt8 := 0xdc
+
+/-- Opcodes for 32-bit conditional jumps (`BPF_JMP32 | BPF_X` / `BPF_JMP32 | BPF_K`, SIMD-0377). -/
+def jmp32RegOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x0e
+def jmp32ImmOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x06
+
 /-! ### Murmur3-32 Hasher (exact match to Solana `ebpf::hash_symbol_name`) -/
 
 private def rotl32 (x : UInt32) (r : UInt32) : UInt32 :=
@@ -274,24 +291,9 @@ structure AssembledText where
   bytes     : ByteArray
   insnCount : Nat
 
-/-- Assemble symbolic `Array Insn` into Solana sBPF v3 `.text` bytecode (SIMD-0178 static syscalls,
-    0 relocations). `rodataBaseVaddr` is the exact VM virtual address of `.rodata` (`0x8` when
-    non-empty so no `.rodata` pointer is ever NULL `0x0`, or `0` when empty), and `rodataSize`
-    is the unpadded byte length of `.rodata` (every `.lddwRodata` offset must satisfy `< rodataSize`). -/
-def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : Nat := 0) :
-    Except String AssembledText := do
-  -- Pass 1: record PC (in 8-byte instruction slots) of each label
-  let mut labelPc : List (String × Nat) := []
-  let mut pc : Nat := 0
-  for insn in insns do
-    match insn with
-    | .label name => labelPc := (name, pc) :: labelPc
-    | _ => pc := pc + insn.slotCount
-  let findLabel (name : String) : Except String Nat :=
-    match labelPc.find? (fun p => p.1 == name) with
-    | some (_, targetPc) => .ok targetPc
-    | none => .error s!"undefined sBPF label: {name}"
-  -- Pass 2: encode every instruction
+/-- Pass 2 of `assemble` over an abstract label lookup (`pc` is the Pass-1 total slot count). -/
+def assemblePass2 (findLabel : String → Except String Nat) (pc : Nat) (insns : Array Insn)
+    (rodataBaseVaddr : UInt64) (rodataSize : Nat) : Except String AssembledText := do
   let mut buf := ByteArray.emptyWithCapacity (pc * 8)
   let mut curPc : Nat := 0
   for insn in insns do
@@ -377,6 +379,83 @@ def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : 
       curPc := curPc + 1
   return { bytes := buf, insnCount := curPc }
 
+/-- Assemble symbolic `Array Insn` into Solana sBPF v3 `.text` bytecode (SIMD-0178 static syscalls,
+    0 relocations). `rodataBaseVaddr` is the exact VM virtual address of `.rodata` (`0x8` when
+    non-empty so no `.rodata` pointer is ever NULL `0x0`, or `0` when empty), and `rodataSize`
+    is the unpadded byte length of `.rodata` (every `.lddwRodata` offset must satisfy `< rodataSize`). -/
+def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : Nat := 0) :
+    Except String AssembledText := do
+  -- Pass 1: record PC (in 8-byte instruction slots) of each label
+  let mut labelPc : List (String × Nat) := []
+  let mut pc : Nat := 0
+  for insn in insns do
+    match insn with
+    | .label name => labelPc := (name, pc) :: labelPc
+    | _ => pc := pc + insn.slotCount
+  let findLabel (name : String) : Except String Nat :=
+    match labelPc.find? (fun p => p.1 == name) with
+    | some (_, targetPc) => .ok targetPc
+    | none => .error s!"undefined sBPF label: {name}"
+  assemblePass2 findLabel pc insns rodataBaseVaddr rodataSize
+
+/-! ### `O(N + J)` Assembler (`Std.HashMap` label lookup behind `@[csimp]`) -/
+
+/-- Pass-1 step of `assembleFast`: `insert` overwrites, so the last definition of a label wins exactly
+    as the head of `assemble`'s association list does. -/
+def assembleFastPass1 (st : Std.HashMap String Nat × Nat) (insn : Insn) : Std.HashMap String Nat × Nat :=
+  match insn with
+  | .label name => (st.1.insert name st.2, st.2)
+  | _ => (st.1, st.2 + insn.slotCount)
+
+/-- `assemble` with `O(1)` expected label lookup (`O(N + J)` overall) through a `Std.HashMap`. -/
+def assembleFast (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : Nat := 0) :
+    Except String AssembledText :=
+  let st := insns.foldl assembleFastPass1 ({}, 0)
+  assemblePass2 (fun name =>
+    match st.1[name]? with
+    | some targetPc => .ok targetPc
+    | none => .error s!"undefined sBPF label: {name}") st.2 insns rodataBaseVaddr rodataSize
+
+private theorem assemble_pass1_fast
+    (step : Insn → List (String × Nat) × Nat → Except String (ForInStep (List (String × Nat) × Nat)))
+    (xs : List Insn) (acc : List (String × Nat)) (st : Std.HashMap String Nat × Nat)
+    (r : Except String (List (String × Nat) × Nat)) (hRun : forIn xs (acc, st.2) step = r)
+    (hStep : ∀ insn acc pc, step insn (acc, pc) = .ok (.yield (match insn with
+      | .label n => ((n, pc) :: acc, pc) | _ => (acc, pc + insn.slotCount))))
+    (hAgree : ∀ k, st.1[k]? = (acc.find? (fun p => p.1 == k)).map (·.2)) :
+    ∃ acc', r = .ok (acc', (xs.foldl assembleFastPass1 st).2) ∧
+      ∀ k, (xs.foldl assembleFastPass1 st).1[k]? = (acc'.find? (fun p => p.1 == k)).map (·.2) := by
+  induction xs generalizing acc st with
+  | nil => exact ⟨acc, hRun.symm, hAgree⟩
+  | cons insn rest ih =>
+    rw [List.forIn_cons, hStep] at hRun
+    cases insn with
+    | label n =>
+      refine ih ((n, st.2) :: acc) (st.1.insert n st.2, st.2) hRun fun k => ?_
+      rw [Std.HashMap.getElem?_insert, List.find?_cons, hAgree k]
+      dsimp only
+      cases n == k
+      all_goals rfl
+    | _ => exact ih acc (st.1, st.2 + Insn.slotCount _) hRun hAgree
+
+@[csimp] theorem assemble_eq_fast : @assemble = @assembleFast := by
+  funext insns roBase roSz
+  unfold assemble assembleFast
+  dsimp only
+  rw [← Array.forIn_toList, ← Array.foldl_toList]
+  generalize hRun : forIn (m := Except String) insns.toList ([], 0) _ = r
+  obtain ⟨acc, rfl, hAgree⟩ := assemble_pass1_fast _ insns.toList [] ({}, 0) r hRun (fun insn acc pc => by
+    cases insn
+    all_goals rfl) (fun _ => Std.HashMap.getElem?_empty)
+  refine .trans (b := assemblePass2 (fun name =>
+    match acc.find? (fun p => p.1 == name) with
+    | some (_, targetPc) => .ok targetPc
+    | none => .error s!"undefined sBPF label: {name}") _ insns roBase roSz) rfl
+    (congrArg (assemblePass2 · _ insns roBase roSz) (funext fun name => ?_))
+  rw [hAgree name]
+  cases acc.find? fun p => p.1 == name
+  all_goals rfl
+
 /-! ### Built-In sBPF Disassembler -/
 
 private def aluMnemonic : AluOp → String
@@ -425,7 +504,7 @@ def formatInsn : Insn → String
 def formatProgram (insns : Array Insn) : String :=
   String.intercalate "\n" (insns.toList.map formatInsn)
 
-/-! ### Clean-Room Assembler Slot & Byte-Size Soundness (0 `sorry`, 0 custom axioms) -/
+/-! ### Clean-Room Assembler Slot & Byte-Size Soundness (0 custom axioms) -/
 
 theorem pushRawInsn_size (buf : ByteArray) (opc dst src : UInt8) (off : Int16) (imm : UInt32) :
     (pushRawInsn buf opc dst src off imm).size = buf.size + 8 := by
@@ -464,6 +543,7 @@ theorem assemble_slot_and_byte_size (insns : Array Insn) (rodataBaseVaddr : UInt
     out.bytes.size = 8 * out.insnCount := by
   unfold assemble at h
   obtain ⟨_, _, h⟩ := except_bind_ok h
+  unfold assemblePass2 at h
   obtain ⟨st, hLoop, hRet⟩ := except_bind_ok h
   cases hRet
   rw [← Array.forIn_toList] at hLoop
@@ -472,7 +552,8 @@ theorem assemble_slot_and_byte_size (insns : Array Insn) (rodataBaseVaddr : UInt
   have hFinal : Inv (0 + (insns.toList.map Insn.slotCount).sum) st := by
     refine list_forIn_except_inv insns.toList Insn.slotCount _ Inv ?_ 0 _ st ⟨rfl, rfl⟩ hLoop
     intro insn k s step ⟨hk, hb⟩ hB
-    cases insn <;> dsimp only [Insn.slotCount] at hB ⊢
+    cases insn
+    all_goals dsimp only [Insn.slotCount] at hB ⊢
     all_goals
       simp only [bind, Except.bind, pure, Except.pure, throw, throwThe] at hB
       repeat' split at hB
@@ -480,7 +561,52 @@ theorem assemble_slot_and_byte_size (insns : Array Insn) (rodataBaseVaddr : UInt
       all_goals
         refine ⟨_, rfl, ?_⟩
         simp only [Inv, pushRawInsn_size]
-        constructor <;> omega
+        constructor
+        all_goals omega
   simpa [Inv] using hFinal
+
+/-! ### Generic Constant-Stack Fuel Runner (shared by `machineRun` / `rawMachineRun` / `v3MachineRun`) -/
+
+/-- Constant-stack fuel runner: steps forward from `s` and stops at the first `none`. -/
+def stepRunTR {σ : Type} (step : σ → Option σ) : Nat → σ → σ
+  | 0, s => s
+  | n + 1, s =>
+    match step s with
+    | some s' => stepRunTR step n s'
+    | none => s
+
+/-- A fuel runner that steps at the back (`h0` / `hS` / `hN`: a missing step leaves the state unchanged)
+    can equally take its first step at the front. -/
+theorem stepRun_succ_front {σ : Type} (step : σ → Option σ) (run : Nat → σ → σ)
+    (h0 : ∀ s, run 0 s = s)
+    (hS : ∀ n s s', step (run n s) = some s' → run (n + 1) s = s')
+    (hN : ∀ n s, step (run n s) = none → run (n + 1) s = run n s)
+    (n : Nat) (s : σ) :
+    run (n + 1) s = match step s with | some s' => run n s' | none => s := by
+  have hBack : ∀ n s, run (n + 1) s = match step (run n s) with | some s' => s' | none => run n s := by
+    intro n s
+    cases h : step (run n s) with
+    | none => exact hN n s h
+    | some s' => exact hS n s s' h
+  induction n with
+  | zero => simp only [hBack, h0]
+  | succ n ih =>
+    rw [hBack, ih]
+    cases h : step s with
+    | none => simp only [h]
+    | some s' => simp only [hBack]
+
+/-- Every back-stepping fuel runner over `step` is the constant-stack `stepRunTR step`. -/
+theorem stepRun_eq_TR {σ : Type} (step : σ → Option σ) (run : Nat → σ → σ)
+    (h0 : ∀ s, run 0 s = s)
+    (hS : ∀ n s s', step (run n s) = some s' → run (n + 1) s = s')
+    (hN : ∀ n s, step (run n s) = none → run (n + 1) s = run n s) :
+    run = stepRunTR step := by
+  funext n
+  induction n with
+  | zero => exact funext h0
+  | succ n ih =>
+    funext s
+    rw [stepRun_succ_front step run h0 hS hN, stepRunTR, ih]
 
 end LeanSVM.SBPF

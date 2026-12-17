@@ -699,7 +699,17 @@ theorem constructive_local_step_of_txExecution (S : LocalTxSetup c metas signers
   obtain ⟨⟨⟩, t, cert, post⟩ := exec
   exact ⟨t, constructive_local_step S signed cert.run (cert.mem.weaken footprint) writable, post⟩
 
-private theorem shape_of_readbacks {n : Nat} {b : TxSlotBundle c metas signers ix progId n}
+/-- Preserve the exact database entry of any key absent from the meta list. -/
+theorem lookup_of_not_meta {key : Pubkey} (out : key ∉ metas.map TxAccMeta.key) :
+    (commitTx c metas signers t).accts key = c.accts key := by
+  apply commitTx_readOnly_eq
+  apply Bool.eq_false_iff.mpr
+  intro hw
+  obtain ⟨m, hm, h⟩ := List.any_eq_true.mp hw
+  exact out (List.mem_map.mpr ⟨m, hm, beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).1⟩)
+
+/-- Owner, executable bit and data length of every account survive a commit whose written slots read back. -/
+theorem shape_of_readbacks {n : Nat} {b : TxSlotBundle c metas signers ix progId n}
     {written : List (Fin n)} (view : CleanView b written t) (reads : ∀ i ∈ written, SlotReadback b t i)
     (key : Pubkey) : AcctShape (c.acctOrEmpty key) ((commitTx c metas signers t).acctOrEmpty key) := by
   by_cases hk : key ∈ dirtyKeys b written
@@ -727,12 +737,8 @@ theorem shape (key : Pubkey) : AcctShape (c.acctOrEmpty key) ((commitTx c metas 
 omit p in
 /-- Preserve the exact database entry of any key absent from the meta list. -/
 theorem lookup (_post : LocalStepPost P progId prog S dirty t) {key : Pubkey} (out : key ∉ metas.map TxAccMeta.key) :
-    (commitTx c metas signers t).accts key = c.accts key := by
-  apply commitTx_readOnly_eq
-  apply Bool.eq_false_iff.mpr
-  intro hw
-  obtain ⟨m, hm, h⟩ := List.any_eq_true.mp hw
-  exact out (List.mem_map.mpr ⟨m, hm, beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).1⟩)
+    (commitTx c metas signers t).accts key = c.accts key :=
+  lookup_of_not_meta out
 
 /-- A database witness and its exact decoded record. The slot can have been absent at input. -/
 theorem readStruct {i : Fin metas.length} (hw : metaIsWritable metas (S.slots.key i) = true)
@@ -1172,8 +1178,8 @@ private partial def dirtyFrame (g : MVarId) : TacticM Unit := g.withContext do
   setGoals saved
   dirtyFrame frame.mvarId!
 
-/-- Close `MemStackOr s₀ t W` when `t` is a chain of raw `writeU8/16/32/64`/`writePubkey`s over `s₀`;
-    each write's footprint inclusion is closed by `svm_wall_sub` (dirty slot data, `WallOf` regions). -/
+/-- Close `MemStackOr s₀ t W` when `t` is a chain of raw `writeU8/16/32/64`/`writePubkey`s over `s₀`,
+    where each write's footprint inclusion is closed by `svm_wall_sub` (dirty slot data, `WallOf` regions). -/
 elab "svm_dirty_frame" : tactic => do
   dirtyFrame (← getMainGoal)
   replaceMainGoal []
@@ -1234,27 +1240,19 @@ theorem callerAccount (S : LocalTxSetup c metas signers ix progId) (i : Fin meta
   rw [known]
   simp
 
-/-- The serialized `TransferInputs` of a classic SPL Token transfer between four distinct slots. The
-    accounts and keys are named through equations (keys default to `rfl`), so callers never rewrite
-    inside the bundle. -/
-theorem transferInputs (S : LocalTxSetup c metas signers ix progId) {tok src mint dst auth : Fin metas.length}
-    {srcA mintA dstA : ChainAcct} {mintKey authKey : Pubkey} {amount : UInt64} {decimals : UInt8}
-    (distinct : [src, mint, dst, auth].Nodup) (wSrc : metaIsWritable metas (S.slots.key src) = true)
-    (wDst : metaIsWritable metas (S.slots.key dst) = true) (hSrc : S.slots.acct src = srcA)
-    (hMint : S.slots.acct mint = mintA) (hDst : S.slots.acct dst = dstA)
-    (facts : SplTransferFacts srcA mintA dstA mintKey authKey amount decimals)
-    (tokenId : S.slots.key tok = splTokenProgId := by rfl) (hMintKey : S.slots.key mint = mintKey := by rfl)
-    (hAuthKey : S.slots.key auth = authKey := by rfl) :
+/-- The serialized `TransferInputs` of a classic SPL Token transfer whose source and destination slots
+    differ. Key injectivity makes the four views canonical for any authority slot, so the authority may
+    alias the source (`authority = source`) or be a separate slot (`authority = pda`). -/
+theorem transferInputsOf (S : LocalTxSetup c metas signers ix progId) {tok src mint dst auth : Fin metas.length}
+    {amount : UInt64} {decimals : UInt8} (sd : src ≠ dst) (wSrc : metaIsWritable metas (S.slots.key src) = true)
+    (wDst : metaIsWritable metas (S.slots.key dst) = true)
+    (facts : SplTransferFacts (S.slots.acct src) (S.slots.acct mint) (S.slots.acct dst) (S.slots.key mint)
+      (S.slots.key auth) amount decimals) (tokenId : S.slots.key tok = splTokenProgId := by rfl) :
     ConstructiveAuto.TransferInputs S.slots.sPre (S.slots.slotPtr tok) (S.slots.slotPtr src) (S.slots.slotPtr mint)
       (S.slots.slotPtr dst) (S.slots.slotPtr auth) amount decimals := by
-  subst hSrc hMint hDst hMintKey hAuthKey
   have fs := S.facts src.val src.isLt
   have fm := S.facts mint.val mint.isLt
   have fd := S.facts dst.val dst.isLt
-  obtain ⟨sm, sd, sa, md, ma, da⟩ :
-      src ≠ mint ∧ src ≠ dst ∧ src ≠ auth ∧ mint ≠ dst ∧ mint ≠ auth ∧ dst ≠ auth := by
-    simp only [List.nodup_cons, List.mem_cons, List.not_mem_nil, or_false, not_or] at distinct
-    exact ⟨distinct.1.1, distinct.1.2.1, distinct.1.2.2, distinct.2.1.1, distinct.2.1.2, distinct.2.2.1⟩
   have srcSz : (S.slots.acct src).data.size = 165 := facts.srcSize
   have dstSz : (S.slots.acct dst).data.size = 165 := facts.dstSize
   have mintSz : (S.slots.acct mint).data.size = 82 := facts.mintSize
@@ -1263,10 +1261,12 @@ theorem transferInputs (S : LocalTxSetup c metas signers ix progId) {tok src min
   have srcE : (S.slots.acct ⟨src.val, src.isLt⟩).data.size = 165 := facts.srcSize
   have dstE : (S.slots.acct ⟨dst.val, dst.isLt⟩).data.size = 165 := facts.dstSize
   have mintE : (S.slots.acct ⟨mint.val, mint.isLt⟩).data.size = 82 := facts.mintSize
-  have keyEq {i j : Fin metas.length} (hne : i ≠ j)
+  have keyEq (i j : Fin metas.length)
       (h : accKey S.slots.sPre (S.slots.slotPtr i) = accKey S.slots.sPre (S.slots.slotPtr j)) :
-      S.slots.slotPtr i = S.slots.slotPtr j :=
-    absurd (((S.facts i.val i.isLt).key.symm.trans h).trans (S.facts j.val j.isLt).key) (S.key_ne hne)
+      S.slots.slotPtr i = S.slots.slotPtr j := by
+    by_cases e : i = j
+    · rw [e]
+    · exact absurd (((S.facts i.val i.isLt).key.symm.trans h).trans (S.facts j.val j.isLt).key) (S.key_ne e)
   have alloc : (0 : UInt64) ≤ MAX_TX_DATA_ALLOC := by decide
   refine ⟨rfl, alloc, span_of (by omega), span_of (by omega),
     span_of (by omega), span_of (by omega), span_of (by omega), (S.facts tok.val tok.isLt).key.trans tokenId,
@@ -1336,11 +1336,23 @@ theorem transferInputs (S : LocalTxSetup c metas signers ix progId) {tok src min
     simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
     rcases ha with rfl | rfl | rfl | rfl
     all_goals rcases hb with rfl | rfl | rfl | rfl
-    all_goals
-      first
-      | rfl
-      | exact keyEq ‹_› hab
-      | exact keyEq (Ne.symm ‹_›) hab
+    all_goals exact keyEq _ _ hab
+
+/-- `transferInputsOf` for four distinct slots. The accounts and keys are named through equations (keys
+    default to `rfl`), so callers never rewrite inside the bundle. -/
+theorem transferInputs (S : LocalTxSetup c metas signers ix progId) {tok src mint dst auth : Fin metas.length}
+    {srcA mintA dstA : ChainAcct} {mintKey authKey : Pubkey} {amount : UInt64} {decimals : UInt8}
+    (distinct : [src, mint, dst, auth].Nodup) (wSrc : metaIsWritable metas (S.slots.key src) = true)
+    (wDst : metaIsWritable metas (S.slots.key dst) = true) (hSrc : S.slots.acct src = srcA)
+    (hMint : S.slots.acct mint = mintA) (hDst : S.slots.acct dst = dstA)
+    (facts : SplTransferFacts srcA mintA dstA mintKey authKey amount decimals)
+    (tokenId : S.slots.key tok = splTokenProgId := by rfl) (hMintKey : S.slots.key mint = mintKey := by rfl)
+    (hAuthKey : S.slots.key auth = authKey := by rfl) :
+    ConstructiveAuto.TransferInputs S.slots.sPre (S.slots.slotPtr tok) (S.slots.slotPtr src) (S.slots.slotPtr mint)
+      (S.slots.slotPtr dst) (S.slots.slotPtr auth) amount decimals := by
+  subst hSrc hMint hDst hMintKey hAuthKey
+  simp only [List.nodup_cons, List.mem_cons, List.not_mem_nil, or_false, not_or] at distinct
+  exact S.transferInputsOf distinct.1.2.1 wSrc wDst facts tokenId
 
 /-- The two balance words of a transfer lie in the data of the dirty source and destination slots. -/
 theorem transferWrites_dirty (S : LocalTxSetup c metas signers ix progId) {src dst : Fin metas.length}

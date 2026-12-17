@@ -25,32 +25,7 @@ open LeanSVM.Compiler.LowerProofs
 
 /-! ## 1. Pure Address & Spill-Region Geometry -/
 
-private theorem reg_beq_eq (r1 r2 : Reg) (h : (r1 == r2) = true) : r1 = r2 := by
-  cases r1; cases r2
-  have h1 : _ = _ := eq_of_beq (show (_ : UInt8) == _ from h)
-  exact congrArg Reg.mk h1
-
-private theorem reg_beq_refl (r : Reg) : (r == r) = true := by
-  cases r; exact beq_self_eq_true _
-
-/-- Pure `LawfulBEq` for `Loc` (needed for `beq_self_eq_true` / `eq_of_beq` on locations). -/
-instance : LawfulBEq Loc where
-  eq_of_beq {a b} h := by
-    cases a with
-    | reg r1 => cases b with
-      | reg r2 => exact congrArg Loc.reg (reg_beq_eq r1 r2 h)
-      | stack _ | imm _ => simp [BEq.beq, instBEqLoc.beq] at h
-    | stack o1 => cases b with
-      | stack o2 => simp [BEq.beq, instBEqLoc.beq] at h; exact congrArg Loc.stack h
-      | reg _ | imm _ => simp [BEq.beq, instBEqLoc.beq] at h
-    | imm v1 => cases b with
-      | imm v2 => simp [BEq.beq, instBEqLoc.beq] at h; exact congrArg Loc.imm h
-      | reg _ | stack _ => simp [BEq.beq, instBEqLoc.beq] at h
-  rfl {a} := by
-    cases a with
-    | reg r => exact reg_beq_refl r
-    | stack _ => simp [BEq.beq, instBEqLoc.beq]
-    | imm _ => simp [BEq.beq, instBEqLoc.beq]
+local instance : LawfulBEq Loc := locLawfulBEq
 
 /-- Helper: two stack slot byte addresses `sp + signExt16 o1 + b1` and `sp + signExt16 o2 + b2`
     with `b1, b2 < 8` and `|o1.toInt - o2.toInt| ≥ 8` are strictly distinct! -/
@@ -324,7 +299,7 @@ theorem emitParallelLocMovesLoop_append (fuel : Nat) (pending : Array (Loc × Lo
   induction fuel generalizing pending acc with
   | zero => simp [emitParallelLocMovesLoop]
   | succ k ih =>
-    unfold emitParallelLocMovesLoop
+    unfold emitParallelLocMovesLoop readyMoveIdx
     split
     · simp
     · cases hfind : pending.findIdx? (fun m => !pending.any (fun p => p.2 == m.1)) with
@@ -615,7 +590,7 @@ theorem emitParallelLocMovesLoop_sound (cycleTmp memTmp : Reg) (allowMemTmp : Bo
     | zero => omega
     | succ f =>
       have hNotEmpty : pending.isEmpty = false := by simp [Array.isEmpty, hSz]
-      unfold emitParallelLocMovesLoop
+      unfold emitParallelLocMovesLoop readyMoveIdx
       simp only [hNotEmpty, Bool.false_eq_true, ↓reduceIte]
       -- Helper to prove `dst_disj` on any `eraseIdx!` of `pending`
       have hEraseDisj : ∀ (idx : Nat) (hidx : idx < pending.size),
@@ -1403,6 +1378,35 @@ def blocksLookupEquiv (bs1 bs2 : List Block) : Bool :=
   bs1.all (fun b => findBlock? bs2 b.id == some b) &&
   bs2.all (fun b => findBlock? bs1 b.id == some b)
 
+/-- `blocksLookupEquiv` over an already-built lookup `get2` for `bs2`. -/
+@[specialize] def blocksLookupEquivWith (get2 : BlockId → Option Block) (bs1 bs2 : List Block) : Bool :=
+  if bs1.length != bs2.length then false
+  else
+    let m1 := indexFirst (·.id) bs1
+    bs1.all (fun b => get2 b.id == some b) &&
+    bs2.all (fun b => m1[b.id]? == some b)
+
+/-- O(N) indexed `blocksLookupEquiv`. -/
+def blocksLookupEquivFast (bs1 bs2 : List Block) : Bool :=
+  blocksLookupEquivWith ((indexFirst (·.id) bs2)[·]?) bs1 bs2
+
+/-- `blocksLookupEquivFast` agrees byte-for-byte with `blocksLookupEquiv`. -/
+theorem blocksLookupEquivFast_eq (bs1 bs2 : List Block) :
+    blocksLookupEquivFast bs1 bs2 = blocksLookupEquiv bs1 bs2 := by
+  unfold blocksLookupEquivFast blocksLookupEquivWith blocksLookupEquiv
+  by_cases hLen : (bs1.length == bs2.length) = true
+  · have hNe : (bs1.length != bs2.length) = false := by
+      simp [bne, hLen]
+    simp only [hNe, Bool.false_eq_true, ↓reduceIte, hLen, Bool.true_and,
+      indexFirst_getElem?, findBlock?]
+  · have hNe : (bs1.length != bs2.length) = true := by
+      simp [bne, hLen]
+    simp only [hNe, ↓reduceIte, hLen, Bool.false_and]
+
+@[csimp] theorem blocksLookupEquiv_eq_fast : @blocksLookupEquiv = @blocksLookupEquivFast := by
+  funext bs1 bs2
+  exact (blocksLookupEquivFast_eq bs1 bs2).symm
+
 theorem blocksLookupEquiv_findBlock {bs1 bs2 : List Block}
     (_hNoDup1 : listNoDup (bs1.map (·.id)) = true)
     (hEq : blocksLookupEquiv bs1 bs2 = true) (bid : BlockId) :
@@ -1426,28 +1430,24 @@ theorem blocksLookupEquiv_findBlock {bs1 bs2 : List Block}
       rw [hId2, hF1] at hIn1
       cases hIn1
 
-/-- Decidable full-function translation validator supporting:
-    - Stack spills (`.stack off`),
-    - `.cmp` statements,
-    - `.syscall` statements (`args.size ≤ 5`),
-    - `.call` statements (`args.size ≤ 5`, exact callee arity match in `helpers`),
-    - Non-coalesced parallel edge moves (`emitParallelLocMoves`),
-    - Entry block parameter prologues (`f.params` in `r1..r5`),
-    - RPO block reordering (`blocksLookupEquiv`)! -/
-def validateFuncRefinementFull (helpers : List Func) (f : Func) (alloc : AllocResult)
-    (inCert outCert : List (BlockId × List VReg)) : Bool :=
+/-- `validateFuncRefinementFull` over an arbitrary allocation check `allocOk`, block lookup
+    `getBlock` and liveness lookups `getIn` / `getOut`. -/
+@[specialize] def validateFuncRefinementFullWith (allocOk : Func → AllocResult → Bool)
+    (equivOk : List Block → List Block → Bool)
+    (getBlock : BlockId → Option Block) (getIn getOut : BlockId → List VReg)
+    (helpers : List Func) (f : Func) (alloc : AllocResult) : Bool :=
   let baseAligned := alignedBaseStack f.stackAllocBytes
   let totalStack := alloc.totalStackBytes
   (f.params.size ≤ 5) &&
-  checkAllocCert f alloc inCert outCert &&
+  allocOk f alloc &&
   (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
-  blocksLookupEquiv f.blocks.toList alloc.orderedBlocks.toList &&
-  (match findBlock? alloc.orderedBlocks.toList 0 with
-   | some b0 => b0.params.isEmpty && (lookupLive inCert 0).all (fun v => f.params.contains v)
+  equivOk f.blocks.toList alloc.orderedBlocks.toList &&
+  (match getBlock 0 with
+   | some b0 => b0.params.isEmpty && (getIn 0).all (fun v => f.params.contains v)
    | none => false) &&
   alloc.orderedBlocks.toList.all fun blk =>
-    let bIn := lookupLive inCert blk.id
-    let bOut := lookupLive outCert blk.id
+    let bIn := getIn blk.id
+    let bOut := getOut blk.id
     bIn.all (vregLocValid baseAligned totalStack alloc) &&
     bOut.all (vregLocValid baseAligned totalStack alloc) &&
     blk.term.edges.all (fun (tgt, _) => tgt != 0) &&
@@ -1460,6 +1460,40 @@ def validateFuncRefinementFull (helpers : List Func) (f : Func) (alloc : AllocRe
         | some hf => args.size == hf.params.size
         | none => false
       | _ => true
+
+/-- Decidable full-function translation validator supporting:
+    - Stack spills (`.stack off`),
+    - `.cmp` statements,
+    - `.syscall` statements (`args.size ≤ 5`),
+    - `.call` statements (`args.size ≤ 5`, exact callee arity match in `helpers`),
+    - Non-coalesced parallel edge moves (`emitParallelLocMoves`),
+    - Entry block parameter prologues (`f.params` in `r1..r5`),
+    - RPO block reordering (`blocksLookupEquiv`)! -/
+def validateFuncRefinementFull (helpers : List Func) (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg)) : Bool :=
+  validateFuncRefinementFullWith (checkAllocCert · · inCert outCert) blocksLookupEquiv
+    (findBlock? alloc.orderedBlocks.toList) (lookupLive inCert) (lookupLive outCert) helpers f alloc
+
+/-- `validateFuncRefinementFull` with the ordered blocks and each liveness certificate indexed
+    once, shared with the nested allocation, CFG and block-lookup equivalence checks. -/
+def validateFuncRefinementFullFast (helpers : List Func) (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg)) : Bool :=
+  let index := indexFirst (·.id) alloc.orderedBlocks.toList
+  let liveIn := indexFirst (·.1) inCert
+  let liveOut := indexFirst (·.1) outCert
+  validateFuncRefinementFullWith
+    (checkAllocCertWith (checkBlocksCFGWith listNoDupFast (index[·]?)) (index[·]?)
+      (lookupLiveIndexed liveIn) (lookupLiveIndexed liveOut))
+    (blocksLookupEquivWith (index[·]?))
+    (index[·]?) (lookupLiveIndexed liveIn) (lookupLiveIndexed liveOut) helpers f alloc
+
+@[csimp] theorem validateFuncRefinementFull_eq_fast :
+    @validateFuncRefinementFull = @validateFuncRefinementFullFast := by
+  funext helpers f alloc inCert outCert
+  simp only [validateFuncRefinementFull, validateFuncRefinementFullFast,
+    validateFuncRefinementFullWith, checkAllocCert, checkAllocCertWith, checkBlocksCFG,
+    checkBlocksCFGWith, listNoDupFast_eq, lookupLiveIndexed_eq,
+    ← blocksLookupEquivFast_eq, blocksLookupEquivFast, indexFirst_getElem?, findBlock?]
 
 /-- Per-function allocation & liveness certificate bundle. -/
 structure FuncCert where

@@ -40,6 +40,37 @@ def PreservesStackSp {α : Type} (m : SolanaM α) : Prop :=
 def PreservesCpiTrace {α : Type} (m : SolanaM α) : Prop :=
   ∀ s a s', m s = .ok a s' → s'.cpiTrace = s.cpiTrace
 
+/-- A successful `tryFindProgramAddress` either leaves the state unchanged or writes the found bump and digest. -/
+private theorem tryFindProgramAddress_ok_state {seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64}
+    {s : SvmState} {rc : UInt64} {s' : SvmState}
+    (hok : LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr s = .ok rc s') :
+    s' = s ∨ ∃ seedBytes digest bump, tryFindPda seedBytes (s.readBytes programIdPtr 32) = some (digest, bump) ∧
+      s' = (s.writeU8 bumpPtr bump).writeBytes addressPtr digest := by
+  unfold LeanSVM.tryFindProgramAddress sysTryFindProgramAddress at hok
+  split at hok
+  · cases hok
+  · split at hok
+    · cases hok
+    · split at hok
+      · cases hok
+        exact .inl rfl
+      · rename_i seedBytes _ _
+        unfold tryFindPdaDecoded at hok
+        dsimp only at hok
+        cases hFind : tryFindPda seedBytes (s.readBytes programIdPtr 32) with
+        | none =>
+          rw [hFind] at hok
+          cases hok
+          exact .inl rfl
+        | some p =>
+          rcases p with ⟨digest, bump⟩
+          rw [hFind] at hok
+          dsimp only [applyPdaResult] at hok
+          split at hok
+          · cases hok
+          · cases hok
+            exact .inr ⟨_, _, _, hFind, rfl⟩
+
 namespace WritesWithin
 
 theorem weaken {α : Type} {R1 R2 : UInt64 → Prop} {m : SolanaM α}
@@ -476,52 +507,31 @@ theorem tryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr
     WritesWithin (fun x => inSpan addressPtr 32 x ∨ inSpan bumpPtr 1 x)
       (LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr) := by
   intro s rc s' hok x hx
-  unfold LeanSVM.tryFindProgramAddress sysTryFindProgramAddress at hok
-  split at hok
-  · cases hok
-  · split at hok
-    · cases hok
-    · split at hok
-      · cases hok
-        rfl
-      · rename_i seedBytes _ _
-        unfold tryFindPdaDecoded at hok
-        dsimp only at hok
-        cases hFind : tryFindPda seedBytes (s.readBytes programIdPtr 32) with
-        | none =>
-          rw [hFind] at hok
-          cases hok
-          rfl
-        | some p =>
-          rcases p with ⟨digest, bump⟩
-          rw [hFind] at hok
-          dsimp only [applyPdaResult] at hok
-          split at hok
-          · cases hok
-          · cases hok
-            rcases tryFindPda_some_spec seedBytes (s.readBytes programIdPtr 32) hFind with
-              ⟨_, _, _, h32, _, _⟩
-            have hOutAddr : x.toNat < addressPtr.toNat ∨ addressPtr.toNat + 32 ≤ x.toNat := by
-              have hna : ¬ inSpan addressPtr 32 x := fun ha => hx (Or.inl ha)
-              unfold inSpan at hna
-              have h32u : (32 : UInt64).toNat = 32 := rfl
-              rw [h32u] at hna
-              omega
-            have hNeBump : x ≠ bumpPtr := by
-              intro heq
-              subst heq
-              apply hx
-              right
-              unfold inSpan
-              have h1u : (1 : UInt64).toNat = 1 := rfl
-              rw [h1u]
-              omega
-            rw [SvmState.writeBytes_mem_outside (s.writeU8 bumpPtr bump) addressPtr digest x
-                  (by rw [h32]
-                      exact hNoWrap)
-                  (by rw [h32]
-                      exact hOutAddr)]
-            simp [SvmState.writeU8, hNeBump]
+  rcases tryFindProgramAddress_ok_state hok with rfl | ⟨seedBytes, digest, bump, hFind, rfl⟩
+  · rfl
+  · rcases tryFindPda_some_spec seedBytes (s.readBytes programIdPtr 32) hFind with
+      ⟨_, _, _, h32, _, _⟩
+    have hOutAddr : x.toNat < addressPtr.toNat ∨ addressPtr.toNat + 32 ≤ x.toNat := by
+      have hna : ¬ inSpan addressPtr 32 x := fun ha => hx (Or.inl ha)
+      unfold inSpan at hna
+      have h32u : (32 : UInt64).toNat = 32 := rfl
+      rw [h32u] at hna
+      omega
+    have hNeBump : x ≠ bumpPtr := by
+      intro heq
+      subst heq
+      apply hx
+      right
+      unfold inSpan
+      have h1u : (1 : UInt64).toNat = 1 := rfl
+      rw [h1u]
+      omega
+    rw [SvmState.writeBytes_mem_outside (s.writeU8 bumpPtr bump) addressPtr digest x
+          (by rw [h32]
+              exact hNoWrap)
+          (by rw [h32]
+              exact hOutAddr)]
+    simp [SvmState.writeU8, hNeBump]
 
 /-- `getReturnData` only ever writes within `[dataOutPtr, dataOutPtr + len) ∪ [programIdOutPtr, programIdOutPtr + 32)`. -/
 theorem getReturnData (dataOutPtr len programIdOutPtr : UInt64)
@@ -665,6 +675,30 @@ theorem sysInvokeSignedC_preservesStackSp (ixPtr infosPtr infosLen seedsPtr seed
   intro s rc s' hok
   exact (sysInvokeSignedC_preserves_caller_meta ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hok).1
 
+private theorem tryFindProgramAddress_meta_stackSp (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64)
+    (s : SvmState) (rc : UInt64) (s' : SvmState)
+    (hok : LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr s = .ok rc s') :
+    s'.stackSp = s.stackSp ∧
+    s'.slot = s.slot ∧
+    s'.epochStartTimestamp = s.epochStartTimestamp ∧
+    s'.epoch = s.epoch ∧
+    s'.leaderScheduleEpoch = s.leaderScheduleEpoch ∧
+    s'.unixTimestamp = s.unixTimestamp ∧
+    s'.rent = s.rent ∧
+    s'.callerProgramId = s.callerProgramId ∧
+    s'.cpiHandler = s.cpiHandler := by
+  rcases tryFindProgramAddress_ok_state hok with rfl | ⟨_, digest, bump, _, rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · exact writeBytes_meta_stackSp (s.writeU8 bumpPtr bump) addressPtr digest
+
+theorem tryFindProgramAddress_preservesMeta (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64) :
+    PreservesMeta (LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr) :=
+  fun s rc s' hok => (tryFindProgramAddress_meta_stackSp _ _ _ _ _ s rc s' hok).2
+
+theorem tryFindProgramAddress_preservesStackSp (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64) :
+    PreservesStackSp (LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr) :=
+  fun s rc s' hok => (tryFindProgramAddress_meta_stackSp _ _ _ _ _ s rc s' hok).1
+
 namespace PreservesCpiTrace
 
 theorem of_pureM {α : Type} {m : SolanaM α} (hp : PureM m) : PreservesCpiTrace m :=
@@ -783,30 +817,9 @@ theorem createProgramAddress (seedsPtr seedsLen programIdPtr addressPtr : UInt64
 theorem tryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64) :
     PreservesCpiTrace (LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr) := by
   intro s _ s' h
-  unfold LeanSVM.tryFindProgramAddress sysTryFindProgramAddress at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · split at h
-      · cases h
-        rfl
-      · rename_i seedBytes _ _
-        unfold tryFindPdaDecoded at h
-        dsimp only at h
-        cases hFind : tryFindPda seedBytes (s.readBytes programIdPtr 32) with
-        | none =>
-          rw [hFind] at h
-          cases h
-          rfl
-        | some p =>
-          rcases p with ⟨digest, bump⟩
-          rw [hFind] at h
-          dsimp only [applyPdaResult] at h
-          split at h
-          · cases h
-          · cases h
-            simp [writeBytes_cpiTrace]
+  rcases tryFindProgramAddress_ok_state h with rfl | ⟨_, digest, bump, _, rfl⟩
+  · rfl
+  · simp [writeBytes_cpiTrace]
 
 end PreservesCpiTrace
 

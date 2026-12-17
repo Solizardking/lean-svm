@@ -15,74 +15,10 @@ namespace LeanSVM.Verify
 
 /-- Exact arithmetic identity for 8-byte alignment mask `0xFFFFFFFFFFFFFFF8`:
     `(x &&& ABI.align8Mask).toNat = (x.toNat / 8) * 8`. -/
+@[grind =]
 theorem align8Mask_toNat (x : UInt64) :
     (x &&& ABI.align8Mask).toNat = (x.toNat / 8) * 8 := by
-  have hEq : x &&& ABI.align8Mask = (x >>> 3) <<< 3 := by
-    apply UInt64.toBitVec_inj.mp
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftRight,
-      BitVec.getLsbD_and]
-    have hMask : ∀ j : Nat, j < 64 →
-        (ABI.align8Mask.toBitVec.getLsbD j = decide (3 ≤ j)) := fun j hj => by
-      have hm : ABI.align8Mask.toBitVec = BitVec.ofNat 64 0xFFFFFFFFFFFFFFF8 := rfl
-      rw [hm]
-      have h3 : j = 0 ∨ j = 1 ∨ j = 2 ∨ (3 ≤ j ∧ j < 64) := by omega
-      rcases h3 with rfl | rfl | rfl | ⟨hge, hlt⟩
-      · decide
-      · decide
-      · decide
-      · simp only [hge, decide_true]
-        rw [BitVec.getLsbD_ofNat]
-        have hlt2 : 2 ^ j ≤ 2 ^ 63 := Nat.pow_le_pow_right (by decide) (by omega)
-        have h8 : 8 ∣ 2 ^ j := by
-          have : 2 ^ j = 2 ^ 3 * 2 ^ (j - 3) := by rw [← Nat.pow_add]; congr 1; omega
-          rw [this]; exact Nat.dvd_mul_right 8 _
-        have hdiv : 0xFFFFFFFFFFFFFFF8 / 2 ^ j = 2 ^ (64 - j) - 1 := by
-          have hdecomp : 0xFFFFFFFFFFFFFFF8 = 2 ^ j * (2 ^ (64 - j) - 1) + (2 ^ j - 8) := by
-            have hpow : 2 ^ j * 2 ^ (64 - j) = 2 ^ 64 := by rw [← Nat.pow_add]; congr 1; omega
-            have hge8 : 8 ≤ 2 ^ j := Nat.le_of_dvd (Nat.pow_pos (by decide)) h8
-            have hpos1 : 1 ≤ 2 ^ (64 - j) := Nat.pow_pos (by decide)
-            rw [Nat.mul_sub_left_distrib, Nat.mul_one, hpow]
-            change 18446744073709551616 - 8 = 18446744073709551616 - 2 ^ j + (2 ^ j - 8)
-            have hle64 : 2 ^ j ≤ 18446744073709551616 := by
-              have : 2 ^ 63 ≤ 18446744073709551616 := by decide
-              omega
-            omega
-          rw [hdecomp, Nat.mul_add_div (Nat.pow_pos (by decide)),
-            Nat.div_eq_of_lt (by have hge8 : 8 ≤ 2 ^ j := Nat.le_of_dvd (Nat.pow_pos (by decide)) h8; omega),
-            Nat.add_zero]
-        rw [Nat.testBit_eq_decide_div_mod_eq, hdiv]
-        have hpos2 : 2 ≤ 2 ^ (64 - j) := by
-          have : 1 ≤ 64 - j := by omega
-          calc 2 = 2 ^ 1 := rfl
-            _ ≤ 2 ^ (64 - j) := Nat.pow_le_pow_right (by decide) this
-        have heven : 2 ∣ 2 ^ (64 - j) := by
-          have : 2 ^ (64 - j) = 2 * 2 ^ (64 - j - 1) := by
-            rw [← Nat.pow_succ']; congr 1; omega
-          rw [this]; exact Nat.dvd_mul_right 2 _
-        rcases heven with ⟨q, hq⟩
-        have hqpos : 1 ≤ q := by omega
-        have hmod : (2 ^ (64 - j) - 1) % 2 = 1 := by rw [hq]; omega
-        simp [hj, hmod]
-    rw [hMask i hi]
-    have hlt : i < 3 ∨ (3 ≤ i ∧ i < 64) := by omega
-    rcases hlt with h | h
-    · simp [hi, h, show ¬ (3 ≤ i) by omega]
-    · simp [hi, h.1, show ¬ (i < 3) by omega, show 3 + (i - 3) = i by omega]
-  rw [hEq]
-  have h3 : (3 : UInt64).toNat = 3 := rfl
-  have hsr : (x >>> 3).toNat = x.toNat / 8 := by
-    rw [UInt64.toNat_shiftRight, h3]
-    change x.toNat >>> 3 = x.toNat / 8
-    rw [Nat.shiftRight_eq_div_pow]
-  have hlt : (x >>> 3).toNat * 8 < 2 ^ 64 := by
-    rw [hsr]; have := x.toNat_lt; omega
-  rw [UInt64.toNat_shiftLeft, h3]
-  change ((x >>> 3).toNat <<< 3) % 2 ^ 64 = (x.toNat / 8) * 8
-  rw [Nat.shiftLeft_eq]
-  change ((x >>> 3).toNat * 8) % 2 ^ 64 = (x.toNat / 8) * 8
-  rw [Nat.mod_eq_of_lt hlt, hsr]
+  grind
 
 /-- Exact bounds for a non-duplicate account's serialized stride:
     `88 + dataLen + 10240 + 8 ≤ stride ≤ dataLen + 10343` (zero wraparound!). -/

@@ -4,6 +4,7 @@ import LeanSVM.Verify.WireAuto
 import LeanSVM.Verify.PeelFrameAuto
 import LeanSVM.Verify.TypedIx
 import LeanSVM.Verify.TypedArrayExt
+import LeanSVM.Verify.MetaTacticCore
 
 /-!
 # Forward symbolic transaction execution
@@ -840,6 +841,7 @@ end Agave
 section Tactics
 
 open Lean Meta Elab Tactic
+open LeanSVM.Verify.MetaTacticCore
 
 private theorem bindWith {α β : Type} {W V : Ptr → Prop} {m : SolanaM α} {s t u : SvmState}
     {r : α} {q : β} (f : α → SolanaM β) (h : TxExecState W m s r t) (k : TxExecState V (f r) t q u) :
@@ -926,6 +928,14 @@ private def exactLocal (g : MVarId) : MetaM Bool := g.withContext do
       return true
   return false
 
+private def tryMetaSolve (g : MVarId) (act : MetaM Bool) : MetaM Bool := do
+  if ← g.isAssigned then return true
+  if ← exactLocal g then return true
+  tryCommit do
+    unless ← act do return false
+    let proof ← instantiateMVars (.mvar g)
+    return !proof.hasSorry && !proof.hasExprMVar
+
 private def trySolve (g : MVarId) (tac : Syntax) : TacticM Bool := do
   if ← g.isAssigned then return true
   if ← exactLocal g then return true
@@ -965,9 +975,9 @@ private def relevantSimp (g : MVarId) (readback := false) : TacticM Bool := g.wi
 private def quickProof (g : MVarId) : TacticM Bool := do
   if ← exactLocal g then return true
   if ← relevantSimp g then return true
-  if ← trySolve g (← `(tactic| with_reducible (first | assumption | rfl))) then return true
+  if ← tryMetaSolve g (withReducible (tryAssumption g <||> tryRefl g)) then return true
   let ty ← instantiateMVars (← g.getType)
-  if !ty.hasFVar && (← trySolve g (← `(tactic| decide))) then return true
+  if !ty.hasFVar && (← tryMetaSolve g (tryDecide g)) then return true
   return false
 
 private def routine (g : MVarId) : TacticM Bool := do
@@ -1368,7 +1378,8 @@ private partial def placeSpan (hx : Expr) (span target : Expr) : TacticM Expr :=
   let h ← Term.exprToSyntax hx
   if ← trySolve g (← `(tactic| first
     | exact Or.inr $h
-    | exact Or.inl (by svm_wire_arith)
+    | (left
+       svm_wire_arith)
     | (right; first | svm_dirty_sub | solve_by_elim))) then
     return ← instantiateMVars proof
   if let some reduced ← unfoldDefinition? span then
@@ -1424,7 +1435,7 @@ private def readAfterWrite? (read : Expr) : MetaM (Option (Expr × Expr)) := do
 
 private def tryPost (g : MVarId) : TacticM Unit := g.withContext do
   if ← exactLocal g then return
-  if ← trySolve g (← `(tactic| with_reducible assumption)) then return
+  if ← tryMetaSolve g (withReducible (tryAssumption g)) then return
   let saved ← saveState
   try
     if let some (_, lhs, rhs) := (← instantiateMVars (← g.getType)).eq? then
@@ -1444,7 +1455,9 @@ private def tryPost (g : MVarId) : TacticM Unit := g.withContext do
     if ← relevantSimp g (readback := true) then return
     if ← trySolve g (← `(tactic| simp only [*, u64_add_0, logState_readU64, readU8_writeU8_same,
         readU16_writeU16_same, readU32_writeU32_same, SvmState.readU64_writeU64_same])) then return
-    discard (closeReads g)
+    if ← closeReads g then return
+    if (← instantiateMVars (← g.getType)).headBeta.consumeMData.isEq then
+      discard (tryMetaSolve g (tryRefl g))
   catch _ => saved.restore
 
 private partial def finishPost (cert : Expr) (goal : MVarId) : TacticM Unit := do
@@ -1511,39 +1524,53 @@ private partial def finish (cert : Expr) : TacticM Unit := withMainContext do
       let mem ← fitMemory cert (ty.getArg! 3)
       let stackSp := mkConst ``SvmState.stackSp
       let sp ← mkFreshExprSyntheticOpaqueMVar (← mkEq (mkApp stackSp t) (mkApp stackSp s))
-      unless ← trySolve sp.mvarId! (← `(tactic| rfl)) do solve sp.mvarId!
+      unless ← tryMetaSolve sp.mvarId! (tryRefl sp.mvarId!) do solve sp.mvarId!
       g.assign (mkAppN (mkConst ``ExecFramed.of_eq)
         (ty.getAppArgs ++ #[r, t, run, mem, ← instantiateMVars sp, post]))
     replaceMainGoal [post.mvarId!]
     finishPost cert post.mvarId!
   else if ty.isAppOf ``TxExecState then
     let mem ← fitMemory cert (ty.getArg! 1)
-    let proof ← Term.exprToSyntax (← mkAppM ``reframe #[cert, mem])
-    evalTactic (← `(tactic| exact $proof))
+    let proof ← mkAppM ``reframe #[cert, mem]
+    unless ← isDefEq (← inferType proof) ty do
+      throwError "forward execution does not match TxExecState target{indentExpr ty}"
+    g.assign proof
+    replaceMainGoal []
   else if ty.isAppOf ``TxExecution then
-    let r ← Term.exprToSyntax r
-    let t ← Term.exprToSyntax t
-    evalTactic (← `(tactic| refine ⟨$r, $t, ?_, ?_⟩))
-    let [left, post] ← getUnsolvedGoals | throwError "unexpected transaction execution goals"
-    setGoals [left]
+    let some unfolded ← unfoldDefinition? ty
+      | throwError "unexpected transaction execution target"
+    let innerPred := unfolded.appArg!
+    let ty2 := innerPred.beta #[r]
+    let bodyTy := (ty2.appArg!.beta #[t]).headBeta
+    let left ← mkFreshExprSyntheticOpaqueMVar (bodyTy.getArg! 0)
+    let post ← mkFreshExprSyntheticOpaqueMVar bodyTy.appArg!
+    let pair := mkAppN (mkConst ``And.intro) #[bodyTy.getArg! 0, bodyTy.appArg!, left, post]
+    let ex2 := mkAppN (mkConst ``Exists.intro [Level.one]) #[ty2.getArg! 0, ty2.appArg!, t, pair]
+    let ex1 := mkAppN (mkConst ``Exists.intro [Level.one]) #[unfolded.getArg! 0, innerPred, r, ex2]
+    g.assign ex1
+    setGoals [left.mvarId!]
     finish cert
-    setGoals [post]
-    finishPost cert post
-  else if ty.isAppOf ``Exists then
+    setGoals [post.mvarId!]
+    tryPost post.mvarId!
+  else if ty.isAppOfArity ``Exists 2 then
     let witness ← lambdaTelescope ty.appArg! fun xs body => do
       let execution ← RuleRegistry.conclusion body
-      let w := xs[0]!
-      if let some (_, _, ok) := execution.eq? then
-        if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 2 == w then return t
-        if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 1 == w then return r
-      if ← isDefEq (ty.getArg! 0) (mkConst ``SvmState) then return t
+      if let some w := xs[0]? then
+        if let some (_, _, ok) := execution.eq? then
+          if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 2 == w then return t
+          if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 1 == w then return r
+      if ← withoutModifyingState (isDefEq (ty.getArg! 0) (mkConst ``SvmState)) then return t
       return r
-    let w ← Term.exprToSyntax witness
-    evalTactic (← `(tactic| refine ⟨$w, ?_⟩))
+    let binderTy := ty.getArg! 0
+    unless ← tryCommit (isDefEq (← inferType witness) binderTy) do
+      throwError "forward execution existential witness type mismatch"
+    let sub ← mkFreshExprSyntheticOpaqueMVar (ty.appArg!.beta #[witness])
+    let lvls := ty.getAppFn.constLevels!
+    g.assign (mkAppN (mkConst ``Exists.intro lvls) #[binderTy, ty.appArg!, witness, sub])
+    replaceMainGoal [sub.mvarId!]
     finish cert
   else if ty.isAppOf ``And then
-    evalTactic (← `(tactic| constructor))
-    let [left, right] ← getUnsolvedGoals | throwError "unexpected conjunction"
+    let [left, right] ← applyConstR g ``And.intro | throwError "unexpected conjunction"
     setGoals [left]
     finish cert
     let residual ← getUnsolvedGoals
@@ -1577,34 +1604,64 @@ private theorem richPrefix {α β : Type} {m : SolanaM α} {s t : SvmState} {r :
   obtain ⟨q, u, next, post⟩ := k
   exact ⟨q, u, exactPrefix f h next, post⟩
 
+private def applyPrefixLem (g : MVarId) (lem : Name) (vals : Array Expr) :
+    MetaM (List MVarId) := g.withContext do
+  let c ← mkConstWithFreshMVarLevels lem
+  let (mvs, bis, concl) ← forallMetaTelescope (← inferType c)
+  let mut idx := 0
+  let mut subgoals : Array MVarId := #[]
+  for mv in mvs, bi in bis do
+    if bi.isExplicit then
+      if h : idx < vals.size then
+        unless ← isDefEq mv vals[idx] do
+          throwError "prefix rule {lem}: argument mismatch"
+        idx := idx + 1
+      else
+        subgoals := subgoals.push mv.mvarId!
+  unless ← isDefEq (← instantiateMVars concl) (← g.getType) do
+    throwError "prefix rule {lem}: goal mismatch"
+  for mv in mvs, bi in bis do
+    if bi.isInstImplicit && !(← mv.mvarId!.isAssigned) then
+      mv.mvarId!.assign (← synthInstance (← instantiateMVars (← inferType mv)))
+  for mv in mvs do
+    if !subgoals.contains mv.mvarId! && !(← mv.mvarId!.isAssigned) then
+      throwError "prefix rule {lem}: unresolved argument"
+  let mut rem : Array MVarId := #[]
+  for sg in subgoals do
+    if !(← sg.isAssigned) then
+      rem := rem.push sg
+  g.assign (← instantiateMVars (mkAppN c mvs))
+  return rem.toList
+
 private def executePrefix (action s : Expr) (rules : Array Expr) : TacticM Bool := withMainContext do
   let action ← actionHead action
   let some (first, f) := bindArgs? action | return false
   let h ← evaluate first s rules
   noteFrame h
   withMainContext do
-    let t := (← instantiateMVars (← (← getMainGoal).getType)).headBeta
-    let fn ← Term.exprToSyntax f
-    let run ← Term.exprToSyntax (← runEquation h)
+    let g ← getMainGoal
+    let t := (← instantiateMVars (← g.getType)).headBeta
+    let run ← runEquation h
     if t.isAppOf ``ExecFramed then
-      let cert ← Term.exprToSyntax h
-      let mem ← Term.exprToSyntax (← fitMemory h (t.getArg! 3))
-      evalTactic (← `(tactic| refine framedPrefix $fn $cert $mem ?_ ?_))
-      let [sp, _] ← getUnsolvedGoals | throwError "unexpected framed bind goals"
-      unless ← trySolve sp (← `(tactic| rfl)) do solve sp
+      let mem ← fitMemory h (t.getArg! 3)
+      let [sp, cont] ← applyPrefixLem g ``framedPrefix #[f, h, mem]
+        | throwError "unexpected framed bind goals"
+      replaceMainGoal [sp, cont]
+      unless ← tryMetaSolve sp (tryRefl sp) do solve sp
     else if t.isAppOf ``TxExecState || t.isAppOf ``TxExecution then
       let mem ← fitMemory h (t.getArg! 1)
-      let cert ← Term.exprToSyntax (← mkAppM ``reframe #[h, mem])
-      if t.isAppOf ``TxExecState then
-        evalTactic (← `(tactic| refine exactPrefix $fn $cert ?_))
-      else
-        evalTactic (← `(tactic| refine richPrefix $fn $cert ?_))
+      let cert ← mkAppM ``reframe #[h, mem]
+      let lem := if t.isAppOf ``TxExecState then ``exactPrefix else ``richPrefix
+      replaceMainGoal (← applyPrefixLem g lem #[f, cert])
     else if t.isAppOf ``ExecOk then
-      evalTactic (← `(tactic| refine okPrefix $fn $run ?_))
+      replaceMainGoal (← applyPrefixLem g ``okPrefix #[f, run])
     else if t.isAppOf ``Eq then
-      evalTactic (← `(tactic| refine bindEq $fn $run ?_))
+      replaceMainGoal (← applyPrefixLem g ``bindEq #[f, run])
     else if t.isAppOf ``Exists then
-      evalTactic (← `(tactic| first | refine statePrefix $fn $run ?_ | refine okPrefix $fn $run ?_))
+      if let some gs ← observing? (applyPrefixLem g ``statePrefix #[f, run]) then
+        replaceMainGoal gs
+      else
+        replaceMainGoal (← applyPrefixLem g ``okPrefix #[f, run])
     else
       throwError "svm_fwd_step on a bind expects an execution judgment or a success equation"
   return true
@@ -1787,8 +1844,13 @@ private partial def commitPost (slots : Expr) : TacticM Unit := withMainContext 
       try
         let disjoint ← mkAppM ``dirtyKeys #[params[6]!, params[7]!]
         let notMem := mkApp (mkConst ``Not) (← mkAppM ``List.Mem #[key, disjoint])
-        let h ← requireProof notMem (← `(tactic| first | with_reducible assumption | assumption | decide |
-          (simp [dirtyKeys, *]; done)))
+        let h ← do
+          let mv ← mkFreshExprSyntheticOpaqueMVar notMem
+          if ← tryMetaSolve mv.mvarId!
+              (withReducible (tryAssumption mv.mvarId!) <||> tryAssumption mv.mvarId! <||> tryDecide mv.mvarId!) then
+            instantiateMVars mv
+          else
+            requireProof notMem (← `(tactic| simp [dirtyKeys, *]))
         let proof := mkAppN (mkConst ``MultiSlotPost.clean) (params ++ #[slots, key, h])
         solveCommitEq g lhs rhs proof
         return
@@ -1843,7 +1905,11 @@ private def compileStep (bundleSyntax : Term) (dirtySyntax : Option Term) (rules
     let t := result.getArg! 2
     let region ← mkAppM ``dirtyData #[bundle, dirty]
     let mem ← if (← forwardProofType cert).isAppOf ``TxExecState then fitMemory cert region
-      else requireProof (← mkAppM ``MemStackOr #[s, t, region]) (← `(tactic| assumption))
+      else
+        let mv ← mkFreshExprSyntheticOpaqueMVar (← mkAppM ``MemStackOr #[s, t, region])
+        unless ← tryMetaSolve mv.mvarId! (tryAssumption mv.mvarId!) do
+          throwError "transaction compilation needs a proof of{indentExpr (← inferType mv)}"
+        instantiateMVars mv
     let committed := mkAppN (mkConst ``commitTx) #[bs.getArg! 0, bs.getArg! 1, bs.getArg! 2, t]
     let sign := mkAppN (mkConst ``txSignersAllowed) #[args[2]!, args[4]!, args[9]!]
     let hSign ← requireProof (← whnf sign) (← `(tactic| first | assumption | simp [*]))
@@ -2024,6 +2090,10 @@ private theorem failGuard (s : SvmState) :
   intro impossible
   obtain ⟨⟨⟩, t, run, _⟩ := impossible
   exact Bool.noConfusion ((require_ok_iff ..).mp run).1
+
+example (s : SvmState) :
+    ∃ _ : Unit, (pure true : SolanaM Bool) s = .ok true s := by
+  first | svm_fwd | exact ⟨(), rfl⟩
 
 private theorem failWithoutCoverage {c : Chain}
     (b : TxSlotBundle c metas signers opcode programId metas.length) :

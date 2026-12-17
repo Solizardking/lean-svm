@@ -128,6 +128,77 @@ def listNoDup [BEq α] : List α → Bool
   | []      => true
   | x :: xs => !xs.contains x && listNoDup xs
 
+/-- HashSet-backed duplicate check helper for `BlockId` (`Nat`) lists. -/
+def listNoDupFastAux (seen : Std.HashSet Nat) : List Nat → Bool
+  | [] => true
+  | x :: xs =>
+    if seen.contains x then false
+    else listNoDupFastAux (seen.insert x) xs
+
+/-- O(N) HashSet-backed `listNoDup` for `BlockId` (`Nat`) lists. -/
+def listNoDupFast (l : List Nat) : Bool :=
+  listNoDupFastAux {} l
+
+private theorem all_not_contains_insert (seen : Std.HashSet Nat) (x : Nat) (xs : List Nat) :
+    xs.all (fun y => !(seen.insert x).contains y) =
+      (!xs.contains x && xs.all (fun y => !seen.contains y)) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true',
+    Std.HashSet.contains_insert, Bool.or_eq_false_iff, List.contains_eq_mem,
+    decide_eq_false_iff_not, beq_eq_false_iff_ne]
+  constructor
+  · intro h
+    refine ⟨fun hx => ?_, fun y hy => (h y hy).2⟩
+    exact (h x hx).1 rfl
+  · rintro ⟨hx, hall⟩ y hy
+    refine ⟨fun heq => hx ?_, hall y hy⟩
+    subst heq
+    exact hy
+
+private theorem listNoDupFastAux_eq (seen : Std.HashSet Nat) (l : List Nat) :
+    listNoDupFastAux seen l = (l.all (fun y => !seen.contains y) && listNoDup l) := by
+  induction l generalizing seen with
+  | nil => rfl
+  | cons x xs ih =>
+    unfold listNoDupFastAux
+    cases hc : seen.contains x with
+    | true => simp [hc]
+    | false =>
+      simp only [hc, Bool.false_eq_true, ↓reduceIte, List.all_cons, Bool.not_false, Bool.true_and,
+        listNoDup]
+      rw [ih (seen.insert x), all_not_contains_insert, Bool.and_assoc, Bool.and_left_comm]
+
+/-- `listNoDupFast` agrees byte-for-byte with `listNoDup`. -/
+theorem listNoDupFast_eq (l : List Nat) : listNoDupFast l = listNoDup l := by
+  unfold listNoDupFast
+  rw [listNoDupFastAux_eq]
+  simp
+
+/-- HashMap index recording the first element of `l` for each `key`. -/
+def indexFirst (key : α → Nat) (l : List α) : Std.HashMap Nat α :=
+  l.foldl (fun m a => m.insertIfNew (key a) a) {}
+
+private theorem foldl_insertIfNew_getElem? (key : α → Nat) (l : List α) (k : Nat)
+    (m : Std.HashMap Nat α) :
+    (l.foldl (fun m a => m.insertIfNew (key a) a) m)[k]? =
+      (m[k]?).or (l.find? (fun a => key a == k)) := by
+  induction l generalizing m with
+  | nil => simp
+  | cons a rest ih =>
+    rw [List.foldl_cons, ih, Std.HashMap.getElem?_insertIfNew, List.find?_cons]
+    by_cases hk : key a = k
+    · subst hk
+      by_cases hm : key a ∈ m
+      · simp [hm]
+      · simp [hm]
+    · simp [beq_eq_false_iff_ne.mpr hk]
+
+/-- `indexFirst` lookups agree with a first-match linear scan. -/
+theorem indexFirst_getElem? (key : α → Nat) (l : List α) (k : Nat) :
+    (indexFirst key l)[k]? = l.find? (fun a => key a == k) := by
+  unfold indexFirst
+  rw [foldl_insertIfNew_getElem?, Std.HashMap.getElem?_empty, Option.none_or]
+
 /-- Collect every `VReg` defined in `params` and `blocks` (params + block params + stmt defs). -/
 def collectAllDefVRegs (params : Array VReg) (blocks : List Block) : List VReg :=
   params.toList ++ blocks.flatMap fun blk =>
@@ -137,20 +208,43 @@ def collectAllDefVRegs (params : Array VReg) (blocks : List Block) : List VReg :
 def checkFuncSSA (params : Array VReg) (blocks : List Block) : Bool :=
   listNoDup (collectAllDefVRegs params blocks)
 
+/-- O(V) hashed `checkFuncSSA`. -/
+def checkFuncSSAFast (params : Array VReg) (blocks : List Block) : Bool :=
+  listNoDupFast (collectAllDefVRegs params blocks)
+
+@[csimp] theorem checkFuncSSA_eq_fast : @checkFuncSSA = @checkFuncSSAFast := by
+  funext params blocks
+  exact (listNoDupFast_eq _).symm
+
+/-- `checkBlocksCFG` over an arbitrary duplicate check `noDup` and block lookup `getBlock`. -/
+@[specialize] def checkBlocksCFGWith (noDup : List Nat → Bool) (getBlock : BlockId → Option Block)
+    (params : Array VReg) (blocks : List Block) : Bool :=
+  params.size ≤ 5 &&
+  noDup (blocks.map (·.id)) &&
+  checkFuncSSA params blocks &&
+  (getBlock 0).isSome &&
+  blocks.all fun blk =>
+    noDup blk.params.toList &&
+    blk.stmts.toList.all stmtImmWellFormed &&
+    blk.term.edges.all fun (tgt, args) =>
+      match getBlock tgt with
+      | some tb => args.size == tb.params.size
+      | none    => false
+
 /-- Check CFG structural integrity of `blocks` (unique IDs, block 0 exists, strict SSA unique-def,
     all edges match existing target blocks with exact parameter arity, and all statement immediates are legal). -/
 def checkBlocksCFG (params : Array VReg) (blocks : List Block) : Bool :=
-  params.size ≤ 5 &&
-  listNoDup (blocks.map (·.id)) &&
-  checkFuncSSA params blocks &&
-  (findBlock? blocks 0).isSome &&
-  blocks.all fun blk =>
-    listNoDup blk.params.toList &&
-    blk.stmts.toList.all stmtImmWellFormed &&
-    blk.term.edges.all fun (tgt, args) =>
-      match findBlock? blocks tgt with
-      | some tb => args.size == tb.params.size
-      | none    => false
+  checkBlocksCFGWith listNoDup (findBlock? blocks) params blocks
+
+/-- O(B + E) `checkBlocksCFG`: hashed duplicate checks and one block index for all edge targets. -/
+def checkBlocksCFGFast (params : Array VReg) (blocks : List Block) : Bool :=
+  let index := indexFirst (·.id) blocks
+  checkBlocksCFGWith listNoDupFast (index[·]?) params blocks
+
+@[csimp] theorem checkBlocksCFG_eq_fast : @checkBlocksCFG = @checkBlocksCFGFast := by
+  funext params blocks
+  simp only [checkBlocksCFG, checkBlocksCFGFast, checkBlocksCFGWith, listNoDupFast_eq,
+    indexFirst_getElem?, findBlock?]
 
 /-- Total queue traversal. At most one new ID is queued for each edge, so the initial seed
     count plus the edge count bounds the number of queue removals, including missing targets. -/
@@ -327,6 +421,18 @@ def lookupLive (cert : List (BlockId × List VReg)) (bid : BlockId) : List VReg 
   | some (_, vs) => vs
   | none         => []
 
+/-- `lookupLive` through an `indexFirst (·.1)` index of the certificate. -/
+def lookupLiveIndexed (index : Std.HashMap BlockId (BlockId × List VReg)) (bid : BlockId) :
+    List VReg :=
+  match index[bid]? with
+  | some (_, vs) => vs
+  | none         => []
+
+theorem lookupLiveIndexed_eq (cert : List (BlockId × List VReg)) (bid : BlockId) :
+    lookupLiveIndexed (indexFirst (·.1) cert) bid = lookupLive cert bid := by
+  unfold lookupLiveIndexed lookupLive
+  rw [indexFirst_getElem?]
+
 /-- Check whether a parallel move `(dst, src)` requires `memTmp = r5` in `emitSingleLocMove`. -/
 def moveUsesMemTmpR5 (dst src : Loc) : Bool :=
   match dst, src with
@@ -334,11 +440,11 @@ def moveUsesMemTmpR5 (dst src : Loc) : Bool :=
   | .stack _, .imm v   => (fitsInt32 v).isNone
   | _, _               => false
 
-/-- Pure, total, formally verified Allocation & Liveness Certificate Checker!
-    Checks ALL `CodeGen` / `RegAlloc` / stack-frame / liveness / non-interference invariants
-    for `f` under `alloc`, using candidate `(liveInCert, liveOutCert)`. -/
-def checkAllocCert (f : Func) (alloc : AllocResult)
-    (liveInCert liveOutCert : List (BlockId × List VReg)) : Bool :=
+/-- `checkAllocCert` over an arbitrary CFG check `cfgOk`, block lookup `getBlock` and liveness
+    lookups `getIn` / `getOut`. -/
+@[specialize] def checkAllocCertWith (cfgOk : Array VReg → List Block → Bool)
+    (getBlock : BlockId → Option Block) (getIn getOut : BlockId → List VReg)
+    (f : Func) (alloc : AllocResult) : Bool :=
   let blocks := alloc.orderedBlocks.toList
   let baseAligned := alignedBaseStack f.stackAllocBytes
   let totalStack := alloc.totalStackBytes
@@ -349,7 +455,7 @@ def checkAllocCert (f : Func) (alloc : AllocResult)
   checkBlocksStackBounds baseAligned blocks &&
   (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
   -- 2. CFG structural integrity on the exact `orderedBlocks` compiled by `CodeGen`
-  checkBlocksCFG f.params blocks &&
+  cfgOk f.params blocks &&
   -- 3. Function parameters well-formed, non-`.imm`, and pairwise location-disjoint
   (f.params.toList.all fun p =>
     vregLocValid baseAligned totalStack alloc p &&
@@ -357,8 +463,8 @@ def checkAllocCert (f : Func) (alloc : AllocResult)
   pairwiseDisjointLocs alloc f.params.toList &&
   -- 4. Per-block liveness fixed-point + statement/terminator/edge non-interference checks
   blocks.all fun blk =>
-    let bIn  := lookupLive liveInCert blk.id
-    let bOut := lookupLive liveOutCert blk.id
+    let bIn  := getIn blk.id
+    let bOut := getOut blk.id
     -- 4a. Block parameters well-formed, non-`.imm`, pairwise disjoint, and disjoint from live-in passthroughs
     let paramsOk :=
       blk.params.toList.all (fun bp =>
@@ -369,10 +475,10 @@ def checkAllocCert (f : Func) (alloc : AllocResult)
     -- 4b. Outgoing edge fixed-point inequations + edge-move `r5` safety
     let edgesOk :=
       blk.term.edges.all fun (tgtId, args) =>
-        match findBlock? blocks tgtId with
+        match getBlock tgtId with
         | none => false
         | some tb =>
-          let tIn := lookupLive liveInCert tgtId
+          let tIn := getIn tgtId
           let passthroughOk := tIn.all (fun v => tb.params.contains v || bOut.contains v)
           let argsOk := args.toList.all (fun a => bOut.contains a && vregLocValid baseAligned totalStack alloc a)
           let edgeMemTmpOk :=
@@ -402,6 +508,29 @@ def checkAllocCert (f : Func) (alloc : AllocResult)
         liveBefore.all fun v =>
           blk.params.contains v || (blk.id == 0 && f.params.contains v) || bIn.contains v
     paramsOk && edgesOk && termUsesOk && termR5Ok && stmtsOk
+
+/-- Pure, total, formally verified Allocation & Liveness Certificate Checker!
+    Checks ALL `CodeGen` / `RegAlloc` / stack-frame / liveness / non-interference invariants
+    for `f` under `alloc`, using candidate `(liveInCert, liveOutCert)`. -/
+def checkAllocCert (f : Func) (alloc : AllocResult)
+    (liveInCert liveOutCert : List (BlockId × List VReg)) : Bool :=
+  checkAllocCertWith checkBlocksCFG (findBlock? alloc.orderedBlocks.toList)
+    (lookupLive liveInCert) (lookupLive liveOutCert) f alloc
+
+/-- `checkAllocCert` with one block index and one index per liveness certificate in place of the
+    per-block and per-edge `findBlock?` / `lookupLive` scans. -/
+def checkAllocCertFast (f : Func) (alloc : AllocResult)
+    (liveInCert liveOutCert : List (BlockId × List VReg)) : Bool :=
+  let index := indexFirst (·.id) alloc.orderedBlocks.toList
+  let liveIn := indexFirst (·.1) liveInCert
+  let liveOut := indexFirst (·.1) liveOutCert
+  checkAllocCertWith (checkBlocksCFGWith listNoDupFast (index[·]?)) (index[·]?)
+    (lookupLiveIndexed liveIn) (lookupLiveIndexed liveOut) f alloc
+
+@[csimp] theorem checkAllocCert_eq_fast : @checkAllocCert = @checkAllocCertFast := by
+  funext f alloc liveInCert liveOutCert
+  simp only [checkAllocCert, checkAllocCertFast, checkAllocCertWith, checkBlocksCFG,
+    checkBlocksCFGWith, listNoDupFast_eq, lookupLiveIndexed_eq, indexFirst_getElem?, findBlock?]
 
 /-! ### 2. Fast Untrusted Liveness Certificate Producer + Public Validator Entrypoints -/
 

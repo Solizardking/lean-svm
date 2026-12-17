@@ -3684,6 +3684,12 @@ theorem cpiTotalDataIncrease_eq_zero_of_le (origMem proposedMem : Ptr → UInt8)
       · simp [hw, ho]
     · simp [hw]
 
+/-- Decoding `n` CPI account infos always produces a list of length `n`. -/
+theorem decodeCpiInfos_length (mem : Ptr → UInt8) (ip : Ptr) :
+    ∀ n, (decodeCpiInfos mem ip n).length = n
+  | 0 => rfl
+  | k + 1 => by simp [decodeCpiInfos, decodeCpiInfos_length mem (ip + 56) k]
+
 private theorem decodeCpiInfos_infoPtr_field {mem : Ptr → UInt8} :
     ∀ {p : Ptr} {n : Nat} {info : CpiAccountInfo},
       p.toNat + 56 * n ≤ STACK_MEM_HI.toNat → info ∈ decodeCpiInfos mem p n →
@@ -3714,21 +3720,10 @@ theorem cpiTotalDataIncrease_eq_zero_of_stackPreserved {s u : SvmState} {call : 
     cpiTotalDataIncrease u.mem proposedMem (call.inv u) (cpiActiveInfos u.mem (call.inv u)) = 0 := by
   apply cpiTotalDataIncrease_eq_zero_of_le
   intro info hmem _ _
-  have decLen : ∀ (m : Ptr → UInt8) (q : Ptr) (k : Nat), (decodeCpiInfos m q k).length = k := by
-    intro m q k
-    induction k generalizing q with
-    | zero => rfl
-    | succ _ ih => simp [decodeCpiInfos, ih]
   have vlen : (call.inv u).infos = decodeCpiInfos u.mem call.infosPtr views.length := by
     have h1 := congrArg List.length wire.infos
     change (decodeCpiInfos u.mem call.infosPtr call.infosLen.toNat).length = _ at h1
-    rw [decLen] at h1
-    have hl : ∀ p vs, (expectedCpiInfosList s p vs).length = vs.length := by
-      intro p vs
-      induction vs generalizing p with
-      | nil => rfl
-      | cons _ _ ih => simp [expectedCpiInfosList, ih]
-    rw [hl] at h1
+    rw [decodeCpiInfos_length, expectedCpiInfosList_length] at h1
     change decodeCpiInfos u.mem call.infosPtr call.infosLen.toNat = _
     rw [h1]
   have hmem' := cpiActiveInfos_mem hmem
@@ -4664,20 +4659,10 @@ theorem exec_forward {s u : SvmState} {call : CpiCallArgs} {program : AccountVie
         let rc ← sysInvokeSignedC call.ixPtr call.infosPtr call.infosLen call.seedsPtr call.seedsLen
         SolanaM.require (rc == 0) (err rc)) u = .ok () t ∧
       SignedCpiCallSpec call u t := by
-  have decLen : ∀ (m : Ptr → UInt8) (q : Ptr) (k : Nat), (decodeCpiInfos m q k).length = k := by
-    intro m q k
-    induction k generalizing q with
-    | zero => rfl
-    | succ _ ih => simp [decodeCpiInfos, ih]
-  have hl : ∀ p vs, (expectedCpiInfosList s p vs).length = vs.length := by
-    intro p vs
-    induction vs generalizing p with
-    | nil => rfl
-    | cons _ _ ih => simp [expectedCpiInfosList, ih]
   have ilenNat : call.infosLen.toNat = views.length := by
     have h1 := congrArg List.length wire.infos
     change (decodeCpiInfos u.mem call.infosPtr call.infosLen.toNat).length = _ at h1
-    rw [decLen, hl] at h1
+    rw [decodeCpiInfos_length, expectedCpiInfosList_length] at h1
     exact h1
   have vlt : views.length < 2 ^ 64 := by omega
   have vn : call.infosLen = UInt64.ofNat views.length :=
@@ -4700,7 +4685,7 @@ theorem exec_forward {s u : SvmState} {call : CpiCallArgs} {program : AccountVie
     refine cpiAccountInfosValid_of_all u.mem (call.inv u) ?_ ?_
     · rw [hInfos]
       clear wire hInfos hPrivEq priv dataLens baseOk callee commitOk budget
-        ixPtrNz infosPtrNz viewsBound decLen hl ilenNat vn ilenLe iPtrNz' vlt h255
+        ixPtrNz infosPtrNz viewsBound ilenNat vn ilenLe iPtrNz' vlt h255
       generalize call.infosPtr = ip
       induction views generalizing ip with
       | nil => rfl
@@ -4710,7 +4695,7 @@ theorem exec_forward {s u : SvmState} {call : CpiCallArgs} {program : AccountVie
           ih (fun v hv => callerSlots v (List.mem_cons_of_mem _ hv)) (ip + 56)⟩
     · rw [hInfos, hPrivEq]
       clear wire hInfos hPrivEq priv dataLens baseOk callee commitOk budget
-        ixPtrNz infosPtrNz viewsBound decLen hl ilenNat vn ilenLe iPtrNz' vlt h255
+        ixPtrNz infosPtrNz viewsBound ilenNat vn ilenLe iPtrNz' vlt h255
       generalize call.infosPtr = ip
       induction views generalizing ip with
       | nil => rfl

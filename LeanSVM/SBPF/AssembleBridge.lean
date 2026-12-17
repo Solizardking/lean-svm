@@ -38,6 +38,43 @@ def encodeSeg (lp : List (String × Nat)) (roBase : UInt64) (roSz startPc : Nat)
     let (bs, endPc) ← encodeSeg lp roBase roSz (startPc + insn.slotCount) rest
     Except.ok (b ++ bs, endPc)
 
+/-- `encodeSeg` appending onto `buf`: tail-recursive, each instruction's bytes are copied once. -/
+def encodeSegGo (lp : List (String × Nat)) (roBase : UInt64) (roSz : Nat) :
+    ByteArray → Nat → List Insn → Except String (ByteArray × Nat)
+  | buf, pc, [] => .ok (buf, pc)
+  | buf, pc, insn :: rest =>
+    match encodeInsn lp roBase roSz pc insn with
+    | .error e => .error e
+    | .ok b => encodeSegGo lp roBase roSz (buf ++ b) (pc + insn.slotCount) rest
+
+/-- `encodeSeg` into one buffer preallocated for the `≤ 16` bytes each instruction encodes to. -/
+def encodeSegFast (lp : List (String × Nat)) (roBase : UInt64) (roSz startPc : Nat) (xs : List Insn) :
+    Except String (ByteArray × Nat) :=
+  encodeSegGo lp roBase roSz (ByteArray.emptyWithCapacity (16 * xs.length)) startPc xs
+
+private theorem encodeSegGo_eq (lp : List (String × Nat)) (roBase : UInt64) (roSz : Nat) :
+    ∀ xs buf pc, encodeSegGo lp roBase roSz buf pc xs =
+      (encodeSeg lp roBase roSz pc xs).map (fun p => (buf ++ p.1, p.2))
+  | [], buf, pc => congrArg (fun b => Except.ok (b, pc)) (ByteArray.ext (by simp))
+  | insn :: rest, buf, pc => by
+    simp only [encodeSegGo, encodeSeg, bind, Except.bind]
+    cases encodeInsn lp roBase roSz pc insn with
+    | error _ => rfl
+    | ok b =>
+      simp only [encodeSegGo_eq lp roBase roSz rest]
+      cases encodeSeg lp roBase roSz (pc + insn.slotCount) rest with
+      | error _ => rfl
+      | ok p => exact congrArg (fun b => Except.ok (b, p.2)) (ByteArray.ext (by simp [Array.append_assoc]))
+
+@[csimp] theorem encodeSeg_eq_fast : @encodeSeg = @encodeSegFast := by
+  funext lp roBase roSz startPc xs
+  rw [encodeSegFast, encodeSegGo_eq]
+  cases encodeSeg lp roBase roSz startPc xs with
+  | error _ => rfl
+  | ok p =>
+    exact congrArg (fun b => Except.ok (b, p.2))
+      (ByteArray.ext (by simp [show (ByteArray.emptyWithCapacity (16 * xs.length)).data = #[] from rfl])).symm
+
 theorem rawWordBytes_size (o d s : UInt8) (off : Int16) (imm : UInt32) :
     (rawWordBytes o d s off imm).size = 8 :=
   pushRawInsn_size ByteArray.empty o d s off imm

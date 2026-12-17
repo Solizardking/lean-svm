@@ -262,6 +262,8 @@ theorem step_wp_writeDataU64 (acc : AccountView) (off v : UInt64) (P : SvmState 
 section Registry
 open Lean Meta
 
+initialize registerTraceClass `svm.wp
+
 private def stepWpThmKeys (decl : Name) : MetaM (Array DiscrTree.Key × Name) := do
   let .thmInfo info ← getConstInfo decl
     | throwError "step_wp: `{decl}` must be a theorem"

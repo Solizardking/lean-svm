@@ -96,35 +96,20 @@ private def pushShdr (buf : ByteArray)
   let b := pushU64LE b shAddralign
   pushU64LE b shEntsize
 
-/-- Emit a shipping Solana sBPF v3 ELF64 `.so` conforming strictly to SIMD-0178, SIMD-0189,
-    SIMD-0377, and SIMD-0500 (`solana-sbpf >= 0.23` / Agave 4.x / mainnet-beta):
-    - `e_machine = EM_BPF (247)`, `e_flags = 3` (`SBPFVersion::V3`), `e_entry = 0x100000000`
-    - Strict contiguous 8-byte-aligned `PT_LOAD` program headers (`expected_offset` exact):
-      * If `rodata.size > 0` (`e_phnum = 2`):
-        - PHDR `[0]`: `PF_R (4)` @ `MM_RODATA_START (0x0)` (prefixed with 8 zero bytes so no
-          `.rodata` pointer is ever NULL `0x0`, and padded to an exact 8-byte multiple!)
-        - PHDR `[1]`: `PF_X (1)` @ `MM_BYTECODE_START (0x100000000)`
-      * If `rodata.size == 0` (`e_phnum = 1`):
-        - PHDR `[0]`: `PF_X (1)` @ `MM_BYTECODE_START (0x100000000)`
-    - Zero dynamic tables, zero relocations, static Murmur3-32 syscalls! -/
-def emitElf (insns : Array Insn) (rodata : ByteArray) :
-    Except String (ByteArray × AssembledText) := do
+/-- Shared body of `emitElf` / `emitElfFast`: the whole SIMD-0189 layout, parameterized only by the
+    padded `.rodata` file size and by how those `rodataSize` bytes are appended to the output buffer
+    (both are consulted only when `rodata.size > 0`). -/
+@[inline] def emitElfCore (insns : Array Insn) (rodata : ByteArray) (rodataSize : Nat)
+    (appendRodata : ByteArray → ByteArray) : Except String (ByteArray × AssembledText) := do
   let hasRodata := rodata.size > 0
-  -- When `.rodata` is present, reserve 8 leading zero bytes at VA 0x0 so real rodata starts at VA 0x8
-  -- (never NULL!) and pad total `.rodata` filesz to an exact 8-byte multiple (SIMD-0189 requirement).
-  let rodataPadded : ByteArray :=
-    if hasRodata then
-      let prefixed := ByteArray.mk (Array.replicate 8 0) ++ rodata
-      padTo prefixed (alignUp prefixed.size 8)
-    else
-      ByteArray.empty
+  -- When `.rodata` is present, 8 leading zero bytes are reserved at VA 0x0 so real rodata starts at
+  -- VA 0x8 (never NULL!).
   let rodataBaseVaddr : UInt64 := if hasRodata then 8 else 0
   let asm ← assemble insns rodataBaseVaddr rodata.size
 
   let phnum : Nat := if hasRodata then 2 else 1
   let phEnd : Nat := 64 + 56 * phnum -- 120 (1 PHDR) or 176 (2 PHDRs): both 8-byte aligned!
   let rodataOff : Nat := phEnd
-  let rodataSize : Nat := rodataPadded.size
   let textOff : Nat := phEnd + rodataSize
   let textSize : Nat := asm.bytes.size
 
@@ -149,7 +134,7 @@ def emitElf (insns : Array Insn) (rodata : ByteArray) :
   out := pushPhdr out 1 1 textOff.toUInt64 0x100000000 0x100000000 textSize.toUInt64 textSize.toUInt64 8
 
   if hasRodata then
-    out := out ++ rodataPadded
+    out := appendRodata out
   out := out ++ asm.bytes
   out := padTo out shstrtabOff
   out := out ++ shstrtab.bytes
@@ -167,6 +152,84 @@ def emitElf (insns : Array Insn) (rodata : ByteArray) :
   out := pushShdr out (shstrtab.off ".shstrtab") 3 0 0 shstrtabOff.toUInt64 shstrtab.bytes.size.toUInt64 0 0 1 0
 
   return (out, asm)
+
+/-- Emit a shipping Solana sBPF v3 ELF64 `.so` conforming strictly to SIMD-0178, SIMD-0189,
+    SIMD-0377, and SIMD-0500 (`solana-sbpf >= 0.23` / Agave 4.x / mainnet-beta):
+    - `e_machine = EM_BPF (247)`, `e_flags = 3` (`SBPFVersion::V3`), `e_entry = 0x100000000`
+    - Strict contiguous 8-byte-aligned `PT_LOAD` program headers (`expected_offset` exact):
+      * If `rodata.size > 0` (`e_phnum = 2`):
+        - PHDR `[0]`: `PF_R (4)` @ `MM_RODATA_START (0x0)` (prefixed with 8 zero bytes so no
+          `.rodata` pointer is ever NULL `0x0`, and padded to an exact 8-byte multiple!)
+        - PHDR `[1]`: `PF_X (1)` @ `MM_BYTECODE_START (0x100000000)`
+      * If `rodata.size == 0` (`e_phnum = 1`):
+        - PHDR `[0]`: `PF_X (1)` @ `MM_BYTECODE_START (0x100000000)`
+    - Zero dynamic tables, zero relocations, static Murmur3-32 syscalls! -/
+def emitElf (insns : Array Insn) (rodata : ByteArray) :
+    Except String (ByteArray × AssembledText) :=
+  -- Reserve 8 leading zero bytes and pad total `.rodata` filesz to an exact 8-byte multiple
+  -- (SIMD-0189 requirement).
+  let rodataPadded : ByteArray :=
+    if rodata.size > 0 then
+      let prefixed := ByteArray.mk (Array.replicate 8 0) ++ rodata
+      padTo prefixed (alignUp prefixed.size 8)
+    else
+      ByteArray.empty
+  emitElfCore insns rodata rodataPadded.size (· ++ rodataPadded)
+
+/-- Append `n` zero bytes to `buf` in place. -/
+private def pushZeros (buf : ByteArray) : Nat → ByteArray
+  | 0 => buf
+  | n + 1 => pushZeros (buf.push 0) n
+
+private theorem pushZeros_eq (buf : ByteArray) (n : Nat) :
+    pushZeros buf n = buf ++ ByteArray.mk (Array.replicate n 0) := by
+  induction n generalizing buf with
+  | zero => exact ByteArray.ext (by simp [pushZeros])
+  | succ n ih => exact (ih _).trans (ByteArray.ext (by simp [Array.replicate_succ']))
+
+/-- `emitElf` writing the `.rodata` prefix, payload and padding straight into the output buffer
+    (aligned size computed once, no staged `prefixed` / `rodataPadded` copies). -/
+def emitElfFast (insns : Array Insn) (rodata : ByteArray) :
+    Except String (ByteArray × AssembledText) :=
+  let rodataSize : Nat := if rodata.size > 0 then alignUp (8 + rodata.size) 8 else 0
+  emitElfCore insns rodata rodataSize fun out =>
+    pushZeros (pushZeros out 8 ++ rodata) (rodataSize - (8 + rodata.size))
+
+private theorem zeros8_append_size (rodata : ByteArray) :
+    (ByteArray.mk (Array.replicate 8 0) ++ rodata).size = 8 + rodata.size := by
+  rw [ByteArray.size_append]
+  rfl
+
+private theorem le_alignUp8 (n : Nat) : n ≤ alignUp n 8 := by
+  simp only [alignUp, Nat.reduceLeDiff, ↓reduceIte]
+  omega
+
+private theorem rodataPadded_size (rodata : ByteArray) :
+    (padTo (ByteArray.mk (Array.replicate 8 0) ++ rodata)
+      (alignUp (ByteArray.mk (Array.replicate 8 0) ++ rodata).size 8)).size = alignUp (8 + rodata.size) 8 := by
+  have hLe := le_alignUp8 (8 + rodata.size)
+  rw [zeros8_append_size, padTo, zeros8_append_size]
+  split
+  · rw [ByteArray.size_append, zeros8_append_size]
+    exact (congrArg (8 + rodata.size + ·) Array.size_replicate).trans (by omega)
+  · exact (zeros8_append_size rodata).trans (by omega)
+
+private theorem pushRodataPadded_eq (out rodata : ByteArray) :
+    pushZeros (pushZeros out 8 ++ rodata) (alignUp (8 + rodata.size) 8 - (8 + rodata.size)) =
+      out ++ padTo (ByteArray.mk (Array.replicate 8 0) ++ rodata)
+        (alignUp (ByteArray.mk (Array.replicate 8 0) ++ rodata).size 8) := by
+  rw [pushZeros_eq, pushZeros_eq, padTo, zeros8_append_size]
+  split
+  · exact ByteArray.ext (by simp [Array.append_assoc])
+  · rw [Nat.sub_eq_zero_of_le (Nat.le_of_not_lt ‹_›)]
+    exact ByteArray.ext (by simp [Array.append_assoc])
+
+@[csimp] theorem emitElf_eq_fast : @emitElf = @emitElfFast := by
+  funext insns rodata
+  simp only [emitElf, emitElfFast, emitElfCore, bind, Except.bind, pure, Except.pure]
+  by_cases hRo : rodata.size > 0
+  · simp only [hRo, ↓reduceIte, rodataPadded_size, pushRodataPadded_eq]
+  · simp only [hRo, ↓reduceIte, ByteArray.size_empty]
 
 /-- `pushEhdr` ALWAYS appends exact 64 bytes (`sizeof(Elf64_Ehdr)`). -/
 theorem pushEhdr_size (buf : ByteArray)

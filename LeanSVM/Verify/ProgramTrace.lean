@@ -1030,6 +1030,17 @@ inductive Star {C : Type} (R : C → C → Prop) : C → C → Prop where
   | refl (c : C) : Star R c c
   | snoc {a b c : C} : Star R a b → R b c → Star R a c
 
+/-- Single-step embedding into `Star`. -/
+theorem Star.single {C : Type} {R : C → C → Prop} {a b : C} (h : R a b) : Star R a b :=
+  (Star.refl a).snoc h
+
+/-- Transitivity of `Star`. -/
+theorem Star.trans {C : Type} {R : C → C → Prop} {a b c : C}
+    (h₁ : Star R a b) (h₂ : Star R b c) : Star R a c := by
+  induction h₂ with
+  | refl => exact h₁
+  | snoc _ s ih => exact ih.snoc s
+
 /-- **Linked-Callee Joint Trace Invariant Preservation (Proof D)**:
     Combines core soundness (`CoreContract` + `JointInv` preservation), modular caller preservation
     assuming `CoreContract`, and external-step preservation over any `Star (TwoProgStep ...)`. -/

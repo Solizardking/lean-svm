@@ -230,6 +230,414 @@ theorem returnData_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (ir
         · rename_i hC
           exact absurd (hBad.symm.trans hC) Bool.false_ne_true
         · cases hT
+private theorem readLogString_agree {S : Ptr → Prop} {m₁ m₂ : Memory} {p : UInt64} {n : Nat}
+    (hAgree : MemAgreeOutside S m₁ m₂) (hVis : BytesVisible S p n) :
+    readLogString m₁ p n = readLogString m₂ p n := by
+  have hBytes : ∀ k (q : UInt64), BytesVisible S q k →
+      (List.range k).map (fun i => m₁ (q + UInt64.ofNat i)) =
+      (List.range k).map (fun i => m₂ (q + UInt64.ofNat i)) := by
+    intro k
+    induction k with
+    | zero => intro _ _
+              rfl
+    | succ k ih =>
+      intro q ⟨hq0, hqRest⟩
+      have h0 : m₁ (q + UInt64.ofNat 0) = m₂ (q + UInt64.ofNat 0) := by
+        simpa only [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] using hAgree q hq0
+      have hShift : ∀ i : Nat, q + 1 + UInt64.ofNat i = q + UInt64.ofNat (i + 1) := fun i => by
+        rw [UInt64.add_assoc]
+        congr 1
+        apply UInt64.toNat_inj.mp
+        rw [UInt64.toNat_add, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+        change (1 % 2 ^ 64 + i % 2 ^ 64) % 2 ^ 64 = (i + 1) % 2 ^ 64
+        omega
+      simp only [List.range_succ_eq_map, List.map_cons, h0, List.map_map]
+      congr 1
+      have hRec := ih (q + 1) hqRest
+      simpa only [Function.comp_def, hShift] using hRec
+  simp only [readLogString, hBytes n p hVis]
+theorem log_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hVis : BytesVisible S a.1 a.2.1.toNat) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_log_" a m md) irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  simp only [solanaSyscallSem, sysLog, SvmState.mem_ofMemMeta] at hCall ⊢
+  cases hCall
+  rw [readLogString_agree hAgree hVis]
+  exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+theorem logCu_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_log_compute_units_" a m md)
+      irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  simp only [solanaSyscallSem, sysLogComputeUnits, SvmState.toMeta_ofMemMeta, SvmState.mem_ofMemMeta] at hCall ⊢
+  cases hCall
+  exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+private theorem memcpy_loop_meta (dst src len : UInt64) (n : Nat) (st : SvmState) :
+    (sysMemcpy.loop dst src len n st).toMeta = st.toMeta := by
+  induction n generalizing st with
+  | zero => rfl
+  | succ k ih =>
+    unfold sysMemcpy.loop
+    exact ih _
+private theorem memcpy_loop_agree_and_frame {S F : Ptr → Prop} (dst src len : UInt64)
+    (hVis : BytesVisible S src len.toNat)
+    (hWrap : dst.toNat + len.toNat ≤ 2 ^ 64) (hSep : BufferSeparated dst len.toNat F) :
+    ∀ n (_hN : n ≤ len.toNat) (s₁ s₂ : SvmState), MemAgreeOutside S s₁.mem s₂.mem →
+      MemAgreeOutside S (sysMemcpy.loop dst src len n s₁).mem (sysMemcpy.loop dst src len n s₂).mem ∧
+      ∀ addr, F addr → (sysMemcpy.loop dst src len n s₂).mem addr = s₂.mem addr := by
+  have hVisIdx : ∀ idx < len.toNat, ¬ S (src + UInt64.ofNat idx) := by
+    have hAux : ∀ k (q : UInt64), BytesVisible S q k → ∀ i < k, ¬ S (q + UInt64.ofNat i) := by
+      intro k
+      induction k with
+      | zero => intro _ _ i hi
+                omega
+      | succ k ih =>
+        intro q ⟨hq0, hqRest⟩ i hi
+        cases i with
+        | zero => simpa only [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] using hq0
+        | succ j =>
+          have hShift : q + UInt64.ofNat (j + 1) = q + 1 + UInt64.ofNat j := by
+            rw [UInt64.add_assoc]
+            congr 1
+            apply UInt64.toNat_inj.mp
+            rw [UInt64.toNat_add, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+            change (j + 1) % 2 ^ 64 = (1 % 2 ^ 64 + j % 2 ^ 64) % 2 ^ 64
+            omega
+          rw [hShift]
+          exact ih (q + 1) hqRest j (Nat.lt_of_succ_lt_succ hi)
+    exact fun idx hi => hAux len.toNat src hVis idx hi
+  intro n
+  induction n with
+  | zero => intro _ _ _ hAg
+            exact ⟨hAg, fun _ _ => rfl⟩
+  | succ k ih =>
+    intro hk s₁ s₂ hAg
+    unfold sysMemcpy.loop
+    let offNat := len.toNat - (k + 1)
+    let offU64 : UInt64 := UInt64.ofNat offNat
+    have hOffLt : offNat < len.toNat := by omega
+    have hOffEq : offNat.toUInt64 = offU64 := rfl
+    have hSrcEq : s₁.readU8 (src + offU64) = s₂.readU8 (src + offU64) :=
+      hAg _ (hVisIdx offNat hOffLt)
+    have hAgNext : MemAgreeOutside S
+        (s₁.writeU8 (dst + offU64) (s₁.readU8 (src + offU64))).mem
+        (s₂.writeU8 (dst + offU64) (s₂.readU8 (src + offU64))).mem := by
+      rw [hSrcEq]
+      exact svmWr8 _ _ hAg
+    obtain ⟨hLoopAg, hLoopF⟩ := ih (by omega) _ _ hAgNext
+    refine ⟨hLoopAg, fun addr hF => ?_⟩
+    rw [hOffEq, hLoopF addr hF]
+    have hDstAdd : (dst + offU64).toNat = dst.toNat + offNat := by
+      rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show offNat < 2 ^ 64 by omega)]
+      exact Nat.mod_eq_of_lt (by omega)
+    have hNe : addr ≠ dst + offU64 := fun hEq => by
+      subst hEq
+      exact hSep (dst + offU64) ⟨by omega, by omega⟩ hF
+    simp [SvmState.writeU8, hNe]
+theorem memcpy_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : a.2.2.1 ≠ 0 →
+      (a.1.toNat + a.2.2.1.toNat ≤ a.2.1.toNat ∨ a.2.1.toNat + a.2.2.1.toNat ≤ a.1.toNat) →
+      BytesVisible S a.2.1 a.2.2.1.toNat ∧ a.1.toNat + a.2.2.1.toNat ≤ 2 ^ 64 ∧ BufferSeparated a.1 a.2.2.1.toNat F) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_memcpy_" a m md) irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  simp only [solanaSyscallSem, sysMemcpy_eq_loop] at hCall ⊢
+  obtain ⟨hGuard, hOk⟩ := step_ite_u hCall
+  simp only [hGuard, Bool.false_eq_true, ↓reduceIte]
+  by_cases hLen0 : a.2.2.1 = 0
+  · cases hOk
+    have hZ : a.2.2.1.toNat = 0 := hLen0 ▸ rfl
+    simp only [hZ, sysMemcpy.loop, SvmState.mem_ofMemMeta, SvmState.toMeta_ofMemMeta]
+    exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+  · have hDisj : a.1.toNat + a.2.2.1.toNat ≤ a.2.1.toNat ∨ a.2.1.toNat + a.2.2.1.toNat ≤ a.1.toNat := by
+      simp only [bne_iff_ne.mpr hLen0, Bool.true_and, Bool.not_eq_false', Bool.or_eq_true,
+        decide_eq_true_eq] at hGuard
+      exact hGuard
+    obtain ⟨hVis, hWrap, hSep⟩ := hSafe hLen0 hDisj
+    cases hOk
+    obtain ⟨hLoopAg, hLoopF⟩ := memcpy_loop_agree_and_frame a.1 a.2.1 a.2.2.1 hVis hWrap hSep
+      a.2.2.1.toNat (Nat.le_refl _) (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md) hAgree
+    refine ⟨_, ?_, hLoopAg, fun addr hF => hLoopF addr hF⟩
+    simp only [memcpy_loop_meta, SvmState.toMeta_ofMemMeta]
+private theorem memcmpLoop_agree {S : Ptr → Prop} (a b : UInt64) : ∀ n (off : UInt64)
+    (s₁ s₂ : SvmState), MemAgreeOutside S s₁.mem s₂.mem →
+    BytesVisible S (a + off) n → BytesVisible S (b + off) n →
+    s₁.memcmpLoop a b n off = s₂.memcmpLoop a b n off
+  | 0, _, _, _, _, _, _ => rfl
+  | k + 1, off, s₁, s₂, hAg, ⟨ha0, haRest⟩, ⟨hb0, hbRest⟩ => by
+    unfold SvmState.memcmpLoop SvmState.readU8
+    dsimp only
+    rw [hAg _ ha0, hAg _ hb0]
+    by_cases heq : (s₂.mem (a + off) == s₂.mem (b + off)) = true
+    · simp only [heq, ↓reduceIte]
+      have hShiftA : a + (off + 1) = a + off + 1 := (UInt64.add_assoc a off 1).symm
+      have hShiftB : b + (off + 1) = b + off + 1 := (UInt64.add_assoc b off 1).symm
+      exact memcmpLoop_agree a b k (off + 1) s₁ s₂ hAg (hShiftA ▸ haRest) (hShiftB ▸ hbRest)
+    · simp only [Bool.eq_false_iff.mpr heq, Bool.false_eq_true, ↓reduceIte]
+private theorem svmWr32 {S : Ptr → Prop} {s₁ s₂ : SvmState} (p : UInt64) (v : UInt32)
+    (hm : MemAgreeOutside S s₁.mem s₂.mem) :
+    MemAgreeOutside S (s₁.writeU32 p v).mem (s₂.writeU32 p v).mem :=
+  svmWr8 _ _ (svmWr8 _ _ (svmWr8 _ _ (svmWr8 _ _ hm)))
+private theorem writeU32_out {F : Ptr → Prop} (s : SvmState) (p addr : UInt64) (v : UInt32)
+    (hw : p.toNat + 4 ≤ 2 ^ 64) (hs : BufferSeparated p 4 F) (hF : F addr) :
+    (s.writeU32 p v).mem addr = s.mem addr := by
+  have hk : ∀ k : Nat, k < 4 → addr ≠ p + UInt64.ofNat k := fun k hkt hEq => by
+    subst hEq
+    have hAdd : (p + UInt64.ofNat k).toNat = p.toNat + k := by
+      rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show k < 2 ^ 64 by omega)]
+      exact Nat.mod_eq_of_lt (show p.toNat + k < 2 ^ 64 by omega)
+    exact hs (p + UInt64.ofNat k) ⟨by omega, by omega⟩ hF
+  have h1 : (addr == p + 1) = false := beq_false_of_ne (hk 1 (by decide))
+  have h2 : (addr == p + 2) = false := beq_false_of_ne (hk 2 (by decide))
+  have h3 : (addr == p + 3) = false := beq_false_of_ne (hk 3 (by decide))
+  have h0 : (addr == p) = false :=
+    beq_false_of_ne (by simpa only [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] using hk 0 (by decide))
+  have h21 : p + 2 + 1 = p + 3 := by
+    rw [UInt64.add_assoc]
+    rfl
+  simp only [SvmState.writeU32, SvmState.writeU16, SvmState.writeU8, h21, h0, h1, h2, h3,
+    Bool.false_eq_true, ↓reduceIte]
+theorem memcmp_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : a.2.2.2.1.toNat % 4 = 0 →
+      BytesVisible S a.1 a.2.2.1.toNat ∧ BytesVisible S a.2.1 a.2.2.1.toNat ∧ BufferSeparated a.2.2.2.1 4 F) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_memcmp_" a m md) irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  simp only [solanaSyscallSem, sysMemcmp] at hCall ⊢
+  obtain ⟨hGuard, hOk⟩ := step_ite_u hCall
+  simp only [hGuard, Bool.false_eq_true, ↓reduceIte]
+  cases hOk
+  have hMod4 : a.2.2.2.1.toNat % 4 = 0 := by simpa using hGuard
+  obtain ⟨hVA, hVB, hSep⟩ := hSafe hMod4
+  have hLt : a.2.2.2.1.toNat < 2 ^ 64 := a.2.2.2.1.toNat_lt
+  have hWrap : a.2.2.2.1.toNat + 4 ≤ 2 ^ 64 := by omega
+  have hCmp : (SvmState.ofMemMeta irMem md).memcmpLoop a.1 a.2.1 a.2.2.1.toNat 0 =
+      (SvmState.ofMemMeta machMem md).memcmpLoop a.1 a.2.1 a.2.2.1.toNat 0 :=
+    memcmpLoop_agree a.1 a.2.1 a.2.2.1.toNat 0 _ _ hAgree (by simpa using hVA) (by simpa using hVB)
+  rw [hCmp]
+  exact ⟨_, rfl, svmWr32 _ _ hAgree, fun addr hF => writeU32_out _ _ addr _ hWrap hSep hF⟩
+private theorem hash32_spillFrame (S F : Ptr → Prop) (h : List UInt8 → List UInt8)
+    (hLen : ∀ m, (h m).length = 32) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible S (SvmState.ofMemMeta irMem md) a.1 a.2.1.toNat ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 F) :
+    SpillFrame S F (fun m =>
+      match if a.2.2.1 == 0 || (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0)) || a.2.1 > 20000 then
+          SvmStep.err Err.invalidArgument (SvmState.ofMemMeta m md)
+        else
+          let st := SvmState.ofMemMeta m md
+          SvmStep.ok 0 (st.writeBytes a.2.2.1 (h (st.readSliceVec a.1 a.2.1.toNat))) with
+      | SvmStep.ok rc s => some (rc, s.mem, s.toMeta)
+      | SvmStep.err _ _ => none) irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  dsimp only at hCall ⊢
+  obtain ⟨hValid, hOk⟩ := step_ite hCall
+  obtain ⟨hVis, hWrap, hSep⟩ := hSafe hValid
+  cases hOk
+  have hRd := readSlices_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md)
+    a.1 a.2.1.toNat hAgree hVis
+  simp only [hValid, Bool.false_eq_true, ↓reduceIte, writeBytes_meta, SvmState.toMeta_ofMemMeta]
+  refine ⟨((SvmState.ofMemMeta machMem md).writeBytes a.2.2.1
+      (h ((SvmState.ofMemMeta irMem md).readSliceVec a.1 a.2.1.toNat))).mem,
+    ?_, writeBytes_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md) _ _ hAgree,
+    fun addr hF => wb_out (SvmState.ofMemMeta machMem md) _ addr _ 32 (hLen _) hWrap hSep hF⟩
+  rw [hRd]
+theorem keccak256_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible S (SvmState.ofMemMeta irMem md) a.1 a.2.1.toNat ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 F) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_keccak256" a m md) irMem machMem rv mem' env' := by
+  change SpillFrame S F (fun m =>
+    match sysKeccak256 a.1 a.2.1 a.2.2.1 (SvmState.ofMemMeta m md) with
+    | SvmStep.ok v s' => some (v, s'.mem, s'.toMeta) | SvmStep.err _ _ => none) irMem machMem rv mem' env'
+  unfold sysKeccak256
+  exact hash32_spillFrame S F Keccak256.hash Keccak256.hash_length a md irMem machMem rv mem' env' hAgree hSafe
+theorem blake3_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible S (SvmState.ofMemMeta irMem md) a.1 a.2.1.toNat ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 F) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_blake3" a m md) irMem machMem rv mem' env' := by
+  change SpillFrame S F (fun m =>
+    match sysBlake3 a.1 a.2.1 a.2.2.1 (SvmState.ofMemMeta m md) with
+    | SvmStep.ok v s' => some (v, s'.mem, s'.toMeta) | SvmStep.err _ _ => none) irMem machMem rv mem' env'
+  unfold sysBlake3
+  exact hash32_spillFrame S F Blake3.hash Blake3.hash_length a md irMem machMem rv mem' env' hAgree hSafe
+theorem secp256k1_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : a.1 ≠ 0 → a.2.2.1 ≠ 0 → a.2.2.2.1 ≠ 0 → a.2.1 ≤ 3 →
+      BytesVisible S a.1 32 ∧ BytesVisible S a.2.2.1 64 ∧
+      a.2.2.2.1.toNat + 64 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 64 F) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_secp256k1_recover" a m md)
+      irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  simp only [solanaSyscallSem, sysSecp256k1Recover] at hCall ⊢
+  obtain ⟨hNull, hRest⟩ := step_ite hCall
+  simp only [hNull, Bool.false_eq_true, ↓reduceIte] at hRest ⊢
+  have hArgsNZ : a.2.2.2.1 ≠ 0 ∧ a.1 ≠ 0 ∧ a.2.2.1 ≠ 0 := by
+    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNull
+    exact ⟨hNull.1.1, hNull.1.2, hNull.2⟩
+  by_cases hGt3 : a.2.1 > 3
+  · simp only [hGt3, ↓reduceIte, SvmState.mem_ofMemMeta, SvmState.toMeta_ofMemMeta] at hRest ⊢
+    cases hRest
+    exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+  · have hLe3 : a.2.1 ≤ 3 := UInt64.not_lt.mp hGt3
+    simp only [hGt3, ↓reduceIte] at hRest ⊢
+    obtain ⟨hHashVis, hSigVis, hWrap, hSep⟩ := hSafe hArgsNZ.2.1 hArgsNZ.2.2 hArgsNZ.1 hLe3
+    have hHashEq := readBytes_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md)
+      a.1 32 hAgree hHashVis
+    have hSigEq := readBytes_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md)
+      a.2.2.1 64 hAgree hSigVis
+    rw [hHashEq, hSigEq] at hRest
+    have hRecH : ∀ m, (SvmState.ofMemMeta m md).secp256k1RecoverHandler = md.secp256k1RecoverHandler := fun _ => rfl
+    rw [hRecH irMem] at hRest
+    rw [hRecH machMem]
+    cases hRec : md.secp256k1RecoverHandler
+        (ByteArray.mk ((SvmState.ofMemMeta machMem md).readBytes a.1 32).toArray) a.2.1
+        (ByteArray.mk ((SvmState.ofMemMeta machMem md).readBytes a.2.2.1 64).toArray) with
+    | ok pk =>
+      simp only [hRec] at hRest ⊢
+      by_cases hSz : pk.size = 64
+      · have hSzB : (pk.size == 64) = true := beq_iff_eq.mpr hSz
+        simp only [hSzB, ↓reduceIte, writeBytes_meta, SvmState.toMeta_ofMemMeta] at hRest ⊢
+        cases hRest
+        have hLen64 : pk.data.toList.length = 64 := Array.length_toList.trans hSz
+        exact ⟨_, rfl, writeBytes_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md)
+            _ _ hAgree,
+          fun addr hF => wb_out (SvmState.ofMemMeta machMem md) _ addr _ 64 hLen64 hWrap hSep hF⟩
+      · have hSzB : (pk.size == 64) = false := beq_false_of_ne hSz
+        simp only [hSzB, Bool.false_eq_true, ↓reduceIte, SvmState.mem_ofMemMeta, SvmState.toMeta_ofMemMeta] at hRest ⊢
+        cases hRest
+        exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+    | error code =>
+      by_cases hCode : (code == 1 || code == 2 || code == 3) = true
+      · simp only [hRec, hCode, ↓reduceIte, SvmState.mem_ofMemMeta, SvmState.toMeta_ofMemMeta] at hRest ⊢
+        cases hRest
+        exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+      · simp only [hRec, Bool.eq_false_iff.mpr hCode, Bool.false_eq_true, ↓reduceIte,
+          SvmState.mem_ofMemMeta, SvmState.toMeta_ofMemMeta] at hRest ⊢
+        cases hRest
+        exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+theorem rent_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hOut : a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
+      a.1.toNat + 24 ≤ 2 ^ 64 ∧ BufferSeparated a.1 24 F) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_get_rent_sysvar" a m md) irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  by_cases h0 : a.1 = 0
+  · simp only [solanaSyscallSem, sysGetRent, h0, beq_self_eq_true, ↓reduceIte, SvmState.toMeta_ofMemMeta] at hCall ⊢
+    cases hCall
+    exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+  · by_cases hBad : a.1.toNat ≥ ACC_MEM_LO.toNat ∨ a.1.toNat % 8 ≠ 0
+    · simp only [solanaSyscallSem, sysGetRent_abort a.1 _ hBad] at hCall
+      cases hCall
+    · have hLt : a.1.toNat < ACC_MEM_LO.toNat := Nat.lt_of_not_ge fun h => hBad (Or.inl h)
+      have hMod : a.1.toNat % 8 = 0 := Classical.byContradiction fun h => hBad (Or.inr h)
+      obtain ⟨hWrap, hSep⟩ := hOut h0 hLt hMod
+      have hRent : ∀ m, (SvmState.ofMemMeta m md).rent = md.rent := fun _ => rfl
+      have hEval : ∀ m, solanaSyscallSem.call "sol_get_rent_sysvar" a m md =
+          some (0, ((SvmState.ofMemMeta m md).writeBytes a.1 md.rent.toBytes).mem, md) := fun m => by
+        simp only [solanaSyscallSem, sysGetRent, beq_false_of_ne h0, decide_eq_false (Nat.not_le.mpr hLt), hMod,
+          bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+        rw [writeBytes_meta, SvmState.toMeta_ofMemMeta, hRent m]
+      rw [hEval irMem] at hCall
+      cases hCall
+      exact ⟨_, hEval machMem, writeBytes_agree S _ _ _ _ hAgree,
+        fun addr hF => wb_out _ _ addr _ 24 (RentSysvar.toBytes_length md.rent) hWrap hSep hF⟩
+private theorem createPda_eval_off (seedBytes : List UInt8) (a : Args) (m : Memory) (md : SvmMeta)
+    (hV1 : (a.2.2.1 == 0 || decide (a.2.1 > MAX_PDA_SEEDS) || (a.2.1 != 0 && a.1 == 0)) = false)
+    (hV2 : (a.2.1 != 0 && a.1.toNat % 8 != 0) = false)
+    (hDec : decodeSignerSeedGroup m a.1 a.2.1.toNat = some seedBytes)
+    (hOff : LeanSVM.Ed25519.isOffCurveBytes
+      (Sha256.hash (seedBytes ++ (SvmState.ofMemMeta m md).readBytes a.2.2.1 32 ++ pdaMarkerBytes)) = false) :
+    solanaSyscallSem.call "sol_create_program_address" a m md = some (1, m, md) := by
+  change (match sysCreateProgramAddress a.1 a.2.1 a.2.2.1 a.2.2.2.1 (SvmState.ofMemMeta m md) with
+    | .ok rc s => some (rc, s.mem, s.toMeta) | .err _ _ => none) = _
+  unfold sysCreateProgramAddress
+  simp only [hV1, hV2, Bool.false_eq_true, ↓reduceIte, SvmState.mem_ofMemMeta, hDec, hOff,
+    SvmState.toMeta_ofMemMeta]
+private theorem createPda_eval_on (seedBytes : List UInt8) (a : Args) (m : Memory) (md : SvmMeta)
+    (hV1 : (a.2.2.1 == 0 || decide (a.2.1 > MAX_PDA_SEEDS) || (a.2.1 != 0 && a.1 == 0)) = false)
+    (hV2 : (a.2.1 != 0 && a.1.toNat % 8 != 0) = false)
+    (hDec : decodeSignerSeedGroup m a.1 a.2.1.toNat = some seedBytes)
+    (hOn : LeanSVM.Ed25519.isOffCurveBytes
+      (Sha256.hash (seedBytes ++ (SvmState.ofMemMeta m md).readBytes a.2.2.1 32 ++ pdaMarkerBytes)) = true) :
+    solanaSyscallSem.call "sol_create_program_address" a m md =
+      if a.2.2.2.1 == 0 then none
+      else some (0, ((SvmState.ofMemMeta m md).writeBytes a.2.2.2.1
+        (Sha256.hash (seedBytes ++ (SvmState.ofMemMeta m md).readBytes a.2.2.1 32 ++ pdaMarkerBytes))).mem, md) := by
+  change (match sysCreateProgramAddress a.1 a.2.1 a.2.2.1 a.2.2.2.1 (SvmState.ofMemMeta m md) with
+    | .ok rc s => some (rc, s.mem, s.toMeta) | .err _ _ => none) = _
+  unfold sysCreateProgramAddress
+  simp only [hV1, hV2, Bool.false_eq_true, ↓reduceIte, SvmState.mem_ofMemMeta, hDec, hOn]
+  cases (a.2.2.2.1 == 0)
+  · simp only [Bool.false_eq_true, ↓reduceIte, writeBytes_meta, SvmState.toMeta_ofMemMeta]
+  · rfl
+theorem createPda_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (hSafe : (a.2.2.1 == 0 || a.2.1 > MAX_PDA_SEEDS || (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0))) = false →
+      decodeSignerSeedGroup irMem a.1 a.2.1.toNat = decodeSignerSeedGroup machMem a.1 a.2.1.toNat ∧
+      BytesVisible S a.2.2.1 32 ∧ (a.2.2.2.1 ≠ 0 → a.2.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 32 F)) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_create_program_address" a m md)
+      irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+  have hC : (match sysCreateProgramAddress a.1 a.2.1 a.2.2.1 a.2.2.2.1 (SvmState.ofMemMeta irMem md) with
+    | .ok rc s => some (rc, s.mem, s.toMeta) | .err _ _ => none) = some (rv, mem', env') := hCall
+  cases hV1 : (a.2.2.1 == 0 || decide (a.2.1 > MAX_PDA_SEEDS) || (a.2.1 != 0 && a.1 == 0))
+  case true =>
+    unfold sysCreateProgramAddress at hC
+    simp only [hV1, ↓reduceIte] at hC
+    cases hC
+  case false =>
+    cases hV2 : (a.2.1 != 0 && a.1.toNat % 8 != 0)
+    case true =>
+      unfold sysCreateProgramAddress at hC
+      simp only [hV1, Bool.false_eq_true, ↓reduceIte, hV2] at hC
+      cases hC
+    case false =>
+      have hGuard : (a.2.2.1 == 0 || a.2.1 > MAX_PDA_SEEDS ||
+          (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0))) = false := by
+        simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff] at hV1 hV2 ⊢
+        rcases hV2 with hZ | hMod
+        · exact ⟨hV1.1, Or.inl hZ⟩
+        · exact ⟨hV1.1, hV1.2.elim (fun h => Or.inl h) (fun h => Or.inr ⟨h, hMod⟩)⟩
+      obtain ⟨hDecEq, hPidVis, hOutSpec⟩ := hSafe hGuard
+      cases hd : decodeSignerSeedGroup irMem a.1 a.2.1.toNat with
+      | none =>
+        unfold sysCreateProgramAddress at hC
+        simp only [hV1, hV2, Bool.false_eq_true, ↓reduceIte, SvmState.mem_ofMemMeta, hd] at hC
+        cases hC
+      | some seedBytes =>
+        have hPidEq := readBytes_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md)
+          a.2.2.1 32 hAgree hPidVis
+        have hDigLen : (Sha256.hash
+            (seedBytes ++ (SvmState.ofMemMeta machMem md).readBytes a.2.2.1 32 ++ pdaMarkerBytes)).length = 32 :=
+          Sha256.hash_length _
+        cases hOff : LeanSVM.Ed25519.isOffCurveBytes
+            (Sha256.hash (seedBytes ++ (SvmState.ofMemMeta machMem md).readBytes a.2.2.1 32 ++ pdaMarkerBytes))
+        · have hOffIr : LeanSVM.Ed25519.isOffCurveBytes
+              (Sha256.hash (seedBytes ++ (SvmState.ofMemMeta irMem md).readBytes a.2.2.1 32 ++ pdaMarkerBytes)) =
+              false := hPidEq ▸ hOff
+          rw [createPda_eval_off seedBytes a irMem md hV1 hV2 hd hOffIr] at hCall
+          cases hCall
+          exact ⟨machMem, createPda_eval_off seedBytes a machMem md hV1 hV2 (hDecEq ▸ hd) hOff,
+            hAgree, fun _ _ => rfl⟩
+        · have hOnIr : LeanSVM.Ed25519.isOffCurveBytes
+              (Sha256.hash (seedBytes ++ (SvmState.ofMemMeta irMem md).readBytes a.2.2.1 32 ++ pdaMarkerBytes)) =
+              true := hPidEq ▸ hOff
+          rw [createPda_eval_on seedBytes a irMem md hV1 hV2 hd hOnIr] at hCall
+          rw [createPda_eval_on seedBytes a machMem md hV1 hV2 (hDecEq ▸ hd) hOff]
+          cases hZ : (a.2.2.2.1 == 0)
+          · simp only [hZ, Bool.false_eq_true, ↓reduceIte] at hCall ⊢
+            have hNZ : a.2.2.2.1 ≠ 0 := by simpa using hZ
+            obtain ⟨hWrap, hSep⟩ := hOutSpec hNZ
+            cases hCall
+            rw [hPidEq]
+            exact ⟨_, rfl, writeBytes_agree S (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md)
+                a.2.2.2.1 _ hAgree,
+              fun addr hF => wb_out (SvmState.ofMemMeta machMem md) a.2.2.2.1 addr _ 32 hDigLen hWrap hSep hF⟩
+          · simp only [hZ, ↓reduceIte] at hCall
+            cases hCall
 theorem invokeSigned_spillFrame (priv : Ptr → Prop) (a : Args) (env : Host) (irMem machMem : Memory)
     (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside priv irMem machMem)
     (hc : HostMemoryContract priv env a irMem machMem) :
@@ -315,47 +723,156 @@ theorem arbitrary_cpi_not_private :
         zeroMemory, memReadU64, memReadU32] at hcs
   have hEq := (hResp zeroMemory privateByteMemory _ cpi_private_inputs_agree.1 hVis).1
   simp [inspectingHost, zeroMemory, privateByteMemory] at hEq
+/-- Argument-level privacy and buffer separation contract covering all 17 `supportedHostSyscalls`. -/
 def SyscallArgsSafe (priv : Ptr → Prop) (sym : String) (a : Args) (env : Host) (irMem machMem : Memory) : Prop :=
-  match sym with
-  | "sol_log_64_" => True
-  | "sol_memset_" => ∀ addr, priv addr → ¬ MemsetWrites a.1 a.2.2.1 addr
-  | "sol_get_clock_sysvar" => a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
-      a.1.toNat + 40 ≤ 2 ^ 64 ∧ BufferSeparated a.1 40 priv
-  | "sol_sha256" => ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
+  if sym = "sol_log_" then BytesVisible priv a.1 a.2.1.toNat
+  else if sym = "sol_log_64_" then True
+  else if sym = "sol_log_compute_units_" then True
+  else if sym = "sol_memcpy_" then a.2.2.1 ≠ 0 →
+      (a.1.toNat + a.2.2.1.toNat ≤ a.2.1.toNat ∨ a.2.1.toNat + a.2.2.1.toNat ≤ a.1.toNat) →
+      BytesVisible priv a.2.1 a.2.2.1.toNat ∧
+      a.1.toNat + a.2.2.1.toNat ≤ 2 ^ 64 ∧ BufferSeparated a.1 a.2.2.1.toNat priv
+  else if sym = "sol_memset_" then ∀ addr, priv addr → ¬ MemsetWrites a.1 a.2.2.1 addr
+  else if sym = "sol_memcmp_" then a.2.2.2.1.toNat % 4 = 0 →
+      BytesVisible priv a.1 a.2.2.1.toNat ∧ BytesVisible priv a.2.1 a.2.2.1.toNat ∧
+      BufferSeparated a.2.2.2.1 4 priv
+  else if sym = "sol_sha256" then
+      ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
       a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
-  | "sol_try_find_program_address" =>
+  else if sym = "sol_keccak256" then
+      ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
+  else if sym = "sol_blake3" then
+      ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible priv (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
+  else if sym = "sol_secp256k1_recover" then a.1 ≠ 0 → a.2.2.1 ≠ 0 → a.2.2.2.1 ≠ 0 → a.2.1 ≤ 3 →
+      BytesVisible priv a.1 32 ∧ BytesVisible priv a.2.2.1 64 ∧
+      a.2.2.2.1.toNat + 64 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 64 priv
+  else if sym = "sol_get_clock_sysvar" then a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
+      a.1.toNat + 40 ≤ 2 ^ 64 ∧ BufferSeparated a.1 40 priv
+  else if sym = "sol_get_rent_sysvar" then a.1 ≠ 0 → a.1.toNat < ACC_MEM_LO.toNat → a.1.toNat % 8 = 0 →
+      a.1.toNat + 24 ≤ 2 ^ 64 ∧ BufferSeparated a.1 24 priv
+  else if sym = "sol_set_return_data" then a.2.1 ≤ MAX_RETURN_DATA → (a.2.1 = 0 ∨ a.1 ≠ 0) →
+      BytesVisible priv a.1 a.2.1.toNat
+  else if sym = "sol_get_return_data" then 0 < min a.2.1.toNat env.returnData.length →
+      a.1.toNat + min a.2.1.toNat env.returnData.length ≤ 2 ^ 64 ∧
+      BufferSeparated a.1 (min a.2.1.toNat env.returnData.length) priv ∧
+      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
+  else if sym = "sol_create_program_address" then
+      (a.2.2.1 == 0 || a.2.1 > MAX_PDA_SEEDS || (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0))) = false →
+      decodeSignerSeedGroup irMem a.1 a.2.1.toNat = decodeSignerSeedGroup machMem a.1 a.2.1.toNat ∧
+      BytesVisible priv a.2.2.1 32 ∧
+      (a.2.2.2.1 ≠ 0 → a.2.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 32 priv)
+  else if sym = "sol_try_find_program_address" then
       (a.2.2.1 == 0 || a.2.1 > MAX_PDA_SEEDS || (a.2.1 != 0 && (a.1 == 0 || a.1.toNat % 8 != 0))) = false →
       decodeSignerSeedGroup irMem a.1 a.2.1.toNat = decodeSignerSeedGroup machMem a.1 a.2.1.toNat ∧
       BytesVisible priv a.2.2.1 32 ∧ a.2.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.2.1 32 priv ∧
       ¬ priv a.2.2.2.2
-  | "sol_set_return_data" => a.2.1 ≤ MAX_RETURN_DATA → (a.2.1 = 0 ∨ a.1 ≠ 0) → BytesVisible priv a.1 a.2.1.toNat
-  | "sol_get_return_data" => 0 < min a.2.1.toNat env.returnData.length →
-      a.1.toNat + min a.2.1.toNat env.returnData.length ≤ 2 ^ 64 ∧
-      BufferSeparated a.1 (min a.2.1.toNat env.returnData.length) priv ∧
-      a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 priv
-  | "sol_invoke_signed_c" => HostMemoryContract priv env a irMem machMem
-  | _ => False
-theorem reach_host_spillFrame {cert : FrameLayoutCert} {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
-    (_hLay : checkFrameLayout cert p = true) (_hCert : checkCertFrames cert ec hs = true)
-    (hPriv : x.privateRegion = backendPrivate) (hResp : HostRespectsPrivate backendPrivate x.hostState.cpiHandler)
-    (hSafe : ∀ f fc d saved dst sym args ss ir env,
-      Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
-      ∀ machMem, MemAgreeOutside backendPrivate ir.mem machMem → HostRespectsPrivate backendPrivate env.cpiHandler →
-        SyscallArgsSafe backendPrivate sym (evalCallArgs ir args) env ir.mem machMem) : HostSafe p ec hs x := by
+  else if sym = "sol_invoke_signed_c" then HostMemoryContract priv env a irMem machMem
+  else False
+/-- Syscall-argument safety predicate over `Reach` parameterized by any privacy predicate `priv`. -/
+abbrev HostSafePriv (p : Program) (ec : FuncCert) (hs : List FuncCert) (priv : Ptr → Prop) (x : Input) : Prop :=
+  ∀ f fc d saved dst sym args ss ir env,
+    Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
+    ∀ machMem, MemAgreeOutside priv ir.mem machMem → HostRespectsPrivate priv env.cpiHandler →
+      SyscallArgsSafe priv sym (evalCallArgs ir args) env ir.mem machMem
+/-- Polymorphic M12 `HostSafe` discharge over any privacy predicate `priv` across all 17 syscalls. -/
+theorem reach_host_spillFrame_priv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
+    {priv : Ptr → Prop} (hPriv : x.privateRegion = priv)
+    (hResp : HostRespectsPrivate priv x.hostState.cpiHandler) (hSafe : HostSafePriv p ec hs priv x) :
+    HostSafe p ec hs x := by
   intro f fc d saved dst sym args ss ir env hr mem rv mem' env' hAg
   rw [hPriv] at hAg ⊢
   have hs := hSafe f fc d saved dst sym args ss ir env hr mem hAg ((reach_host_handlers hr).1 ▸ hResp)
   unfold SyscallArgsSafe at hs
-  split at hs
-  · exact log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg
-  · exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg hs
-  · exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
-  · exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
-  · exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
-  · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 hs
-  · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2 hs
-  · exact invokeSigned_spillFrame _ _ _ _ _ _ _ _ hAg hs
-  · exact False.elim hs
+  by_cases h1 : sym = "sol_log_"
+  · subst h1
+    simp only [↓reduceIte] at hs
+    exact log_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h1, ↓reduceIte] at hs
+  by_cases h2 : sym = "sol_log_64_"
+  · subst h2
+    exact log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg
+  simp only [h2, ↓reduceIte] at hs
+  by_cases h3 : sym = "sol_log_compute_units_"
+  · subst h3
+    exact logCu_spillFrame _ _ _ _ _ _ _ _ _ hAg
+  simp only [h3, ↓reduceIte] at hs
+  by_cases h4 : sym = "sol_memcpy_"
+  · subst h4
+    simp only [↓reduceIte] at hs
+    exact memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h4, ↓reduceIte] at hs
+  by_cases h5 : sym = "sol_memset_"
+  · subst h5
+    simp only [↓reduceIte] at hs
+    exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h5, ↓reduceIte] at hs
+  by_cases h6 : sym = "sol_memcmp_"
+  · subst h6
+    simp only [↓reduceIte] at hs
+    exact memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h6, ↓reduceIte] at hs
+  by_cases h7 : sym = "sol_sha256"
+  · subst h7
+    simp only [↓reduceIte] at hs
+    exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h7, ↓reduceIte] at hs
+  by_cases h8 : sym = "sol_keccak256"
+  · subst h8
+    simp only [↓reduceIte] at hs
+    exact keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h8, ↓reduceIte] at hs
+  by_cases h9 : sym = "sol_blake3"
+  · subst h9
+    simp only [↓reduceIte] at hs
+    exact blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h9, ↓reduceIte] at hs
+  by_cases h10 : sym = "sol_secp256k1_recover"
+  · subst h10
+    simp only [↓reduceIte] at hs
+    exact secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h10, ↓reduceIte] at hs
+  by_cases h11 : sym = "sol_get_clock_sysvar"
+  · subst h11
+    simp only [↓reduceIte] at hs
+    exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h11, ↓reduceIte] at hs
+  by_cases h12 : sym = "sol_get_rent_sysvar"
+  · subst h12
+    simp only [↓reduceIte] at hs
+    exact rent_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h12, ↓reduceIte] at hs
+  by_cases h13 : sym = "sol_set_return_data"
+  · subst h13
+    simp only [↓reduceIte] at hs
+    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 hs
+  simp only [h13, ↓reduceIte] at hs
+  by_cases h14 : sym = "sol_get_return_data"
+  · subst h14
+    simp only [↓reduceIte] at hs
+    exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2 hs
+  simp only [h14, ↓reduceIte] at hs
+  by_cases h15 : sym = "sol_create_program_address"
+  · subst h15
+    simp only [↓reduceIte] at hs
+    exact createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h15, ↓reduceIte] at hs
+  by_cases h16 : sym = "sol_try_find_program_address"
+  · subst h16
+    simp only [↓reduceIte] at hs
+    exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg hs
+  simp only [h16, ↓reduceIte] at hs
+  by_cases h17 : sym = "sol_invoke_signed_c"
+  · subst h17
+    simp only [↓reduceIte] at hs
+    exact invokeSigned_spillFrame _ _ _ _ _ _ _ _ hAg hs
+  simp only [h17, ↓reduceIte] at hs
+theorem reach_host_spillFrame {cert : FrameLayoutCert} {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
+    (_hLay : checkFrameLayout cert p = true) (_hCert : checkCertFrames cert ec hs = true)
+    (hPriv : x.privateRegion = backendPrivate) (hResp : HostRespectsPrivate backendPrivate x.hostState.cpiHandler)
+    (hSafe : HostSafePriv p ec hs backendPrivate x) : HostSafe p ec hs x :=
+  reach_host_spillFrame_priv hPriv hResp hSafe
 /-! ### 5. Concrete Kernel-Checked Witness for `defaultCpiHandler` -/
 def hostWitnessEntry : Func :=
   { name := "entry", labelPrefix := "", isEntry := true, params := #[0], stackAllocBytes := 16, nextVReg := 2,
@@ -461,6 +978,198 @@ theorem hostWitness_hostSafe : HostSafe hostWitnessProg hostWitnessCert [] hostW
         simp [invocation, decodeCpiInvocation, cpiWindows, cpiActiveInfos, hZ, decodeCpiInfos],
       windowsDisjoint := fun w hw => by
         simp [invocation, decodeCpiInvocation, cpiWindows, cpiActiveInfos, hZ, decodeCpiInfos] at hw }
+private def sampleSyscallArgs (sym : String) : Args :=
+  match sym with
+  | "sol_log_" | "sol_set_return_data" => (ACC_MEM_LO, 8, 0, 0, 0)
+  | "sol_log_64_" => (1, 2, 3, 4, 5)
+  | "sol_memcpy_" => (ACC_MEM_LO, ACC_MEM_LO + 32, 16, 0, 0)
+  | "sol_memset_" => (ACC_MEM_LO, 0, 16, 0, 0)
+  | "sol_memcmp_" => (ACC_MEM_LO, ACC_MEM_LO + 32, 16, ACC_MEM_LO + 64, 0)
+  | "sol_sha256" | "sol_keccak256" | "sol_blake3" => (ACC_MEM_LO, 0, ACC_MEM_LO + 32, 0, 0)
+  | "sol_secp256k1_recover" => (ACC_MEM_LO, 0, ACC_MEM_LO + 32, ACC_MEM_LO + 96, 0)
+  | "sol_get_clock_sysvar" | "sol_get_rent_sysvar" => (0x100000000, 0, 0, 0, 0)
+  | "sol_get_return_data" => (ACC_MEM_LO, 8, ACC_MEM_LO + 16, 0, 0)
+  | "sol_create_program_address" => (0, 0, ACC_MEM_LO, ACC_MEM_LO + 32, 0)
+  | "sol_try_find_program_address" => (0, 0, ACC_MEM_LO, ACC_MEM_LO + 32, ACC_MEM_LO + 64)
+  | "sol_invoke_signed_c" => (0, 0, 0, 0, 0)
+  | _ => (0, 0, 0, 0, 0)
+private theorem span_outside_backendPrivate {p : Ptr} {n : Nat}
+    (hBound : p.toNat + n ≤ STACK_MEM_LO.toNat ∨ ACC_MEM_LO.toNat ≤ p.toNat ∧ p.toNat + n < 2 ^ 64) :
+    BytesVisible backendPrivate p n ∧ BufferSeparated p n backendPrivate := by
+  have hSL : STACK_MEM_LO.toNat = 0x200000000 := rfl
+  have hSH : STACK_MEM_HI.toNat = 0x300000000 := rfl
+  have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
+  have hBytes : ∀ k (q : UInt64), q.toNat + k ≤ STACK_MEM_LO.toNat ∨
+      ACC_MEM_LO.toNat ≤ q.toNat ∧ q.toNat + k < 2 ^ 64 → BytesVisible backendPrivate q k := by
+    intro k
+    induction k with
+    | zero => intro _ _
+              trivial
+    | succ k ih =>
+      intro q hq
+      have hV0 : ¬ backendPrivate q := fun ⟨hLo, hHi⟩ => by omega
+      cases k with
+      | zero => exact ⟨hV0, trivial⟩
+      | succ _ =>
+        have hQ1 : (q + 1).toNat = q.toNat + 1 := by
+          rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl, Nat.mod_eq_of_lt (by omega)]
+        refine ⟨hV0, ih (q + 1) ?_⟩
+        rcases hq with hL | ⟨hL, hU⟩
+        · exact Or.inl (by omega)
+        · exact Or.inr ⟨by omega, by omega⟩
+  refine ⟨hBytes n p hBound, fun addr ⟨hLoB, hHiB⟩ ⟨hLoP, _⟩ => by omega⟩
+/-- Every one of the 17 syscalls in `ExecutionContract.supportedHostSyscalls` is accepted by
+    `SyscallArgsSafe` (never falling into `_ => False`) on concrete non-trapping buffers. -/
+theorem syscallArgsSafe_all_17_supported (sym : String)
+    (hMem : sym ∈ ExecutionContract.supportedHostSyscalls) (machMem : Memory)
+    (hAgree : MemAgreeOutside backendPrivate (fun _ => 0) machMem) :
+    SyscallArgsSafe backendPrivate sym (sampleSyscallArgs sym) SvmState.empty.toMeta
+      (fun _ => 0) machMem := by
+  have hAcc : ∀ k n : Nat, k + n ≤ 1024 →
+      BytesVisible backendPrivate (ACC_MEM_LO + UInt64.ofNat k) n ∧
+      BufferSeparated (ACC_MEM_LO + UInt64.ofNat k) n backendPrivate := fun k n hK => by
+    have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
+    have hAdd : (ACC_MEM_LO + UInt64.ofNat k).toNat = ACC_MEM_LO.toNat + k := by
+      rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show k < 2 ^ 64 by omega)]
+      exact Nat.mod_eq_of_lt (show ACC_MEM_LO.toNat + k < 2 ^ 64 by omega)
+    exact span_outside_backendPrivate (Or.inr ⟨by omega, by omega⟩)
+  have h0Acc := hAcc 0
+  rw [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] at h0Acc
+  simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hMem
+  rcases hMem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals simp only [SyscallArgsSafe, sampleSyscallArgs, String.reduceEq, ↓reduceIte]
+  · exact (h0Acc 8 (by decide)).1
+  · exact fun _ _ => ⟨(hAcc 32 16 (by decide)).1, by decide, (h0Acc 16 (by decide)).2⟩
+  · exact fun addr ⟨_, hHiP⟩ ⟨j, hj, hEq⟩ => by
+      have h16 : (16 : UInt64).toNat = 16 := rfl
+      have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
+      have hSH : STACK_MEM_HI.toNat = 0x300000000 := rfl
+      have hJN : j.toUInt64.toNat = j := by
+        rw [UInt64.toNat_ofNat']
+        exact Nat.mod_eq_of_lt (by omega)
+      have hAdd : (ACC_MEM_LO + j.toUInt64).toNat = 0x400000000 + j := by
+        rw [UInt64.toNat_add, hJN, hAL]
+        exact Nat.mod_eq_of_lt (by omega)
+      rw [hEq, hAdd] at hHiP
+      omega
+  · exact fun _ => ⟨(h0Acc 16 (by decide)).1, (hAcc 32 16 (by decide)).1, (hAcc 64 4 (by decide)).2⟩
+  · exact fun _ => ⟨trivial, by decide, (hAcc 32 32 (by decide)).2⟩
+  · exact fun _ => ⟨trivial, by decide, (hAcc 32 32 (by decide)).2⟩
+  · exact fun _ => ⟨trivial, by decide, (hAcc 32 32 (by decide)).2⟩
+  · exact fun _ _ _ _ => ⟨(h0Acc 32 (by decide)).1, (hAcc 32 64 (by decide)).1,
+      by decide, (hAcc 96 64 (by decide)).2⟩
+  · exact fun _ _ _ => ⟨by decide, (span_outside_backendPrivate (Or.inl (by decide))).2⟩
+  · exact fun _ _ _ => ⟨by decide, (span_outside_backendPrivate (Or.inl (by decide))).2⟩
+  · exact fun _ _ => (h0Acc 8 (by decide)).1
+  · exact fun hPos => by
+      have hLen : SvmState.empty.toMeta.returnData.length = 0 := rfl
+      omega
+  · exact fun _ => ⟨rfl, (h0Acc 32 (by decide)).1, fun _ => ⟨by decide, (hAcc 32 32 (by decide)).2⟩⟩
+  · refine fun _ => ⟨rfl, (h0Acc 32 (by decide)).1, by decide, (hAcc 32 32 (by decide)).2,
+      fun ⟨_, hHi⟩ => ?_⟩
+    have h64 : (ACC_MEM_LO + 64 : UInt64).toNat = 0x400000000 + 64 := by decide
+    have hSH : STACK_MEM_HI.toNat = 0x300000000 := rfl
+    omega
+  · have hLow : SpanVis backendPrivate 0 40 := fun off _ ⟨hLo, _⟩ => by
+      have h0 : (0 : UInt64).toNat = 0 := rfl
+      have hZ : (0 + UInt64.ofNat off).toNat = off % 2 ^ 64 := by
+        rw [UInt64.toNat_add, h0, UInt64.toNat_ofNat']
+        omega
+      have hSL : STACK_MEM_LO.toNat = 0x200000000 := rfl
+      omega
+    have hLow32 : SpanVis backendPrivate 0 32 := fun off ho => hLow off (by omega)
+    have hZ0 : memReadU64 (fun _ => 0) 0 = 0 := rfl
+    have hZ8 : memReadU64 (fun _ => 0) (0 + 8) = 0 := rfl
+    have hZ16 : memReadU64 (fun _ => 0) (0 + 16) = 0 := rfl
+    have hZ24 : memReadU64 (fun _ => 0) (0 + 24) = 0 := rfl
+    have hZ32 : memReadU64 (fun _ => 0) (0 + 32) = 0 := rfl
+    have hM0 : memReadU64 machMem 0 = 0 := (eqU64 hAgree (vsh0 8 hLow)).symm.trans rfl
+    have hM8 : memReadU64 machMem (0 + 8) = 0 := (eqU64 hAgree (vsh 8 8 hLow)).symm.trans rfl
+    have hM16 : memReadU64 machMem (0 + 16) = 0 := (eqU64 hAgree (vsh 16 8 hLow)).symm.trans rfl
+    have hM24 : memReadU64 machMem (0 + 24) = 0 := (eqU64 hAgree (vsh 24 8 hLow)).symm.trans rfl
+    have hM32 : memReadU64 machMem (0 + 32) = 0 := (eqU64 hAgree (vsh 32 8 hLow)).symm.trans rfl
+    have hSlots0 : decodeCpiCallerSlots (fun _ => 0) SvmState.empty.toMeta.callerSlotOrigDataLens = [] := rfl
+    have hSlotsM : decodeCpiCallerSlots machMem SvmState.empty.toMeta.callerSlotOrigDataLens = [] := by
+      have hAcc0 : memReadU64 machMem ACC_MEM_LO = 0 :=
+        (eqU64 hAgree (fun off _ ⟨hLo, _⟩ => by
+          have : (ACC_MEM_LO + UInt64.ofNat off).toNat = 0x400000000 + off % 2 ^ 64 := by
+            rw [UInt64.toNat_add, UInt64.toNat_ofNat']
+            have hAL : ACC_MEM_LO.toNat = 0x400000000 := rfl
+            omega
+          have hSH : STACK_MEM_HI.toNat = 0x300000000 := rfl
+          omega)).symm.trans rfl
+      simp [decodeCpiCallerSlots, hAcc0]
+    let inv0 : CpiInvocation :=
+      { progKeyPtr := 0, metasPtr := 0, metasLen := 0, dataPtr := 0, dataLen := 0,
+        infos := [], seedsPtr := 0, seedsLen := 0,
+        callerProgramId := SvmState.empty.toMeta.callerProgramId,
+        txDataAllocated := SvmState.empty.toMeta.txDataAllocated,
+        callerSlotPrivileges := SvmState.empty.toMeta.callerSlotPrivileges,
+        callerSlots := [], slot := SvmState.empty.toMeta.slot,
+        epochStartTimestamp := SvmState.empty.toMeta.epochStartTimestamp,
+        epoch := SvmState.empty.toMeta.epoch,
+        leaderScheduleEpoch := SvmState.empty.toMeta.leaderScheduleEpoch,
+        unixTimestamp := SvmState.empty.toMeta.unixTimestamp,
+        rent := SvmState.empty.toMeta.rent }
+    have hInv0 : invocation (fun _ => 0) SvmState.empty.toMeta (0, 0, 0, 0, 0) = inv0 := by
+      simp only [invocation, decodeCpiInvocation, hZ0, hZ8, hZ16, hZ24, hZ32,
+        UInt64.toNat_zero, decodeCpiInfos, hSlots0]
+      rfl
+    have hInvM : invocation machMem SvmState.empty.toMeta (0, 0, 0, 0, 0) = inv0 := by
+      simp only [invocation, decodeCpiInvocation, hM0, hM8, hM16, hM24, hM32,
+        UInt64.toNat_zero, decodeCpiInfos, hSlotsM]
+      rfl
+    exact
+      { handler := defaultCpiHandler_respects_private _, baselineNone := rfl,
+        invEq := hInv0.trans hInvM.symm,
+        inputsVisible := (by
+          refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+          · rw [hInv0]
+            exact hLow32
+          · intro _ ho
+            rw [hInv0] at ho
+            change _ < (0 : UInt64).toNat at ho
+            rw [UInt64.toNat_zero] at ho
+            omega
+          · intro _ ho
+            rw [hInv0] at ho
+            change _ < (0 : UInt64).toNat * 16 at ho
+            rw [UInt64.toNat_zero] at ho
+            omega
+          · intro _ hm
+            rw [hInv0] at hm
+            change _ ∈ decodeCpiMetas _ 0 (0 : UInt64).toNat at hm
+            rw [UInt64.toNat_zero, decodeCpiMetas] at hm
+            cases hm
+          · intro _ _ hi
+            rw [hInv0] at hi
+            cases hi
+          · intro _ hcs
+            rw [hInv0] at hcs
+            cases hcs),
+        privValidEq := by
+          rw [hInv0]
+          rfl,
+        infosValidEq := by
+          rw [hInv0]
+          rfl,
+        retDataEq := rfl,
+        committedEq := by
+          rw [hInv0]
+          rfl,
+        dataLensEq := by
+          rw [hInv0]
+          rfl,
+        dataIncEq := by
+          rw [hInv0]
+          rfl,
+        windowsEq := by
+          rw [hInv0]
+          rfl,
+        windowsDisjoint := fun w hw => by
+          rw [hInv0] at hw
+          cases hw }
 end LeanSVM.Compiler.RuntimeHostSafety
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM do

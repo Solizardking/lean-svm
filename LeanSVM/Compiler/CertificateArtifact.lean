@@ -315,7 +315,7 @@ theorem compile_withOptions (mode : CertificationMode) (env : Lean.Environment) 
     (opts : CompileOptions) :
     compileEntrypointCertifiedWith mode env entry opts =
       (compileEntrypointCertifiedWith mode env entry {}).map (fun r => r.withOptions opts) := by
-  unfold compileEntrypointCertifiedWith
+  unfold compileEntrypointCertifiedWith certifyModeStages
   cases hc : compileEntrypointCertifiedCore env entry
       mode.checkStaticSpills with
   | error msg => rfl

@@ -133,7 +133,7 @@ theorem assemble_eq_of_encodeSegment (insns : Array Insn) (roBase : UInt64) (roS
     (hPass1 : collectLabels insns.toList = (lp, totalPc))
     (hPass2 : encodeSegment lp roBase roSize 0 insns.toList = .ok (textBytes, endPc)) :
     assemble insns roBase roSize = .ok { bytes := textBytes, insnCount := endPc } := by
-  unfold assemble
+  unfold assemble assemblePass2
   dsimp only
   rw [← Array.forIn_toList, forIn_pass1_eq _ (by
     intro insn _ _
@@ -252,7 +252,7 @@ private theorem emitElf_decompose (insns : Array Insn) (rodata : ByteArray) (asm
     (hAsm : assemble insns (if rodata.size > 0 then 8 else 0) rodata.size = .ok asm) :
     emitElf insns rodata =
       .ok (elfHeaderPrefix rodata asm.bytes.size ++ asm.bytes ++ elfSectionSuffix rodata asm.bytes.size, asm) := by
-  simp only [emitElf, hAsm, bind, Except.bind, pure, Except.pure]
+  simp only [emitElf, emitElfCore, hAsm, bind, Except.bind, pure, Except.pure]
   by_cases hRo : rodata.size > 0
   · simp only [hRo, ↓reduceIte]
     apply congrArg (fun b => Except.ok (b, asm))

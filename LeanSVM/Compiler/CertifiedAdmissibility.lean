@@ -481,10 +481,7 @@ No extractor correctness claim is trusted: the following theorem proves its exec
 def extractedDispatcher : MonoProgram := admissibility_dispatcher_source
 
 theorem byte_mask (b : UInt8) : b.toUInt64 &&& 255 = b.toUInt64 := by
-  apply UInt64.toNat_inj.mp
-  simp only [UInt64.toNat_and, UInt8.toNat_toUInt64]
-  change b.toNat &&& (2 ^ 8 - 1) = b.toNat
-  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt b.toNat_lt]
+  grind
 
 /-- Symbolic execution of production extraction, including both `SvmStep` constructors.
 The separate pair-return witness above covers the `runEntry` wrapper's `Prod.mk` ABI.

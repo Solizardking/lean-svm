@@ -76,13 +76,6 @@ private theorem memcpy_loop_hp (d s l : UInt64) (n : Nat) (st : SvmState) :
     unfold sysMemcpy.loop
     exact (show (st.writeU8 (d + (l.toNat - (k + 1)).toUInt64)
       (st.readU8 (s + (l.toNat - (k + 1)).toUInt64))).toMeta = st.toMeta from rfl) ▸ ih _
-private theorem memset_loop_hp (d v l : UInt64) (n : Nat) (st : SvmState) :
-    HostHandlersPreserved st.toMeta (sysMemset.loop d v l n st).toMeta := by
-  induction n generalizing st with
-  | zero => exact hp_rfl _
-  | succ k ih =>
-    unfold sysMemset.loop
-    exact (show (st.writeU8 (d + (l.toNat - (k + 1)).toUInt64) v.toUInt8).toMeta = st.toMeta from rfl) ▸ ih _
 
 local macro "hpa" f:ident t:tactic : tactic =>
   `(tactic| (split at *
@@ -106,8 +99,9 @@ theorem solanaSyscallSem_hp (sym : String) (a : Args) (m m' : Memory) (e e' : Ho
   · unfold sysLogComputeUnits at h
     cases h
     exact hp_rfl _
-  · hpa sysMemcpy (exact hp_ite hp_err (fun _ _ h' => hp_ok (memcpy_loop_hp _ _ _ _ _) h') ‹_›)
-  · hpa sysMemset (exact hp_ite hp_err (fun _ _ h' => hp_ok (memset_loop_hp _ _ _ _ _) h') ‹_›)
+  · hpa sysMemcpy (exact hp_ite hp_err (fun _ _ => hp_ite (fun _ _ h' => hp_ok (hp_rfl e) h')
+      (fun _ _ h' => hp_ok (memcpy_loop_hp _ _ _ _ _) h')) ‹_›)
+  · hpa sysMemset (exact hp_ite hp_err (fun _ _ h' => hp_ok (hp_rfl _) h') ‹_›)
   · hpa sysMemcmp (exact hp_ite hp_err (fun _ _ h' => hp_ok (hp_rfl _) h') ‹_›)
   · hpa sysSha256 (exact hp_ite hp_err (fun _ _ h' => hp_ok (hp_wb (hp_rfl _)) h') ‹_›)
   · hpa sysKeccak256 (exact hp_ite hp_err (fun _ _ h' => hp_ok (hp_wb (hp_rfl _)) h') ‹_›)

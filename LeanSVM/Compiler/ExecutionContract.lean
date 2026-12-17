@@ -51,6 +51,7 @@ structure RuntimeInputContract (x : Input) (s : SvmState) : Prop where
   supportedHostOps :
     ∀ sym : String, sym ∉ supportedHostSyscalls →
       ∀ args mem md, solanaSyscallSem.call sym args mem md = none
+  cpiBaselineNone : x.hostState.cpiBaselineMem = none
 
 /-- Every input satisfying `RuntimeInputContract` has an 8-byte aligned input pointer. -/
 theorem RuntimeInputContract.ptr_aligned {x : Input} {s : SvmState}
@@ -183,7 +184,8 @@ theorem RuntimeInputContract.of_serializeTxWithCpiSp
       stackGeometry := hSp
       observableAccounts := hPriv
       cleanReturnData := ⟨rfl, rfl, rfl⟩
-      supportedHostOps := solanaSyscallSem_unsupported_none }
+      supportedHostOps := solanaSyscallSem_unsupported_none
+      cpiBaselineNone := rfl }
 
 /-- Any Agave-serialized transaction from `serializeTx` satisfies `RuntimeInputContract` whenever
     the compiler's private scratch region stays strictly below `ACC_MEM_LO`. -/
@@ -209,7 +211,8 @@ theorem RuntimeInputContract.of_serializeTx
       stackGeometry := ?_
       observableAccounts := hPriv
       cleanReturnData := ⟨rfl, rfl, rfl⟩
-      supportedHostOps := solanaSyscallSem_unsupported_none }
+      supportedHostOps := solanaSyscallSem_unsupported_none
+      cpiBaselineNone := rfl }
   have hSp : s.stackSp = STACK_MEM_HI := rfl
   rw [hSp]
   decide

@@ -3128,6 +3128,13 @@ def expectedCpiInfosList (s : SvmState) (infosPtr : Ptr) : List AccountView → 
   | [] => []
   | acc :: rest => expectedCpiInfo s infosPtr acc :: expectedCpiInfosList s (infosPtr + 56) rest
 
+/-- Length of `expectedCpiInfosList` equals `views.length`. -/
+theorem expectedCpiInfosList_length (s : SvmState) (p : Ptr) (views : List AccountView) :
+    (expectedCpiInfosList s p views).length = views.length := by
+  induction views generalizing p with
+  | nil => rfl
+  | cons _ rest ih => simp [expectedCpiInfosList, ih (p + 56)]
+
 theorem expectedCpiInfosList_valid (s : SvmState) (inv : CpiInvocation) (p : Ptr)
     (views : List AccountView) (infos : inv.infos = expectedCpiInfosList s p views)
     (priv : inv.callerSlotPrivileges = s.callerSlotPrivileges)

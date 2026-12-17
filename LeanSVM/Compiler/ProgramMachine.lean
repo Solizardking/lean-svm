@@ -224,6 +224,16 @@ def machineRun (insns : Array SBPF.Insn) (rodata : ByteArray) :
     | some s' => s'
     | none => machineRun insns rodata n s
 
+/-- Constant-stack `machineRun`: steps forward from `s` and stops at the first `none`. -/
+def machineRunTR (insns : Array SBPF.Insn) (rodata : ByteArray) :
+    Nat → MachineState → MachineState :=
+  SBPF.stepRunTR (machineStep? insns rodata)
+
+@[csimp] theorem machineRun_eq_TR : @machineRun = @machineRunTR := by
+  funext insns rodata
+  exact SBPF.stepRun_eq_TR _ _ (fun _ => rfl) (fun _ _ _ h => by rw [machineRun, h])
+    (fun _ _ h => by rw [machineRun, h])
+
 /-- `x` runs to a halt whose observable result is `y`. -/
 def MachineHalts (insns : Array SBPF.Insn) (rodata : ByteArray) (x : Input) (y : Output) :
     Prop :=

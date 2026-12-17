@@ -153,12 +153,7 @@ theorem expectedCpiInfosList_disjoint_ptrs {s : SvmState} (p : Ptr) (views : Lis
     expectedCpiInfosList_infoPtr_toNat p views hp j2 h2]
   omega
 
-/-- Length of `expectedCpiInfosList` equals `views.length`. -/
-theorem expectedCpiInfosList_length (s : SvmState) (p : Ptr) (views : List AccountView) :
-    (expectedCpiInfosList s p views).length = views.length := by
-  induction views generalizing p with
-  | nil => rfl
-  | cons _ rest ih => simp [expectedCpiInfosList, ih (p + 56)]
+export LeanSVM.Verify (expectedCpiInfosList_length)
 
 /-- Compact bundle of per-slot shapes and pairwise account/info disjointness for a resolved
     CPI account list against caller `AccountView`s. -/

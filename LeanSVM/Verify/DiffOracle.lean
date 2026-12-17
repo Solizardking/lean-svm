@@ -4,20 +4,20 @@
   1. `LeanSVM.SBPF.RequisiteVerifier` + `LeanSVM.SBPF.V3Machine` (raw 8-byte sBPF bytecode
      verification, register/memory/CU deltas, `AccessViolation`/`ExceededMaxInstructions`/`Halted`).
   2. `LeanSVM.Runtime` + `LeanSVM.Verify.World` (`rentStateTransitionValid`, `cpiPrivilegesValid`
-     privilege-escalation checks on serialized `CpiInvocation` memory, and `executeChainTxn`).
-  Includes 32 kernel-checked self-test branch/error vectors (`decide +kernel`).
+     privilege-escalation checks on serialized `CpiInvocation` memory, `cpiDirectDiffValid`
+     callee account-diff checks, `depthCpiFullHandler` nested-CPI depth budget, and `executeChainTxn`).
+  The kernel-checked branch/error self-test vectors live in `LeanSVM.Verify.DiffOracleVectors`.
 -/
-import Lean.Data.Json
 import LeanSVM.SBPF.V3Machine
-import LeanSVM.Verify.World
+import LeanSVM.Verify.CalleeLinkDepth
 
 set_option autoImplicit false
 
 namespace LeanSVM.Verify.DiffOracle
 
 open Lean
-open LeanSVM LeanSVM.SBPF LeanSVM.SBPF.RawBytes LeanSVM.SBPF.V3Decode
-open LeanSVM.SBPF.RequisiteVerifier LeanSVM.SBPF.V3Machine LeanSVM.Verify
+open LeanSVM LeanSVM.SBPF LeanSVM.SBPF.V3Decode
+open LeanSVM.SBPF.RequisiteVerifier LeanSVM.SBPF.V3Machine LeanSVM.Verify LeanSVM.Verify.CalleeLinkDepth
 
 /-! ### 1. Hex & Error-Tag Codecs -/
 
@@ -39,17 +39,6 @@ def hexToByteArray? (s : String) : Option ByteArray :=
         | _, _ => none
       | _, _ => none
     go cs ByteArray.empty
-
-def hexDigit (n : Nat) : Char :=
-  if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('a'.toNat + (n - 10))
-
-def byteArrayToHex (ba : ByteArray) : String :=
-  Id.run do
-    let mut chars : List Char := []
-    for i in List.range ba.size do
-      let b := ba[i]!.toNat
-      chars := chars ++ [hexDigit (b / 16), hexDigit (b % 16)]
-    return String.ofList chars
 
 def pubkeyOfNatSeed (n : Nat) : Pubkey :=
   ⟨UInt64.ofNat n, UInt64.ofNat (n * 3 + 1), UInt64.ofNat (n * 7 + 2), UInt64.ofNat (n * 11 + 3)⟩
@@ -77,8 +66,8 @@ def accessDirTag : AccessDir → String
 def faultTag : V3Fault → String
   | .accessViolation dir addr sz => s!"AccessViolation({accessDirTag dir},{addr.toNat},{sz})"
   | .exceededMaxInstructions => "ExceededMaxInstructions"
-  | .divideByZero => "DivideByZero"
-  | .callDepthExceeded => "CallDepthExceeded"
+  | .computationalBudgetExceeded => "ComputationalBudgetExceeded"
+  | .divideByZero => "DivideByZero" | .callDepthExceeded => "CallDepthExceeded"
   | .callOutsideTextSegment va => s!"CallOutsideTextSegment({va.toNat})"
   | .invalidJumpTarget => "InvalidJumpTarget"
   | .unknownSyscall sym => s!"UnknownSyscall({sym})"
@@ -104,16 +93,10 @@ structure SbpfRes where
   (regs : List (Nat × UInt64)) (memWords : List (UInt64 × UInt64)) (logs : List String)
   deriving Repr, BEq
 
-def writeRoMemGo (ro : ByteArray) (base : UInt64) (idx : Nat) (m : MemFn) : MemFn :=
-  if h : idx < ro.size then
-    let b := ro[idx]
-    let p := base + UInt64.ofNat idx
-    writeRoMemGo ro base (idx + 1) (fun a => if a == p then b else m a)
-  else m
-  termination_by ro.size - idx
-
-def writeRoMem (mem : MemFn) (base : UInt64) (ro : ByteArray) : MemFn :=
-  writeRoMemGo ro base 0 mem
+/-- Overlay `ro` on `mem` at `[base, base + ro.size)` (wrapping mod `2 ^ 64`): one offset check per read. -/
+def writeRoMem (mem : MemFn) (base : UInt64) (ro : ByteArray) : MemFn := fun a =>
+  let off := (a - base).toNat
+  if off < ro.size then ro.get! off else mem a
 
 def evalSbpf (req : SbpfReq) : SbpfRes :=
   let vTag := match verifyProgram req.bytes with
@@ -139,36 +122,46 @@ def evalSbpf (req : SbpfReq) : SbpfRes :=
       regs := req.watchRegs.map (fun i => (i, vsEnd.regs ⟨UInt8.ofNat i⟩))
       memWords := req.watchAddrs.map (fun a => (a, memReadU64 vsEnd.mem a)), logs := vsEnd.host.logs }
 
-/-! ### 3. Runtime / World Differential Oracle (Rent, CPI Privileges, Atomic Txn) -/
+/-! ### 3. Runtime / World Differential Oracle (Rent, CPI Privileges/Diff/Depth, Atomic Txn) -/
 
 structure RentReq where
   (lamportsPerByteYear : UInt64 := 3480) (preLamports : UInt64) (preDataLen : Nat) (preOwnerSeed : Nat := 1)
   (postLamports : UInt64) (postDataLen : Nat) (postOwnerSeed : Nat := 1)
+/-- A caller slot keyed by `pubkeyOfNatSeed keySeed`, or, when `pdaSeed` is non-empty, by the caller
+    program's PDA for that single seed. Callee metas name a slot by its `keySeed`. -/
 structure PrivSlotSpec where
   (keySeed : Nat) (isSigner isWritable : Bool) (isExecutable : Bool := false)
+  (pdaSeed : ByteArray := ByteArray.empty)
+/-- `slotTable` routes the check through the authoritative `CpiInvocation.callerSlots` table (where
+    executable slots may never be passed writable). Each `seedGroups` entry is serialized as one
+    single-seed `SolSignerSeedsC` group at `seedGroupsPtr + 16 * i`, and the CPI passes `seedsLen`
+    groups at `seedsPtr`, so the pointer and the count vary independently of the serialized table. -/
 structure PrivReq where
   (callerProgSeed : Nat := 99) (calleeProgSeed : Nat := 77)
   (callerSlots : List PrivSlotSpec) (calleeMetas : List (Nat × Bool × Bool))
-inductive TxnAction where | noop | fail | creditSlot0 (delta : UInt64)
+  (slotTable : Bool := false) (seedGroups : List ByteArray := [])
+  (seedsPtr : UInt64 := 0) (seedsLen : UInt64 := 0)
+/-- One callee account slot before/after a directly executing callee, checked by `cpiDirectDiffValid`.
+    The slot is owned by the callee (seed `77`) iff `calleeOwned`. -/
+structure DiffReq where
+  (isWritable calleeOwned : Bool) (oldLam newLam : UInt64) (oldLen : UInt64 := 0) (newLen : UInt64 := 0)
+  (oldByte : UInt8 := 0) (newByte : UInt8 := 0) (ownerChanged : Bool := false)
+/-- A chain of `hops` nested CPIs run under a `depthCpiFullHandler` budget of `budget` nested levels.
+    With `leafFails` the innermost program returns `Err.invalidArgument` instead of succeeding. -/
+structure DepthReq where
+  (budget hops : Nat) (leafFails : Bool := false)
+/-- `fail` credits account 0 and overwrites its data byte before erroring, so a runtime that committed
+    an error state would be observable. `pokeData0` is the same data write on the success path. -/
+inductive TxnAction where | noop | fail | creditSlot0 (delta : UInt64) | pokeData0 (b : UInt8)
 structure TxnReq where
   (acct0Seed : Nat := 10) (acct0Lam : UInt64) (acct0Writable acct0Signer : Bool) (action : TxnAction)
 inductive OracleReq where
   | sbpf (r : SbpfReq) | rent (r : RentReq) | priv (r : PrivReq) | txn (r : TxnReq)
+  | diff (r : DiffReq) | depth (r : DepthReq)
 structure OracleRes where
   (kind : String) (ok : Bool) (verdict : String) (sbpf? : Option SbpfRes := none) (numVal : Nat := 0)
+  (auxVal : Nat := 0)
   deriving Repr, BEq
-
-def writePubkeyMemGo (pk : Pubkey) (p : Ptr) (rem : Nat) (m : MemFn) : MemFn :=
-  match rem with
-  | 0 => m
-  | r' + 1 =>
-    let i := 31 - r'
-    let b := pubkeyByte pk i
-    let q := p + UInt64.ofNat i
-    writePubkeyMemGo pk p r' (fun a => if a == q then b else m a)
-
-def writePubkeyMem (mem : MemFn) (p : Ptr) (pk : Pubkey) : MemFn :=
-  writePubkeyMemGo pk p 32 mem
 
 def evalRent (r : RentReq) : OracleRes :=
   let sys : RentSysvar := { lamportsPerByteYear := r.lamportsPerByteYear }
@@ -182,13 +175,21 @@ def evalRent (r : RentReq) : OracleRes :=
   let valid := rentStateTransitionValid sys pre post
   { kind := "rent", ok := valid, verdict := if valid then "ok" else "err:InsufficientFundsForRent", numVal := minBal }
 
+abbrev seedGroupsPtr : Ptr := 0x60000
+
+def privSlotKey (r : PrivReq) (sl : PrivSlotSpec) : Pubkey :=
+  if sl.pdaSeed.isEmpty then pubkeyOfNatSeed sl.keySeed
+  else createProgramAddress sl.pdaSeed.toList (pubkeyOfNatSeed r.callerProgSeed)
+
 def buildPrivInv (r : PrivReq) : MemFn × CpiInvocation :=
   Id.run do
     let mut mem : MemFn := fun _ => 0
     let progPtr : Ptr := 0x10000
-    mem := writePubkeyMem mem progPtr (pubkeyOfNatSeed r.calleeProgSeed)
-    let mut infos : List CpiAccountInfo := []
-    let mut privList : List (Ptr × Bool × Bool) := []
+    mem := memWritePubkey mem progPtr (pubkeyOfNatSeed r.calleeProgSeed)
+    let mut infosRev : List CpiAccountInfo := []
+    let mut privRev : List (Ptr × Bool × Bool) := []
+    let mut slotsRev : List CpiCallerSlot := []
+    let mut slotKeysRev : List (Nat × Pubkey) := []
     let mut idx := 0
     for sl in r.callerSlots do
       let kp : Ptr := 0x20000 + UInt64.ofNat (idx * 256)
@@ -196,32 +197,48 @@ def buildPrivInv (r : PrivReq) : MemFn × CpiInvocation :=
       let lp : Ptr := kp + 64
       let dp : Ptr := kp + 80
       let ip : Ptr := kp + 200
-      mem := writePubkeyMem mem kp (pubkeyOfNatSeed sl.keySeed)
+      let pk := privSlotKey r sl
+      mem := memWritePubkey mem kp pk
       let info : CpiAccountInfo :=
         { infoPtr := ip, keyPtr := kp, lamportsPtr := lp, dataLen := 0,
           dataPtr := dp, ownerPtr := op, isSigner := sl.isSigner, isWritable := sl.isWritable }
-      infos := infos ++ [info]
-      privList := privList ++ [(lp, sl.isSigner, sl.isWritable)]
+      infosRev := info :: infosRev
+      privRev := (lp, sl.isSigner, sl.isWritable) :: privRev
+      slotsRev := { info, isExecutable := sl.isExecutable } :: slotsRev
+      slotKeysRev := (sl.keySeed, pk) :: slotKeysRev
       idx := idx + 1
+    let infos := infosRev.reverse
+    let privList := privRev.reverse
+    let slots := slotsRev.reverse
+    let slotKeys := slotKeysRev.reverse
     let metasPtr : Ptr := 0x40000
     let mut mIdx := 0
     for (kSeed, isSig, isWrt) in r.calleeMetas do
       let mkp : Ptr := 0x50000 + UInt64.ofNat (mIdx * 64)
       let mp : Ptr := metasPtr + UInt64.ofNat (mIdx * 16)
-      mem := writePubkeyMem mem mkp (pubkeyOfNatSeed kSeed)
+      mem := memWritePubkey mem mkp
+        (((slotKeys.find? (·.1 == kSeed)).map (·.2)).getD (pubkeyOfNatSeed kSeed))
       mem := memWriteU64 mem mp mkp
       mem := fun a =>
         if a == mp + 8 then (if isWrt then 1 else 0)
         else if a == mp + 9 then (if isSig then 1 else 0)
         else mem a
       mIdx := mIdx + 1
+    let mut gIdx := 0
+    for seed in r.seedGroups do
+      let gp : Ptr := r.seedsPtr + UInt64.ofNat (gIdx * 16)
+      let sp : Ptr := 0x70000 + UInt64.ofNat (gIdx * 16)
+      let bp : Ptr := 0x80000 + UInt64.ofNat (gIdx * 64)
+      mem := memWriteU64 (memWriteU64 (writeRoMem mem bp seed) sp bp) (sp + 8) (UInt64.ofNat seed.size)
+      mem := memWriteU64 (memWriteU64 mem gp sp) (gp + 8) 1
+      gIdx := gIdx + 1
     let privFn : UInt64 → Option (Bool × Bool) := fun lp =>
       (privList.find? (fun p => p.1 == lp)).map (fun p => (p.2.1, p.2.2))
     let inv : CpiInvocation :=
       { progKeyPtr := progPtr, metasPtr := metasPtr, metasLen := UInt64.ofNat r.calleeMetas.length
-        dataPtr := 0, dataLen := 0, infos := infos, seedsPtr := 0, seedsLen := 0
+        dataPtr := 0, dataLen := 0, infos := infos, seedsPtr := r.seedsPtr, seedsLen := r.seedsLen
         callerProgramId := pubkeyToBytes (pubkeyOfNatSeed r.callerProgSeed), txDataAllocated := 0
-        callerSlotPrivileges := privFn, callerSlots := [] }
+        callerSlotPrivileges := privFn, callerSlots := if r.slotTable then slots else [] }
     return (mem, inv)
 
 def evalPriv (r : PrivReq) : OracleRes :=
@@ -229,17 +246,58 @@ def evalPriv (r : PrivReq) : OracleRes :=
   let ok := cpiPrivilegesValid mem inv
   { kind := "priv", ok := ok, verdict := if ok then "ok" else "err:PrivilegeEscalation" }
 
+def evalDiff (r : DiffReq) : OracleRes :=
+  let p : Ptr := 0x1000
+  let slotMem (ownerSeed : Nat) (lam len : UInt64) (b : UInt8) : MemFn :=
+    let m := memWriteU64 (memWriteU64 (memWritePubkey (fun _ => 0) (p + 40) (pubkeyOfNatSeed ownerSeed))
+      (p + 72) lam) (p + 80) len
+    fun a => if a == p + 88 then b else m a
+  let ownerSeed := if r.calleeOwned then 77 else 55
+  let ok := cpiDirectDiffValid (slotMem ownerSeed r.oldLam r.oldLen r.oldByte)
+    (slotMem (if r.ownerChanged then 56 else ownerSeed) r.newLam r.newLen r.newByte)
+    (pubkeyToBytes (pubkeyOfNatSeed 77)) [(p, r.isWritable)]
+  { kind := "diff", ok := ok, verdict := if ok then "ok" else "err:AccountDiffRejected" }
+
+/-- Program `k + 1` CPIs (no accounts, no data) into program `k` (key seed `200 + k`). Program `0`
+    returns, or fails with `Err.invalidArgument` when `leafFails`. -/
+def depthChainProg (leafFails : Bool) : Nat → Ptr → SolanaM Unit
+  | 0 => fun _ s => if leafFails then .err Err.invalidArgument s else .ok () s
+  | k + 1 => fun _ => do
+    let buf ← stackAlloc 72
+    (fun s => .ok () { s with mem := memWritePubkey s.mem buf (pubkeyOfNatSeed (200 + k)) } : SolanaM Unit)
+    CPI.writeInstruction (buf + 32) buf 0 0 0 0
+    discard (sysInvokeSignedC (buf + 32) 0 0 0 0)
+
+def runDepthChain (r : DepthReq) (budget : Nat) : SvmStep Unit :=
+  let reg : ProgramRegistry := fun pk =>
+    ((List.range r.hops).find? (fun k => pubkeyOfNatSeed (200 + k) == pk)).map (depthChainProg r.leafFails)
+  let c0 : Chain := { accts := fun _ => none, keysConsistent := fun _ _ h => nomatch h }
+  let sPre := serializeTx c0 [] [] ByteArray.empty (pubkeyOfNatSeed (200 + r.hops))
+  depthChainProg r.leafFails r.hops ACC_MEM_LO (withDepthCpi sPre reg budget)
+
+/-- `sysInvokeSignedC` reports every rejected CPI as `.err 1`, so the error code alone cannot identify
+    depth exhaustion. A failure is `err:CallDepth` only when the same chain succeeds once the budget
+    covers all `hops` nested levels. Every other failure reports its actual error code. -/
+def evalDepth (r : DepthReq) : OracleRes :=
+  let verdict := match runDepthChain r r.budget with
+    | .ok _ _ => "ok"
+    | .err e _ => match runDepthChain r r.hops with
+      | .ok _ _ => "err:CallDepth"
+      | .err _ _ => s!"err:{e}"
+  { kind := "depth", ok := verdict == "ok", verdict, numVal := r.hops }
+
 def txnProgram (act : TxnAction) : Ptr → SolanaM Unit := fun base s =>
+  let lamPtr := base + 8 + ABI.accLamportsOffset
+  let dataPtr := AccountView.dataPtr (base + 8)
   match act with
   | .noop => .ok () s
-  | .fail => .err Err.invalidArgument s
-  | .creditSlot0 delta =>
-    let lamPtr := base + 8 + ABI.accLamportsOffset
-    .ok () (s.writeU64 lamPtr (s.readU64 lamPtr + delta))
+  | .fail => .err Err.invalidArgument ((s.writeU64 lamPtr (s.readU64 lamPtr + 1)).writeU8 dataPtr 0xff)
+  | .creditSlot0 delta => .ok () (s.writeU64 lamPtr (s.readU64 lamPtr + delta))
+  | .pokeData0 b => .ok () (s.writeU8 dataPtr b)
 
 def evalTxn (r : TxnReq) : OracleRes :=
   let k := pubkeyOfNatSeed r.acct0Seed
-  let acct : ChainAcct := { key := k, owner := pubkeyOfNatSeed 99, lamports := r.acct0Lam, data := ByteArray.empty }
+  let acct : ChainAcct := { key := k, owner := pubkeyOfNatSeed 99, lamports := r.acct0Lam, data := ByteArray.mk #[0] }
   let c0 : Chain := { accts := fun pk => if pk == k then some acct else none
                       keysConsistent := fun pk a h => by
                         by_cases he : (pk == k) = true
@@ -255,8 +313,9 @@ def evalTxn (r : TxnReq) : OracleRes :=
   let sPre := serializeTx c0 metas signers ByteArray.empty prog
   let committed : Bool := match entry ACC_MEM_LO sPre with | SvmStep.ok _ _ => true | SvmStep.err _ _ => false
   let c1 := executeChainTxn c0 prog entry metas signers ByteArray.empty
-  let postLam := (c1.acctOrEmpty k).lamports.toNat
-  { kind := "txn", ok := committed, verdict := if committed then "committed" else "reverted", numVal := postLam }
+  let post := c1.acctOrEmpty k
+  { kind := "txn", ok := committed, verdict := if committed then "committed" else "reverted"
+    numVal := post.lamports.toNat, auxVal := (post.data.get! 0).toNat }
 
 def evalOracle : OracleReq → OracleRes
   | .sbpf r =>
@@ -266,14 +325,20 @@ def evalOracle : OracleReq → OracleRes
   | .rent r => evalRent r
   | .priv r => evalPriv r
   | .txn r => evalTxn r
+  | .diff r => evalDiff r
+  | .depth r => evalDepth r
 
 /-! ### 4. JSON / JSONL Serialization & Parsing -/
 
+/-- Optional hex field `k` of `j` (absent means empty). -/
+def hexField (j : Json) (k : String) : Except String ByteArray :=
+  match hexToByteArray? ((j.getObjValAs? String k).toOption.getD "") with
+  | some b => pure b
+  | none => throw s!"invalid {k}"
+
 def parseSbpfJson (j : Json) : Except String SbpfReq := do
-  let bytesHex ← j.getObjValAs? String "bytesHex"
-  let some bytes := hexToByteArray? bytesHex | throw "invalid bytesHex"
-  let roHex := (j.getObjValAs? String "rodataHex").toOption.getD ""
-  let some rodata := hexToByteArray? roHex | throw "invalid rodataHex"
+  let some bytes := hexToByteArray? (← j.getObjValAs? String "bytesHex") | throw "invalid bytesHex"
+  let rodata ← hexField j "rodataHex"
   let cuBudget := (j.getObjValAs? Nat "cuBudget").toOption.getD 200
   let maxSteps? := (j.getObjValAs? Nat "maxSteps").toOption
   let roBase := UInt64.ofNat ((j.getObjValAs? Nat "roBase").toOption.getD 8)
@@ -309,14 +374,33 @@ def parseOracleJson (j : Json) : Except String OracleReq := do
     let callerSlots ← slotsArr.mapM fun x => do
       pure { keySeed := ← x.getObjValAs? Nat "keySeed",
              isSigner := ← x.getObjValAs? Bool "isSigner",
-             isWritable := ← x.getObjValAs? Bool "isWritable" : PrivSlotSpec }
+             isWritable := ← x.getObjValAs? Bool "isWritable",
+             isExecutable := (x.getObjValAs? Bool "isExecutable").toOption.getD false,
+             pdaSeed := ← hexField x "pdaSeedHex" : PrivSlotSpec }
     let calleeMetas ← metasArr.mapM fun x => do
       pure (← x.getObjValAs? Nat "keySeed", ← x.getObjValAs? Bool "isSigner", ← x.getObjValAs? Bool "isWritable")
-    return .priv { callerSlots, calleeMetas }
+    let seedGroups ← ((j.getObjValAs? (List String) "seedGroupsHex").toOption.getD []).mapM fun h =>
+      match hexToByteArray? h with | some b => pure b | none => throw "invalid seedGroupsHex"
+    return .priv {
+      callerSlots, calleeMetas, seedGroups, slotTable := (j.getObjValAs? Bool "slotTable").toOption.getD false
+      seedsPtr := UInt64.ofNat ((j.getObjValAs? Nat "seedsPtr").toOption.getD 0)
+      seedsLen := UInt64.ofNat ((j.getObjValAs? Nat "seedsLen").toOption.getD 0) }
+  | "diff" =>
+    let u64 (k : String) : UInt64 := UInt64.ofNat ((j.getObjValAs? Nat k).toOption.getD 0)
+    return .diff {
+      isWritable := ← j.getObjValAs? Bool "isWritable", calleeOwned := ← j.getObjValAs? Bool "calleeOwned"
+      oldLam := u64 "oldLamports", newLam := u64 "newLamports", oldLen := u64 "oldDataLen"
+      newLen := u64 "newDataLen", oldByte := (u64 "oldByte").toUInt8, newByte := (u64 "newByte").toUInt8
+      ownerChanged := (j.getObjValAs? Bool "ownerChanged").toOption.getD false }
+  | "depth" =>
+    return .depth { budget := ← j.getObjValAs? Nat "budget", hops := ← j.getObjValAs? Nat "hops"
+                    leafFails := (j.getObjValAs? Bool "leafFails").toOption.getD false }
   | "txn" =>
     let actStr := (j.getObjValAs? String "action").toOption.getD "noop"
     let delta := UInt64.ofNat ((j.getObjValAs? Nat "delta").toOption.getD 10)
-    let act := if actStr == "fail" then TxnAction.fail else if actStr == "credit" then .creditSlot0 delta else .noop
+    let poke := UInt8.ofNat ((j.getObjValAs? Nat "byte").toOption.getD 1)
+    let act := if actStr == "fail" then TxnAction.fail else if actStr == "credit" then .creditSlot0 delta
+      else if actStr == "poke" then .pokeData0 poke else .noop
     return .txn {
       acct0Lam := UInt64.ofNat (← j.getObjValAs? Nat "lamports")
       acct0Writable := (j.getObjValAs? Bool "isWritable").toOption.getD true
@@ -327,7 +411,7 @@ def parseOracleJson (j : Json) : Except String OracleReq := do
 def resToJson (res : OracleRes) : Json :=
   let base : List (String × Json) :=
     [("kind", Json.str res.kind), ("ok", Json.bool res.ok), ("verdict", Json.str res.verdict),
-     ("numVal", Json.num res.numVal)]
+     ("numVal", Json.num res.numVal), ("auxVal", Json.num res.auxVal)]
   match res.sbpf? with
   | none => Json.mkObj base
   | some s =>
@@ -344,103 +428,6 @@ def runOracleJsonLine (line : String) : String :=
   match Json.parse line >>= parseOracleJson with
   | .error e => Json.compress (Json.mkObj [("ok", Json.bool false), ("error", Json.str e)])
   | .ok req => Json.compress (resToJson (evalOracle req))
-
-/-! ### 5. Kernel-Checked Self-Test Suite (32 Concrete Branch/Error Vectors) -/
-
-private def sbpfExit : ByteArray := rawWordBytes 0x95 0 0 0 0
-private def w (o d s : UInt8) (off : Int16) (imm : UInt32) : ByteArray := rawWordBytes o d s off imm
-
-private def sbpfExact (v vm : String) (pc cu r0 : Nat) (r : OracleRes) : Bool :=
-  match r.sbpf? with
-  | none => false
-  | some s =>
-    r.kind == "sbpf" && r.ok == (v == "ok" && vm == "halted") && r.verdict == s!"{v}/{vm}" &&
-      r.numVal == r0 && s.verifyTag == v && s.vmTag == vm && s.pc == pc && s.cuUsed == cu && s.r0.toNat == r0
-
-private def worldExact (k : String) (ok : Bool) (v : String) (n : Nat) (r : OracleRes) : Bool :=
-  r.kind == k && r.ok == ok && r.verdict == v && r.numVal == n && r.sbpf?.isNone
-
-private def verr (nm : String) (b : ByteArray) (tag : String) : String × OracleReq × (OracleRes → Bool) :=
-  (nm, .sbpf { bytes := b, runOnVerify := false }, sbpfExact s!"err:{tag}" "skipped" 0 0 0)
-
-def selfTestVectors : List (String × OracleReq × (OracleRes → Bool)) := [
-  ("s1_alu64_exit", .sbpf { bytes := w (alu64ImmOpc .mov) 0 0 0 42 ++ sbpfExit }, sbpfExact "ok" "halted" 1 2 42),
-  ("s2_alu32_zext", .sbpf { bytes := (w (alu64ImmOpc .mov) 1 0 0 (-1 : Int32).toUInt32 ++
-    w (alu32ImmOpc .and) 1 0 0 (-1 : Int32).toUInt32 ++ w (alu64RegOpc .mov) 0 1 0 0 ++ sbpfExit) },
-    sbpfExact "ok" "halted" 3 4 0xffffffff),
-  ("s3_lddw_imm64", .sbpf { bytes := pushRawInsn (w 0x18 0 0 0 0x55667788) 0 0 0 0 0x11223344 ++ sbpfExit },
-    sbpfExact "ok" "halted" 2 2 0x1122334455667788),
-  ("s4_jmp32_taken", .sbpf { bytes := (w (alu64ImmOpc .mov) 1 0 0 (-5 : Int32).toUInt32 ++
-    w (jmp32ImmOpc .slt) 1 0 2 0 ++ w (alu64ImmOpc .mov) 0 0 0 99 ++ sbpfExit ++
-    w (alu64ImmOpc .mov) 0 0 0 7 ++ sbpfExit) }, sbpfExact "ok" "halted" 5 4 7),
-  ("s5_jmp32_fallthrough", .sbpf { bytes := (w (alu64ImmOpc .mov) 1 0 0 5 ++
-    w (jmp32ImmOpc .lt) 1 0 1 5 ++ w (alu64ImmOpc .mov) 0 0 0 11 ++
-    w (alu64ImmOpc .add) 0 0 0 1 ++ sbpfExit) }, sbpfExact "ok" "halted" 4 5 12),
-  ("s6_endian_be32_le16", .sbpf { bytes := (w (alu64ImmOpc .mov) 1 0 0 0x12345678 ++
-    w beOpc 1 0 0 32 ++ w leOpc 1 0 0 16 ++ w (alu64RegOpc .mov) 0 1 0 0 ++ sbpfExit) },
-    sbpfExact "ok" "halted" 4 5 0x3412),
-  ("s7_neg32_zext", .sbpf { bytes := (pushRawInsn (w 0x18 1 0 0 9) 0 0 0 0 1 ++
-    w neg32Opc 1 0 0 0 ++ w (alu64RegOpc .mov) 0 1 0 0 ++ sbpfExit) },
-    sbpfExact "ok" "halted" 4 4 0xfffffff7),
-  ("s8_call_reg_ret", .sbpf { bytes := (w (alu64ImmOpc .mov) 3 0 0 24 ++ w callRegOpc 3 0 0 0 ++ sbpfExit ++
-    w (alu64ImmOpc .mov) 0 0 0 55 ++ sbpfExit) }, sbpfExact "ok" "halted" 2 5 55),
-  ("s9_stack_stx_ldx", .sbpf { bytes := (w (alu64ImmOpc .mov) 1 0 0 0x1234 ++ w (stxOpc .b8) 10 1 (-8) 0 ++
-    w (ldxOpc .b8) 0 10 (-8) 0 ++ sbpfExit) }, sbpfExact "ok" "halted" 3 4 0x1234),
-  verr "v1_empty" ByteArray.empty "EmptyProgram",
-  verr "v2_unaligned" (ByteArray.mk #[1, 2, 3]) "UnalignedProgramLength",
-  verr "v3_invalid_reg" (w (alu64RegOpc .add) 1 11 0 0 ++ sbpfExit) "InvalidRegister",
-  verr "v4_write_r10_alu" (w (alu64ImmOpc .mov) 10 0 0 5 ++ sbpfExit) "CannotWriteR10",
-  verr "v5_write_r10_exit" (w 0x95 10 0 0 0) "CannotWriteR10",
-  verr "v6_div_zero_static" (w (alu64ImmOpc .div) 1 0 0 0 ++ sbpfExit) "DivisionByZero",
-  verr "v7_shift_oob" (w (alu32ImmOpc .lsh) 1 0 0 32 ++ sbpfExit) "InvalidShiftImmediate",
-  verr "v8_jump_oob" (w 0x05 0 0 4 0 ++ sbpfExit) "JumpOutOfBounds",
-  verr "v9_jump_mid_lddw" (pushRawInsn (w 0x18 1 0 0 1) 0 0 0 0 2 ++ w (jmp32ImmOpc .eq) 1 0 (-2) 0 ++ sbpfExit)
-    "JumpToMiddleOfLddw",
-  verr "v10_trunc_lddw" (w 0x18 1 0 0 42) "TruncatedLddw",
-  verr "v11_bad_lddw2" (pushRawInsn (w 0x18 1 0 0 42) 0x95 0 0 0 0 ++ sbpfExit) "InvalidLddwSecondSlot",
-  verr "v12_unknown_opc_falloff" (w 0xFF 0 0 0 0 ++ sbpfExit) "UnknownOpcode",
-  verr "v13_falloff" (w (alu64ImmOpc .mov) 0 0 0 1) "CannotFallOffEnd",
-  ("f1_ro_store_fault", .sbpf { bytes := w (stImmOpc .b8) 1 0 0 7 ++ sbpfExit, initRegs := [(1, 8), (10, 0x2000)] },
-    sbpfExact "ok" "fault:AccessViolation(store,8,8)" 0 1 0),
-  ("f2_oob_load_fault", .sbpf { bytes := w (ldxOpc .b4) 0 1 0 0 ++ sbpfExit, initRegs := [(1, 0), (10, 0x2000)] },
-    sbpfExact "ok" "fault:AccessViolation(load,0,4)" 0 1 0),
-  ("f3_cu_exhausted", .sbpf {
-      cuBudget := 2, bytes := w (alu64ImmOpc .mov) 0 0 0 1 ++ w (alu64ImmOpc .add) 0 0 0 2 ++ sbpfExit },
-    sbpfExact "ok" "fault:ExceededMaxInstructions" 2 2 3),
-  ("r1_rent_transitions", .rent { preLamports := 500000, preDataLen := 0, postLamports := 400000, postDataLen := 0 },
-    worldExact "rent" false "err:InsufficientFundsForRent" 890880),
-  ("r2_rent_exempt_ok", .rent { preLamports := 500000, preDataLen := 0, postLamports := 890880, postDataLen := 0 },
-    worldExact "rent" true "ok" 890880),
-  ("r3_priv_escalation",
-    .priv { callerSlots := [{ keySeed := 1, isSigner := true, isWritable := false }],
-            calleeMetas := [(1, true, true)] }, worldExact "priv" false "err:PrivilegeEscalation" 0),
-  ("r4_priv_valid",
-    .priv { callerSlots := [{ keySeed := 1, isSigner := true, isWritable := true }], calleeMetas := [(1, true, true)] },
-    worldExact "priv" true "ok" 0),
-  ("r5_txn_commit_revert",
-    .txn { acct0Lam := 100, acct0Writable := true, acct0Signer := false, action := .creditSlot0 25 },
-    worldExact "txn" true "committed" 125),
-  ("r6_txn_fail_reverts", .txn { acct0Lam := 100, acct0Writable := true, acct0Signer := false, action := .fail },
-    worldExact "txn" false "reverted" 100),
-  ("r7_txn_readonly_no_write",
-    .txn { acct0Lam := 100, acct0Writable := false, acct0Signer := false, action := .creditSlot0 25 },
-    worldExact "txn" true "committed" 100) ]
-
-def oracleSelfTestB : Bool :=
-  selfTestVectors.all (fun p => p.2.2 (evalOracle p.2.1))
-
-def runSelfTestReport : Bool × List (String × Bool) :=
-  let results := selfTestVectors.map (fun p => (p.1, p.2.2 (evalOracle p.2.1)))
-  (results.all (·.2), results)
-
-theorem oracle_self_test_count : selfTestVectors.length ≥ 32 := by decide +kernel
-theorem oracle_self_test_decide : oracleSelfTestB = true := by decide +kernel
-theorem oracle_default_maxSteps_triggers_cu_exhaustion :
-    (match parseSbpfJson (Json.mkObj [
-        ("bytesHex", Json.str "b70000000100000007000000020000009500000000000000"),
-        ("cuBudget", Json.num 2)]) with
-      | .ok r => sbpfExact "ok" "fault:ExceededMaxInstructions" 2 2 3 (evalOracle (.sbpf r))
-      | .error _ => false) = true := by decide +kernel
 
 end LeanSVM.Verify.DiffOracle
 

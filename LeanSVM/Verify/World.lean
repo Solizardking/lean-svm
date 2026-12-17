@@ -20,6 +20,7 @@
   - Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
 -/
 import LeanSVM.Verify.Cpi
+import Std.Data.HashSet
 
 namespace LeanSVM.Verify
 
@@ -87,6 +88,8 @@ theorem parseAndDispatch_preserves
   exact dispatchTag_preserves_of_handlers (handlers input) Inv (hAll input) tag unknownErr s s' hInv hd
 
 /-! ### 2. Account-Database Solana World (`Chain`, `serializeTx`, `commitTx`, `ChainStep`, A5/C12) -/
+
+deriving instance Hashable for Pubkey
 
 instance instLawfulBEqPubkey : LawfulBEq Pubkey where
   eq_of_beq {a b} h := by
@@ -233,6 +236,76 @@ theorem txAccSpecsAux_length (c : Chain) (allMetas : List TxAccMeta) (signers : 
 theorem txAccSpecs_length (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) :
     (txAccSpecs c metas signers).length = metas.length :=
   txAccSpecsAux_length c metas signers metas []
+
+/-- `findKeyIdx` after appending one key: an earlier hit wins, else the new key sits at the old length. -/
+private theorem findKeyIdx_concat (k x : Pubkey) (xs : List Pubkey) :
+    findKeyIdx k (xs ++ [x]) = (findKeyIdx k xs).or (if x == k then some xs.length else none) := by
+  induction xs with
+  | nil => simp [findKeyIdx]
+  | cons y ys ih =>
+    simp only [List.cons_append, findKeyIdx, ih]
+    split
+    · rfl
+    · cases findKeyIdx k ys with
+      | some _ => rfl
+      | none => simp
+
+/-- O(N) form of `txAccSpecs` (installed by `txAccSpecs_eq_fast`): two linear passes over the metas
+    (one fold building `writableSet`, then `go`) with hash tables for the signer keys, writable keys,
+    and each key's first slot index. A first occurrence is laid out by `txAccSpecs` itself on the
+    one-meta transaction holding the two looked-up bits, so the non-duplicate slot layout stays
+    defined in `txAccSpecsAux` only. -/
+def txAccSpecsFast (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) : List SerializedAccSpec :=
+  go (Std.HashSet.ofList signers) (metas.foldl (fun w m => if m.isWritable then w.insert m.key else w) {}) {} 0
+    metas
+where
+  /-- `first` maps every key among the `i` metas already emitted to its first slot index. -/
+  go (signerSet writableSet : Std.HashSet Pubkey) (first : Std.HashMap Pubkey Nat) (i : Nat) :
+      List TxAccMeta → List SerializedAccSpec
+  | [] => []
+  | m :: rest =>
+    (match first[m.key]? with
+      | some j => [{ isDup := true, dupIdx := UInt8.ofNat j }]
+      | none =>
+        txAccSpecs c [⟨m.key, writableSet.contains m.key⟩] (if signerSet.contains m.key then [m.key] else [])) ++
+      go signerSet writableSet (first.insertIfNew m.key i) (i + 1) rest
+
+/-- The writable-key table answers `metaIsWritable` (OR over every meta of the key). -/
+private theorem writableSet_contains (k : Pubkey) (metas : List TxAccMeta) (w : Std.HashSet Pubkey) :
+    (metas.foldl (fun w m => if m.isWritable then w.insert m.key else w) w).contains k =
+      (w.contains k || metaIsWritable metas k) := by
+  induction metas generalizing w with
+  | nil => simp [metaIsWritable]
+  | cons m rest ih =>
+    rw [List.foldl_cons, ih]
+    unfold metaIsWritable
+    cases hw : m.isWritable with
+    | false => simp [hw]
+    | true => simp [hw, Std.HashSet.contains_insert, Bool.or_left_comm, Bool.or_assoc]
+
+private theorem txAccSpecsFast_go_eq (c : Chain) (allMetas : List TxAccMeta) (signers : List Pubkey)
+    (signerSet writableSet : Std.HashSet Pubkey) (hS : ∀ k, signerSet.contains k = signers.contains k)
+    (hW : ∀ k, writableSet.contains k = metaIsWritable allMetas k) :
+    ∀ (ms : List TxAccMeta) (seenRev : List Pubkey) (first : Std.HashMap Pubkey Nat),
+      (∀ k, first[k]? = findKeyIdx k seenRev.reverse) →
+      txAccSpecsFast.go c signerSet writableSet first seenRev.length ms =
+        txAccSpecsAux c allMetas signers seenRev ms := by
+  intro ms
+  induction ms with
+  | nil => exact fun _ _ _ => rfl
+  | cons m rest ih =>
+    intro seenRev first hF
+    rw [txAccSpecsFast.go, txAccSpecsAux, ← ih (m.key :: seenRev) (first.insertIfNew m.key seenRev.length) fun k => by
+      rw [List.reverse_cons, findKeyIdx_concat, Std.HashMap.getElem?_insertIfNew, ← hF, List.length_reverse]
+      grind, hF, hS, hW]
+    cases findKeyIdx m.key seenRev.reverse with
+    | some _ => rfl
+    | none => simp [txAccSpecs, txAccSpecsAux, findKeyIdx, metaIsWritable]
+
+@[csimp] theorem txAccSpecs_eq_fast : @txAccSpecs = @txAccSpecsFast := by
+  funext c metas signers
+  exact (txAccSpecsFast_go_eq c metas signers _ _ (fun _ => Std.HashSet.contains_ofList)
+    (fun k => by simp [writableSet_contains]) metas [] {} (fun _ => by simp [findKeyIdx])).symm
 
 /-- Extract byte `i` (`0 ≤ i < 8`) of little-endian `UInt64`. -/
 def u64Byte (v : UInt64) (i : Nat) : UInt8 :=

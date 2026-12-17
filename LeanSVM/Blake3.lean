@@ -248,16 +248,15 @@ private def parentOutput (left right : CV) : Output :=
   ⟨ivCV, m, 0, 64, flagParent⟩
 
 /-- Merge complete power-of-two subtrees onto the Merkle stack (matching BLAKE3 `push_chunk_cv`). -/
-private def mergeStack : Nat → CV → Nat → List CV → List CV
-  | 0, newCV, _, stack => newCV :: stack
-  | fuel + 1, newCV, totalChunks, left :: rest =>
+private def mergeStack (newCV : CV) (totalChunks : Nat) : List CV → List CV
+  | [] => [newCV]
+  | left :: rest =>
     if totalChunks % 2 == 0 then
       let merged := (parentOutput left newCV).chainingValue
       forceCV merged fun merged' =>
-        mergeStack fuel merged' (totalChunks / 2) rest
+        mergeStack merged' (totalChunks / 2) rest
     else
       newCV :: left :: rest
-  | _, newCV, _, [] => [newCV]
 
 /-- Fold the remaining left-sibling stack into the root 8-word output CV. -/
 private def finalizeStack (rightCV : CV) : List CV → CV
@@ -282,7 +281,7 @@ private def hashChunksGo : Nat → List UInt8 → Nat → List CV → CV
         forceCV leaf fun leaf' => finalizeStack leaf' stack
     | hd :: tl =>
       let cv := out.chainingValue
-      let stack' := forceCV cv fun cv' => mergeStack (stack.length + 1) cv' (chunkCounter + 1) stack
+      let stack' := forceCV cv fun cv' => mergeStack cv' (chunkCounter + 1) stack
       hashChunksGo fuel (hd :: tl) (chunkCounter + 1) stack'
 
 /-- Pure BLAKE3-256 over an arbitrary byte list, returning an exact 32-byte digest. -/

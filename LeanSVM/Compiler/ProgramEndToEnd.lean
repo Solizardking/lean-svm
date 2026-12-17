@@ -443,146 +443,6 @@ def checkFunction (p : Program) (fc : FuncCert) : Bool :=
   (fc.func.blocks.toList ++ fc.alloc.orderedBlocks.toList).all (fun b =>
     checkBlockWithCalls p fc b && checkEdgeRefinement fc b)
 
-/-- HashSet-backed duplicate check helper for `BlockId` (`Nat`) lists. -/
-def listNoDupFastAux (seen : Std.HashSet Nat) : List Nat → Bool
-  | [] => true
-  | x :: xs =>
-    if seen.contains x then false
-    else listNoDupFastAux (seen.insert x) xs
-
-/-- O(N) HashSet-backed `listNoDup` for `BlockId` (`Nat`) lists. -/
-def listNoDupFast (l : List Nat) : Bool :=
-  listNoDupFastAux {} l
-
-private theorem all_not_contains_insert (seen : Std.HashSet Nat) (x : Nat) (xs : List Nat) :
-    xs.all (fun y => !(seen.insert x).contains y) =
-      (!xs.contains x && xs.all (fun y => !seen.contains y)) := by
-  apply Bool.eq_iff_iff.mpr
-  simp only [Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true',
-    Std.HashSet.contains_insert, Bool.or_eq_false_iff, List.contains_eq_mem,
-    decide_eq_false_iff_not, beq_eq_false_iff_ne]
-  constructor
-  · intro h
-    refine ⟨fun hx => ?_, fun y hy => (h y hy).2⟩
-    exact (h x hx).1 rfl
-  · rintro ⟨hx, hall⟩ y hy
-    refine ⟨fun heq => hx ?_, hall y hy⟩
-    subst heq
-    exact hy
-
-private theorem listNoDupFastAux_eq (seen : Std.HashSet Nat) (l : List Nat) :
-    listNoDupFastAux seen l = (l.all (fun y => !seen.contains y) && listNoDup l) := by
-  induction l generalizing seen with
-  | nil => rfl
-  | cons x xs ih =>
-    unfold listNoDupFastAux
-    cases hc : seen.contains x with
-    | true => simp [hc]
-    | false =>
-      simp only [hc, Bool.false_eq_true, ↓reduceIte, List.all_cons, Bool.not_false, Bool.true_and,
-        listNoDup]
-      rw [ih (seen.insert x), all_not_contains_insert]
-      cases xs.contains x
-      · cases xs.all (fun y => !seen.contains y)
-        · cases listNoDup xs
-          · rfl
-          · rfl
-        · cases listNoDup xs
-          · rfl
-          · rfl
-      · cases xs.all (fun y => !seen.contains y)
-        · cases listNoDup xs
-          · rfl
-          · rfl
-        · cases listNoDup xs
-          · rfl
-          · rfl
-
-/-- `listNoDupFast` agrees byte-for-byte with `listNoDup`. -/
-theorem listNoDupFast_eq (l : List Nat) : listNoDupFast l = listNoDup l := by
-  unfold listNoDupFast
-  rw [listNoDupFastAux_eq]
-  have hEmpty : l.all (fun y => !(∅ : Std.HashSet Nat).contains y) = true := by
-    rw [List.all_eq_true]
-    intro y _
-    simp [Std.HashSet.contains_empty]
-  rw [hEmpty, Bool.true_and]
-
-/-- HashMap-backed block index recording the first `Block` for each `BlockId`. -/
-def buildBlockMap (bs : List Block) : Std.HashMap BlockId Block :=
-  bs.foldl (fun m b => if m.contains b.id then m else m.insert b.id b) {}
-
-private theorem foldl_insertBlockFirst_get? (bs : List Block) (bid : BlockId)
-    (m : Std.HashMap BlockId Block) :
-    (bs.foldl (fun m b => if m.contains b.id then m else m.insert b.id b) m)[bid]? =
-      match m[bid]? with
-      | some b => some b
-      | none => findBlock? bs bid := by
-  induction bs generalizing m with
-  | nil =>
-    simp only [List.foldl_nil, findBlock?, List.find?_nil]
-    cases m[bid]?
-    · rfl
-    · rfl
-  | cons b rest ih =>
-    simp only [List.foldl_cons]
-    rw [ih]
-    by_cases hc : m.contains b.id = true
-    · simp only [hc, ↓reduceIte]
-      cases hm : m[bid]? with
-      | some x => rfl
-      | none =>
-        have hNe : b.id ≠ bid := by
-          intro hEq
-          subst hEq
-          rw [Std.HashMap.contains_eq_isSome_getElem?, hm] at hc
-          cases hc
-        simp [findBlock?, beq_eq_false_iff_ne.mpr hNe]
-    · simp only [hc, Bool.false_eq_true, ↓reduceIte]
-      cases hm : m[bid]? with
-      | some x =>
-        have hNe : b.id ≠ bid := by
-          intro hEq
-          subst hEq
-          rw [Std.HashMap.contains_eq_isSome_getElem?, hm] at hc
-          exact hc rfl
-        rw [Std.HashMap.getElem?_insert]
-        simp only [beq_eq_false_iff_ne.mpr hNe, Bool.false_eq_true, ↓reduceIte, hm]
-      | none =>
-        rw [Std.HashMap.getElem?_insert]
-        by_cases hEq : b.id = bid
-        · subst hEq
-          simp only [beq_self_eq_true, ↓reduceIte, findBlock?, List.find?_cons]
-        · simp [beq_eq_false_iff_ne.mpr hEq, hm, findBlock?]
-
-private theorem buildBlockMap_get?_eq_findBlock? (bs : List Block) (bid : BlockId) :
-    (buildBlockMap bs)[bid]? = findBlock? bs bid := by
-  unfold buildBlockMap
-  rw [foldl_insertBlockFirst_get?]
-  simp
-
-/-- O(N) HashMap-backed `blocksLookupEquiv`. -/
-def blocksLookupEquivFast (bs1 bs2 : List Block) : Bool :=
-  if bs1.length != bs2.length then false
-  else
-    let m1 := buildBlockMap bs1
-    let m2 := buildBlockMap bs2
-    bs1.all (fun b => m2[b.id]? == some b) &&
-    bs2.all (fun b => m1[b.id]? == some b)
-
-/-- `blocksLookupEquivFast` agrees byte-for-byte with `blocksLookupEquiv`. -/
-theorem blocksLookupEquivFast_eq (bs1 bs2 : List Block) :
-    blocksLookupEquivFast bs1 bs2 = blocksLookupEquiv bs1 bs2 := by
-  unfold blocksLookupEquivFast blocksLookupEquiv
-  by_cases hLen : (bs1.length == bs2.length) = true
-  · have hNe : (bs1.length != bs2.length) = false := by
-      simp [bne, hLen]
-    simp only [hNe, Bool.false_eq_true, ↓reduceIte, hLen, Bool.true_and,
-      buildBlockMap_get?_eq_findBlock?]
-  · have hNe : (bs1.length != bs2.length) = true := by
-      simp [bne, hLen]
-    simp only [hNe, ↓reduceIte, hLen, Bool.false_and]
-
 /-- Fast `checkFunction` short-circuiting on the first block's data refinement before
     computing per-function generated code and O(N) HashMap/HashSet structural checks. -/
 def checkFunctionFast (p : Program) (fc : FuncCert) : Bool :=
@@ -1099,7 +959,7 @@ theorem alloc_term_live (fc : FuncCert) (b : Block)
     (h : checkAllocCert fc.func fc.alloc fc.inCert fc.outCert = true)
     (hb : b ∈ fc.alloc.orderedBlocks.toList) :
     liveAtTerm fc b ⊆ blockLiveOut fc b := by
-  simp only [checkAllocCert, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [checkAllocCert, checkAllocCertWith, Bool.and_eq_true, List.all_eq_true] at h
   have he := (h.2 b hb).1.1.1.2
   intro v hv
   simp only [liveAtTerm, List.mem_append] at hv
@@ -1123,7 +983,7 @@ theorem alloc_before (fc : FuncCert) (b : Block) (p : Program) (before : List VR
     (hc : CheckedStatements p fc b.stmts.toList (blockLiveOut fc b) before) :
     ∀ v ∈ before, v ∈ b.params.toList ∨
       (b.id = 0 ∧ v ∈ fc.func.params.toList) ∨ v ∈ lookupLive fc.inCert b.id := by
-  simp only [checkAllocCert, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [checkAllocCert, checkAllocCertWith, Bool.and_eq_true, List.all_eq_true] at h
   have hs := (h.2 b hb).2
   cases he : checkStmtsBackward (fcBase fc) (fcTotal fc) fc.alloc b.stmts.toList.reverse
       (blockLiveOut fc b) with
@@ -1167,9 +1027,9 @@ theorem ready_of_checks (p : Program) (W : Array Insn) (f : Func) (fc : FuncCert
     (hpro : if f.isEntry then checkEntryPrologue fc = true else checkHelperPrologue fc = true)
     (hfun : checkFunction p fc = true) (hlayout : checkFunctionLayout W fc o = true) :
     Ready p W f fc o := by
-  simp only [validateFuncRefinementFull, Bool.and_eq_true] at hfull
+  simp only [validateFuncRefinementFull, validateFuncRefinementFullWith, Bool.and_eq_true] at hfull
   have halloc : checkAllocCert fc.func fc.alloc fc.inCert fc.outCert = true := by
-    simpa only [checkAllocCert, hparams, hstack] using hfull.1.1.1.1.2
+    simpa only [checkAllocCert, checkAllocCertWith, hparams, hstack] using hfull.1.1.1.1.2
   have hsource := lookup_equiv hequiv
   have horder := lookup_equiv hfull.1.1.2
   have hcertorder : ∀ bid,

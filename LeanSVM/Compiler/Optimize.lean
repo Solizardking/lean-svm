@@ -1432,4 +1432,33 @@ def removeDeadHelpers (prog : Program) : Program :=
   let reached := expandReachableLabels helpersList helpersList.length init
   { prog with helpers := prog.helpers.filter (fun h => reached.contains h.labelPrefix) }
 
+/-- Callee labels of every helper body, grouped by `labelPrefix`. -/
+def helperCallees (helpers : Array Func) : Std.HashMap String (List String) :=
+  helpers.foldl (fun m h => m.insert h.labelPrefix (h.calledLabels ++ m.getD h.labelPrefix [])) {}
+
+/-- Worklist call-graph reachability: erases every label reachable from `work` through `callees`,
+    expanding each label at most once, so exactly the unreachable labels are left. The callees are
+    read before the erase so the map stays uniquely owned and is updated in place. -/
+def eraseReachable (callees : Std.HashMap String (List String)) :
+    List String → Std.HashMap String (List String)
+  | [] => callees
+  | lbl :: work =>
+    if h : lbl ∈ callees then
+      let next := callees[lbl]
+      eraseReachable (callees.erase lbl) (next ++ work)
+    else eraseReachable callees work
+termination_by work => (callees.size, work.length)
+decreasing_by
+  · have hne := Std.HashMap.isEmpty_eq_false_iff_exists_mem.mpr ⟨lbl, h⟩
+    rw [Std.HashMap.isEmpty_eq_size_eq_zero, beq_eq_false_iff_ne] at hne
+    refine Prod.Lex.left _ _ ?_
+    simp only [Std.HashMap.size_erase, h, ↓reduceIte]
+    omega
+  · exact Prod.Lex.right _ (Nat.lt_succ_self _)
+
+/-- `O(H + E)` form of `removeDeadHelpers`. -/
+def removeDeadHelpersFast (prog : Program) : Program :=
+  let dead := eraseReachable (helperCallees prog.helpers) prog.entry.calledLabels
+  { prog with helpers := prog.helpers.filter (fun h => !dead.contains h.labelPrefix) }
+
 end LeanSVM.Compiler

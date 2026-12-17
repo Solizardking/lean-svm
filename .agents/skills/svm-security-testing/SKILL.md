@@ -425,3 +425,7 @@ Before deploying any `lean-svm` program to devnet or mainnet:
    - Matcher `lastFeedPrice` seeded at init + persisted on trade #1; skew/rebate neutralized when ADL-active (§17.4)
    - Censorship bounds verified for both `dt = 1` and `dt ≥ 2` oracle gaps (§17.5)
 5. **Run adversarial LiteSVM tests** covering every applicable item (#1–#17 above), plus a multi-step stateful invariant fuzzer against real SPL Token / Token-2022 / wSOL accounts (zero vault mocks).
+6. **Audit proofs & negative tests with `SLOP = P0` (see `lean-svm-verification` §0.5):**
+   - Reject **floating/disconnected existentials** (`∃ navIn pre swept` not chained to entry `s` and final `t`), conclusions gated on existential `stackSp`, and split-state conclusions (`mid`/`swept` instead of `post`).
+   - Reject **vacuous rollback tests** (an abort/rollback vector MUST mutate writable state *before* returning `.err` so mistakenly committing error states genuinely fails the test) and **wildcard error-string collapsing** (negative vectors must assert the specific expected error code, not any `.err _`).
+   - Reject **duplicated handler symbolic execution**, copy-pasted validators, and dead wrappers — prove each handler's spec and write footprint once at Layer 0 and reuse it everywhere.

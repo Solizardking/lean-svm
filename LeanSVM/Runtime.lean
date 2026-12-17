@@ -109,6 +109,19 @@ def memAllZero (mem : UInt64 → UInt8) (ptr : UInt64) : Nat → Bool
   | 0 => true
   | k + 1 => mem ptr == 0 && memAllZero mem (ptr + 1) k
 
+/-- Classic SPL Token native mint (`So11111111111111111111111111111111111111112`) as 4 LE `UInt64` words. -/
+abbrev SPL_NATIVE_MINT_W0 : UInt64 := 0x8481abfe57889b06
+abbrev SPL_NATIVE_MINT_W1 : UInt64 := 0x35c01846637f68fb
+abbrev SPL_NATIVE_MINT_W2 : UInt64 := 0x553beb1adc39c4da
+abbrev SPL_NATIVE_MINT_W3 : UInt64 := 0x0100000000f0a098
+
+/-- Returns `true` iff the 32-byte pubkey at `keyPtr` equals `So11111111111111111111111111111111111111112`. -/
+def isNativeMintKey (mem : UInt64 → UInt8) (keyPtr : UInt64) : Bool :=
+  memReadU64 mem keyPtr == SPL_NATIVE_MINT_W0 &&
+  memReadU64 mem (keyPtr + 8) == SPL_NATIVE_MINT_W1 &&
+  memReadU64 mem (keyPtr + 16) == SPL_NATIVE_MINT_W2 &&
+  memReadU64 mem (keyPtr + 24) == SPL_NATIVE_MINT_W3
+
 /-- Agave `MAX_PERMITTED_DATA_INCREASE` (10 KiB per realloc / CPI allocate). -/
 abbrev MAX_PERMITTED_DATA_INCREASE : UInt64 := 10240
 
@@ -207,6 +220,12 @@ structure RentSysvar where
   /-- Percentage of collected rent burned (default `50`). -/
   burnPercent            : UInt8  := 50
   deriving Repr, BEq, DecidableEq
+
+/-- Agave `Rent::minimum_balance(dataLen)` for standard `exemptionThreshold = 2.0`:
+    `(128 + dataLen) * lamportsPerByteYear * 2` (`890,880` for 0B, `904,800` for 2B,
+    `2,039,280` for 165B at mainnet `3480`). -/
+def rentExemptMinBalance (r : RentSysvar) (dataLen : Nat) : Nat :=
+  (128 + dataLen) * r.lamportsPerByteYear.toNat * 2
 
 /-- Serialize `RentSysvar` to Agave's exact 24-byte `#[repr(C)]` layout (little-endian `u64` +
     `f64` bits + `u8` + **7 zeroed alignment padding bytes `17..23`** matching Agave `CloneZeroed`). -/
@@ -890,7 +909,9 @@ def resolveDefaultCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
         required, clears delegate option `@72..76` & `@121..129` and native close-auth tag
         `@129..133` while leaving key slots untouched per `pack_coption_key`),
         `CloseAccount` on 165B account (close-auth if set else owner must sign)
-      - `InitializeAccount3`: zeroes ALL remaining bytes `+72..165` before setting `state := 1`
+      - `InitializeAccount3`: zeroes ALL remaining bytes `+72..165` before setting `state := 1`,
+        and for the native wSOL mint (`So11111...2`) enforces `acc.lamports ≥ rentExemptMinBalance`,
+        sets `amount := acc.lamports - reserve`, and sets `is_native := Some(reserve)` at `+109..121`
       **Explicit model abstractions**: SPL Token-2022 extensions (`TransferFee`, `TransferHook`,
       `ConfidentialTransfer`, etc.) and multisig (`355B`) authorities are not modeled;
       `cpiSignedBySeedsLoop` enforces BOTH exact SHA-256 PDA derivation AND exact Agave Ed25519
@@ -1169,23 +1190,35 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
         -- SPL Token v1 InitializeAccount3(owner: Pubkey): [acc(W), mint]
         -- Zeroes ALL remaining bytes `+72..165` (`delegate_option`, `delegate`, `is_native`,
         -- `delegated_amount`, `close_authority`) before setting `state := 1` so dirty buffers
-        -- can NEVER leak stale authority/delegate/native flags!
+        -- can NEVER leak stale authority/delegate/native flags! For the native wSOL mint,
+        -- enforces `acc.lamports ≥ rentExemptMinBalance inv.rent 165`, sets
+        -- `amount := acc.lamports - reserve`, and sets `is_native := Some(reserve)`.
         if inv.dataLen < 33 then (1, mem)
         else match resolved with
           | acc :: mint :: _ =>
+            let isNativeMint := isNativeMintKey mem mint.keyPtr
+            let reserveNat := rentExemptMinBalance inv.rent 165
+            let accLam := memReadU64 mem acc.lamportsPtr
             if !cpiCalleeIsWritable mem inv 0 acc ||
                !memEq32 mem acc.ownerPtr inv.progKeyPtr ||
                !memEq32 mem mint.ownerPtr inv.progKeyPtr ||
                !validTokSize acc.dataLen ||
                !validMintSize mint.dataLen ||
                mem (acc.dataPtr + 108) != 0 ||
-               mem (mint.dataPtr + 45) != 1 then (1, mem)
+               mem (mint.dataPtr + 45) != 1 ||
+               (isNativeMint && accLam.toNat < reserveNat) then (1, mem)
             else
+              let reserveU64 := UInt64.ofNat reserveNat
+              let initAmt := if isNativeMint then accLam - reserveU64 else 0
               let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
               let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
-              let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
+              let m3 := memWriteU64 m2 (acc.dataPtr + 64) initAmt
               let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
-              (0, memWriteU8 m4 (acc.dataPtr + 108) 1)
+              let m5 :=
+                if isNativeMint then
+                  memWriteU64 (memWriteU32 m4 (acc.dataPtr + 109) 1) (acc.dataPtr + 113) reserveU64
+                else m4
+              (0, memWriteU8 m5 (acc.dataPtr + 108) 1)
           | _ => (1, mem)
       else (1, mem)
   else (1, mem)
@@ -3976,50 +4009,64 @@ theorem sysInvokeSignedC_spl_v1_native_wsol_burn_rejected :
     (match sysInvokeSignedC 0x200000040 0x200000100 3 0 0 { SvmState.empty with mem := mem } with
       | .err 1 _ => true | _ => false) = true := rfl
 
+private def readNativeMintByte (off : UInt64) : UInt8 :=
+  if off < 8 then readLeU64Byte SPL_NATIVE_MINT_W0 off
+  else if off < 16 then readLeU64Byte SPL_NATIVE_MINT_W1 (off - 8)
+  else if off < 24 then readLeU64Byte SPL_NATIVE_MINT_W2 (off - 16)
+  else if off < 32 then readLeU64Byte SPL_NATIVE_MINT_W3 (off - 24)
+  else 0
+
+private def mkSplV1InitAccount3State (useNativeMint : Bool) (accLam : UInt64)
+    (ownerKey : UInt64 := 77) : SvmState :=
+  let mem : UInt64 → UInt8 := fun a =>
+    let page := a >>> 8
+    let off  := a &&& 0xFF
+    if page == 0x2000000 then
+      if off < 32 then readTokProgByte off
+      else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+      else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
+      else if off >= 80 && off < 88 then readLeU64Byte 2 (off - 80)
+      else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
+      else if off >= 96 && off < 104 then readLeU64Byte 33 (off - 96)
+      else if off == 128 then 18
+      else if off >= 129 && off < 137 then readLeU64Byte ownerKey (off - 129)
+      else 0
+    else if page == 0x2000001 then
+      if off < 56 then readInfoByte 0x400000100 165 0 1 off
+      else if off < 112 then readInfoByte 0x400000300 82 0 0 (off - 56)
+      else 0
+    else if page == 0x2000002 then
+      if off < 16 then readMetaByte 0x400000108 1 0 off
+      else if off < 32 then readMetaByte 0x400000308 0 0 (off - 16)
+      else 0
+    else if page == 0x4000001 then
+      if off == 1 then 0
+      else if off == 2 then 1
+      else if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
+      else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+      else if off >= 72 && off < 80 then readLeU64Byte accLam (off - 72)
+      else if off >= 80 && off < 88 then readLeU64Byte 165 (off - 80)
+      -- Dirty pre-existing bytes across +72..165 (except state@108=0 so init is allowed)
+      else if off == 196 then 0
+      else if off >= 160 && off < 253 then 0xAB
+      else 0
+    else if page == 0x4000003 then
+      if off == 1 then 0
+      else if off == 2 then 0
+      else if off >= 8 && off < 40 then
+        if useNativeMint then readNativeMintByte (off - 8) else readLeU64Byte 2 (off - 8)
+      else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+      else if off == 133 then 1
+      else 0
+    else 0
+  { SvmState.empty with mem := mem }
+
 /-- `InitializeAccount3` on a dirty 165-byte buffer zeroes ALL remaining bytes `+72..165`
     (`delegate_option`, `delegate`, `is_native`, `delegated_amount`, `close_authority`) before
     setting `state := 1` at `+108`! -/
 theorem sysInvokeSignedC_spl_v1_initAccount3_zeroes_dirty_tail :
-    let mem : UInt64 → UInt8 := fun a =>
-      let page := a >>> 8
-      let off  := a &&& 0xFF
-      if page == 0x2000000 then
-        if off < 32 then readTokProgByte off
-        else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
-        else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
-        else if off >= 80 && off < 88 then readLeU64Byte 2 (off - 80)
-        else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
-        else if off >= 96 && off < 104 then readLeU64Byte 33 (off - 96)
-        else if off == 128 then 18
-        else if off >= 129 && off < 137 then readLeU64Byte 77 (off - 129)
-        else 0
-      else if page == 0x2000001 then
-        if off < 56 then readInfoByte 0x400000100 165 0 1 off
-        else if off < 112 then readInfoByte 0x400000300 82 0 0 (off - 56)
-        else 0
-      else if page == 0x2000002 then
-        if off < 16 then readMetaByte 0x400000108 1 0 off
-        else if off < 32 then readMetaByte 0x400000308 0 0 (off - 16)
-        else 0
-      else if page == 0x4000001 then
-        if off == 1 then 0
-        else if off == 2 then 1
-        else if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
-        else if off >= 40 && off < 72 then readTokProgByte (off - 40)
-        else if off >= 80 && off < 88 then readLeU64Byte 165 (off - 80)
-        -- Dirty pre-existing bytes across +72..165 (except state@108=0 so init is allowed)
-        else if off == 196 then 0
-        else if off >= 160 && off < 253 then 0xAB
-        else 0
-      else if page == 0x4000003 then
-        if off == 1 then 0
-        else if off == 2 then 0
-        else if off >= 8 && off < 16 then readLeU64Byte 2 (off - 8)
-        else if off >= 40 && off < 72 then readTokProgByte (off - 40)
-        else if off == 133 then 1
-        else 0
-      else 0
-    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 { SvmState.empty with mem := mem } with
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State false 1) with
       | .ok 0 s' =>
         s'.readU64 (0x400000100 + 88) == 2 &&
         s'.readU64 (0x400000100 + 88 + 32) == 77 &&
@@ -4031,6 +4078,103 @@ theorem sysInvokeSignedC_spl_v1_initAccount3_zeroes_dirty_tail :
         s'.readU64 (0x400000100 + 88 + 121) == 0 &&
         s'.readU32 (0x400000100 + 88 + 129) == 0 &&
         s'.readU8  (0x400000100 + 88 + 164) == 0
+      | _ => false) = true := rfl
+
+/-- Issue #111 regression 1: `InitializeAccount3` with the native wSOL mint rejects accounts
+    whose lamports are below `rentExemptMinBalance` (`2_039_279 < 2_039_280`). -/
+theorem sysInvokeSignedC_spl_v1_initAccount3_native_below_reserve_fails :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 2039279) with
+      | .err 1 _ => true | _ => false) = true := rfl
+
+/-- Issue #111 regression 2: `InitializeAccount3` with the native wSOL mint and `5_000_000`
+    lamports sets `amount = 2_960_720`, `state = 1`, `is_native = Some(2_039_280)`, and
+    zeroes dirty bytes in `+72..108` and `+121..165`. -/
+theorem sysInvokeSignedC_spl_v1_initAccount3_native_surplus_ok :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 5000000) with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88 + 64) == 2960720 &&
+        s'.readU8  (0x400000100 + 88 + 108) == 1 &&
+        s'.readU32 (0x400000100 + 88 + 109) == 1 &&
+        s'.readU64 (0x400000100 + 88 + 113) == 2039280 &&
+        memAllZero s'.mem (0x400000100 + 88 + 72) 36 &&
+        memAllZero s'.mem (0x400000100 + 88 + 121) 44
+      | _ => false) = true := rfl
+
+/-- Issue #111 regression 3: `InitializeAccount3` with the native wSOL mint and exact
+    rent-exempt reserve (`2_039_280` lamports) succeeds with `amount = 0` and
+    `is_native = Some(2_039_280)`. -/
+theorem sysInvokeSignedC_spl_v1_initAccount3_native_exact_reserve_ok :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 2039280) with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88 + 64) == 0 &&
+        s'.readU8  (0x400000100 + 88 + 108) == 1 &&
+        s'.readU32 (0x400000100 + 88 + 109) == 1 &&
+        s'.readU64 (0x400000100 + 88 + 113) == 2039280
+      | _ => false) = true := rfl
+
+/-- Issue #111 regression 4 (end-to-end wSOL deposit repro): initialize a native wSOL vault
+    with `InitializeAccount3` at rent reserve `2_039_280`, then run SPL `Transfer` (op 3) from
+    a real native wSOL source (`is_native = Some(2_039_280)`) into the vault and verify both
+    `amount` and `lamports` update on both accounts. -/
+theorem sysInvokeSignedC_spl_v1_initAccount3_native_then_transfer_ok :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0
+        (mkSplV1InitAccount3State true 2039280) with
+      | .ok 0 s1 =>
+        let mem2 : UInt64 → UInt8 := fun a =>
+          let page := a >>> 8
+          let off  := a &&& 0xFF
+          if page == 0x2000000 then
+            if off < 32 then readTokProgByte off
+            else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+            else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
+            else if off >= 80 && off < 88 then readLeU64Byte 3 (off - 80)
+            else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
+            else if off >= 96 && off < 104 then readLeU64Byte 9 (off - 96)
+            else if off == 128 then 3
+            else if off >= 129 && off < 137 then readLeU64Byte 1500000 (off - 129)
+            else 0
+          else if page == 0x2000001 then
+            if off < 56 then readInfoByte 0x400000500 165 0 1 off
+            else if off < 112 then readInfoByte 0x400000100 165 0 1 (off - 56)
+            else if off < 168 then readInfoByte 0x400000700 0 1 0 (off - 112)
+            else 0
+          else if page == 0x2000002 then
+            if off < 16 then readMetaByte 0x400000508 1 0 off
+            else if off < 32 then readMetaByte 0x400000108 1 0 (off - 16)
+            else if off < 48 then readMetaByte 0x400000708 0 1 (off - 32)
+            else 0
+          else if page == 0x4000005 then
+            if off == 1 then 0
+            else if off == 2 then 1
+            else if off >= 8 && off < 16 then readLeU64Byte 5 (off - 8)
+            else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+            else if off >= 72 && off < 80 then readLeU64Byte 10000000 (off - 72)
+            else if off >= 80 && off < 88 then readLeU64Byte 165 (off - 80)
+            else if off >= 88 && off < 120 then readNativeMintByte (off - 88)
+            else if off >= 120 && off < 128 then readLeU64Byte 9 (off - 120)
+            else if off >= 152 && off < 160 then readLeU64Byte 7960720 (off - 152)
+            else if off == 196 then 1
+            else if off >= 197 && off < 201 then readLeU64Byte 1 (off - 197)
+            else if off >= 201 && off < 209 then readLeU64Byte 2039280 (off - 201)
+            else 0
+          else if page == 0x4000007 then
+            if off == 1 then 1
+            else if off == 2 then 0
+            else if off >= 8 && off < 16 then readLeU64Byte 9 (off - 8)
+            else 0
+          else s1.mem a
+        match sysInvokeSignedC 0x200000040 0x200000100 3 0 0 { s1 with mem := mem2 } with
+        | .ok 0 s2 =>
+          s2.readU64 (0x400000500 + 88 + 64) == 6460720 &&
+          s2.readU64 (0x400000500 + 72) == 8500000 &&
+          s2.readU64 (0x400000100 + 88 + 64) == 1500000 &&
+          s2.readU64 (0x400000100 + 72) == 3539280 &&
+          s2.readU32 (0x400000100 + 88 + 109) == 1 &&
+          s2.readU64 (0x400000100 + 88 + 113) == 2039280
+        | _ => false
       | _ => false) = true := rfl
 
 /-- An adversarial callee CANNOT mutate an account passed read-only in `SolAccountMeta`

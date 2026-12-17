@@ -1157,6 +1157,38 @@ private theorem memReadU32_zero_of_bytes (mem : UInt64 → UInt8) (p : UInt64)
   rw [h0, h1, h2, h3]
   decide
 
+private theorem memReadU32_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
+    (hp : p.toNat + 4 ≤ 2 ^ 64) (h : ∀ x, inSpanNat p 4 x → m1 x = m2 x) :
+    memReadU32 m1 p = memReadU32 m2 p := by
+  have hc : ∀ c : UInt64, c.toNat < 4 → m1 (p + c) = m2 (p + c) := fun c hc =>
+    h (p + c) (by
+      unfold inSpanNat
+      rw [u64_add_toNat_noWrap (by omega)]
+      omega)
+  have h0 : m1 p = m2 p := h p (by
+    unfold inSpanNat
+    omega)
+  unfold memReadU32
+  rw [h0, hc 1 (by decide), hc 2 (by decide), hc 3 (by decide)]
+
+private theorem memReadU32_writeU32_one_same (mem : UInt64 → UInt8) (p : UInt64)
+    (hp : p.toNat + 4 ≤ 2 ^ 64) :
+    memReadU32 (memWriteU32 mem p 1) p = 1 := by
+  have hne : ∀ a b : UInt64, a.toNat < 4 → b.toNat < 4 → a ≠ b → p + a ≠ p + b := by
+    intro a b ha hb hab h
+    have h1 := congrArg UInt64.toNat h
+    rw [u64_add_toNat_noWrap (by omega), u64_add_toNat_noWrap (by omega)] at h1
+    exact hab (UInt64.toNat_inj.mp (by omega))
+  have h01 : p ≠ p + 1 := by simp
+  have h02 : p ≠ p + 2 := by simp
+  have h03 : p ≠ p + 3 := by simp
+  have h12 : p + 1 ≠ p + 2 := hne 1 2 (by decide) (by decide) (by decide)
+  have h13 : p + 1 ≠ p + 3 := hne 1 3 (by decide) (by decide) (by decide)
+  have h23 : p + 2 ≠ p + 3 := hne 2 3 (by decide) (by decide) (by decide)
+  unfold memReadU32 memWriteU32 memWriteU8
+  simp only [beq_self_eq_true, ↓reduceIte, beq_iff_eq, h01, h02, h03, h12, h13, h23]
+  decide
+
 private theorem memReadU64_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
     (hp : p.toNat + 8 ≤ 2 ^ 64) (h : ∀ x, inSpan p 8 x → m1 x = m2 x) :
     memReadU64 m1 p = memReadU64 m2 p := by
@@ -1204,11 +1236,24 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     mem (acc.dataPtr + 108) = 0 ∧
     mem (mint.dataPtr + 45) = 1 ∧
     mem' (acc.dataPtr + 108) = 1 ∧
+    (isNativeMintKey mem mint.keyPtr = true →
+      rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat) ∧
     (acc.dataPtr.toNat + 165 ≤ 2 ^ 64 →
-      memReadU64 mem' (acc.dataPtr + 64) = 0 ∧
+      let isNative := isNativeMintKey mem mint.keyPtr
+      let reserveNat := rentExemptMinBalance inv.rent 165
+      let reserveU64 := UInt64.ofNat reserveNat
+      let accLam := memReadU64 mem acc.lamportsPtr
+      memReadU64 mem' (acc.dataPtr + 64) = (if isNative then accLam - reserveU64 else 0) ∧
       memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
-      memReadU32 mem' (acc.dataPtr + 109) = 0 ∧
-      (∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 → mem' x = 0) ∧
+      (isNative = false →
+        memReadU32 mem' (acc.dataPtr + 109) = 0 ∧
+        ∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 → mem' x = 0) ∧
+      (isNative = true →
+        reserveNat ≤ accLam.toNat ∧
+        memReadU32 mem' (acc.dataPtr + 109) = 1 ∧
+        memReadU64 mem' (acc.dataPtr + 113) = reserveU64 ∧
+        ∀ x, inSpanNat (acc.dataPtr + 72) 93 x →
+          ¬ inSpanNat (acc.dataPtr + 108) 13 x → mem' x = 0) ∧
       (∀ i : Nat, i < 32 → mem' (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)) ∧
       (spansDisjoint acc.dataPtr 32 (inv.dataPtr + 1) 32 →
         (inv.dataPtr + 1).toNat + 32 ≤ 2 ^ 64 →
@@ -1235,6 +1280,7 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     show ((18 : UInt8) == 12) = false by decide,
     show ((18 : UInt8) == 7) = false by decide,
     show ((18 : UInt8) == 8) = false by decide,
+    show ((18 : UInt8) == 6) = false by decide,
     show ((18 : UInt8) == 18) = true by decide] at hOk
   by_cases hBad : (!cpiCalleeIsWritable mem inv 0 acc ||
       !memEq32 mem acc.ownerPtr inv.progKeyPtr ||
@@ -1242,12 +1288,15 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
       !(acc.dataLen == 165) ||
       !(mint.dataLen == 82) ||
       mem (acc.dataPtr + 108) != 0 ||
-      mem (mint.dataPtr + 45) != 1) = true
+      mem (mint.dataPtr + 45) != 1 ||
+      (isNativeMintKey mem mint.keyPtr &&
+        decide ((memReadU64 mem acc.lamportsPtr).toNat < rentExemptMinBalance inv.rent 165))) = true
   · simp only [hBad, ↓reduceIte] at hOk; cases hOk
   · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hOk
     cases hOk
-    simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, not_or] at hBad
-    rcases hBad with ⟨⟨⟨⟨⟨⟨hW0, hAccOwn⟩, hMintOwn⟩, hAccSz⟩, hMintSz⟩, hAccSt⟩, hMintInit⟩
+    simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_true, bne_iff_ne, decide_eq_true_eq,
+      not_or, not_and] at hBad
+    rcases hBad with ⟨⟨⟨⟨⟨⟨⟨hW0, hAccOwn⟩, hMintOwn⟩, hAccSz⟩, hMintSz⟩, hAccSt⟩, hMintInit⟩, hRentOk⟩
     have hBoolT : ∀ b : Bool, ¬ b = false → b = true := fun b hb => by
       cases b with | false => exact absurd rfl hb | true => rfl
     have hW0T : cpiCalleeIsWritable mem inv 0 acc = true := hBoolT _ hW0
@@ -1257,7 +1306,10 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     have hMintSzEq : mint.dataLen = 82 := beq_iff_eq.mp (hBoolT _ hMintSz)
     have hAccStEq : mem (acc.dataPtr + 108) = 0 := Classical.byContradiction hAccSt
     have hMintInitEq : mem (mint.dataPtr + 45) = 1 := Classical.byContradiction hMintInit
-    refine ⟨hW0T, hAccOwnT, hMintOwnT, hAccSzEq, hMintSzEq, hAccStEq, hMintInitEq, ?_, ?_⟩
+    have hRentGe : isNativeMintKey mem mint.keyPtr = true →
+        rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat :=
+      fun hNat => Nat.le_of_not_lt (hRentOk hNat)
+    refine ⟨hW0T, hAccOwnT, hMintOwnT, hAccSzEq, hMintSzEq, hAccStEq, hMintInitEq, ?_, hRentGe, ?_⟩
     · unfold memWriteU8; simp
     · intro hNW
       have h32 : (32 : UInt64).toNat = 32 := rfl
@@ -1265,66 +1317,173 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
       have h72 : (72 : UInt64).toNat = 72 := rfl
       have h108 : (108 : UInt64).toNat = 108 := rfl
       have h109 : (109 : UInt64).toNat = 109 := rfl
+      have h113 : (113 : UInt64).toNat = 113 := rfl
       have h32NW : (acc.dataPtr + 32).toNat = acc.dataPtr.toNat + 32 := by rw [u64_add_toNat_noWrap (by omega), h32]
       have h64NW : (acc.dataPtr + 64).toNat = acc.dataPtr.toNat + 64 := by rw [u64_add_toNat_noWrap (by omega), h64]
       have h72NW : (acc.dataPtr + 72).toNat = acc.dataPtr.toNat + 72 := by rw [u64_add_toNat_noWrap (by omega), h72]
       have h108NW : (acc.dataPtr + 108).toNat = acc.dataPtr.toNat + 108 := by rw [u64_add_toNat_noWrap (by omega), h108]
       have h109NW : (acc.dataPtr + 109).toNat = acc.dataPtr.toNat + 109 := by rw [u64_add_toNat_noWrap (by omega), h109]
+      have h113NW : (acc.dataPtr + 113).toNat = acc.dataPtr.toNat + 113 := by rw [u64_add_toNat_noWrap (by omega), h113]
+      let isNative := isNativeMintKey mem mint.keyPtr
+      let reserveNat := rentExemptMinBalance inv.rent 165
+      let reserveU64 := UInt64.ofNat reserveNat
+      let accLam := memReadU64 mem acc.lamportsPtr
+      let initAmt := if isNative then accLam - reserveU64 else 0
       let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
       let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
-      let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
+      let m3 := memWriteU64 m2 (acc.dataPtr + 64) initAmt
       let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
-      let m5 := memWriteU8 m4 (acc.dataPtr + 108) 1
-      have hm5_eq_zero : ∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 → m5 x = 0 := by
-        intro x hx hne
-        unfold m5 memWriteU8
-        simp only [beq_iff_eq, hne, ↓reduceIte]
-        exact memZeroBytes_inside m3 (acc.dataPtr + 72) x 93 hx
-      have hm5_before72 : ∀ x, x.toNat < acc.dataPtr.toNat + 72 → m5 x = m3 x := by
+      let m5 :=
+        if isNative then
+          memWriteU64 (memWriteU32 m4 (acc.dataPtr + 109) 1) (acc.dataPtr + 113) reserveU64
+        else m4
+      let m6 := memWriteU8 m5 (acc.dataPtr + 108) 1
+      have hm5_outside109 : ∀ x, ¬ inSpanNat (acc.dataPtr + 109) 12 x → m5 x = m4 x := by
         intro x hx
-        have hne108 : x ≠ acc.dataPtr + 108 := fun h => by subst h; omega
-        unfold m5 memWriteU8
+        by_cases hN : isNative = true
+        · simp only [m5, hN, ↓reduceIte]
+          rw [memWriteU64_outside _ (acc.dataPtr + 113) x reserveU64 (by omega)
+                (by
+                  intro hin
+                  apply hx
+                  unfold inSpan at hin
+                  unfold inSpanNat
+                  have : (8 : UInt64).toNat = 8 := rfl
+                  omega),
+              memWriteU32_outside m4 (acc.dataPtr + 109) x 1 (by omega)
+                (by
+                  intro hin
+                  apply hx
+                  unfold inSpanNat at hin ⊢
+                  omega)]
+        · have hNf : isNative = false := Bool.eq_false_iff.mpr hN
+          simp [m5, hNf]
+      have hm6_outside108 : ∀ x, ¬ inSpanNat (acc.dataPtr + 108) 13 x → m6 x = m4 x := by
+        intro x hx
+        have hne108 : x ≠ acc.dataPtr + 108 := fun h => by
+          subst h
+          apply hx
+          unfold inSpanNat
+          omega
+        unfold m6 memWriteU8
         simp only [beq_iff_eq, hne108, ↓reduceIte]
+        exact hm5_outside109 x (by
+          intro hin
+          apply hx
+          unfold inSpanNat at hin ⊢
+          omega)
+      have hm6_before72 : ∀ x, x.toNat < acc.dataPtr.toNat + 72 → m6 x = m3 x := by
+        intro x hx
+        rw [hm6_outside108 x (by
+          intro hin
+          unfold inSpanNat at hin
+          omega)]
         exact memZeroBytes_outside m3 (acc.dataPtr + 72) x 93 (by omega)
-          (by intro hin; unfold inSpanNat at hin; omega)
-      have hOff72 : ∀ c : UInt64, c.toNat ≤ 3 → (acc.dataPtr + 72 + c).toNat = acc.dataPtr.toNat + 72 + c.toNat :=
-        fun c hc => by rw [u64_add_toNat_noWrap (by omega), h72NW]
-      have hOff109 : ∀ c : UInt64, c.toNat ≤ 3 → (acc.dataPtr + 109 + c).toNat = acc.dataPtr.toNat + 109 + c.toNat :=
-        fun c hc => by rw [u64_add_toNat_noWrap (by omega), h109NW]
-      refine ⟨?_, ?_, ?_, hm5_eq_zero, ?_, ?_, ?_⟩
-      · -- memReadU64 m5 (acc.dataPtr + 64) = 0
-        show memReadU64 m5 (acc.dataPtr + 64) = 0
-        rw [memReadU64_eq_of_eqRange m5 m3 (acc.dataPtr + 64) (by omega) fun x hx =>
-              hm5_before72 x (by unfold inSpan at hx; have : (8 : UInt64).toNat = 8 := rfl; omega)]
-        exact memReadU64_writeU64_same m2 (acc.dataPtr + 64) 0
-      · -- memReadU32 m5 (acc.dataPtr + 72) = 0
-        show memReadU32 m5 (acc.dataPtr + 72) = 0
-        exact memReadU32_zero_of_bytes m5 (acc.dataPtr + 72)
-          (hm5_eq_zero _ (by unfold inSpanNat; omega) (fun h => by have := congrArg UInt64.toNat h; omega))
-          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff72 1 (by decide)]; have : (1 : UInt64).toNat = 1 := rfl; omega)
-            (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 1 (by decide)] at this; have : (1 : UInt64).toNat = 1 := rfl; omega))
-          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff72 2 (by decide)]; have : (2 : UInt64).toNat = 2 := rfl; omega)
-            (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 2 (by decide)] at this; have : (2 : UInt64).toNat = 2 := rfl; omega))
-          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff72 3 (by decide)]; have : (3 : UInt64).toNat = 3 := rfl; omega)
-            (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 3 (by decide)] at this; have : (3 : UInt64).toNat = 3 := rfl; omega))
-      · -- memReadU32 m5 (acc.dataPtr + 109) = 0
-        show memReadU32 m5 (acc.dataPtr + 109) = 0
-        exact memReadU32_zero_of_bytes m5 (acc.dataPtr + 109)
-          (hm5_eq_zero _ (by unfold inSpanNat; omega) (fun h => by have := congrArg UInt64.toNat h; omega))
-          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff109 1 (by decide)]; have : (1 : UInt64).toNat = 1 := rfl; omega)
-            (fun h => by have := congrArg UInt64.toNat h; rw [hOff109 1 (by decide)] at this; have : (1 : UInt64).toNat = 1 := rfl; omega))
-          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff109 2 (by decide)]; have : (2 : UInt64).toNat = 2 := rfl; omega)
-            (fun h => by have := congrArg UInt64.toNat h; rw [hOff109 2 (by decide)] at this; have : (2 : UInt64).toNat = 2 := rfl; omega))
-          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff109 3 (by decide)]; have : (3 : UInt64).toNat = 3 := rfl; omega)
-            (fun h => by have := congrArg UInt64.toNat h; rw [hOff109 3 (by decide)] at this; have : (3 : UInt64).toNat = 3 := rfl; omega))
+          (by
+            intro hin
+            unfold inSpanNat at hin
+            omega)
+      have hm6_zero_out108 : ∀ x, inSpanNat (acc.dataPtr + 72) 93 x →
+          ¬ inSpanNat (acc.dataPtr + 108) 13 x → m6 x = 0 := by
+        intro x hx hOut
+        rw [hm6_outside108 x hOut]
+        exact memZeroBytes_inside m3 (acc.dataPtr + 72) x 93 hx
+      have hOff72 : ∀ c : UInt64, c.toNat ≤ 3 →
+          inSpanNat (acc.dataPtr + 72) 93 (acc.dataPtr + 72 + c) ∧
+          ¬ inSpanNat (acc.dataPtr + 108) 13 (acc.dataPtr + 72 + c) := by
+        intro c hc
+        have hAdd : (acc.dataPtr + 72 + c).toNat = acc.dataPtr.toNat + 72 + c.toNat := by
+          rw [u64_add_toNat_noWrap (by omega), h72NW]
+        unfold inSpanNat
+        omega
+      have hOff109 : ∀ c : UInt64, c.toNat ≤ 3 →
+          inSpanNat (acc.dataPtr + 72) 93 (acc.dataPtr + 109 + c) ∧
+          acc.dataPtr + 109 + c ≠ acc.dataPtr + 108 := by
+        intro c hc
+        have hAdd : (acc.dataPtr + 109 + c).toNat = acc.dataPtr.toNat + 109 + c.toNat := by
+          rw [u64_add_toNat_noWrap (by omega), h109NW]
+        refine ⟨by unfold inSpanNat
+                   omega, fun h => ?_⟩
+        have := congrArg UInt64.toNat h
+        omega
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · -- memReadU64 m6 (acc.dataPtr + 64)
+        show memReadU64 m6 (acc.dataPtr + 64) = if isNative then accLam - reserveU64 else 0
+        rw [memReadU64_eq_of_eqRange m6 m3 (acc.dataPtr + 64) (by omega) fun x hx =>
+              hm6_before72 x (by
+                unfold inSpan at hx
+                have : (8 : UInt64).toNat = 8 := rfl
+                omega)]
+        exact memReadU64_writeU64_same m2 (acc.dataPtr + 64) initAmt
+      · -- memReadU32 m6 (acc.dataPtr + 72) = 0
+        show memReadU32 m6 (acc.dataPtr + 72) = 0
+        have h72_0 : acc.dataPtr + 72 = acc.dataPtr + 72 + 0 := (u64_add_0 _).symm
+        exact memReadU32_zero_of_bytes m6 (acc.dataPtr + 72)
+          (h72_0 ▸ hm6_zero_out108 _ (hOff72 0 (by decide)).1 (hOff72 0 (by decide)).2)
+          (hm6_zero_out108 _ (hOff72 1 (by decide)).1 (hOff72 1 (by decide)).2)
+          (hm6_zero_out108 _ (hOff72 2 (by decide)).1 (hOff72 2 (by decide)).2)
+          (hm6_zero_out108 _ (hOff72 3 (by decide)).1 (hOff72 3 (by decide)).2)
+      · -- non-native branch
+        intro hNf
+        have hm6_nonNative_zero : ∀ x, inSpanNat (acc.dataPtr + 72) 93 x →
+            x ≠ acc.dataPtr + 108 → m6 x = 0 := by
+          intro x hx hne
+          dsimp only [m6, m5, isNative]
+          simp only [memWriteU8, beq_iff_eq, hne, ↓reduceIte, hNf, Bool.false_eq_true]
+          exact memZeroBytes_inside m3 (acc.dataPtr + 72) x 93 hx
+        refine ⟨?_, hm6_nonNative_zero⟩
+        show memReadU32 m6 (acc.dataPtr + 109) = 0
+        have h109_0 : acc.dataPtr + 109 = acc.dataPtr + 109 + 0 := (u64_add_0 _).symm
+        exact memReadU32_zero_of_bytes m6 (acc.dataPtr + 109)
+          (h109_0 ▸ hm6_nonNative_zero _ (hOff109 0 (by decide)).1 (hOff109 0 (by decide)).2)
+          (hm6_nonNative_zero _ (hOff109 1 (by decide)).1 (hOff109 1 (by decide)).2)
+          (hm6_nonNative_zero _ (hOff109 2 (by decide)).1 (hOff109 2 (by decide)).2)
+          (hm6_nonNative_zero _ (hOff109 3 (by decide)).1 (hOff109 3 (by decide)).2)
+      · -- native branch
+        intro hNt
+        refine ⟨hRentGe hNt, ?_, ?_, hm6_zero_out108⟩
+        · show memReadU32 m6 (acc.dataPtr + 109) = 1
+          have hEq109 : memReadU32 m6 (acc.dataPtr + 109) =
+              memReadU32 (memWriteU32 m4 (acc.dataPtr + 109) 1) (acc.dataPtr + 109) :=
+            memReadU32_eq_of_eqRange m6 _ (acc.dataPtr + 109) (by omega) fun x hx => by
+              have hne108 : x ≠ acc.dataPtr + 108 := fun h => by
+                subst h
+                unfold inSpanNat at hx
+                omega
+              dsimp only [m6, m5, isNative]
+              simp only [memWriteU8, beq_iff_eq, hne108, ↓reduceIte, hNt]
+              exact memWriteU64_outside _ (acc.dataPtr + 113) x reserveU64 (by omega)
+                (by
+                  intro hin
+                  unfold inSpan at hin
+                  unfold inSpanNat at hx
+                  have : (8 : UInt64).toNat = 8 := rfl
+                  omega)
+          rw [hEq109]
+          exact memReadU32_writeU32_one_same m4 (acc.dataPtr + 109) (by omega)
+        · show memReadU64 m6 (acc.dataPtr + 113) = reserveU64
+          have hEq113 : memReadU64 m6 (acc.dataPtr + 113) =
+              memReadU64
+                (memWriteU64 (memWriteU32 m4 (acc.dataPtr + 109) 1) (acc.dataPtr + 113) reserveU64)
+                (acc.dataPtr + 113) :=
+            memReadU64_eq_of_eqRange m6 _ (acc.dataPtr + 113) (by omega) fun x hx => by
+              have hne108 : x ≠ acc.dataPtr + 108 := fun h => by
+                subst h
+                unfold inSpan at hx
+                have : (8 : UInt64).toNat = 8 := rfl
+                omega
+              dsimp only [m6, m5, isNative]
+              simp only [memWriteU8, beq_iff_eq, hne108, ↓reduceIte, hNt]
+          rw [hEq113]
+          exact memReadU64_writeU64_same _ (acc.dataPtr + 113) reserveU64
       · -- mint bytes [0..32)
         intro i hi
-        show m5 (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)
+        show m6 (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)
         have hxi : (acc.dataPtr + UInt64.ofNat i).toNat = acc.dataPtr.toNat + i :=
           u64_add_ofNat_toNat_noWrap (by omega)
-        rw [hm5_before72 _ (by omega)]
+        rw [hm6_before72 _ (by omega)]
         dsimp only [m3]
-        rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ 0 (by omega)
+        rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ initAmt (by omega)
               (by intro hin; unfold inSpan at hin; omega)]
         dsimp only [m2]
         rw [memCopyBytes_outside m1 (acc.dataPtr + 32) (inv.dataPtr + 1) _ 32 (by omega)
@@ -1332,12 +1491,12 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
         exact memCopyBytes_inside_offset mem acc.dataPtr mint.keyPtr 32 i hi (by omega)
       · -- owner bytes [32..64)
         intro hDisj hInvNW i hi
-        show m5 (acc.dataPtr + 32 + UInt64.ofNat i) = mem (inv.dataPtr + 1 + UInt64.ofNat i)
+        show m6 (acc.dataPtr + 32 + UInt64.ofNat i) = mem (inv.dataPtr + 1 + UInt64.ofNat i)
         have hxi : (acc.dataPtr + 32 + UInt64.ofNat i).toNat = acc.dataPtr.toNat + 32 + i := by
           rw [u64_add_ofNat_toNat_noWrap (by omega), h32NW]
-        rw [hm5_before72 _ (by omega)]
+        rw [hm6_before72 _ (by omega)]
         dsimp only [m3]
-        rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ 0 (by omega)
+        rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ initAmt (by omega)
               (by intro hin; unfold inSpan at hin; omega)]
         dsimp only [m2]
         rw [memCopyBytes_inside_offset m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32 i hi (by omega)]
@@ -1352,16 +1511,17 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
         exact memCopyBytes_outside mem acc.dataPtr mint.keyPtr _ 32 (by omega) hOut
       · -- frame outside [acc.dataPtr, acc.dataPtr + 165)
         intro x hx
-        show m5 x = mem x
-        have hne108 : x ≠ acc.dataPtr + 108 := fun h => by
-          subst h; apply hx; unfold inSpanNat; omega
-        unfold m5 memWriteU8
-        simp only [beq_iff_eq, hne108, ↓reduceIte]
+        show m6 x = mem x
+        rw [hm6_outside108 x (by
+          intro hin
+          apply hx
+          unfold inSpanNat at hin ⊢
+          omega)]
         dsimp only [m4]
         rw [memZeroBytes_outside m3 (acc.dataPtr + 72) x 93 (by omega)
               (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)]
         dsimp only [m3]
-        rw [memWriteU64_outside m2 (acc.dataPtr + 64) x 0 (by omega)
+        rw [memWriteU64_outside m2 (acc.dataPtr + 64) x initAmt (by omega)
               (by intro hin; apply hx; unfold inSpan at hin; unfold inSpanNat; have : (8 : UInt64).toNat = 8 := rfl; omega)]
         dsimp only [m2]
         rw [memCopyBytes_outside m1 (acc.dataPtr + 32) (inv.dataPtr + 1) x 32 (by omega)
@@ -1384,12 +1544,22 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     (hAccSz : acc.dataLen = 165)
     (hMintSz : mint.dataLen = 82)
     (hAccSt : mem (acc.dataPtr + 108) = 0)
-    (hMintInit : mem (mint.dataPtr + 45) = 1) :
+    (hMintInit : mem (mint.dataPtr + 45) = 1)
+    (hNativeRent : isNativeMintKey mem mint.keyPtr = true →
+      rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat) :
+    let isNativeMint := isNativeMintKey mem mint.keyPtr
+    let reserveU64 := UInt64.ofNat (rentExemptMinBalance inv.rent 165)
+    let accLam := memReadU64 mem acc.lamportsPtr
+    let initAmt := if isNativeMint then accLam - reserveU64 else 0
     let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
     let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
-    let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
+    let m3 := memWriteU64 m2 (acc.dataPtr + 64) initAmt
     let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
-    defaultCpiHandler mem inv = (0, memWriteU8 m4 (acc.dataPtr + 108) 1) := by
+    let m5 :=
+      if isNativeMint then
+        memWriteU64 (memWriteU32 m4 (acc.dataPtr + 109) 1) (acc.dataPtr + 113) reserveU64
+      else m4
+    defaultCpiHandler mem inv = (0, memWriteU8 m5 (acc.dataPtr + 108) 1) := by
   rcases hProg with ⟨hw0, hw1, hw2, hw3⟩
   have hNotSys : ((memReadU64 mem inv.progKeyPtr ||| memReadU64 mem (inv.progKeyPtr + 8) |||
       memReadU64 mem (inv.progKeyPtr + 16) ||| memReadU64 mem (inv.progKeyPtr + 24)) == 0) = false := by
@@ -1404,9 +1574,14 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     have : (1 : UInt64).toNat = 1 := rfl; have : (33 : UInt64).toNat = 33 := rfl; omega
   have hLen33 : ¬ (inv.dataLen < 33) := by
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
+  have hNotRentLt : (isNativeMintKey mem mint.keyPtr &&
+      decide ((memReadU64 mem acc.lamportsPtr).toNat < rentExemptMinBalance inv.rent 165)) = false := by
+    cases hNat : isNativeMintKey mem mint.keyPtr
+    · rfl
+    · simp [Nat.not_lt.mpr (hNativeRent hNat)]
   unfold defaultCpiHandler
   simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, hW0, hAccOwn, hMintOwn,
-    hAccSz, hMintSz, hAccSt, hMintInit,
+    hAccSz, hMintSz, hAccSt, hMintInit, hNotRentLt,
     Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte,
     show ((18 : UInt8) == 3) = false by decide,
     show ((18 : UInt8) == 12) = false by decide,

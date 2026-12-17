@@ -1044,11 +1044,7 @@ def commitTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (sPost
     accts := commitAcctsGo metas specs sPost 0 metas specs c.accts
     keysConsistent := commitAcctsGo_keysConsistent metas specs sPost 0 metas specs c.accts c.keysConsistent }
 
-/-- Agave `Rent::minimum_balance(dataLen)` for standard `exemptionThreshold = 2.0`:
-    `(128 + dataLen) * lamportsPerByteYear * 2` (`890,880` for 0B, `904,800` for 2B,
-    `2,039,280` for 165B at mainnet `3480`). -/
-def rentExemptMinBalance (r : RentSysvar) (dataLen : Nat) : Nat :=
-  (128 + dataLen) * r.lamportsPerByteYear.toNat * 2
+-- `LeanSVM.rentExemptMinBalance` is defined in `LeanSVM.Runtime`.
 
 /-- Executable Agave post-transaction rent-state transition check (`rent_calculator.rs:96-186`
     and SIMD-392 `transaction_account_state_info.rs:75-89`).

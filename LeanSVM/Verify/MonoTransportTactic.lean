@@ -514,10 +514,13 @@ private partial def runMonoConj : TacticM Bool := tryWithBacktrack do
   let mut go := true
   while go && !(← getGoals).isEmpty do
     go := false
-    if let .letE _ ty _ _ _ := (← instantiateMVars (← getMainTarget)).consumeMData then
+    if let .letE _ ty v b _ := (← instantiateMVars (← getMainTarget)).consumeMData then
       let g ← getMainGoal
       if ← isProp ty then
         replaceMainGoal [(← g.intro1).2]
+        go := true
+      else if b.consumeMData.isLet then
+        replaceMainGoal [← g.replaceTargetDefEq (b.instantiate1 v).headBeta]
         go := true
       else
         match ← dsimpTargetOnly? g with
@@ -600,6 +603,12 @@ example {S : Type} (R : S → S → Prop) [TracePreorder R] (s0 s1 s2 : S)
     (match pick with | true => R pair.1 pair.2 | false => R pair.2 pair.1) ∧
       (let f := fun p : S × S => p.1
        R (f pair) pair.2) := by
+  svm_mono_bfs
+
+example (a b c : Nat) (hab : a < b) (hbc : b ≤ c) :
+    let x := a
+    have _hle : x ≤ b := Nat.le_of_lt hab
+    x ≤ c := by
   svm_mono_bfs
 
 end SelfTest

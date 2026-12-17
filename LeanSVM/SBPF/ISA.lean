@@ -206,6 +206,22 @@ def alu32ImmOpc (op : AluOp) : UInt8 :=
 /-- Opcode for unary 64-bit negation (`dst = -dst`): `0x87` (`NEG64`). -/
 def neg64Opc : UInt8 := 0x87
 
+/-- Opcode for unary 32-bit negation (`dst = -(dst as i32) as u32`): `0x84` (`NEG32`). -/
+def neg32Opc : UInt8 := 0x84
+
+/-- Opcode for register-indirect call (`callx dst` in sBPF v3, SIMD-0377): `0x8d` (`CALL_REG`). -/
+def callRegOpc : UInt8 := 0x8d
+
+/-- Opcode for little-endian truncation/conversion (`LE`, width in `imm ∈ {16, 32, 64}`): `0xd4`. -/
+def leOpc : UInt8 := 0xd4
+
+/-- Opcode for big-endian byte-swap/conversion (`BE`, width in `imm ∈ {16, 32, 64}`): `0xdc`. -/
+def beOpc : UInt8 := 0xdc
+
+/-- Opcodes for 32-bit conditional jumps (`BPF_JMP32 | BPF_X` / `BPF_JMP32 | BPF_K`, SIMD-0377). -/
+def jmp32RegOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x0e
+def jmp32ImmOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x06
+
 /-! ### Murmur3-32 Hasher (exact match to Solana `ebpf::hash_symbol_name`) -/
 
 private def rotl32 (x : UInt32) (r : UInt32) : UInt32 :=

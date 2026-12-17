@@ -371,7 +371,7 @@ private def tryCloseAutoCongGoal : Nat → MVarId → MetaM Bool
               else return false
             if spanOk then tryList gs else return false)
         then return true
-      else if !(← inferType lhs).isConstOf ``SvmState then
+      if !(← inferType lhs).isConstOf ``SvmState then
         if ← tryCommit (do
           let gs ← g.congrN 1
           if gs == [g] then return false else tryList gs) then return true

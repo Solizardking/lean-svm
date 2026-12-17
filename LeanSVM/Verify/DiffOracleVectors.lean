@@ -151,7 +151,17 @@ def sbpfAluVectors : List Vec := [
   halts "a25_le32_truncates" (mov 0 neg1 ++ w leOpc 0 0 0 32 ++ sbpfExit) 2 3 0xffffffff,
   ("a26_verifier_rejected_div_imm_zero_still_traps_in_vm",
     .sbpf { bytes := mov 0 5 ++ w (alu64ImmOpc .div) 0 0 0 0 ++ sbpfExit },
-    sbpfExact "err:DivisionByZero" "fault:DivideByZero" 1 2 5) ]
+    sbpfExact "err:DivisionByZero" "fault:DivideByZero" 1 2 5),
+  halts "a27_be16_swaps_and_truncates" (lddw 0 0x55667788 0x11223344 ++ w beOpc 0 0 0 16 ++ sbpfExit) 3 3 0x8877,
+  halts "a28_le64_preserves" (lddw 0 0x55667788 0x11223344 ++ w leOpc 0 0 0 64 ++ sbpfExit) 3 3 0x1122334455667788,
+  halts "a29_le16_truncates_high_bits" (lddw 0 0x55667788 0x11223344 ++ w leOpc 0 0 0 16 ++ sbpfExit) 3 3 0x7788,
+  halts "a30_be32_truncates_high_bits" (lddw 0 0x55667788 0x11223344 ++ w beOpc 0 0 0 32 ++ sbpfExit)
+    3 3 0x88776655,
+  halts "a31_neg32_zero_clears_high_bits" (lddw 0 0 1 ++ w neg32Opc 0 0 0 0 ++ sbpfExit) 3 3 0,
+  halts "a32_neg32_min_i32_zext" (mov 0 0x80000000 ++ w neg32Opc 0 0 0 0 ++ sbpfExit) 2 3 0x80000000,
+  ("a33_verifier_rejected_endian_invalid_size_traps_in_vm",
+    .sbpf { bytes := mov 0 5 ++ w leOpc 0 0 0 24 ++ sbpfExit },
+    sbpfExact "err:InvalidEndianSize" "fault:DecodeError(InvalidEndianSize)" 1 2 5) ]
 
 /-! ### 3. `RequisiteVerifier` Rejections -/
 
@@ -178,7 +188,18 @@ def sbpfVerifierVectors : List Vec := [
   verr "v20_call_reg_r10" (w callRegOpc 10 0 0 0 ++ sbpfExit) "CannotWriteR10",
   verr "v21_jump_before_text" (w 0x05 0 0 (-2) 0 ++ sbpfExit) "JumpOutOfBounds",
   verr "v22_endian_width_24" (w beOpc 1 0 0 24 ++ sbpfExit) "InvalidEndianSize",
-  verr "v23_call_local_oob" (w 0x85 0 1 0 5 ++ sbpfExit) "JumpOutOfBounds" ]
+  verr "v23_call_local_oob" (w 0x85 0 1 0 5 ++ sbpfExit) "JumpOutOfBounds",
+  verr "v24_le_width_24" (w leOpc 1 0 0 24 ++ sbpfExit) "InvalidEndianSize",
+  verr "v25_be_width_0" (w beOpc 1 0 0 0 ++ sbpfExit) "InvalidEndianSize",
+  verr "v26_le_r10" (w leOpc 10 0 0 32 ++ sbpfExit) "CannotWriteR10",
+  verr "v27_be_r10" (w beOpc 10 0 0 16 ++ sbpfExit) "CannotWriteR10",
+  verr "v28_neg32_r10" (w neg32Opc 10 0 0 0 ++ sbpfExit) "CannotWriteR10",
+  verr "v29_neg32_invalid_dst" (w neg32Opc 11 0 0 0 ++ sbpfExit) "InvalidRegister",
+  verr "v30_neg32_invalid_src" (w neg32Opc 1 11 0 0 ++ sbpfExit) "InvalidRegister",
+  verr "v31_call_reg_invalid_dst" (w callRegOpc 11 0 0 0 ++ sbpfExit) "InvalidRegister",
+  verr "v32_call_reg_invalid_src" (w callRegOpc 3 11 0 0 ++ sbpfExit) "InvalidRegister",
+  verr "v33_endian_invalid_dst" (w beOpc 11 0 0 64 ++ sbpfExit) "InvalidRegister",
+  verr "v34_endian_invalid_src" (w leOpc 1 11 0 64 ++ sbpfExit) "InvalidRegister" ]
 
 /-! ### 4. sBPF Branches, Calls, Memory Regions, CU Exhaustion
 
@@ -217,6 +238,17 @@ def sbpfBranchMemVectors : List Vec := [
     "CallDepthExceeded" 2 64 0,
   faults "c3_call_reg_outside_text" (mov 3 800 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
     "CallOutsideTextSegment(800)" 1 2 0,
+  halts "c4_call_reg_preserves_callee_saved"
+    (mov 6 42 ++ mov 3 40 ++ w callRegOpc 3 0 0 0 ++ w (alu64RegOpc .mov) 0 6 0 0 ++ sbpfExit ++
+      mov 6 999 ++ w (stImmOpc .b8) 10 0 (-8) 7 ++ sbpfExit) 4 8 42,
+  ("c5_call_reg_with_text_base",
+    .sbpf { bytes := lddw 3 32 1 ++ w callRegOpc 3 0 0 0 ++ sbpfExit ++ mov 0 77 ++ sbpfExit,
+            textBase := 0x100000000 },
+    sbpfExact "ok" "halted" 3 5 77),
+  faults "c6_call_reg_depth_64_exceeded" (mov 3 8 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
+    "CallDepthExceeded" 1 65 0,
+  faults "c7_call_reg_middle_of_lddw_faults" (lddw 3 8 0 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
+    "CallOutsideTextSegment(8)" 2 2 0,
   halts "m1_stack_last_word" (w (stImmOpc .b8) 1 0 0 7 ++ w (ldxOpc .b8) 0 1 0 0 ++ sbpfExit) 2 3 7
     (regs := [(1, 0x2ff8)]),
   faults "m2_stack_straddles_end" (w (stImmOpc .b8) 1 0 0 7 ++ sbpfExit) "AccessViolation(store,12284,8)" 0 1 0
@@ -406,7 +438,7 @@ theorem runtimeCpiDepthVectors_ok : runtimeCpiDepthVectors.all vecOk = true := b
 theorem runtimeRentVectors_ok : runtimeRentVectors.all vecOk = true := by decide +kernel
 theorem runtimeTxnVectors_ok : runtimeTxnVectors.all vecOk = true := by decide +kernel
 
-theorem oracle_self_test_count : selfTestVectors.length = 168 := by decide +kernel
+theorem oracle_self_test_count : selfTestVectors.length = 190 := by decide +kernel
 
 theorem oracle_self_test_decide : oracleSelfTestB = true := by
   unfold oracleSelfTestB selfTestVectors

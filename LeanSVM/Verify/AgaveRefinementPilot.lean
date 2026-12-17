@@ -276,6 +276,12 @@ def rustSbpfJmpCond32 (c : JmpCond) (dst src : UInt64) : Bool :=
   | .sgt => a.toInt32 > b.toInt32 | .sge => a.toInt32 >= b.toInt32
   | .slt => a.toInt32 < b.toInt32 | .sle => a.toInt32 <= b.toInt32 | .set => (a &&& b) != 0
 
+def rustSbpfEndian (isBe : Bool) (w : EndianWidth) (v : UInt64) : UInt64 :=
+  if isBe then match w with
+    | .w16 => (bswap16 v.toUInt16).toUInt64 | .w32 => (bswap32 v.toUInt32).toUInt64 | .w64 => bswap64 v
+  else match w with
+    | .w16 => v.toUInt16.toUInt64 | .w32 => v.toUInt32.toUInt64 | .w64 => v
+
 def agaveFinishAlu (vs : V3MachineState) (adv : Nat) (d : Reg) : Except SbpfStepFaultLlbc UInt64 → V3MachineState
   | .error .divideByZero => { vs with status := .fault .divideByZero }
   | .ok v => v3SetReg vs adv d v
@@ -288,6 +294,7 @@ def agaveSbpfStepSubset (vs : V3MachineState) (insn : V3Insn) (adv : Nat) : Opti
   | .core (.alu32Imm op d imm) => some (agaveFinishAlu vs adv d (rustSbpfAlu32 op (vs.regs d) (zeroExt32 imm)))
   | .core (.neg64 d) => some (v3SetReg vs adv d (0 - vs.regs d))
   | .neg32 d => some (v3SetReg vs adv d (0 - (vs.regs d).toUInt32).toUInt64)
+  | .endian isBe w d => some (v3SetReg vs adv d (rustSbpfEndian isBe w (vs.regs d)))
   | .jmp32Reg c d s tgt =>
     some (if rustSbpfJmpCond32 c (vs.regs d) (vs.regs s) then v3Jump vs adv tgt else { vs with pc := vs.pc + adv })
   | .jmp32Imm c d imm tgt =>
@@ -407,7 +414,13 @@ theorem agave_sbpf_step_refines_v3 (bytes : ByteArray) (vs : V3MachineState) (in
     simp only [agaveSbpfStepSubset, Option.some.injEq] at hStep
     subst hStep
     simp only [v3StepAt, rustJmp32_refines, u32_rt]
-  | endian _ _ _ | callReg _ => simp [agaveSbpfStepSubset] at hStep
+  | endian isBe w d =>
+    simp only [agaveSbpfStepSubset, Option.some.injEq] at hStep
+    subst hStep
+    cases isBe
+    all_goals cases w
+    all_goals rfl
+  | callReg _ => simp [agaveSbpfStepSubset] at hStep
 
 /-! ### 4. Kernel-Checked Differential Refinement Witnesses (`decide +kernel`) -/
 

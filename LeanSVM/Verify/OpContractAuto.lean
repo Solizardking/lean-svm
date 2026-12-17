@@ -1,11 +1,16 @@
 /- LeanSVM.Verify.OpContractAuto — Opcode specs, trace lifting (`TxStep`/`dispatch_inv`/`dispatch_frame`/
-   `refines_stutter`), linked CPI (`CalleeTxView`/`LinkedCpiSpec`/`Unsigned`/`ComposedLinkedTxStep`/
-   `composeLinkedStep`), exit lifts (`opContractFwd_exitTrace`..), and counter + CPI witnesses. -/
+   `refines_star`/`refines_stutter`), linked CPI (`CalleeTxView`/`LinkedCpiSpec`/`Unsigned`/
+   `ComposedLinkedTxStep`/`composeLinkedStep`), exit lifts (`opContractFwd_exitTrace`..), and witnesses. -/
 import LeanSVM.Verify.CpiChainStepAuto
 import LeanSVM.Verify.ConstructiveTokenOpsAuto
 import LeanSVM.Verify.CalleeLinkDepth
 import LeanSVM.Verify.LinkedCpiAuto
 set_option autoImplicit false
+namespace LeanSVM.Verify
+theorem Star.single {C : Type} {R : C → C → Prop} {a b : C} (h : R a b) : Star R a b := (Star.refl a).snoc h
+theorem Star.trans {C : Type} {R : C → C → Prop} {a b c : C} (h₁ : Star R a b) (h₂ : Star R b c) : Star R a c := by
+  induction h₂ with | refl => exact h₁ | snoc _ s ih => exact ih.snoc s
+end LeanSVM.Verify
 namespace LeanSVM.Verify.OpContractAuto
 open LeanSVM LeanSVM.Verify LinkedCpiAuto CpiInvokeAuto CpiChainStepAuto CalleeLinkDepth ConstructiveChainAuto
 open ConstructiveExitAuto ConstructiveTokenOpsAuto TxCommitFrame TxCommitAuto AccountFrameAuto
@@ -65,14 +70,25 @@ theorem OpContract.dispatch_frame {k : Pubkey} (trace : Star (TxStep progId disp
     (clean : ∀ x ms sg ix hCpi linked, Adm x ms sg ix hCpi linked → ¬ (K (byteArrayRead ix 0)).Foot ms k) :
     c'.acctOrEmpty k = c.acctOrEmpty k := OpContract.dispatch_inv K (Inv := fun y => y.acctOrEmpty k = c.acctOrEmpty k)
   (fun _ _ ⟨_, _, _, _, _, adm, _, fr⟩ inv => (fr k (clean _ _ _ _ _ _ adm)).trans inv) trace rfl
+theorem OpContract.refines_star {α : Type} {R : Chain → α → Prop} {AStep : α → α → Prop}
+    (sim : ∀ x ms sg ix hCpi linked y a, Adm x ms sg ix hCpi linked → R x a →
+      (K (byteArrayRead ix 0)).Spec x ms sg ix hCpi linked y →
+      (∀ k, ¬ (K (byteArrayRead ix 0)).Foot ms k → y.acctOrEmpty k = x.acctOrEmpty k) →
+      ∃ a', R y a' ∧ Star AStep a a')
+    (trace : Star (TxStep progId dispatch Adm) c c') {a : α} (start : R c a) :
+    ∃ a', R c' a' ∧ Star AStep a a' := by
+  induction trace with | refl => exact ⟨a, start, .refl a⟩ | snoc _ s ih =>
+    obtain ⟨b, rel, path⟩ := ih
+    obtain ⟨b', rel', seg⟩ := (s.committed K).elim (fun e => e ▸ ⟨b, rel, .refl b⟩)
+      fun ⟨ms, sg, ix, hCpi, linked, adm, sp, fr⟩ => sim _ ms sg ix hCpi linked _ b adm rel sp fr
+    exact ⟨b', rel', path.trans seg⟩
 theorem OpContract.refines_stutter {α : Type} {R : Chain → α → Prop} {AStep : α → α → Prop}
     (sim : ∀ x y a, Committed K Adm x y → R x a → ∃ a', R y a' ∧ Stutter AStep a a')
     (trace : Star (TxStep progId dispatch Adm) c c') {a : α} (start : R c a) :
-    ∃ a', R c' a' ∧ Star (Stutter AStep) a a' := by
-  induction trace with | refl => exact ⟨a, start, .refl a⟩ | snoc _ s ih =>
-    obtain ⟨b, rel, path⟩ := ih
-    obtain ⟨b', rel', mv⟩ := (s.committed K).elim (fun e => e ▸ ⟨b, rel, .inl rfl⟩) (sim _ _ b · rel)
-    exact ⟨b', rel', path.snoc mv⟩
+    ∃ a', R c' a' ∧ Star (Stutter AStep) a a' :=
+  OpContract.refines_star K (fun x ms sg ix hCpi linked y a adm rel sp fr =>
+    let ⟨a', rel', mv⟩ := sim x y a ⟨ms, sg, ix, hCpi, linked, adm, sp, fr⟩ rel
+    ⟨a', rel', Star.single mv⟩) trace start
 theorem OpContractFwd.txStep (F : OpContractFwd progId dispatch op) (bounds : AgaveTxBounds c ms sg ix)
     (hOp : byteArrayRead ix 0 = op) (adm : Adm c ms sg ix hCpi linked) (enabled : F.Enabled c ms sg ix hCpi linked) :
     ∃ t, dispatch ACC_MEM_LO (serializeTxWithLinkedCpi c ms sg ix progId hCpi linked) = .ok () t ∧
@@ -405,6 +421,19 @@ private theorem counter_lifts {a k : Pubkey} (ne : k ≠ a)
   exact ⟨OpContract.dispatch_inv K (Inv := fun y => (y.acctOrEmpty a).data.size = (c.acctOrEmpty a).data.size)
     (fun _ _ ⟨_, _, _, _, _, adm, spec, _⟩ inv => (spec a adm).1.size.trans inv) trace rfl,
     OpContract.dispatch_frame K trace fun _ _ _ _ _ _ adm foot => ne (Option.some.inj (foot.symm.trans adm)), path⟩
+private theorem counter_lifts_star_two_step {a : Pubkey}
+    (trace : Star (TxStep pid counter fun _ ms _ _ _ _ => ms.head?.map TxAccMeta.key = some a) c c') :
+    Star (fun p q : UInt8 × Bool => (p.2 = false ∧ q = (p.1, true)) ∨ (p.2 = true ∧ q = (p.1 + 1, false)))
+      (count c a, false) (count c' a, false) := by
+  let K : ∀ op, OpContract pid counter op := fun op => (counterContract pid op).toOpContract
+  let Half := fun p q : UInt8 × Bool => (p.2 = false ∧ q = (p.1, true)) ∨ (p.2 = true ∧ q = (p.1 + 1, false))
+  obtain ⟨_, rfl, path⟩ := OpContract.refines_star K (R := fun y p => p = (count y a, false)) (AStep := Half)
+    (fun x _ _ _ _ _ y p adm rel sp _ => by
+      subst rel
+      exact ⟨(count y a, false), rfl,
+        (Star.single (R := Half) (b := (count x a, true)) (.inl ⟨rfl, rfl⟩)).trans
+          (Star.single (R := Half) (.inr ⟨rfl, by rw [(sp a adm).2]⟩))⟩) trace rfl
+  exact path
 
 private abbrev dK0 : Pubkey := Pubkey.mk 1 0 0 0
 private abbrev dK1 : Pubkey := Pubkey.mk 2 0 0 0

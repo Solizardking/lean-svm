@@ -120,8 +120,8 @@ def counterMono : MonoProgram :=
         (.letBind 5 (.app `LeanSVM.rawStoreU8 [.var 0, .var 4])
           (.letBind 6 (.ctor 0 [.erased]) (.ret 6))))] none))
 
-theorem and_mask64 (a : UInt64) : a &&& 0xFFFFFFFFFFFFFFFF = a := by
-  grind
+theorem and_mask64 (a : UInt64) : a &&& 0xFFFFFFFFFFFFFFFF = a :=
+  LowerScalar.and_ones a
 
 def counterMem (mem : UInt64 → UInt8) (ptr : Ptr) : UInt64 → UInt8 :=
   storeBytes mem ptr .b1 ((mem ptr).toUInt64 + 1)

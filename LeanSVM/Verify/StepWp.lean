@@ -519,6 +519,10 @@ theorem test_downstream_waterfall_autocong (s : SvmState) (p q : Ptr) (v : UInt8
     customByte s p = customByte (customPoke s q v) p := by
   svm_waterfall
 
+theorem test_downstream_autocong_fallback_congr (s : SvmState) (p q : Ptr) (h : p = q) :
+    customByte s p = customByte s q := by
+  svm_autocong
+
 end LeanSVM.Verify.StepWp
 
 open Lean Elab Command in

@@ -58,7 +58,7 @@ theorem counter_evidence : counterPair.1.lowerEvidence? = some checkedEvidence :
 
 theorem counter_accepted : canIssue counterPair.1 = true := by
   simp only [canIssue, show counterPair.1.translationValid = true from rfl,
-    ↓reduceIte, counter_evidence, ofResult]
+    ↓reduceIte, counter_evidence]
   rw [counter_quiet, checked_accepts.2.1, checked_accepts.2.2, ← checked_emits]
   decide +kernel
 
@@ -68,7 +68,7 @@ theorem constant_evidence : constantPair.1.lowerEvidence? = some constantEvidenc
 
 theorem constant_accepted : canIssue constantPair.1 = true := by
   simp only [canIssue, show constantPair.1.translationValid = true from rfl,
-    ↓reduceIte, constant_evidence, ofResult]
+    ↓reduceIte, constant_evidence]
   rw [constant_quiet, constant_accepts.1, constant_accepts.2, ← constant_emits]
   decide +kernel
 
@@ -117,7 +117,7 @@ theorem bad_image_rejected :
     checkCertificate badImage (certificateBytes counterPair.2) = false := by
   have h : CertifiedElf.checkCertifiedImage badImage = false := by decide +kernel
   simp only [checkCertificate, canIssue, show badImage.translationValid = true from rfl,
-    show badImage.lowerEvidence? = some checkedEvidence from rfl, ↓reduceIte, ofResult, h,
+    show badImage.lowerEvidence? = some checkedEvidence from rfl, ↓reduceIte, h,
     Bool.and_false, Bool.false_and]
 
 theorem bad_lower_rejected :
@@ -360,7 +360,7 @@ theorem noop_reproducible : noopData.2 = noopResult := rfl
 
 /-- Noop's canonical sidecar may be issued only with all compiler evidence accepted. -/
 theorem noop_accepted : canIssue noopResult = true := by
-  simp only [canIssue, noop_shape.2.2.2, ↓reduceIte, noop_shape.2.2.1, ofResult]
+  simp only [canIssue, noop_shape.2.2.2, ↓reduceIte, noop_shape.2.2.1]
   have hl : LowerABIEndToEnd.validateLowerProgramABI noopEvidence.monoProg noopEvidence.rodata
       noopResult.rawProg noopEvidence.lowerCert = true := by
     decide +kernel

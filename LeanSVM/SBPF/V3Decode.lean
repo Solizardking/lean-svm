@@ -61,13 +61,8 @@ def V3Insn.slotCount : V3Insn → Nat
   | .core i => i.slotCount
   | _ => 1
 
-/-- Opcode constants for the missing sBPF v3 forms. -/
-def neg32Opc : UInt8 := 0x84
-def callRegOpc : UInt8 := 0x8d
-def leOpc : UInt8 := 0xd4
-def beOpc : UInt8 := 0xdc
-def jmp32RegOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x0e
-def jmp32ImmOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x06
+-- Opcode constants for the sBPF v3 forms (re-exported from `LeanSVM.SBPF`).
+export LeanSVM.SBPF (neg32Opc callRegOpc leOpc beOpc jmp32RegOpc jmp32ImmOpc)
 
 /-- Encode a single V3 extension word (for roundtrip testing and bytecode assembly). -/
 def encodeV3Word (lp : List (String × Nat)) (roBase : UInt64) (roSize curPc : Nat) :

@@ -252,7 +252,7 @@ def v3StepAt (bytes : ByteArray) (vs : V3MachineState) (insn : V3Insn) (adv : Na
     else
       let va := vs.regs dst
       let tSlot := ((va - vs.textBase) / 8).toNat
-      if (tSlot + 1) * 8 ≤ bytes.size && hasSlotBoundary bytes 0 (tSlot + 1) tSlot then
+      if (tSlot + 1) * 8 ≤ bytes.size then
         v3PushFrame vs (vs.pc + adv) tSlot
       else { vs with status := .fault (.callOutsideTextSegment va) }
 

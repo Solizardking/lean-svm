@@ -35,12 +35,17 @@ private def sys (sym : String) : ByteArray := w 0x85 0 0 0 (hashSyscallName sym)
 private def neg1 : UInt32 := 0xffffffff
 private def neg8 : UInt32 := 0xfffffff8
 
-private def sbpfExact (v vm : String) (pc cu r0 : Nat) (r : OracleRes) : Bool :=
+private def sbpfExactRegs (v vm : String) (pc cu r0 : Nat) (expRegs : List (Nat × UInt64))
+    (r : OracleRes) : Bool :=
   match r.sbpf? with
   | none => false
   | some s =>
     r.kind == "sbpf" && r.ok == (v == "ok" && vm == "halted") && r.verdict == s!"{v}/{vm}" &&
-      r.numVal == r0 && s.verifyTag == v && s.vmTag == vm && s.pc == pc && s.cuUsed == cu && s.r0.toNat == r0
+      r.numVal == r0 && s.verifyTag == v && s.vmTag == vm && s.pc == pc && s.cuUsed == cu &&
+      s.r0.toNat == r0 && (expRegs.isEmpty || s.regs == expRegs)
+
+private def sbpfExact (v vm : String) (pc cu r0 : Nat) (r : OracleRes) : Bool :=
+  sbpfExactRegs v vm pc cu r0 [] r
 
 private def worldExact (k : String) (ok : Bool) (v : String) (n aux : Nat) (r : OracleRes) : Bool :=
   r.kind == k && r.ok == ok && r.verdict == v && r.numVal == n && r.auxVal == aux && r.sbpf?.isNone
@@ -238,17 +243,29 @@ def sbpfBranchMemVectors : List Vec := [
     "CallDepthExceeded" 2 64 0,
   faults "c3_call_reg_outside_text" (mov 3 800 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
     "CallOutsideTextSegment(800)" 1 2 0,
-  halts "c4_call_reg_preserves_callee_saved"
-    (mov 6 42 ++ mov 3 40 ++ w callRegOpc 3 0 0 0 ++ w (alu64RegOpc .mov) 0 6 0 0 ++ sbpfExit ++
-      mov 6 999 ++ w (stImmOpc .b8) 10 0 (-8) 7 ++ sbpfExit) 4 8 42,
+  ("c4_call_reg_preserves_callee_saved",
+    .sbpf {
+      bytes := mov 6 42 ++ mov 3 56 ++ w callRegOpc 3 0 0 0 ++ w (alu64RegOpc .mov) 0 1 0 0 ++
+        w (alu64RegOpc .sub) 0 10 0 0 ++ w (alu64RegOpc .add) 0 6 0 0 ++ sbpfExit ++
+        mov 6 999 ++ w (alu64RegOpc .mov) 1 10 0 0 ++ w (stImmOpc .b8) 10 0 (-8) 7 ++ sbpfExit,
+      watchRegs := [0, 1, 6, 10] },
+    sbpfExactRegs "ok" "halted" 6 11 4138 [(0, 4138), (1, 0x3000), (6, 42), (10, 0x2000)]),
   ("c5_call_reg_with_text_base",
     .sbpf { bytes := lddw 3 32 1 ++ w callRegOpc 3 0 0 0 ++ sbpfExit ++ mov 0 77 ++ sbpfExit,
             textBase := 0x100000000 },
     sbpfExact "ok" "halted" 3 5 77),
   faults "c6_call_reg_depth_64_exceeded" (mov 3 8 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
     "CallDepthExceeded" 1 65 0,
-  faults "c7_call_reg_middle_of_lddw_faults" (lddw 3 8 0 ++ w callRegOpc 3 0 0 0 ++ sbpfExit)
-    "CallOutsideTextSegment(8)" 2 2 0,
+  ("c7_call_reg_middle_of_lddw_faults",
+    .sbpf { bytes := lddw 3 8 0 ++ w callRegOpc 3 0 0 0 ++ sbpfExit, watchRegs := [0, 10] },
+    sbpfExactRegs "ok" "fault:DecodeError(UnknownOpcode)" 1 3 0 [(0, 0), (10, 0x3000)]),
+  ("c8_call_reg_truncated_tail_slot",
+    .sbpf { bytes := mov 3 16 ++ w callRegOpc 3 0 0 0 ++ ByteArray.mk #[0x95, 0, 0, 0] },
+    sbpfExact "err:UnalignedProgramLength" "fault:CallOutsideTextSegment(16)" 1 2 0),
+  halts "c9_call_reg_exact_last_slot"
+    (mov 3 24 ++ w callRegOpc 3 0 0 0 ++ sbpfExit ++ sbpfExit) 2 4 0,
+  faults "c10_call_reg_one_past_last_slot"
+    (mov 3 24 ++ w callRegOpc 3 0 0 0 ++ sbpfExit) "CallOutsideTextSegment(24)" 1 2 0,
   halts "m1_stack_last_word" (w (stImmOpc .b8) 1 0 0 7 ++ w (ldxOpc .b8) 0 1 0 0 ++ sbpfExit) 2 3 7
     (regs := [(1, 0x2ff8)]),
   faults "m2_stack_straddles_end" (w (stImmOpc .b8) 1 0 0 7 ++ sbpfExit) "AccessViolation(store,12284,8)" 0 1 0
@@ -438,7 +455,7 @@ theorem runtimeCpiDepthVectors_ok : runtimeCpiDepthVectors.all vecOk = true := b
 theorem runtimeRentVectors_ok : runtimeRentVectors.all vecOk = true := by decide +kernel
 theorem runtimeTxnVectors_ok : runtimeTxnVectors.all vecOk = true := by decide +kernel
 
-theorem oracle_self_test_count : selfTestVectors.length = 190 := by decide +kernel
+theorem oracle_self_test_count : selfTestVectors.length = 193 := by decide +kernel
 
 theorem oracle_self_test_decide : oracleSelfTestB = true := by
   unfold oracleSelfTestB selfTestVectors

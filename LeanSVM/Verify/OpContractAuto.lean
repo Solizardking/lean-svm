@@ -6,11 +6,6 @@ import LeanSVM.Verify.ConstructiveTokenOpsAuto
 import LeanSVM.Verify.CalleeLinkDepth
 import LeanSVM.Verify.LinkedCpiAuto
 set_option autoImplicit false
-namespace LeanSVM.Verify
-theorem Star.single {C : Type} {R : C → C → Prop} {a b : C} (h : R a b) : Star R a b := (Star.refl a).snoc h
-theorem Star.trans {C : Type} {R : C → C → Prop} {a b c : C} (h₁ : Star R a b) (h₂ : Star R b c) : Star R a c := by
-  induction h₂ with | refl => exact h₁ | snoc _ s ih => exact ih.snoc s
-end LeanSVM.Verify
 namespace LeanSVM.Verify.OpContractAuto
 open LeanSVM LeanSVM.Verify LinkedCpiAuto CpiInvokeAuto CpiChainStepAuto CalleeLinkDepth ConstructiveChainAuto
 open ConstructiveExitAuto ConstructiveTokenOpsAuto TxCommitFrame TxCommitAuto AccountFrameAuto

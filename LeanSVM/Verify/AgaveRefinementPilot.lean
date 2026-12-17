@@ -276,11 +276,29 @@ def rustSbpfJmpCond32 (c : JmpCond) (dst src : UInt64) : Bool :=
   | .sgt => a.toInt32 > b.toInt32 | .sge => a.toInt32 >= b.toInt32
   | .slt => a.toInt32 < b.toInt32 | .sle => a.toInt32 <= b.toInt32 | .set => (a &&& b) != 0
 
+/-- Extract byte `i` of `v` as `UInt8` (little-endian lane `(v >> 8*i) as u8`). -/
+def rustByte (v : UInt64) (i : Nat) : UInt8 := (v >>> UInt64.ofNat (8 * i)).toUInt8
+
+/-- Extract `w`'s little-endian bytes from `v` (models Rust `u16`/`u32`/`u64::to_le_bytes` after width cast). -/
+def rustToLeBytes (w : EndianWidth) (v : UInt64) : List UInt8 :=
+  match w with
+  | .w16 => [rustByte v 0, rustByte v 1]
+  | .w32 => [rustByte v 0, rustByte v 1, rustByte v 2, rustByte v 3]
+  | .w64 => [rustByte v 0, rustByte v 1, rustByte v 2, rustByte v 3,
+             rustByte v 4, rustByte v 5, rustByte v 6, rustByte v 7]
+
+/-- Pack bytes in little-endian order into `UInt64` (`from_le_bytes`, zero-extended). -/
+def rustFromLeBytes (bs : List UInt8) : UInt64 :=
+  bs.foldr (fun b acc => (acc <<< 8) ||| b.toUInt64) 0
+
+/-- Pack little-endian bytes in reverse order (`from_le_bytes(to_be_bytes())` = `swap_bytes`, zero-extended). -/
+def rustFromBeBytes (bs : List UInt8) : UInt64 :=
+  bs.foldl (fun acc b => (acc <<< 8) ||| b.toUInt64) 0
+
+/-- Independent Rust `solana-sbpf` endian instruction semantics (`to_le`/`to_be` via byte-slice codecs). -/
 def rustSbpfEndian (isBe : Bool) (w : EndianWidth) (v : UInt64) : UInt64 :=
-  if isBe then match w with
-    | .w16 => (bswap16 v.toUInt16).toUInt64 | .w32 => (bswap32 v.toUInt32).toUInt64 | .w64 => bswap64 v
-  else match w with
-    | .w16 => v.toUInt16.toUInt64 | .w32 => v.toUInt32.toUInt64 | .w64 => v
+  let bytes := rustToLeBytes w v
+  if isBe then rustFromBeBytes bytes else rustFromLeBytes bytes
 
 def agaveFinishAlu (vs : V3MachineState) (adv : Nat) (d : Reg) : Except SbpfStepFaultLlbc UInt64 → V3MachineState
   | .error .divideByZero => { vs with status := .fault .divideByZero }
@@ -332,6 +350,99 @@ private theorem rustAlu32_refines_checked (op : AluOp) (a b : UInt64) :
 private theorem rustJmp32_refines (c : JmpCond) (a b : UInt64) :
     rustSbpfJmpCond32 c a b = evalJmpCond32 c a.toUInt32 b.toUInt32 := by
   cases c with | eq | ne | gt | ge | lt | le | sgt | sge | slt | sle | set => rfl
+
+private theorem testBit_255 (m : Nat) : Nat.testBit 255 m = decide (m < 8) := by
+  by_cases h : m < 8
+  · have h8 : m = 0 ∨ m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7 := by omega
+    rcases h8 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    all_goals decide
+  · have hGe : 255 < 2 ^ m := Nat.lt_of_lt_of_le (by decide : 255 < 2 ^ 8)
+      (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega))
+    rw [Nat.testBit_lt_two_pow hGe, decide_eq_false h]
+
+private theorem u16_255_getLsbD (m : Nat) : (UInt16.toBitVec 255).getLsbD m = decide (m < 8) := by
+  change (BitVec.ofNat 16 255).getLsbD m = decide (m < 8)
+  rw [BitVec.getLsbD_ofNat, testBit_255]
+  cases hm : decide (m < 8)
+  · simp
+  · have : m < 16 := Nat.lt_trans (of_decide_eq_true hm) (by decide)
+    simp [this]
+
+private theorem u32_255_getLsbD (m : Nat) : (UInt32.toBitVec 255).getLsbD m = decide (m < 8) := by
+  change (BitVec.ofNat 32 255).getLsbD m = decide (m < 8)
+  rw [BitVec.getLsbD_ofNat, testBit_255]
+  cases hm : decide (m < 8)
+  · simp
+  · have : m < 32 := Nat.lt_trans (of_decide_eq_true hm) (by decide)
+    simp [this]
+
+private theorem u64_byte_getLsbD (v : UInt64) (s : Nat) (i : Nat) (hi : i < 64) :
+    ((v >>> UInt64.ofNat s).toUInt8.toUInt64).toBitVec.getLsbD i =
+      (decide (i < 8) && v.toBitVec.getLsbD (s % 64 + i)) := by
+  simp only [UInt8.toBitVec_toUInt64, UInt64.toBitVec_toUInt8, UInt64.toBitVec_shiftRight,
+    BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, BitVec.ushiftRight_eq',
+    BitVec.toNat_umod]
+  have hMod64 : BitVec.toNat (64 : BitVec 64) = 64 := rfl
+  have hS : (UInt64.ofNat s).toBitVec.toNat % 64 = s % 64 := by
+    change s % 2 ^ 64 % 64 = s % 64
+    exact Nat.mod_mod_of_dvd s (by decide : 64 ∣ 2 ^ 64)
+  rw [hMod64, hS]
+  simp only [hi, decide_true, Bool.true_and]
+
+private theorem u64_eq_of_lanes (x y : UInt64)
+    (h : ∀ j : Nat, j < 8 → ∀ k : Nat, k < 8 →
+      x.toBitVec.getLsbD (8 * j + k) = y.toBitVec.getLsbD (8 * j + k)) :
+    x = y := by
+  apply UInt64.toBitVec_inj.mp
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hL := h (i / 8) (by omega) (i % 8) (by omega)
+  have hEq : 8 * (i / 8) + i % 8 = i := by omega
+  simpa only [hEq] using hL
+
+private theorem rustEndian_refines (isBe : Bool) (w : EndianWidth) (v : UInt64) :
+    rustSbpfEndian isBe w v = evalEndian isBe w v := by
+  apply u64_eq_of_lanes
+  intro j hj k hk
+  have h8_64 : (UInt64.toBitVec 8 % 64).toNat = 8 := rfl
+  have h32_64 : (UInt64.toBitVec 32 % 64).toNat = 32 := rfl
+  have h8_32 : (UInt32.toBitVec 8 % 32).toNat = 8 := rfl
+  have h16_32 : (UInt32.toBitVec 16 % 32).toNat = 16 := rfl
+  have h24_32 : (UInt32.toBitVec 24 % 32).toNat = 24 := rfl
+  have h8_16 : (UInt16.toBitVec 8 % 16).toNat = 8 := rfl
+  have hCases : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 := by omega
+  cases isBe
+  all_goals cases w
+  all_goals
+    simp only [rustSbpfEndian, rustToLeBytes, rustByte, rustFromBeBytes, rustFromLeBytes,
+      List.foldl_cons, List.foldl_nil, List.foldr_cons, List.foldr_nil,
+      evalEndian, bswap16, bswap32, bswap64, ite_true, ite_false, Bool.false_eq_true,
+      UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_zero,
+      UInt64.toBitVec_toUInt32, UInt64.toBitVec_toUInt16, UInt64.toBitVec_shiftRight,
+      UInt32.toBitVec_toUInt64, UInt32.toBitVec_or, UInt32.toBitVec_and,
+      UInt32.toBitVec_shiftLeft, UInt32.toBitVec_shiftRight,
+      UInt16.toBitVec_toUInt64, UInt16.toBitVec_or, UInt16.toBitVec_and,
+      UInt16.toBitVec_shiftLeft, UInt16.toBitVec_shiftRight,
+      BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_zero,
+      BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', BitVec.getLsbD_shiftLeft,
+      BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth,
+      h8_64, h32_64, h8_32, h16_32, h24_32, h8_16, u16_255_getLsbD, u32_255_getLsbD]
+  all_goals
+    rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals
+    simp only [Nat.mul_zero, Nat.mul_one, Nat.zero_add,
+      show 8 * 2 = 16 from rfl, show 8 * 3 = 24 from rfl, show 8 * 4 = 32 from rfl,
+      show 8 * 5 = 40 from rfl, show 8 * 6 = 48 from rfl, show 8 * 7 = 56 from rfl]
+  all_goals
+    try simp only [u64_byte_getLsbD, show k < 64 by omega,
+      show 8 + k < 64 by omega, show 16 + k < 64 by omega, show 24 + k < 64 by omega,
+      show 32 + k < 64 by omega, show 40 + k < 64 by omega, show 48 + k < 64 by omega,
+      show 56 + k < 64 by omega, show 8 + k - 8 = k by omega, show 16 + k - 8 = 8 + k by omega,
+      show 24 + k - 8 = 16 + k by omega, show 32 + k - 8 = 24 + k by omega,
+      show 40 + k - 8 = 32 + k by omega, show 48 + k - 8 = 40 + k by omega,
+      show 56 + k - 8 = 48 + k by omega]
+  all_goals
+    grind
 
 private theorem v3Apply_divZero_or_ok (vs : V3MachineState) (adv : Nat) (d : Reg) (hRun : vs.status = .running)
     (r : Except SbpfStepFaultLlbc UInt64) (c : Except MachTrap UInt64)
@@ -417,9 +528,7 @@ theorem agave_sbpf_step_refines_v3 (bytes : ByteArray) (vs : V3MachineState) (in
   | endian isBe w d =>
     simp only [agaveSbpfStepSubset, Option.some.injEq] at hStep
     subst hStep
-    cases isBe
-    all_goals cases w
-    all_goals rfl
+    simp only [v3StepAt, rustEndian_refines]
   | callReg _ => simp [agaveSbpfStepSubset] at hStep
 
 /-! ### 4. Kernel-Checked Differential Refinement Witnesses (`decide +kernel`) -/
@@ -451,7 +560,9 @@ theorem witness_pilot_sbpf_subset_parity :
       | none => false) = true ∧
     (v3StepAt ByteArray.empty vs0 (.core (.alu32Imm .add .r1 (-10))) 1).regs .r1 = 0xffffffffffffffff ∧
     (v3StepAt ByteArray.empty vs0 (.core (.alu32Imm .div .r1 0)) 1).status = .fault .divideByZero ∧
-    (v3StepAt ByteArray.empty vs0 (.jmp32Imm .sgt .r1 (-5) (encodeDelta16 3)) 1).pc = 4 := by
+    (v3StepAt ByteArray.empty vs0 (.jmp32Imm .sgt .r1 (-5) (encodeDelta16 3)) 1).pc = 4 ∧
+    rustSbpfEndian true .w32 0x12345678 = 0x78563412 ∧
+    rustSbpfEndian false .w16 0x12345678 = 0x5678 := by
   decide +kernel
 
 end LeanSVM.Verify.AgaveRefinementPilot

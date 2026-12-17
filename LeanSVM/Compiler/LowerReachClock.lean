@@ -144,7 +144,7 @@ theorem clockBufs_disjoint {sp : Ptr} {minSpillBase : Nat} {off1 off2 : Int16}
 
 /-! ### 2. `reachable_displacedClockReady` & Universal `reachable_clock` -/
 
-private theorem checkClockLayout_parts {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+theorem checkClockLayout_parts {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     {ctx : LowerCtx} (h : checkClockLayout fcert ccert ctx = true) :
     8 ≤ fcert.maxFrameBytes ∧ fcert.maxFrameBytes ≤ 4096 ∧
     ccert.minSpillBase ≤ fcert.maxFrameBytes ∧ ccert.maxSrcBump % 8 = 0 ∧
@@ -180,7 +180,7 @@ private theorem reach_saved_bounds {fcert : FrameLayoutCert} {p : Program} {ec :
     | tail _ hT =>
       obtain ⟨d', hd', hS, hTot⟩ := ih.2 fr hT
       exact ⟨d', Nat.lt_succ_of_lt hd', hS, hTot⟩
-private theorem clockNodes_bounds {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+theorem clockNodes_bounds {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     {ctx : LowerCtx} (hClock : checkClockLayout fcert ccert ctx = true) :
     8 ≤ fcert.maxFrameBytes ∧ fcert.maxFrameBytes ≤ 4096 ∧
     ∀ n ∈ ctx.cert.nodes.toList, ∀ off,

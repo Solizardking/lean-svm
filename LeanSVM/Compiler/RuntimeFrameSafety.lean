@@ -157,14 +157,14 @@ theorem evalIRProgStmts_sp {σ : Type} (p : Program) (sys : IRSyscallSem σ) (fu
         rw [hStmt] at h
         exact (ih ir1 env h).trans (evalIRStmt_sp _ ir ir1 hStmt)
 
-private theorem mul_4096_u64 (d : Nat) :
+theorem mul_4096_u64 (d : Nat) :
     (4096 : UInt64) * UInt64.ofNat d = UInt64.ofNat (d * 4096) := by
   apply UInt64.toNat_inj.mp
   rw [UInt64.toNat_mul, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
   change (4096 * (d % 2 ^ 64)) % 2 ^ 64 = (d * 4096) % 2 ^ 64
   rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod, Nat.mul_comm]
 
-private theorem stackPtr_step (sp : UInt64) (d : Nat) :
+theorem stackPtr_step (sp : UInt64) (d : Nat) :
     sp + 4096 * UInt64.ofNat d + 4096 = sp + 4096 * UInt64.ofNat (d + 1) := by
   rw [mul_4096_u64 d, mul_4096_u64 (d + 1)]
   apply UInt64.toNat_inj.mp

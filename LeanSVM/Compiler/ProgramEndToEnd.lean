@@ -1170,27 +1170,10 @@ def LaterSpills (x : Input) (hs : List FuncCert) (d : Nat) (a : UInt64) : Prop :
   x.privateRegion a ∧ ∃ d' hc, d < d' ∧ d' < maxCallDepth ∧ hc ∈ hs ∧
     inFrameSpill (x.initStackSp + 4096 * UInt64.ofNat d') (fcBase hc) (fcTotal hc) a
 
-/-- Whether `s` is an ordinary byte store whose written span clears dirty bytes. -/
-def stmtIsStore : Stmt → Bool
-  | .store .. | .storeImm .. | .storeStack .. | .storeStackImm .. => true
-  | _ => false
-
-/-- Byte addresses written identically by IR and machine on an ordinary store `s`. -/
-def stmtCleared (ir : IRState) : Stmt → UInt64 → Prop
-  | .store sz b off _ | .storeImm sz b off _ =>
-      fun a => ∃ k < memSizeNat sz, a = ir.vregs b + signExt16 off + UInt64.ofNat k
-  | .storeStack sz off _ | .storeStackImm sz off _ =>
-      fun a => ∃ k < memSizeNat sz, a = ir.stackPtr + signExt16 off + UInt64.ofNat k
-  | _ => fun _ => False
-
 /-- Stores require disjointness only from `Active`, while non-store ops require disjointness from `D`. -/
 def stmtAccessSafe (Active D : UInt64 → Prop) (ir : IRState) (s : Stmt) : Prop :=
   if stmtIsStore s then stmtMemDisjointFromSpills Active ir s
   else stmtMemDisjointFromSpills D ir s
-
-/-- Post-statement dirty region after executing an ordinary statement `s`. -/
-def stmtNextDirty (D : UInt64 → Prop) (ir : IRState) (s : Stmt) : UInt64 → Prop :=
-  if stmtIsStore s then fun a => D a ∧ ¬ stmtCleared ir s a else D
 
 /-- Host calls tolerate differences inside `D`, may clear dirty bytes down to `D'`,
     and must leave `Active` unmodified. -/
@@ -1329,16 +1312,6 @@ theorem runsTo_runInsns (W : Array Insn) (ro : ByteArray) (L : List Insn) (s : M
     · simpa only [he] using hp.2.2
     · rw [he]
     · exact fun j hj => hs j (List.mem_cons_of_mem i hj)
-
-/-- Narrow a syscall's private-memory frame to the current spill region. -/
-theorem syscall_frame_narrow (P F : UInt64 → Prop)
-    (run : Mem → Option (UInt64 × Mem × Host)) (m n : Mem) (v : UInt64) (m' : Mem) (h : Host)
-    (hsub : ∀ a, F a → P a) (hf : SpillFrame P P run m n v m' h) :
-    SpillFrame (fun a => P a ∨ F a) F run m n v m' h := by
-  refine ⟨hf.1, ?_⟩
-  intro hi mem2 hm
-  obtain ⟨ha, hk⟩ := hf.2 hi mem2 hm
-  exact ⟨ha.mono (fun _ hp => Or.inl hp), fun a ha => hk a (hsub a ha)⟩
 
 /-- Execute the fetched top-level exit and expose its observed output. -/
 theorem preExit_halts (W : Array Insn) (ro : ByteArray) (x : Input) (D : UInt64 → Prop) (y : Output)

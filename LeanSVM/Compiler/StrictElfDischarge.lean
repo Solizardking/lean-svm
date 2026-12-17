@@ -39,7 +39,7 @@ theorem checkElfImage_of_replay {insns : Array Insn} {rodata elfBytes : ByteArra
 /-- Widening `privateRegion` with `abiObservationInput` preserves `RuntimeInputContract`. -/
 theorem runtimeInputContract_abiObservation {x : Input} {s : SvmState}
     (h : RuntimeInputContract x s) : RuntimeInputContract (abiObservationInput x) s :=
-  ⟨h.inputRep, h.ptrEq, h.serializedValid, h.stackGeometry, fun addr hPriv => by
+  ⟨h.inputRep, h.ptrEq, h.stackGeometry, fun addr hPriv => by
     rcases hPriv with hLo | hOld
     · have hGap : STACK_MEM_HI.toNat < ACC_MEM_LO.toNat := by decide
       omega

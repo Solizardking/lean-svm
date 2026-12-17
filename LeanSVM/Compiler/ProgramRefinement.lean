@@ -2172,6 +2172,23 @@ def stmtMemDisjointFromSpills (S : UInt64 → Prop) (irst : IRState) (s : Stmt) 
       rodataLoadVal irst.rodataBytes sz roOff n (irst.vregs idx)
   | _ => True
 
+/-- Whether `s` is an ordinary byte store whose written span clears dirty bytes. -/
+def stmtIsStore : Stmt → Bool
+  | .store .. | .storeImm .. | .storeStack .. | .storeStackImm .. => true
+  | _ => false
+
+/-- Byte addresses written identically by IR and machine on an ordinary store `s`. -/
+def stmtCleared (ir : IRState) : Stmt → UInt64 → Prop
+  | .store sz b off _ | .storeImm sz b off _ =>
+      fun a => ∃ k < memSizeNat sz, a = ir.vregs b + signExt16 off + UInt64.ofNat k
+  | .storeStack sz off _ | .storeStackImm sz off _ =>
+      fun a => ∃ k < memSizeNat sz, a = ir.stackPtr + signExt16 off + UInt64.ofNat k
+  | _ => fun _ => False
+
+/-- Post-statement dirty region after executing an ordinary statement `s`. -/
+def stmtNextDirty (D : UInt64 → Prop) (ir : IRState) (s : Stmt) : UInt64 → Prop :=
+  if stmtIsStore s then fun a => D a ∧ ¬ stmtCleared ir s a else D
+
 /-- **HEADLINE THEOREM (`evalIRStmt_refines_emitStmt_spill`)**:
     Upgrades `evalIRStmt_refines_emitStmt` to **FULL STACK-SPILL SUPPORT** (covering all 685 spills
     in `percolator.so`!): ANY straight-line `SbfIR` statement `s` with arbitrary register,

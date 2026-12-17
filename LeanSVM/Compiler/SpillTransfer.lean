@@ -446,8 +446,6 @@ structure SpillCallSummary where
   deriving Repr, BEq, Inhabited
 def rebaseSpillVal (delta : Int) : SpillVal → SpillVal
   | .stackPtr bl bh l h => .stackPtr (bl + delta) (bh + delta) (l + delta) (h + delta) | v => v
-def sanitizeReturnVal : SpillVal → SpillVal
-  | .stackPtr .. | .purePtrBox _ => .unknown | v => v
 /-- Rebase caller-stack pointers returned from a callee frame (`retDelta = calleeSp - callerSp`). -/
 def rebaseReturnVal (retDelta : Int) : SpillVal → SpillVal
   | .stackPtr bl bh l h =>
@@ -548,27 +546,24 @@ theorem writtenInsert_sound {D : UInt64 → Prop} {sp : UInt64} {iv : Int × Int
 theorem spillWrittenModels_mono {D D' : UInt64 → Prop} {sp : UInt64} {w : List (Int × Int)}
     (hSub : ∀ a, D' a → D a) (hMod : SpillWrittenModels D sp w) : SpillWrittenModels D' sp w :=
   fun iv hMem a hLo hHi hD => hMod iv hMem a hLo hHi (hSub a hD)
-/-- Byte addresses cleared from dirty set `D` by storing `s`. -/
-def stmtStoreSpan (ir : IRState) : Stmt → UInt64 → Prop
-  | .store sz b o _ | .storeImm sz b o _ =>
-      fun a => ∃ k < rodataStride sz, a = ir.vregs b + signExt16 o + UInt64.ofNat k
-  | .storeStack sz o _ | .storeStackImm sz o _ =>
-      fun a => ∃ k < rodataStride sz, a = ir.stackPtr + signExt16 o + UInt64.ofNat k
-  | _ => fun _ => False
 private theorem storeSpan_writtenInsert {D : UInt64 → Prop} {spLo spHi sp frameLo : Int}
     {addr : UInt64} {sz : MemSize} {v : SpillVal} {ir : IRState} {w : List (Int × Int)}
     (_hLo : spLo ≤ sp) (_hHi : sp ≤ spHi) (hSp : (ir.stackPtr.toNat : Int) = sp)
     (hMod : v.Models sp frameLo addr)
     (hW : SpillWrittenModels D ir.stackPtr w) :
     SpillWrittenModels
-      (fun a => D a ∧ ¬ (∃ k < rodataStride sz, a = addr + UInt64.ofNat k))
+      (fun a => D a ∧ ¬ (∃ k < ProgramRefinement.memSizeNat sz, a = addr + UInt64.ofNat k))
       ir.stackPtr
       (match spillAddr v with
        | .stackPtr _ _ l h =>
          let n : Int := (rodataStride sz : Int)
          if l == h && 0 < n && 0 ≤ spLo + l && spHi + l + n ≤ 2 ^ 64 then writtenInsert (l, l + n) w else w
        | _ => w) := by
-  have hSub : ∀ a, (D a ∧ ¬ (∃ k < rodataStride sz, a = addr + UInt64.ofNat k)) → D a := fun _ => And.left
+  have hSz : ProgramRefinement.memSizeNat sz = rodataStride sz := by
+    cases sz
+    all_goals rfl
+  have hSub : ∀ a, (D a ∧ ¬ (∃ k < ProgramRefinement.memSizeNat sz, a = addr + UInt64.ofNat k)) → D a :=
+    fun _ => And.left
   split
   · rename_i bl bh l h hEq
     dsimp only
@@ -580,7 +575,7 @@ private theorem storeSpan_writtenInsert {D : UInt64 → Prop} {spLo spHi sp fram
       rw [hEq] at hMod
       apply writtenInsert_sound _ (spillWrittenModels_mono hSub hW)
       intro a hALo hAHi hPair
-      have hK : (a.toNat - (addr.toNat : Int)).toNat < rodataStride sz := by omega
+      have hK : (a.toNat - (addr.toNat : Int)).toNat < ProgramRefinement.memSizeNat sz := by omega
       apply hPair.2 ⟨_, hK, UInt64.toNat_inj.mp ?_⟩
       rw [UInt64.toNat_add, UInt64.toNat_ofNat',
         Nat.mod_eq_of_lt (show _ < 2 ^ 64 by omega),
@@ -593,7 +588,7 @@ theorem writtenAfterStmt_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int
     (env : SpillEnv) (w : List (Int × Int)) (s : Stmt) (ir ir' : IRState)
     (hLo : spLo ≤ sp) (hHi : sp ≤ spHi) (hEnv : SpillEnvModels sp frameLo env ir)
     (hW : SpillWrittenModels D ir.stackPtr w) (hEval : evalIRStmt s ir = some ir') :
-    SpillWrittenModels (fun a => D a ∧ ¬ stmtStoreSpan ir s a) ir'.stackPtr
+    SpillWrittenModels (ProgramRefinement.stmtNextDirty D ir s) ir'.stackPtr
       (writtenAfterStmt spLo spHi frameLo sa env w s) := by
   have hSp := evalIRStmt_sp_local s ir ir' hEval
   rw [hSp]
@@ -604,7 +599,7 @@ theorem writtenAfterStmt_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int
   | storeStack sz o _ | storeStackImm sz o _ =>
     exact storeSpan_writtenInsert hLo hHi hEnv.1
       (spillFrameSlotRange_sound sp spLo spHi frameLo sa o ir hLo hHi hEnv.1) hW
-  | _ => exact spillWrittenModels_mono (fun a ha => ha.1) hW
+  | _ => exact hW
 where
   evalIRStmt_sp_local (st : Stmt) (s0 s1 : IRState) (h : evalIRStmt st s0 = some s1) :
       s1.stackPtr = s0.stackPtr := by

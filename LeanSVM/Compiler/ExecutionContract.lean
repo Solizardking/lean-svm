@@ -43,7 +43,6 @@ theorem solanaSyscallSem_unsupported_none (sym : String)
 structure RuntimeInputContract (x : Input) (s : SvmState) : Prop where
   inputRep : InputRep x s
   ptrEq : x.ptr = ACC_MEM_LO
-  serializedValid : ∃ specs ixLen, ValidSerializedInput s x.ptr specs ixLen
   stackGeometry :
     0 < s.stackSp.toNat ∧ s.stackSp.toNat ≤ STACK_MEM_HI.toNat ∧ s.stackSp.toNat % 8 = 0
   observableAccounts : ∀ addr : UInt64, x.privateRegion addr → addr.toNat < ACC_MEM_LO.toNat
@@ -57,6 +56,12 @@ structure RuntimeInputContract (x : Input) (s : SvmState) : Prop where
       ∀ (k : Nat) (hk : k < specs.length), (specs[k]'hk).isDup = false →
         (x.hostState.callerSlotOrigDataLens (accPtr x.ptr specs k)).getD (specs[k]'hk).dataLen =
           (specs[k]'hk).dataLen
+
+/-- Every input satisfying `RuntimeInputContract` has a valid serialized input layout. -/
+theorem RuntimeInputContract.serializedValid {x : Input} {s : SvmState}
+    (h : RuntimeInputContract x s) : ∃ specs ixLen, ValidSerializedInput s x.ptr specs ixLen :=
+  let ⟨specs, ixLen, hv, _⟩ := h.callerOrigLensValid
+  ⟨specs, ixLen, hv⟩
 
 /-- Every input satisfying `RuntimeInputContract` has an 8-byte aligned input pointer. -/
 theorem RuntimeInputContract.ptr_aligned {x : Input} {s : SvmState}
@@ -193,7 +198,6 @@ theorem RuntimeInputContract.of_serializeTxWithCpiSp
   refine
     { inputRep := InputRep.ofSvmState ACC_MEM_LO s rodataBase privateRegion
       ptrEq := rfl
-      serializedValid := ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size, hv⟩
       stackGeometry := hSp
       observableAccounts := hPriv
       cleanReturnData := ⟨rfl, rfl, rfl⟩
@@ -221,7 +225,6 @@ theorem RuntimeInputContract.of_serializeTx
   refine
     { inputRep := InputRep.ofSvmState ACC_MEM_LO s rodataBase privateRegion
       ptrEq := rfl
-      serializedValid := ⟨txAccSpecs c metas signers, UInt64.ofNat ix.size, hv⟩
       stackGeometry := ?_
       observableAccounts := hPriv
       cleanReturnData := ⟨rfl, rfl, rfl⟩
@@ -241,14 +244,11 @@ theorem RuntimeInputContract.with_cpiReturnDataHandler {x : Input} {s : SvmState
     let x' := { x with hostState := s'.toMeta }
     RuntimeInputContract x' s' := by
   intro s' x'
-  obtain ⟨specs, ixLen, hv⟩ := h.serializedValid
   obtain ⟨specsO, ixLenO, hvO, hOrigO⟩ := h.callerOrigLensValid
-  have hv' := validSerializedInput_of_mem_eq (s1 := s) (s2 := s') rfl hv
   have hvO' := validSerializedInput_of_mem_eq (s1 := s) (s2 := s') rfl hvO
   refine
     { inputRep := ⟨h.inputRep.1, h.inputRep.2.1, rfl⟩
       ptrEq := h.ptrEq
-      serializedValid := ⟨specs, ixLen, hv'⟩
       stackGeometry := h.stackGeometry
       observableAccounts := h.observableAccounts
       cleanReturnData := h.cleanReturnData

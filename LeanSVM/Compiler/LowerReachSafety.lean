@@ -26,24 +26,28 @@ def inFrameSlot (sp : Ptr) (allocBytes : Nat) (a : Ptr) : Prop :=
 /-- Coarse frame-slot stack region covering all frame slots up to `cert.maxDepth`. -/
 def frameSlotRegion (cert : FrameLayoutCert) (x : Input) (a : Ptr) : Prop :=
   ∃ d ≤ cert.maxDepth, inFrameSlot (x.initStackSp + UInt64.ofNat (4096 * d)) cert.maxFrameBytes a
+theorem sp_negOff_toNat {sp : Ptr} {off : Int16} {bound : Nat}
+    (hLo : STACK_MEM_LO.toNat + bound ≤ sp.toNat) (hB : bound ≤ 4096)
+    (hoLo : -(bound : Int) ≤ off.toInt) (hoHi : off.toInt ≤ -8) :
+    (sp + signExt16 off).toNat = sp.toNat - (-off.toInt).toNat := by
+  have hSE : (signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
+    rw [signExt16_ofInt]
+    change (off.toInt % (2 ^ 64 : Int)).toNat % 2 ^ 64 = 2 ^ 64 - (-off.toInt).toNat
+    rw [show off.toInt % (2 ^ 64 : Int) = off.toInt + (2 ^ 64 : Int) from by
+      rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]]
+    omega
+  let d := (-off.toInt).toNat
+  have : sp.toNat < 2 ^ 64 := sp.toNat_lt
+  rw [UInt64.toNat_add, hSE]
+  change (sp.toNat + (2 ^ 64 - d)) % 2 ^ 64 = sp.toNat - d
+  rw [show sp.toNat + (2 ^ 64 - d) = (sp.toNat - d) + 2 ^ 64 from by omega, Nat.add_mod_right,
+    Nat.mod_eq_of_lt (by omega)]
 private theorem sp_negOff_byte_toNat {sp : Ptr} {off : Int16} {k bound : Nat}
     (hLo : STACK_MEM_LO.toNat + bound ≤ sp.toNat) (hB : bound ≤ 4096)
     (hoLo : -(bound : Int) ≤ off.toInt) (hoHi : off.toInt ≤ -8) (hk : k < 8) :
     (sp + signExt16 off + UInt64.ofNat k).toNat = sp.toNat - (-off.toInt).toNat + k := by
-  have hSE : (signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
-    rw [signExt16_ofInt]
-    change (off.toInt % (2 ^ 64 : Int)).toNat % 2 ^ 64 = 2 ^ 64 - (-off.toInt).toNat
-    have hE : off.toInt % (2 ^ 64 : Int) = off.toInt + (2 ^ 64 : Int) := by
-      rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]
-    rw [hE]
-    omega
-  let d := (-off.toInt).toNat
+  have hMid := sp_negOff_toNat hLo hB hoLo hoHi
   have hSpLt : sp.toNat < 2 ^ 64 := sp.toNat_lt
-  have hMid : (sp + signExt16 off).toNat = sp.toNat - d := by
-    rw [UInt64.toNat_add, hSE]
-    change (sp.toNat + (2 ^ 64 - d)) % 2 ^ 64 = sp.toNat - d
-    have hEq : sp.toNat + (2 ^ 64 - d) = (sp.toNat - d) + 2 ^ 64 := by omega
-    rw [hEq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
   have hkMod : k % 2 ^ 64 = k := Nat.mod_eq_of_lt (by omega)
   rw [UInt64.toNat_add, hMid, UInt64.toNat_ofNat', hkMod]
   exact Nat.mod_eq_of_lt (by omega)
@@ -67,23 +71,6 @@ private theorem frame_sp_toNat {x : Input} {cert : FrameLayoutCert} {d : Nat}
   have hmMod : (4096 * d) % 2 ^ 64 = 4096 * d := Nat.mod_eq_of_lt (by omega)
   rw [UInt64.toNat_add, UInt64.toNat_ofNat', hmMod]
   exact Nat.mod_eq_of_lt (by omega)
-
-theorem sp_negOff_toNat {sp : Ptr} {off : Int16} {bound : Nat}
-    (hLo : STACK_MEM_LO.toNat + bound ≤ sp.toNat) (hB : bound ≤ 4096)
-    (hoLo : -(bound : Int) ≤ off.toInt) (hoHi : off.toInt ≤ -8) :
-    (sp + signExt16 off).toNat = sp.toNat - (-off.toInt).toNat := by
-  have hSE : (signExt16 off).toNat = 2 ^ 64 - (-off.toInt).toNat := by
-    rw [signExt16_ofInt]
-    change (off.toInt % (2 ^ 64 : Int)).toNat % 2 ^ 64 = 2 ^ 64 - (-off.toInt).toNat
-    rw [show off.toInt % (2 ^ 64 : Int) = off.toInt + (2 ^ 64 : Int) from by
-      rw [← Int.add_emod_right, Int.emod_eq_of_lt (by omega) (by omega)]]
-    omega
-  let d := (-off.toInt).toNat
-  have : sp.toNat < 2 ^ 64 := sp.toNat_lt
-  rw [UInt64.toNat_add, hSE]
-  change (sp.toNat + (2 ^ 64 - d)) % 2 ^ 64 = sp.toNat - d
-  rw [show sp.toNat + (2 ^ 64 - d) = (sp.toNat - d) + 2 ^ 64 from by omega, Nat.add_mod_right,
-    Nat.mod_eq_of_lt (by omega)]
 /-- Any byte in `[sp - allocBytes, sp)` belongs to `inFrameSlot sp allocBytes`. -/
 theorem inFrameSlot_bounds {sp : Ptr} {allocBytes : Nat} {a : Ptr}
     (hLo : STACK_MEM_LO.toNat + allocBytes ≤ sp.toNat) (hMax : allocBytes ≤ 4096)

@@ -218,12 +218,8 @@ end AcctBindLemmas
 section Tactics
 open Lean Elab Tactic Meta
 open LeanSVM.Verify.MetaTacticCore
-private partial def stripMetaLets : Expr → Expr
-  | .mdata _ b => stripMetaLets b
-  | .letE _ _ v b _ => stripMetaLets (b.instantiate1 v)
-  | e => e
 private partial def isConjOf (p : Expr → Bool) (e : Expr) : Bool :=
-  let e := stripMetaLets e
+  let e := headZeta e
   if e.isAppOfArity ``And 2 then isConjOf p e.appFn!.appArg! && isConjOf p e.appArg! else p e
 private def eqRed (a b : Expr) : MetaM Bool :=
   if a == b then pure true else withTransparency .reducible (isDefEq a b)
@@ -275,7 +271,7 @@ private def tryApplyEdge? (nm : Name) (hPf hTy expectedTy : Expr) : MetaM (Optio
     if used then
       for g in gs do
         if ok && !(← g.isAssigned) then
-          let closed ← tryRefl g <||> tryAssumption g <||> tryDecide g <||> tryOmega g <||>
+          let closed ← tryBasicClose g <||>
             tryCommit do
               let [h] ← applyConstR g ``bundle_hdr_spanValid | return false
               tryAssumption h
@@ -383,8 +379,15 @@ private partial def solveConj (leaf : Expr → TacticM Bool) : TacticM Bool := d
     let ok ← withMainContext do
       let tgt := (← instantiateMVars (← getMainTarget)).consumeMData
       if tgt.isLet then
-        replaceMainGoal [← zetaTarget (← getMainGoal)]
-        return ← solveConj leaf
+        let g ← getMainGoal
+        match ← dsimpTargetOnly? g with
+        | none =>
+          replaceMainGoal []
+          return true
+        | some g' =>
+          if g' == g then return false
+          replaceMainGoal [g']
+          return ← solveConj leaf
       if tgt.isAppOfArity ``And 2 then
         replaceMainGoal (← applyConstR (← getMainGoal) ``And.intro)
         return ← solveConj leaf
@@ -597,6 +600,11 @@ example (s0 s1 : SvmState) (p len : UInt64) (hv : SpanValid p 88)
     svm_hdr_frame
   · guard_target = a = b
     exact hStr
+example (b : TxSlotBundle c metas signers ix progId k) (i : Fin k) (hnd : b.nonDup i = true)
+    (s1 : SvmState) (d : List Nat) (h1 : MemStackOr b.sPre s1 (b.inDirtyDataSlots d)) :
+    let pair := ((fun p => p) (b.slotPtr i.val), b.slotPtr i.val)
+    HdrEq b.sPre s1 pair.1 ∧ accOwner s1 pair.2 = accOwner b.sPre pair.2 := by
+  svm_hdr_frame
 end SelfTest
 end LeanSVM.Verify.AccountHeaderTactic
 open Lean Elab Command in

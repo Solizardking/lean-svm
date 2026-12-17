@@ -1,8 +1,9 @@
 /-
   LeanSVM.Verify.MetaTacticCore
   Shared `MetaM` tactic primitives (`tryRefl`, `tryAssumption`, `tryReflOrAssumption`,
-  `applyConstR`, `tryApplyConstR`, `tryConstructor`, `tryOmega`, `tryDecide`, `simpOnlyCtx`,
-  `simpOnlyAll?`, `zetaTarget`) replacing hot-loop `evalTactic` elaboration across `Verify/`.
+  `tryBasicClose`, `applyConstR`, `tryApplyConst`, `tryOmega`, `tryDecide`, `simpOnlyCtx`,
+  `simpOnlyAll?`, `dsimpTargetOnly?`, `headZeta`, `zetaTarget`) replacing hot-loop `evalTactic`
+  elaboration across `Verify/`.
 -/
 import Lean
 
@@ -39,17 +40,9 @@ def tryReflOrAssumption (g : MVarId) : MetaM Bool :=
 def applyConstR (g : MVarId) (lem : Name) : MetaM (List MVarId) :=
   withReducible (g.applyConst lem)
 
-/-- Try `applyConstR g lem`, returning `none` and rolling back on failure. -/
-def tryApplyConstR (g : MVarId) (lem : Name) : MetaM (Option (List MVarId)) :=
-  observing? (applyConstR g lem)
-
 /-- Try `g.applyConst lem` at default transparency, returning `none` and rolling back on failure. -/
 def tryApplyConst (g : MVarId) (lem : Name) : MetaM (Option (List MVarId)) :=
   observing? (g.applyConst lem)
-
-/-- Try `g.constructor`, returning `none` and rolling back on failure. -/
-def tryConstructor (g : MVarId) : MetaM (Option (List MVarId)) :=
-  observing? g.constructor
 
 /-- `MetaM`-native `omega` over all local hypotheses of `g` (no syntax quotation or elaboration). -/
 def omegaGoal (g : MVarId) : MetaM Unit := do
@@ -78,6 +71,10 @@ def tryDecide (g : MVarId) : MetaM Bool := tryCommit <| g.withContext do
   g.assign (mkApp3 (mkConst ``of_decide_eq_true) ty dec.appArg! (mkExpectedPropHint reflBoolTrue eq))
   return true
 
+/-- Try closing `g` by `rfl`, `assumption`, `decide`, or `omega`, rolling back on failure. -/
+def tryBasicClose (g : MVarId) : MetaM Bool :=
+  tryRefl g <||> tryAssumption g <||> tryDecide g <||> tryOmega g
+
 /-- `Simp.Context` of a non-failing `simp only [names]`: theorems rewrite, other constants unfold. -/
 def simpOnlyCtx (names : Array Name) (zetaDelta : Bool := false) : MetaM Simp.Context := do
   let mut thms : SimpTheorems := {}
@@ -90,6 +87,14 @@ def simpOnlyAll? (g : MVarId) (names : Array Name) (zetaDelta : Bool := false) :
     MetaM (Option MVarId) := do
   let (res, _) ← simpGoal g (← simpOnlyCtx names zetaDelta) (fvarIdsToSimp := ← g.getNondepPropHyps)
   return res.map (·.2)
+
+/-- Pure-`MetaM` `dsimp only` on the target of `g` (`zeta`/`beta`/`proj`/`iota` enabled,
+    empty `SimpTheorems`, returns `none` when `dsimpGoal` closes `g`). -/
+def dsimpTargetOnly? (g : MVarId) : MetaM (Option MVarId) := do
+  let ctx ← Simp.mkContext
+    { zeta := true, beta := true, proj := true, iota := true, failIfUnchanged := false }
+    #[] (← getSimpCongrTheorems)
+  return (← dsimpGoal g ctx).1
 
 /-- `e` without metadata and with its leading `let`s zeta-reduced. -/
 def headZeta (e : Expr) : Expr := Id.run do

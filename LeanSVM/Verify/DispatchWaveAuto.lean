@@ -208,14 +208,20 @@ private def closeFieldUnchanged (g : MVarId) : MetaM (Option MVarId) := do
     let ty ← g.withContext (instantiateMVars d.type)
     if !(ty.isAppOf ``TxPreserves || ty.isAppOf ``FieldFrameAcrossOps) then continue
     let ok ← tryCommit <| g.withContext do
-      let gH :: gRefl :: rest ← applyConstR g ``TxPreserves.exec | return false
-      unless ← withReducible (isDefEq (← gH.getType) ty) do return false
-      gH.assign d.toExpr
+      let exec ← mkConstWithFreshMVarLevels ``TxPreserves.exec
+      let (mvs, bis, _) ← forallMetaTelescope (← inferType exec)
+      let some hIdx := bis.findIdx? (·.isExplicit) | return false
+      unless ← withReducible (isDefEq (← inferType mvs[hIdx]!) ty) do return false
+      mvs[hIdx]!.mvarId!.assign d.toExpr
+      let spec := mkAppN exec (mvs.extract 0 (hIdx + 1))
+      let gRefl :: rest ← withReducible (g.apply spec) | return false
       let (_, gRefl') ← gRefl.intros
       unless (← applyConstR gRefl' ``FieldUnchanged.refl).isEmpty do return false
-      rest.allM fun sg => do
+      let allClosed ← rest.allM fun sg => do
         if ← sg.isAssigned then return true
         withReducible (tryAssumption sg)
+      unless allClosed do return false
+      (mvs.extract 0 (hIdx + 1)).allM (·.mvarId!.isAssigned)
     if ok then return none
   for mustClose in [true, false] do
     for d in lctx do
@@ -446,6 +452,11 @@ example {val : ChainAcct → Nat} (hB : AgaveTxBounds c metas signers ix) (hPol 
   have hLift := multiAccountCommitLift (val := val) hk fr
   simp [dirtyKeysOfMetas, h0, sumListMap] at hLift
   exact ⟨by svm_field_unchanged, by svm_field_unchanged, by svm_field_unchanged, hLift hm⟩
+example (hB : AgaveTxBounds c metas [] ix) (hPol : CpiPolicyAgave progId hCpi)
+    (hOp : ixOpcode ix ∉ [(3 : UInt8)]) :
+    FieldUnchanged k ⟨0, 8⟩ c (executeChainTxnWithCpi c progId mockProg metas [] ix hCpi) := by
+  have hFF := mock_fieldFrame progId k
+  svm_field_unchanged
 end SelfTest
 end LeanSVM.Verify.DispatchWaveAuto
 #eval show Lean.Elab.Command.CommandElabM Unit from Lean.Elab.Command.liftTermElabM do

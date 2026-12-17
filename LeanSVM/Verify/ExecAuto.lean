@@ -489,7 +489,7 @@ private def dischargeSideConditions (gs : List MVarId) : MetaM (List MVarId) := 
   let mut rem : Array MVarId := #[]
   for g in gs do
     if ← g.isAssigned then continue
-    let closed ← tryRefl g <||> tryAssumption g <||> tryDecide g <||> tryOmega g <||>
+    let closed ← tryBasicClose g <||>
       tryCommit do
         let (res, _) ← simpTarget g simpCtx
         match res with

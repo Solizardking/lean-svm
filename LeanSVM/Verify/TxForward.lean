@@ -1552,18 +1552,21 @@ private partial def finish (cert : Expr) : TacticM Unit := withMainContext do
     finish cert
     setGoals [post.mvarId!]
     tryPost post.mvarId!
-  else if ty.isAppOf ``Exists then
+  else if ty.isAppOfArity ``Exists 2 then
     let witness ← lambdaTelescope ty.appArg! fun xs body => do
       let execution ← RuleRegistry.conclusion body
-      let w := xs[0]!
-      if let some (_, _, ok) := execution.eq? then
-        if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 2 == w then return t
-        if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 1 == w then return r
-      if ← isDefEq (ty.getArg! 0) (mkConst ``SvmState) then return t
+      if let some w := xs[0]? then
+        if let some (_, _, ok) := execution.eq? then
+          if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 2 == w then return t
+          if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 1 == w then return r
+      if ← withoutModifyingState (isDefEq (ty.getArg! 0) (mkConst ``SvmState)) then return t
       return r
+    let binderTy := ty.getArg! 0
+    unless ← tryCommit (isDefEq (← inferType witness) binderTy) do
+      throwError "forward execution existential witness type mismatch"
     let sub ← mkFreshExprSyntheticOpaqueMVar (ty.appArg!.beta #[witness])
     let lvls := ty.getAppFn.constLevels!
-    g.assign (mkAppN (mkConst ``Exists.intro lvls) #[ty.getArg! 0, ty.appArg!, witness, sub])
+    g.assign (mkAppN (mkConst ``Exists.intro lvls) #[binderTy, ty.appArg!, witness, sub])
     replaceMainGoal [sub.mvarId!]
     finish cert
   else if ty.isAppOf ``And then
@@ -2087,6 +2090,10 @@ private theorem failGuard (s : SvmState) :
   intro impossible
   obtain ⟨⟨⟩, t, run, _⟩ := impossible
   exact Bool.noConfusion ((require_ok_iff ..).mp run).1
+
+example (s : SvmState) :
+    ∃ _ : Unit, (pure true : SolanaM Bool) s = .ok true s := by
+  first | svm_fwd | exact ⟨(), rfl⟩
 
 private theorem failWithoutCoverage {c : Chain}
     (b : TxSlotBundle c metas signers opcode programId metas.length) :

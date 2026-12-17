@@ -479,8 +479,8 @@ Provides `CallerHeaderByte` (deliberately excluding mutable data/lamports/owner)
 **C42. PDA-signed SPL transfers on `LocalTxSetup` (`ConstructivePdaTransferAuto`; exported by `LeanSVM.Verify`).**
 `pdaTransferInputs` + `pdaTransfer_ok` run the signed CPI. After a plain step, re-supply `StackRoom s 449` there.
 
-**C43. Per-opcode contracts (`OpContractAuto`; exported by `LeanSVM.Verify`).**
-Instantiate `OpContract` (add `OpContractFwd.complete` only for forward opcodes), then lift a family `∀ op, OpContract ..` over `Star (TxStep ..)` with `OpContract.dispatch_inv` / `dispatch_frame` / `refines_stutter`. A linked callee needs one `LinkedCpiSpec.sim` per caller/callee pair before `linkedCpi_compose`.
+**C43. Per-opcode contracts, multi-program traces & CPI framing (`OpContractAuto`, `TxCpiFrameAuto`, `TxCpiWallAuto`, `MetaTacticCore`; exported by `LeanSVM.Verify`).**
+Instantiate `OpContract` (add `OpContractFwd.complete` for forward ops) and lift via `OpContract.dispatch_inv` / `dispatch_frame` / `refines_star` / `refines_stutter`, or across indexed programs (`MultiProgTxStep`) via `MultiProgSim` + `multiProg_refines_star` / `multiProg_preserves_inv`. Linked callees compose via `LinkedCpiSpec` / `LinkedCpiSpecFwd` and `composeLinkedStep` → `ComposedLinkedTxStep`; `TxCpiFrameAuto` (`ActFrame`, `TxInv`) and `TxCpiWallAuto` (`cpi_wall_direct`, `CpiSlotCallReady`) frame CPI calls, while `MetaTacticCore` provides shared `MetaM` tactic primitives (`tryBasicClose`, `omegaGoal`, `tryDecide`, `simpOnlyAll?`).
 
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 

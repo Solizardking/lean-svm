@@ -450,7 +450,7 @@ private theorem ordinary_statements (p : Program) (hs : List FuncCert) (x : Inpu
     (_hx : x.privateRegion = fun _ => False) (fuel : Nat) (fc : FuncCert) (depth : Nat)
     (S : ProgramEndToEnd.Saved)
     (hActEmpty : ∀ (ir0 : IRState) a, ¬ ProgramEndToEnd.ActiveAndSaved fc ir0.stackPtr S a)
-    (safe : Func → FuncCert → (UInt64 → Prop) → IRState → Host → Prop)
+    (safe : Func → FuncCert → (UInt64 → Prop) → (UInt64 → Prop) → IRState → Host → Prop)
     (cont : (UInt64 → Prop) → IRState → Host → Prop) (ss : List Stmt)
     (h : ss.all ordinary = true) (D : UInt64 → Prop) (ir : IRState) (env : Host)
     (hCont : ∀ D' ir' env',
@@ -480,9 +480,7 @@ private theorem ordinary_statements (p : Program) (hs : List FuncCert) (x : Inpu
         · have ha' : D a ∧ ¬ stmtCleared ir s a := by
             simpa only [stmtNextDirty, hSt, ↓reduceIte] using ha
           exact hD a ha'.1
-        · have ha' : D a := by
-            simpa only [stmtNextDirty, Bool.eq_false_iff.mpr hSt, Bool.false_eq_true, ↓reduceIte] using ha
-          exact hD a ha'
+        · exact hD a (stmtNextDirty_sub D ir s ha)
 
 private theorem empty_active (ec : FuncCert) (hb : fcBase ec = 0) (ht : fcTotal ec = 0)
     (sp : UInt64) (a : Ptr) (ha : ProgramEndToEnd.ActiveAndSaved ec sp [] a) : False := by
@@ -516,7 +514,7 @@ private theorem ordinary_admissible (p : Program) (ec : FuncCert) (hs : List Fun
   refine ⟨hm, ?_⟩
   have blocks (fuel : Nat) (D : UInt64 → Prop) (hD : ∀ a, D a → False)
       (bid : BlockId) (ir : IRState) (env : Host) (hptr : ir.stackPtr = x.initStackSp) :
-      BlocksAdmissible p hs x fuel p.entry ec 0 [] D bid ir env := by
+      BlocksAdmissible p hs x fuel p.entry ec 0 [] x.privateRegion D bid ir env := by
     induction fuel generalizing D bid ir env with
     | zero => trivial
     | succ fuel ih =>
@@ -533,7 +531,8 @@ private theorem ordinary_admissible (p : Program) (ec : FuncCert) (hs : List Fun
         have hplain := ho b hmem
         apply ordinary_statements p hs x hx fuel _ 0 _ (fun ir0 => empty_active ec hb ht ir0.stackPtr)
           _ _ _ hplain D ir env _ hD
-        intro D' ir' env' he hD' tgt args _ tb _ _
+        intro D' ir' env' he hD'
+        refine ⟨fun _ _ a ha => False.elim (hD' a ha), fun tgt args _ tb _ _ => ?_⟩
         apply ih D' hD'
         simpa only [LowerProofs.bindBlockParams, bindParallelVals_stackPtr] using
           (ordinary_eval_sp p fuel _ hplain ir ir' env env' he).trans hptr

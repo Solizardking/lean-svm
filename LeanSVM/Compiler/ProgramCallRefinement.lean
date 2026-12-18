@@ -800,7 +800,7 @@ def LocalCallSim (p : Program) (fc : FuncCert) (liveAfter : List VReg) (d? : Opt
     (tgt : String) (args : Array VReg) : Prop :=
   (∃ hf, findHelper? p.helpers.toList tgt = some hf ∧ args.size = hf.params.size) ∧
   args.size ≤ 5 ∧
-  ∀ (insns : Array SBPF.Insn) (ms : MachineState) (outer calleeSpills : UInt64 → Prop)
+  ∀ (insns : Array SBPF.Insn) (ms : MachineState) (outer postOuter : UInt64 → Prop)
     (irst : IRState) (hf : Func) (rv : UInt64) (mem' : UInt64 → UInt8) (env' : Host)
     (fuel tpc : Nat),
     ms.status = .running →
@@ -825,7 +825,7 @@ def LocalCallSim (p : Program) (fc : FuncCert) (liveAfter : List VReg) (d? : Opt
       (machineRun insns p.rodata n ms1).regs Reg.r0 = rv →
       (machineRun insns p.rodata n ms1).host = env' →
       (machineRun insns p.rodata n ms1).rodataBase = ms.rodataBase →
-      MemAgreeOutside (fun a => (outer a ∨ calleeSpills a) ∨
+      MemAgreeOutside (fun a => postOuter a ∨
         inFrameSpill irst.stackPtr (callBase fc) (callTotal fc) a) mem'
         (machineRun insns p.rodata n ms1).mem →
       (∀ a, inFrameSpill irst.stackPtr (callBase fc) (callTotal fc) a →
@@ -833,7 +833,7 @@ def LocalCallSim (p : Program) (fc : FuncCert) (liveAfter : List VReg) (d? : Opt
       let ms3 := runInsns insns (stepAt insns (machineRun insns p.rodata n ms1) .exit)
         (retStore fc.alloc d?)
       IRRefinesMachSpill fc.alloc (callBase fc) (callTotal fc)
-        (fun a => outer a ∨ calleeSpills a) liveAfter (retState irst d? rv mem') (toMach ms3) ∧
+        postOuter liveAfter (retState irst d? rv mem') (toMach ms3) ∧
       ms3.frames = ms.frames ∧ ms3.host = env' ∧ ms3.status = .running
 
 theorem localCallSim_of (p : Program) (fc : FuncCert) (liveAfter : List VReg) (d? : Option VReg)
@@ -845,7 +845,7 @@ theorem localCallSim_of (p : Program) (fc : FuncCert) (liveAfter : List VReg) (d
     (hDst : dstOkB fc.alloc (callBase fc) (callTotal fc) liveAfter d? = true) :
     LocalCallSim p fc liveAfter d? tgt args := by
   refine ⟨⟨hf0, hFind, hAr⟩, hLen, ?_⟩
-  intro insns ms outer calleeSpills irst hf rv mem' env' fuel tpc hRun hDepth hLab _ hRef _
+  intro insns ms outer postOuter irst hf rv mem' env' fuel tpc hRun hDepth hLab _ hRef _
   have hPh := argMoves_phase fc.alloc (callBase fc) (callTotal fc) outer
     (liveBeforeStmt (.call d? tgt args) liveAfter) args insns ms irst hRun hRef hLen
     (fun a ha => ⟨used_mem_liveBefore _ _ a ha, hArgsV a ha⟩)
@@ -908,7 +908,7 @@ theorem localCallSim_of (p : Program) (fc : FuncCert) (liveAfter : List VReg) (d
     refine ⟨?_, ?_, ?_, hSt3.2.2.2.1⟩
     · rw [hSt3.1]
       refine retStore_refines fc.alloc (callBase fc) (callTotal fc)
-        (fun a => outer a ∨ calleeSpills a) liveAfter d? irst (toMach ms) _ rv mem'
+        postOuter liveAfter d? irst (toMach ms) _ rv mem'
         ?_ ?_ hRef.sp_eq ?_ ?_ ?_ ?_ ?_ hLiveV hLiveC hDst'
       · rw [hExitEq]
         exact hMemC

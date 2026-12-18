@@ -2185,9 +2185,54 @@ def stmtCleared (ir : IRState) : Stmt → UInt64 → Prop
       fun a => ∃ k < memSizeNat sz, a = ir.stackPtr + signExt16 off + UInt64.ofNat k
   | _ => fun _ => False
 
-/-- Post-statement dirty region after executing an ordinary statement `s`. -/
+/-- Byte addresses unconditionally overwritten (independent of dirty memory) when syscall `sym` succeeds. -/
+def syscallCleared (ir : IRState) (sym : String) (args : Array VReg) (a : UInt64) : Prop :=
+  let c := evalCallArgs ir args
+  match sym with
+  | "sol_memset_" => ∃ j : Nat, j < c.2.2.1.toNat ∧ a = c.1 + j.toUInt64
+  | "sol_memcpy_" =>
+      (c.1.toNat + c.2.2.1.toNat ≤ c.2.1.toNat ∨ c.2.1.toNat + c.2.2.1.toNat ≤ c.1.toNat) ∧
+      c.1.toNat + c.2.2.1.toNat ≤ 2 ^ 64 ∧ c.1.toNat ≤ a.toNat ∧ a.toNat < c.1.toNat + c.2.2.1.toNat
+  | "sol_memcmp_" =>
+      c.2.2.2.1.toNat % 4 = 0 ∧ c.2.2.2.1.toNat ≤ a.toNat ∧ a.toNat < c.2.2.2.1.toNat + 4
+  | "sol_sha256" | "sol_keccak256" | "sol_blake3" =>
+      (c.2.2.1 == 0 || (c.2.1 != 0 && (c.1 == 0 || c.1.toNat % 8 != 0)) || c.2.1 > 20000) = false ∧
+      c.2.2.1.toNat ≤ a.toNat ∧ a.toNat < c.2.2.1.toNat + 32
+  | "sol_get_clock_sysvar" =>
+      c.1 ≠ 0 ∧ c.1.toNat < 0x400000000 ∧ c.1.toNat % 8 = 0 ∧
+      c.1.toNat ≤ a.toNat ∧ a.toNat < c.1.toNat + 40
+  | "sol_get_rent_sysvar" =>
+      c.1 ≠ 0 ∧ c.1.toNat < 0x400000000 ∧ c.1.toNat % 8 = 0 ∧
+      c.1.toNat ≤ a.toNat ∧ a.toNat < c.1.toNat + 24
+  | _ => False
+
+/-- Post-statement dirty region after executing a store or memory-writing syscall `s`. -/
 def stmtNextDirty (D : UInt64 → Prop) (ir : IRState) (s : Stmt) : UInt64 → Prop :=
-  if stmtIsStore s then fun a => D a ∧ ¬ stmtCleared ir s a else D
+  if stmtIsStore s then fun a => D a ∧ ¬ stmtCleared ir s a
+  else match s with
+  | .syscall _ sym args => fun a => D a ∧ ¬ syscallCleared ir sym args a
+  | _ => D
+
+theorem stmtNextDirty_sub (D : UInt64 → Prop) (ir : IRState) (s : Stmt) {a : UInt64}
+    (h : stmtNextDirty D ir s a) : D a := by
+  by_cases hSt : stmtIsStore s = true
+  · have h' : D a ∧ ¬ stmtCleared ir s a := by
+      simpa only [stmtNextDirty, hSt, ↓reduceIte] using h
+    exact h'.1
+  · simp only [stmtNextDirty, Bool.eq_false_iff.mpr hSt, Bool.false_eq_true, ↓reduceIte] at h
+    cases s with
+    | syscall _ _ _ => exact h.1
+    | _ => exact h
+
+theorem stmtNextDirty_mono {D1 D2 : UInt64 → Prop} (hSub : ∀ a, D1 a → D2 a) (ir : IRState) (s : Stmt)
+    {a : UInt64} (h : stmtNextDirty D1 ir s a) : stmtNextDirty D2 ir s a := by
+  by_cases hSt : stmtIsStore s = true
+  · simp only [stmtNextDirty, hSt, ↓reduceIte] at h ⊢
+    exact ⟨hSub a h.1, h.2⟩
+  · simp only [stmtNextDirty, Bool.eq_false_iff.mpr hSt, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    cases s with
+    | syscall _ _ _ => exact ⟨hSub a h.1, h.2⟩
+    | _ => exact hSub a h
 
 /-- **HEADLINE THEOREM (`evalIRStmt_refines_emitStmt_spill`)**:
     Upgrades `evalIRStmt_refines_emitStmt` to **FULL STACK-SPILL SUPPORT** (covering all 685 spills

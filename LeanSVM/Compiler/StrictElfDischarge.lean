@@ -445,7 +445,7 @@ def witnessFullCert : FullReplayCertificate :=
     frameCert := { maxDepth := 0, maxFrameBytes := 64, entryRank := 0, helperRanks := [] },
     hFrameLayout := by decide, hCertFrames := by decide,
     spillCert := ⟨0x200000000,
-      ⟨[(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .const 0, []⟩, []⟩, []⟩,
+      ⟨[(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .const 0, [], []⟩, []⟩, []⟩,
     hSpillProgFrame := by decide,
     entryParam := 0, hSpillEntryParams := rfl, hSpillEntryEnv := rfl,
     syscallPreservesRodata := fun _ _ _ _ _ => noSyscalls_preservesRodata (by decide),
@@ -1282,7 +1282,7 @@ def evilMatcherFuncCert : FuncCert :=
                totalStackBytes := 24, spillCount := 1, usesScratch := false } }
 def evilMatcherSpillCert : SpillProgCert :=
   ⟨0x200000000,
-    ⟨[(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .unknown, []⟩, []⟩, []⟩
+    ⟨[(0, ⟨[(0, .inputPtr 0 0)]⟩)], ⟨#[0], ⟨[(0, .inputPtr 0 0)]⟩, .unknown, [], []⟩, []⟩, []⟩
 
 theorem evilMatcher_rejected_legacy :
     checkSpillProg { evilMatcherSpillCert with frameLo := 0x300000000 } evilMatcherProg = false := by

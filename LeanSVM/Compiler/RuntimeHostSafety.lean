@@ -42,8 +42,11 @@ abbrev HostSafe (p : Program) (ec : FuncCert) (hs : List FuncCert) (x : Input) :
     ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env →
     (∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → D a) →
     (∀ a, D a → x.privateRegion a) →
+    (∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a →
+      stmtNextDirty D ir (.syscall dst sym args) a) ∧
     ∀ mem rv mem' env', MemAgreeOutside D ir.mem mem →
-      SpillFrame D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved)
+      SpillFrame (stmtNextDirty D ir (.syscall dst sym args))
+        (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved)
         (fun m => solanaSyscallSem.call sym (evalCallArgs ir args) m env) ir.mem mem rv mem' env'
 /-! ### 2. Syscall `SpillFrame` Theorems -/
 theorem clock_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
@@ -814,53 +817,465 @@ private theorem hashArgs_mono {S F priv : Ptr → Prop} {a : Args} {env : Host} 
     SlicesVisible S (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
       a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 F :=
   ⟨slicesVisible_mono hSub (hs hv).1, (hs hv).2.1, bufSep_mono hF (hs hv).2.2⟩
+private theorem spillFrame_clear_of {S C F : Ptr → Prop}
+    {op : Memory → Option (UInt64 × Memory × Host)} {irMem machMem : Memory}
+    {rv : UInt64} {mem' : Memory} {env' : Host}
+    (hSF : SpillFrame S F op irMem machMem rv mem' env')
+    (hClear : ∀ mem2, op irMem = some (rv, mem', env') → op machMem = some (rv, mem2, env') →
+      ∀ addr, C addr → mem' addr = mem2 addr) :
+    SpillFrame (fun a => S a ∧ ¬ C a) F op irMem machMem rv mem' env' :=
+  ⟨hSF.1, fun hIR mem2 hMach =>
+    let ⟨hAg, hF⟩ := hSF.2 hIR mem2 hMach
+    ⟨fun a hNot => by
+       by_cases hC : C a
+       · exact hClear mem2 hIR hMach a hC
+       · exact hAg a fun hS => hNot ⟨hS, hC⟩,
+     hF⟩⟩
+private theorem spillFrame_noop_clear {S F : Ptr → Prop}
+    {op : Memory → Option (UInt64 × Memory × Host)} {irMem machMem : Memory}
+    {rv : UInt64} {mem' : Memory} {env' : Host}
+    (hSF : SpillFrame S F op irMem machMem rv mem' env') :
+    SpillFrame (fun a => S a ∧ ¬ False) F op irMem machMem rv mem' env' :=
+  spillFrame_clear_of hSF (fun _ _ _ _ h => False.elim h)
+private theorem writeBytes_eq_inside (s₁ s₂ : SvmState) (ptr : UInt64) :
+    ∀ (bs : List UInt8) (_hNW : ptr.toNat + bs.length ≤ 2 ^ 64) (a : UInt64),
+      ptr.toNat ≤ a.toNat → a.toNat < ptr.toNat + bs.length →
+      (s₁.writeBytes ptr bs).mem a = (s₂.writeBytes ptr bs).mem a
+  | [], _, a, hLo, hHi => by
+    simp only [List.length_nil, Nat.add_zero] at hHi
+    omega
+  | b :: rest, hNW, a, hLo, hHi => by
+    simp only [SvmState.writeBytes, List.length_cons] at hNW hHi ⊢
+    cases rest with
+    | nil =>
+      have rEq : a = ptr := UInt64.toNat_inj.mp (by
+        simp only [List.length_nil] at hHi
+        omega)
+      subst rEq
+      simp [SvmState.writeBytes, SvmState.writeU8]
+    | cons b2 rest2 =>
+      simp only [List.length_cons] at hNW
+      have hP1 : (ptr + 1).toNat = ptr.toNat + 1 := by
+        rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl, Nat.mod_eq_of_lt (by omega)]
+      have hNW' : (ptr + 1).toNat + (b2 :: rest2).length ≤ 2 ^ 64 := by
+        rw [hP1]
+        simp only [List.length_cons]
+        omega
+      by_cases hEq : a = ptr
+      · subst hEq
+        rw [SvmState.writeBytes_mem_outside (s₁.writeU8 a b) (a + 1) (b2 :: rest2) a hNW'
+            (Or.inl (by
+              rw [hP1]
+              omega)),
+          SvmState.writeBytes_mem_outside (s₂.writeU8 a b) (a + 1) (b2 :: rest2) a hNW'
+            (Or.inl (by
+              rw [hP1]
+              omega))]
+        simp [SvmState.writeU8]
+      · have hLt : (ptr + 1).toNat ≤ a.toNat := by
+          have : a.toNat ≠ ptr.toNat := fun h => hEq (UInt64.toNat_inj.mp h)
+          rw [hP1]
+          omega
+        exact writeBytes_eq_inside (s₁.writeU8 ptr b) (s₂.writeU8 ptr b) (ptr + 1)
+          (b2 :: rest2) hNW' a hLt (by
+            rw [hP1]
+            simp only [List.length_cons] at hHi ⊢
+            omega)
+private theorem writeU8_eq_written {s₁ s₂ : SvmState} {p a : UInt64} {b : UInt8}
+    (h : a = p ∨ s₁.mem a = s₂.mem a) : (s₁.writeU8 p b).mem a = (s₂.writeU8 p b).mem a := by
+  simp only [SvmState.writeU8]
+  split
+  · rfl
+  · rename_i hBeq
+    exact h.elim (fun hEq => absurd (beq_iff_eq.mpr hEq) hBeq) id
+private theorem writeU32_preserves_eq {s₁ s₂ : SvmState} {p a : UInt64} {v : UInt32}
+    (hEq : s₁.mem a = s₂.mem a) : (s₁.writeU32 p v).mem a = (s₂.writeU32 p v).mem a := by
+  simp only [SvmState.writeU32, SvmState.writeU16]
+  exact writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inr
+    (writeU8_eq_written (Or.inr hEq)))))))
+private theorem writeU32_eq_written (s₁ s₂ : SvmState) (p a : UInt64) (v : UInt32)
+    (hNW : p.toNat + 4 ≤ 2 ^ 64)
+    (hLo : p.toNat ≤ a.toNat) (hHi : a.toNat < p.toNat + 4) :
+    (s₁.writeU32 p v).mem a = (s₂.writeU32 p v).mem a := by
+  have h21 : p + 2 + 1 = p + 3 := by
+    rw [UInt64.add_assoc]
+    rfl
+  obtain ⟨j, hj, rfl⟩ : ∃ j < 4, a = p + UInt64.ofNat j := by
+    refine ⟨a.toNat - p.toNat, by omega, UInt64.toNat_inj.mp ?_⟩
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    omega
+  simp only [SvmState.writeU32, SvmState.writeU16, h21]
+  rcases (show j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 by omega) with rfl | rfl | rfl | rfl
+  · exact writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inr
+      (writeU8_eq_written (Or.inl (by simp))))))))
+  · exact writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inl rfl)))))
+  · exact writeU8_eq_written (Or.inr (writeU8_eq_written (Or.inl rfl)))
+  · exact writeU8_eq_written (Or.inl rfl)
+private theorem writeU64_eq_written (s₁ s₂ : SvmState) (p a v : UInt64)
+    (hNW : p.toNat + 8 ≤ 2 ^ 64)
+    (h : (p.toNat ≤ a.toNat ∧ a.toNat < p.toNat + 8) ∨ s₁.mem a = s₂.mem a) :
+    (s₁.writeU64 p v).mem a = (s₂.writeU64 p v).mem a := by
+  simp only [SvmState.writeU64]
+  have hU4 : (p + 4).toNat = p.toNat + 4 := by
+    rw [UInt64.toNat_add, show (4 : UInt64).toNat = 4 from rfl, Nat.mod_eq_of_lt (by omega)]
+  rcases h with ⟨hLo, hHi⟩ | hEq
+  · by_cases h4 : a.toNat < p.toNat + 4
+    · exact writeU32_preserves_eq (writeU32_eq_written s₁ s₂ p a v.toUInt32 (by omega) hLo h4)
+    · exact writeU32_eq_written _ _ (p + 4) a (v >>> 32).toUInt32 (by omega) (by omega) (by omega)
+  · exact writeU32_preserves_eq (writeU32_preserves_eq hEq)
+private theorem memcpy_loop_clear {S : Ptr → Prop} (dst src len : UInt64)
+    (hDisj : dst.toNat + len.toNat ≤ src.toNat ∨ src.toNat + len.toNat ≤ dst.toNat)
+    (hVis : BytesVisible S src len.toNat) (hWrap : dst.toNat + len.toNat ≤ 2 ^ 64)
+    (hVisIdx : ∀ idx < len.toNat, ¬ S (src + UInt64.ofNat idx)) :
+    ∀ n (_hN : n ≤ len.toNat) (s₁ s₂ : SvmState), MemAgreeOutside S s₁.mem s₂.mem →
+      ∀ j < len.toNat, len.toNat - n ≤ j →
+        (sysMemcpy.loop dst src len n s₁).mem (dst + UInt64.ofNat j) =
+        (sysMemcpy.loop dst src len n s₂).mem (dst + UInt64.ofNat j)
+  | 0, _, _, _, _, j, _, hjGe => by omega
+  | k + 1, hk, s₁, s₂, hAg, j, hjLt, hjGe => by
+    unfold sysMemcpy.loop
+    let offNat := len.toNat - (k + 1)
+    let offU64 : UInt64 := UInt64.ofNat offNat
+    have hOffLt : offNat < len.toNat := by omega
+    have hSrcEq : s₁.readU8 (src + offU64) = s₂.readU8 (src + offU64) :=
+      hAg _ (hVisIdx offNat hOffLt)
+    have hAgNext : MemAgreeOutside S
+        (s₁.writeU8 (dst + offU64) (s₁.readU8 (src + offU64))).mem
+        (s₂.writeU8 (dst + offU64) (s₂.readU8 (src + offU64))).mem := by
+      rw [hSrcEq]
+      exact svmWr8 _ _ hAg
+    by_cases hJ : j = offNat
+    · subst hJ
+      have hRec : ∀ m (_hm : m ≤ k) (t₁ t₂ : SvmState),
+          t₁.mem (dst + UInt64.ofNat offNat) = t₂.mem (dst + UInt64.ofNat offNat) →
+          (sysMemcpy.loop dst src len m t₁).mem (dst + UInt64.ofNat offNat) =
+          (sysMemcpy.loop dst src len m t₂).mem (dst + UInt64.ofNat offNat) := by
+        intro m
+        induction m with
+        | zero =>
+          intro _ _ _ hEq
+          exact hEq
+        | succ m' ihm =>
+          intro hm' t₁ t₂ hEq
+          unfold sysMemcpy.loop
+          have hNe : dst + UInt64.ofNat offNat ≠ dst + (len.toNat - (m' + 1)).toUInt64 := by
+            intro h
+            have h1 := congrArg UInt64.toNat h
+            rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_ofNat', UInt64.toNat_ofNat',
+              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega),
+              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at h1
+            omega
+          apply ihm (by omega)
+          simp only [SvmState.writeU8, beq_false_of_ne hNe, Bool.false_eq_true, ↓reduceIte]
+          exact hEq
+      apply hRec k (Nat.le_refl _)
+      rw [hSrcEq]
+      dsimp only [SvmState.writeU8, offU64, offNat]
+      simp only [beq_self_eq_true, ↓reduceIte]
+    · exact memcpy_loop_clear dst src len hDisj hVis hWrap hVisIdx k (by omega) _ _ hAgNext j hjLt (by omega)
+private theorem active_disjoint_of_Priv {F priv : Ptr → Prop} (hF : ∀ a, F a → priv a)
+    {p : Ptr} {n : Nat} (hSep : BufferSeparated p n priv) :
+    ∀ a, p.toNat ≤ a.toNat → a.toNat < p.toNat + n → ¬ F a :=
+  fun a hLo hHi ha => hSep a ⟨hLo, hHi⟩ (hF a ha)
 /-- Polymorphic M12 `HostSafe` discharge over any privacy predicate `priv` across all 17 syscalls. -/
 theorem reach_host_spillFrame_priv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
     {priv : Ptr → Prop} (hPriv : x.privateRegion = priv)
     (hResp : HostRespectsPrivate priv x.hostState.cpiHandler x.hostState.cpiReturnDataHandler)
     (hSafe : HostSafePriv p ec hs priv x) :
     HostSafe p ec hs x := by
-  intro f fc d saved dst sym args ss D ir env hr hAct hDPriv mem rv mem' env' hAg
+  intro f fc d saved dst sym args ss D ir env hr hAct hDPriv
   have hSub : ∀ a, D a → priv a := hPriv ▸ hDPriv
   have hF : ∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → priv a := fun a ha => hSub a (hAct a ha)
-  have hAgPriv : MemAgreeOutside priv ir.mem mem := fun a hNP => hAg a fun h => hNP (hSub a h)
   have hH := reach_host_handlers hr.toReach
-  have hs := hSafe f fc d saved dst sym args ss ir env hr.toReach mem hAgPriv (hH.1 ▸ hH.2.1 ▸ hResp)
-  by_cases hSup : sym ∈ ExecutionContract.supportedHostSyscalls
-  · simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hSup
-    rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-        rfl | rfl | rfl | rfl | rfl | rfl | rfl
-    all_goals dsimp only [SyscallArgsSafe] at hs
-    · exact log_spillFrame _ _ _ _ _ _ _ _ _ hAg (bytesVisible_mono hSub hs)
-    · exact log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg
-    · exact logCu_spillFrame _ _ _ _ _ _ _ _ _ hAg
-    · exact memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg
-        (fun h0 hd => ⟨bytesVisible_mono hSub (hs h0 hd).1, (hs h0 hd).2.1, bufSep_mono hF (hs h0 hd).2.2⟩)
-    · exact memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg (fun a ha => hs a (hF a ha))
-    · exact memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg
-        (fun hm => ⟨bytesVisible_mono hSub (hs hm).1, bytesVisible_mono hSub (hs hm).2.1, bufSep_mono hF (hs hm).2.2⟩)
-    · exact sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs)
-    · exact keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs)
-    · exact blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs)
-    · exact secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 a4 =>
-        ⟨bytesVisible_mono hSub (hs a1 a2 a3 a4).1, bytesVisible_mono hSub (hs a1 a2 a3 a4).2.1,
-         (hs a1 a2 a3 a4).2.2.1, bufSep_mono hF (hs a1 a2 a3 a4).2.2.2⟩)
-    · exact clock_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
-    · exact rent_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩)
-    · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1 (fun h1 h2 => bytesVisible_mono hSub (hs h1 h2))
-    · exact (returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2
-        (fun hp => ⟨(hs hp).1, bufSep_mono hF (hs hp).2.1, (hs hp).2.2.1, bufSep_mono hF (hs hp).2.2.2⟩)
-    · exact createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg
-        (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1,
-          fun hz => ⟨((hs hg).2.2 hz).1, bufSep_mono hF ((hs hg).2.2 hz).2⟩⟩)
-    · exact pda_spillFrame _ _ _ _ _ _ _ _ _ hAg
-        (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1, (hs hg).2.2.1,
-          bufSep_mono hF (hs hg).2.2.2.1, fun hf => (hs hg).2.2.2.2 (hF _ hf)⟩)
-    · exact invokeSigned_spillFrame_sub D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv hSub hF
-        _ _ _ _ _ _ _ hAg hs
-  · exact sfOf fun hCall => by
-      rw [ExecutionContract.solanaSyscallSem_unsupported_none sym hSup _ _ _] at hCall
-      cases hCall
+  constructor
+  · intro a ha
+    refine ⟨hAct a ha, ?_⟩
+    have hs := hSafe f fc d saved dst sym args ss ir env hr.toReach ir.mem (fun _ _ => rfl)
+      (hH.1 ▸ hH.2.1 ▸ hResp)
+    by_cases hSup : sym ∈ ExecutionContract.supportedHostSyscalls
+    · simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hSup
+      rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+          rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      all_goals dsimp only [SyscallArgsSafe, ProgramRefinement.syscallCleared] at hs ⊢
+      all_goals try exact False.elim
+      · rintro ⟨hNonOv, _, hLo, hHi⟩
+        have hNZ : (evalCallArgs ir args).2.2.1 ≠ 0 := fun h0 => by
+          rw [h0, UInt64.toNat_zero] at hHi
+          omega
+        exact (hs hNZ hNonOv).2.2 a ⟨hLo, hHi⟩ (hF a ha)
+      · exact hs a (hF a ha)
+      · rintro ⟨hMod4, hLo, hHi⟩
+        exact (hs hMod4).2.2 a ⟨hLo, hHi⟩ (hF a ha)
+      · rintro ⟨hV, hLo, hHi⟩
+        exact (hs hV).2.2 a ⟨hLo, hHi⟩ (hF a ha)
+      · rintro ⟨hV, hLo, hHi⟩
+        exact (hs hV).2.2 a ⟨hLo, hHi⟩ (hF a ha)
+      · rintro ⟨hV, hLo, hHi⟩
+        exact (hs hV).2.2 a ⟨hLo, hHi⟩ (hF a ha)
+      · rintro ⟨h0, hLt, hMod, hLo, hHi⟩
+        exact (hs h0 hLt hMod).2 a ⟨hLo, hHi⟩ (hF a ha)
+      · rintro ⟨h0, hLt, hMod, hLo, hHi⟩
+        exact (hs h0 hLt hMod).2 a ⟨hLo, hHi⟩ (hF a ha)
+    · have hUn : ProgramRefinement.syscallCleared ir sym args a = False := by
+        unfold ProgramRefinement.syscallCleared
+        dsimp only
+        split
+        all_goals first | rfl | exact absurd (by simp [ExecutionContract.supportedHostSyscalls]) hSup
+      rw [hUn]
+      exact False.elim
+  · intro mem rv mem' env' hAg
+    have hAgPriv : MemAgreeOutside priv ir.mem mem := fun a hNP => hAg a fun h => hNP (hSub a h)
+    have hs := hSafe f fc d saved dst sym args ss ir env hr.toReach mem hAgPriv (hH.1 ▸ hH.2.1 ▸ hResp)
+    by_cases hSup : sym ∈ ExecutionContract.supportedHostSyscalls
+    · simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hSup
+      rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+          rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      all_goals dsimp only [SyscallArgsSafe, ProgramRefinement.stmtNextDirty,
+          ProgramRefinement.stmtIsStore, Bool.false_eq_true, ↓reduceIte,
+          ProgramRefinement.syscallCleared] at hs ⊢
+      · exact spillFrame_noop_clear (log_spillFrame _ _ _ _ _ _ _ _ _ hAg (bytesVisible_mono hSub hs))
+      · exact spillFrame_noop_clear (log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg)
+      · exact spillFrame_noop_clear (logCu_spillFrame _ _ _ _ _ _ _ _ _ hAg)
+      · exact spillFrame_clear_of (memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg
+          (fun h0 hd => ⟨bytesVisible_mono hSub (hs h0 hd).1, (hs h0 hd).2.1, bufSep_mono hF (hs h0 hd).2.2⟩))
+          (fun mem2 hIR hMach addr ⟨hNonOv, hWrap, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            by_cases hLen0 : a.2.2.1 = 0
+            · rw [hLen0, UInt64.toNat_zero] at hHi
+              omega
+            · have ⟨hVis, _, _⟩ := hs hLen0 hNonOv
+              have hVisD := bytesVisible_mono hSub hVis
+              have hVisIdx : ∀ idx < a.2.2.1.toNat, ¬ D (a.2.1 + UInt64.ofNat idx) := by
+                have hAux : ∀ k (q : UInt64), BytesVisible D q k → ∀ i < k, ¬ D (q + UInt64.ofNat i) := by
+                  intro k
+                  induction k with
+                  | zero =>
+                    intro _ _ i hi
+                    omega
+                  | succ k ih =>
+                    intro q ⟨hq0, hqRest⟩ i hi
+                    cases i with
+                    | zero => simpa only [show UInt64.ofNat 0 = 0 from rfl, UInt64.add_zero] using hq0
+                    | succ j =>
+                      have hShift : q + UInt64.ofNat (j + 1) = q + 1 + UInt64.ofNat j := by
+                        rw [UInt64.add_assoc]
+                        congr 1
+                        apply UInt64.toNat_inj.mp
+                        rw [UInt64.toNat_add, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+                        change (j + 1) % 2 ^ 64 = (1 % 2 ^ 64 + j % 2 ^ 64) % 2 ^ 64
+                        omega
+                      rw [hShift]
+                      exact ih (q + 1) hqRest j (Nat.lt_of_succ_lt_succ hi)
+                exact fun idx hi => hAux a.2.2.1.toNat a.2.1 hVisD idx hi
+              simp only [solanaSyscallSem, sysMemcpy_eq_loop] at hIR hMach
+              obtain ⟨_, hOk1⟩ := step_ite_u hIR
+              obtain ⟨_, hOk2⟩ := step_ite_u hMach
+              simp only [Option.some.injEq, Prod.mk.injEq] at hOk1 hOk2
+              rw [← hOk1.2.1, ← hOk2.2.1]
+              have hLo' : a.1.toNat ≤ addr.toNat := hLo
+              have hHi' : addr.toNat < a.1.toNat + a.2.2.1.toNat := hHi
+              have haLt := addr.toNat_lt
+              have hj : addr.toNat - a.1.toNat < a.2.2.1.toNat := by omega
+              have hEqAddr : addr = a.1 + UInt64.ofNat (addr.toNat - a.1.toNat) := UInt64.toNat_inj.mp (by
+                rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega),
+                  Nat.mod_eq_of_lt (by omega)]
+                omega)
+              rw [hEqAddr]
+              exact memcpy_loop_clear a.1 a.2.1 a.2.2.1 hNonOv hVisD hWrap hVisIdx
+                a.2.2.1.toNat (Nat.le_refl _) _ _ hAg _ hj (Nat.sub_self _ ▸ Nat.zero_le _))
+      · exact spillFrame_clear_of (memset_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg (fun a ha => hs a (hF a ha)))
+          (fun mem2 hIR hMach addr ⟨j, hj, hEq⟩ => by
+            let a := evalCallArgs ir args
+            simp only [solanaSyscallSem, sysMemset] at hIR hMach
+            obtain ⟨_, hOk1⟩ := step_ite_u hIR
+            obtain ⟨_, hOk2⟩ := step_ite_u hMach
+            simp only [Option.some.injEq, Prod.mk.injEq] at hOk1 hOk2
+            rw [← hOk1.2.1, ← hOk2.2.1]
+            simp only [memFillBytes]
+            have hSubJ : (addr - (evalCallArgs ir args).1).toNat = j := by
+              rw [hEq, UInt64.add_comm, UInt64.add_sub_cancel, UInt64.toNat_ofNat',
+                Nat.mod_eq_of_lt (Nat.lt_trans hj (evalCallArgs ir args).2.2.1.toNat_lt)]
+            simp only [hSubJ, hj, ↓reduceIte])
+      · exact spillFrame_clear_of (memcmp_spillFrame _ _ _ _ _ _ _ _ _ hAg
+          (fun hm => ⟨bytesVisible_mono hSub (hs hm).1, bytesVisible_mono hSub (hs hm).2.1,
+            bufSep_mono hF (hs hm).2.2⟩))
+          (fun mem2 hIR hMach addr ⟨hMod4, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            have hMod4' : a.2.2.2.1.toNat % 4 = 0 := hMod4
+            obtain ⟨hVA, hVB, _⟩ := hs hMod4
+            have hWrap : a.2.2.2.1.toNat + 4 ≤ 2 ^ 64 := by
+              have := a.2.2.2.1.toNat_lt
+              omega
+            simp only [solanaSyscallSem, sysMemcmp] at hIR hMach
+            obtain ⟨_, hOk1⟩ := step_ite_u hIR
+            obtain ⟨_, hOk2⟩ := step_ite_u hMach
+            simp only [Option.some.injEq, Prod.mk.injEq] at hOk1 hOk2
+            rw [← hOk1.2.1, ← hOk2.2.1]
+            have hCmp := memcmpLoop_agree a.1 a.2.1 a.2.2.1.toNat 0
+              (SvmState.ofMemMeta ir.mem env) (SvmState.ofMemMeta mem env) hAg
+              (by simpa using bytesVisible_mono hSub hVA) (by simpa using bytesVisible_mono hSub hVB)
+            change (SvmState.ofMemMeta ir.mem env).memcmpLoop a.1 a.2.1 a.2.2.1.toNat 0 =
+                (SvmState.ofMemMeta mem env).memcmpLoop a.1 a.2.1 a.2.2.1.toNat 0 at hCmp
+            rw [hCmp]
+            exact writeU32_eq_written _ _ a.2.2.2.1 addr _ hWrap hLo hHi)
+      · exact spillFrame_clear_of (sha256_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs))
+          (fun mem2 hIR hMach addr ⟨hV, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            have hV' : ((evalCallArgs ir args).2.2.1 == 0 || ((evalCallArgs ir args).2.1 != 0 &&
+                ((evalCallArgs ir args).1 == 0 || (evalCallArgs ir args).1.toNat % 8 != 0)) ||
+                (evalCallArgs ir args).2.1 > 20000) = false := hV
+            have hRd := readSlices_agree D (SvmState.ofMemMeta ir.mem env) (SvmState.ofMemMeta mem env)
+              a.1 a.2.1.toNat hAg (slicesVisible_mono hSub (hs hV).1)
+            simp only [solanaSyscallSem, sysSha256, hV', Bool.false_eq_true, ↓reduceIte,
+              Option.some.injEq, Prod.mk.injEq] at hIR hMach
+            rw [← hIR.2.1, ← hMach.2.1, hRd]
+            exact writeBytes_eq_inside _ _ a.2.2.1 _ (by
+              rw [Sha256.hash_length]
+              exact (hs hV).2.1) addr hLo hHi)
+      · exact spillFrame_clear_of (keccak256_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs))
+          (fun mem2 hIR hMach addr ⟨hV, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            have hV' : ((evalCallArgs ir args).2.2.1 == 0 || ((evalCallArgs ir args).2.1 != 0 &&
+                ((evalCallArgs ir args).1 == 0 || (evalCallArgs ir args).1.toNat % 8 != 0)) ||
+                (evalCallArgs ir args).2.1 > 20000) = false := hV
+            have hRd := readSlices_agree D (SvmState.ofMemMeta ir.mem env) (SvmState.ofMemMeta mem env)
+              a.1 a.2.1.toNat hAg (slicesVisible_mono hSub (hs hV).1)
+            simp only [solanaSyscallSem, sysKeccak256, hV', Bool.false_eq_true, ↓reduceIte,
+              Option.some.injEq, Prod.mk.injEq] at hIR hMach
+            rw [← hIR.2.1, ← hMach.2.1, hRd]
+            exact writeBytes_eq_inside _ _ a.2.2.1 _ (by
+              rw [Keccak256.hash_length]
+              exact (hs hV).2.1) addr hLo hHi)
+      · exact spillFrame_clear_of (blake3_spillFrame _ _ _ _ _ _ _ _ _ hAg (hashArgs_mono hSub hF hs))
+          (fun mem2 hIR hMach addr ⟨hV, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            have hV' : ((evalCallArgs ir args).2.2.1 == 0 || ((evalCallArgs ir args).2.1 != 0 &&
+                ((evalCallArgs ir args).1 == 0 || (evalCallArgs ir args).1.toNat % 8 != 0)) ||
+                (evalCallArgs ir args).2.1 > 20000) = false := hV
+            have hRd := readSlices_agree D (SvmState.ofMemMeta ir.mem env) (SvmState.ofMemMeta mem env)
+              a.1 a.2.1.toNat hAg (slicesVisible_mono hSub (hs hV).1)
+            simp only [solanaSyscallSem, sysBlake3, hV', Bool.false_eq_true, ↓reduceIte,
+              Option.some.injEq, Prod.mk.injEq] at hIR hMach
+            rw [← hIR.2.1, ← hMach.2.1, hRd]
+            exact writeBytes_eq_inside _ _ a.2.2.1 _ (by
+              rw [Blake3.hash_length]
+              exact (hs hV).2.1) addr hLo hHi)
+      · exact spillFrame_noop_clear (secp256k1_spillFrame _ _ _ _ _ _ _ _ _ hAg (fun a1 a2 a3 a4 =>
+          ⟨bytesVisible_mono hSub (hs a1 a2 a3 a4).1, bytesVisible_mono hSub (hs a1 a2 a3 a4).2.1,
+           (hs a1 a2 a3 a4).2.2.1, bufSep_mono hF (hs a1 a2 a3 a4).2.2.2⟩))
+      · exact spillFrame_clear_of (clock_spillFrame _ _ _ _ _ _ _ _ _ hAg
+          (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩))
+          (fun mem2 hIR hMach addr ⟨h0, hLt, hMod, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            have h0' : (evalCallArgs ir args).1 ≠ 0 := h0
+            have hMod' : (evalCallArgs ir args).1.toNat % 8 = 0 := hMod
+            have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
+            have hLt' : (evalCallArgs ir args).1.toNat < ACC_MEM_LO.toNat := hAcc ▸ hLt
+            have hWrap40 : a.1.toNat + 40 ≤ 2 ^ 64 := (hs h0' hLt' hMod').1
+            have hNW : ∀ k : UInt64, k.toNat ≤ 32 → (a.1 + k).toNat + 8 ≤ 2 ^ 64 := fun k hk => by
+              rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+              omega
+            have hC0 : ((evalCallArgs ir args).1 == 0) = false := beq_false_of_ne h0'
+            have hC1 : (decide ((evalCallArgs ir args).1.toNat ≥ ACC_MEM_LO.toNat) ||
+                ((evalCallArgs ir args).1.toNat % 8 != 0)) = false := by
+              simp [decide_eq_false (Nat.not_le.mpr hLt'), hMod']
+            simp only [solanaSyscallSem, sysGetClock, hC0, hC1, Bool.false_eq_true, ↓reduceIte,
+              Option.some.injEq, Prod.mk.injEq] at hIR hMach
+            rw [← hIR.2.1, ← hMach.2.1]
+            have hIn : ∃ k : UInt64, (k = 0 ∨ k = 8 ∨ k = 16 ∨ k = 24 ∨ k = 32) ∧
+                (a.1 + k).toNat ≤ addr.toNat ∧ addr.toNat < (a.1 + k).toNat + 8 := by
+              by_cases c0 : addr.toNat < a.1.toNat + 8
+              · exact ⟨0, Or.inl rfl, by simpa using hLo, by simpa using c0⟩
+              · by_cases c8 : addr.toNat < a.1.toNat + 16
+                · refine ⟨8, Or.inr (Or.inl rfl), ?_, ?_⟩
+                  all_goals rw [UInt64.toNat_add, show (8 : UInt64).toNat = 8 from rfl, Nat.mod_eq_of_lt (by omega)]
+                  all_goals omega
+                · by_cases c16 : addr.toNat < a.1.toNat + 24
+                  · refine ⟨16, Or.inr (Or.inr (Or.inl rfl)), ?_, ?_⟩
+                    all_goals rw [UInt64.toNat_add, show (16 : UInt64).toNat = 16 from rfl, Nat.mod_eq_of_lt (by omega)]
+                    all_goals omega
+                  · by_cases c24 : addr.toNat < a.1.toNat + 32
+                    · refine ⟨24, Or.inr (Or.inr (Or.inr (Or.inl rfl))), ?_, ?_⟩
+                      all_goals
+                        rw [UInt64.toNat_add, show (24 : UInt64).toNat = 24 from rfl,
+                          Nat.mod_eq_of_lt (by omega)]
+                      all_goals omega
+                    · refine ⟨32, Or.inr (Or.inr (Or.inr (Or.inr rfl))), ?_, ?_⟩
+                      all_goals
+                        rw [UInt64.toNat_add, show (32 : UInt64).toNat = 32 from rfl,
+                          Nat.mod_eq_of_lt (by omega)]
+                      all_goals omega
+            rcases hIn with ⟨k, hk, hKLo, hKHi⟩
+            rcases hk with rfl | rfl | rfl | rfl | rfl
+            · have hNW0 : (evalCallArgs ir args).1.toNat + 8 ≤ 2 ^ 64 := by
+                have := hNW 0 (by decide)
+                dsimp only [a] at this
+                simpa only [UInt64.add_zero] using this
+              dsimp only [a] at hKLo hKHi
+              simp only [UInt64.add_zero] at hKLo hKHi
+              exact writeU64_eq_written _ _ _ addr _ (hNW 32 (by decide))
+                (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 24 (by decide))
+                  (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 16 (by decide))
+                    (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 8 (by decide))
+                      (Or.inr (writeU64_eq_written _ _ _ addr _ hNW0 (Or.inl ⟨hKLo, hKHi⟩)))))))))
+            · exact writeU64_eq_written _ _ _ addr _ (hNW 32 (by decide))
+                (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 24 (by decide))
+                  (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 16 (by decide))
+                    (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 8 (by decide))
+                      (Or.inl ⟨hKLo, hKHi⟩)))))))
+            · exact writeU64_eq_written _ _ _ addr _ (hNW 32 (by decide))
+                (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 24 (by decide))
+                  (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 16 (by decide))
+                    (Or.inl ⟨hKLo, hKHi⟩)))))
+            · exact writeU64_eq_written _ _ _ addr _ (hNW 32 (by decide))
+                (Or.inr (writeU64_eq_written _ _ _ addr _ (hNW 24 (by decide))
+                  (Or.inl ⟨hKLo, hKHi⟩)))
+            · exact writeU64_eq_written _ _ _ addr _ (hNW 32 (by decide)) (Or.inl ⟨hKLo, hKHi⟩))
+      · exact spillFrame_clear_of (rent_spillFrame _ _ _ _ _ _ _ _ _ hAg
+          (fun a1 a2 a3 => ⟨(hs a1 a2 a3).1, bufSep_mono hF (hs a1 a2 a3).2⟩))
+          (fun mem2 hIR hMach addr ⟨h0, hLt, hMod, hLo, hHi⟩ => by
+            let a := evalCallArgs ir args
+            have h0' : (evalCallArgs ir args).1 ≠ 0 := h0
+            have hMod' : (evalCallArgs ir args).1.toNat % 8 = 0 := hMod
+            have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
+            have hLt' : (evalCallArgs ir args).1.toNat < ACC_MEM_LO.toNat := hAcc ▸ hLt
+            have hC0 : ((evalCallArgs ir args).1 == 0) = false := beq_false_of_ne h0'
+            have hC1 : (decide ((evalCallArgs ir args).1.toNat ≥ ACC_MEM_LO.toNat) ||
+                ((evalCallArgs ir args).1.toNat % 8 != 0)) = false := by
+              simp [decide_eq_false (Nat.not_le.mpr hLt'), hMod']
+            simp only [solanaSyscallSem, sysGetRent, hC0, hC1, Bool.false_eq_true, ↓reduceIte,
+              Option.some.injEq, Prod.mk.injEq] at hIR hMach
+            rw [← hIR.2.1, ← hMach.2.1]
+            exact writeBytes_eq_inside _ _ a.1 env.rent.toBytes (by
+              rw [RentSysvar.toBytes_length]
+              exact (hs h0 hLt' hMod).1) addr hLo hHi)
+      · exact spillFrame_noop_clear
+          ((returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).1
+            (fun h1 h2 => bytesVisible_mono hSub (hs h1 h2)))
+      · exact spillFrame_noop_clear ((returnData_spillFrame _ _ _ _ _ _ _ _ _ hAg).2
+          (fun hp => ⟨(hs hp).1, bufSep_mono hF (hs hp).2.1, (hs hp).2.2.1, bufSep_mono hF (hs hp).2.2.2⟩))
+      · exact spillFrame_noop_clear (createPda_spillFrame _ _ _ _ _ _ _ _ _ hAg
+          (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1,
+            fun hz => ⟨((hs hg).2.2 hz).1, bufSep_mono hF ((hs hg).2.2 hz).2⟩⟩))
+      · exact spillFrame_noop_clear (pda_spillFrame _ _ _ _ _ _ _ _ _ hAg
+          (fun hg => ⟨(hs hg).1, bytesVisible_mono hSub (hs hg).2.1, (hs hg).2.2.1,
+            bufSep_mono hF (hs hg).2.2.2.1, fun hf => (hs hg).2.2.2.2 (hF _ hf)⟩))
+      · exact spillFrame_noop_clear
+          (invokeSigned_spillFrame_sub D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved)
+            priv hSub hF _ _ _ _ _ _ _ hAg hs)
+    · have hUn : ∀ a, ProgramRefinement.stmtNextDirty D ir (.syscall dst sym args) a ↔ D a := fun a => by
+        have hC : ProgramRefinement.syscallCleared ir sym args a = False := by
+          unfold ProgramRefinement.syscallCleared
+          dsimp only
+          split
+          all_goals first | rfl | exact absurd (by simp [ExecutionContract.supportedHostSyscalls]) hSup
+        simp [ProgramRefinement.stmtNextDirty, ProgramRefinement.stmtIsStore, hC]
+      refine ⟨(fun hIR => by
+          simp only [ExecutionContract.solanaSyscallSem_unsupported_none sym hSup] at hIR
+          cases hIR),
+        (fun hIR _ _ => by
+          simp only [ExecutionContract.solanaSyscallSem_unsupported_none sym hSup] at hIR
+          cases hIR)⟩
 theorem reach_host_spillFrame {cert : FrameLayoutCert} {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
     (_hLay : checkFrameLayout cert p = true) (_hCert : checkCertFrames cert ec hs = true)
     (hPriv : x.privateRegion = backendPrivate)

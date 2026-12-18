@@ -269,6 +269,19 @@ def spillStmtEnvRange (spLo spHi frameLo : Int) (stackAllocBytes : Nat) (env : S
   | .syscall none _ _ | .call .. => env
 def spillStmtEnv (sp frameLo : Int) (stackAllocBytes : Nat) (env : SpillEnv) : Stmt → SpillEnv :=
   spillStmtEnvRange sp sp frameLo stackAllocBytes env
+/-- Exact `(pointer, byteLen)` output buffers unconditionally overwritten on success by syscall `sym`. -/
+def syscallWriteSpans (env : SpillEnv) (sym : String) (args : Array VReg) : List (SpillVal × Nat) :=
+  let a (i : Nat) := (args[i]?.map env.get).getD .unknown
+  if sym == "sol_memset_" || sym == "sol_memcpy_" then
+    match a 2 with
+    | .const n => [(a 0, n.toNat)]
+    | _ => []
+  else if sym == "sol_memcmp_" then [(a 3, 4)]
+  else if sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" then [(a 2, 32)]
+  else if sym == "sol_get_clock_sysvar" then [(a 0, 40)]
+  else if sym == "sol_get_rent_sysvar" then [(a 0, 24)]
+  else []
+
 /-- Check that a syscall's memory-writing arguments are verified spill-disjoint (or reject). -/
 def checkSpillSyscallWrites (env : SpillEnv) (sym : String) (args : Array VReg) : Bool :=
   let a (i : Nat) := (args[i]?.map env.get).getD .unknown
@@ -279,12 +292,10 @@ def checkSpillSyscallWrites (env : SpillEnv) (sym : String) (args : Array VReg) 
     | .const n => spillWritable (a 0) n.toNat
     | .range _ h | .bits _ h _ _ => decide (0 ≤ h) && spillWritable (a 0) h.toNat
     | _ => false
-  else if sym == "sol_memcmp_" then spillWritable (a 3) 4
-  else if sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" then
-    spillWritable (a 2) 32
+  else if sym == "sol_memcmp_" || sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" ||
+      sym == "sol_get_clock_sysvar" || sym == "sol_get_rent_sysvar" then
+    (syscallWriteSpans env sym args).all fun pn => spillWritable pn.1 pn.2
   else if sym == "sol_secp256k1_recover" then spillWritable (a 3) 64
-  else if sym == "sol_get_clock_sysvar" then spillWritable (a 0) 40
-  else if sym == "sol_get_rent_sysvar" then spillWritable (a 0) 24
   else if sym == "sol_create_program_address" then spillWritable (a 3) 32
   else if sym == "sol_try_find_program_address" then
     spillWritable (a 3) 32 && spillWritable (a 4) 1
@@ -598,6 +609,7 @@ structure SpillCallSummary where
   calleeEntry  : SpillEnv
   calleeRetVal : SpillVal
   calleeInit   : List (Int × Int) := []
+  calleeWrites : List (Int × Int) := []
   deriving Repr, BEq, Inhabited
 def rebaseSpillVal (delta : Int) : SpillVal → SpillVal
   | .stackPtr bl bh l h => .stackPtr (bl + delta) (bh + delta) (l + delta) (h + delta) | v => v
@@ -623,23 +635,25 @@ def ivCoveredBy (x : Int × Int) (ws : List (Int × Int)) : Bool :=
 def writtenLe (a b : List (Int × Int)) : Bool := b.all (fun x => ivCoveredBy x a)
 def writtenFilterCall (ws : List (Int × Int)) : List (Int × Int) :=
   ws.filter (fun iv => decide (iv.2 ≤ 0))
+def writtenInsertVal (spLo spHi : Int) (pv : SpillVal) (n : Nat) (w : List (Int × Int)) :
+    List (Int × Int) :=
+  match spillAddr pv with
+  | .stackPtr _ _ l h =>
+    if l == h && 0 < n && 0 < spLo + l && spHi + l + (n : Int) ≤ 2 ^ 64 then
+      writtenInsert (l, l + (n : Int)) w
+    else w
+  | _ => w
 def writtenAfterStmt (spLo spHi frameLo : Int) (stackAllocBytes : Nat) (env : SpillEnv)
     (w : List (Int × Int)) : Stmt → List (Int × Int)
   | .store sz b o _ | .storeImm sz b o _ =>
-    match spillAddr (spillShiftAddrRange spLo spHi (env.get b) o) with
-    | .stackPtr _ _ l h =>
-      let n : Int := (rodataStride sz : Int)
-      if l == h && 0 < n && 0 ≤ spLo + l && spHi + l + n ≤ 2 ^ 64 then writtenInsert (l, l + n) w
-      else w
-    | _ => w
+    writtenInsertVal spLo spHi (spillShiftAddrRange spLo spHi (env.get b) o) (rodataStride sz) w
   | .storeStack sz o _ | .storeStackImm sz o _ =>
-    match spillAddr (spillFrameSlotRange spLo spHi frameLo stackAllocBytes o) with
-    | .stackPtr _ _ l h =>
-      let n : Int := (rodataStride sz : Int)
-      if l == h && 0 < n && 0 ≤ spLo + l && spHi + l + n ≤ 2 ^ 64 then writtenInsert (l, l + n) w
-      else w
-    | _ => w
+    writtenInsertVal spLo spHi (spillFrameSlotRange spLo spHi frameLo stackAllocBytes o) (rodataStride sz) w
+  | .syscall _ sym args =>
+    (syscallWriteSpans env sym args).foldl (fun acc pn => writtenInsertVal spLo spHi pn.1 pn.2 acc) w
   | _ => w
+def writtenAfterCall (calleeWrites w : List (Int × Int)) : List (Int × Int) :=
+  calleeWrites.foldl (fun acc iv => writtenInsert (iv.1 + 4096, iv.2 + 4096) acc) (writtenFilterCall w)
 def callEntryEnv (callerEnv : SpillEnv) (calleeParams args : Array VReg) (delta : Int) : SpillEnv :=
   (calleeParams.toList.zip (args.toList.map fun r => rebaseSpillVal delta (callerEnv.get r))).foldl
     (fun acc kv => acc.set kv.1 kv.2) ⟨[]⟩
@@ -701,43 +715,47 @@ theorem writtenInsert_sound {D : UInt64 → Prop} {sp : UInt64} {iv : Int × Int
 theorem spillWrittenModels_mono {D D' : UInt64 → Prop} {sp : UInt64} {w : List (Int × Int)}
     (hSub : ∀ a, D' a → D a) (hMod : SpillWrittenModels D sp w) : SpillWrittenModels D' sp w :=
   fun iv hMem a hLo hHi hD => hMod iv hMem a hLo hHi (hSub a hD)
+private theorem writtenInsertVal_sound {D D' : UInt64 → Prop} {spLo spHi sp frameLo : Int}
+    {addr : UInt64} {n : Nat} {pv : SpillVal} {ir : IRState} {w : List (Int × Int)}
+    (hLo : spLo ≤ sp) (hHi : sp ≤ spHi) (hSp : (ir.stackPtr.toNat : Int) = sp)
+    (hSub : ∀ a, D' a → D a) (hMod : pv.Models sp frameLo addr)
+    (hClean : 0 < addr.toNat → addr.toNat + n ≤ 2 ^ 64 →
+      ∀ a : UInt64, addr.toNat ≤ a.toNat → a.toNat < addr.toNat + n → ¬ D' a)
+    (hW : SpillWrittenModels D ir.stackPtr w) :
+    SpillWrittenModels D' ir.stackPtr (writtenInsertVal spLo spHi pv n w) := by
+  have hW' := spillWrittenModels_mono hSub hW
+  dsimp only [writtenInsertVal]
+  split
+  · rename_i bl bh l h hEq
+    split
+    · rename_i hCond
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+      obtain ⟨⟨⟨rfl, hn⟩, hSpLo⟩, hSpHi⟩ := hCond
+      unfold SpillVal.Models at hMod
+      rw [hEq] at hMod
+      apply writtenInsert_sound _ hW'
+      intro a hALo hAHi
+      exact hClean (by omega) (by omega) a (by omega) (by omega)
+    · exact hW'
+  · exact hW'
 private theorem storeSpan_writtenInsert {D : UInt64 → Prop} {spLo spHi sp frameLo : Int}
     {addr : UInt64} {sz : MemSize} {v : SpillVal} {ir : IRState} {w : List (Int × Int)}
-    (_hLo : spLo ≤ sp) (_hHi : sp ≤ spHi) (hSp : (ir.stackPtr.toNat : Int) = sp)
+    (hLo : spLo ≤ sp) (hHi : sp ≤ spHi) (hSp : (ir.stackPtr.toNat : Int) = sp)
     (hMod : v.Models sp frameLo addr)
     (hW : SpillWrittenModels D ir.stackPtr w) :
     SpillWrittenModels
       (fun a => D a ∧ ¬ (∃ k < ProgramRefinement.memSizeNat sz, a = addr + UInt64.ofNat k))
-      ir.stackPtr
-      (match spillAddr v with
-       | .stackPtr _ _ l h =>
-         let n : Int := (rodataStride sz : Int)
-         if l == h && 0 < n && 0 ≤ spLo + l && spHi + l + n ≤ 2 ^ 64 then writtenInsert (l, l + n) w else w
-       | _ => w) := by
+      ir.stackPtr (writtenInsertVal spLo spHi v (rodataStride sz) w) := by
   have hSz : ProgramRefinement.memSizeNat sz = rodataStride sz := by
     cases sz
     all_goals rfl
-  have hSub : ∀ a, (D a ∧ ¬ (∃ k < ProgramRefinement.memSizeNat sz, a = addr + UInt64.ofNat k)) → D a :=
-    fun _ => And.left
-  split
-  · rename_i bl bh l h hEq
-    dsimp only
-    split
-    · rename_i hCond
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
-      obtain ⟨⟨⟨rfl, _⟩, hSpLo⟩, hSpHi⟩ := hCond
-      unfold SpillVal.Models at hMod
-      rw [hEq] at hMod
-      apply writtenInsert_sound _ (spillWrittenModels_mono hSub hW)
-      intro a hALo hAHi hPair
-      have hK : (a.toNat - (addr.toNat : Int)).toNat < ProgramRefinement.memSizeNat sz := by omega
-      apply hPair.2 ⟨_, hK, UInt64.toNat_inj.mp ?_⟩
-      rw [UInt64.toNat_add, UInt64.toNat_ofNat',
-        Nat.mod_eq_of_lt (show _ < 2 ^ 64 by omega),
-        Nat.mod_eq_of_lt (by omega)]
-      omega
-    · exact spillWrittenModels_mono hSub hW
-  · exact spillWrittenModels_mono hSub hW
+  refine writtenInsertVal_sound hLo hHi hSp (fun _ => And.left) hMod (fun _ hNW a haLo haHi hPair => ?_) hW
+  have hK : (a.toNat - (addr.toNat : Int)).toNat < ProgramRefinement.memSizeNat sz := by omega
+  apply hPair.2 ⟨_, hK, UInt64.toNat_inj.mp ?_⟩
+  rw [UInt64.toNat_add, UInt64.toNat_ofNat',
+    Nat.mod_eq_of_lt (show _ < 2 ^ 64 by omega),
+    Nat.mod_eq_of_lt (by omega)]
+  omega
 /-- Statement transfer updates `written` cleanly for stores while preserving prior clean spans. -/
 theorem writtenAfterStmt_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int) (sa : Nat)
     (env : SpillEnv) (w : List (Int × Int)) (s : Stmt) (ir ir' : IRState)
@@ -754,7 +772,170 @@ theorem writtenAfterStmt_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int
   | storeStack sz o _ | storeStackImm sz o _ =>
     exact storeSpan_writtenInsert hLo hHi hEnv.1
       (spillFrameSlotRange_sound sp spLo spHi frameLo sa o ir hLo hHi hEnv.1) hW
+  | syscall _ _ _ | call _ _ _ => simp [evalIRStmt] at hEval
   | _ => exact hW
+private theorem evalCallArg_idx (ir : IRState) (env : SpillEnv) (sp frameLo : Int)
+    (hEnv : SpillEnvModels sp frameLo env ir) (args : Array VReg) (i : Nat) :
+    ((args[i]?.map env.get).getD .unknown).Models sp frameLo
+      (if h : i < args.size then ir.vregs args[i] else 0) := by
+  by_cases hi : i < args.size
+  · simp [hi, hEnv.2]
+  · simp [hi, SpillVal.Models, spillAddr]
+private theorem sysvar_ptr_good {p : UInt64} (hPos : 0 < p.toNat)
+    (hNoAbort : p.toNat ≥ ACC_MEM_LO.toNat ∨ p.toNat % 8 ≠ 0 → False) :
+    p ≠ 0 ∧ p.toNat < 0x400000000 ∧ p.toNat % 8 = 0 := by
+  have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
+  refine ⟨fun h0 => ?_, ?_⟩
+  · rw [h0, UInt64.toNat_zero] at hPos
+    exact absurd hPos (Nat.not_lt_zero _)
+  · exact Classical.byContradiction fun hNot => hNoAbort (by
+      rw [hAcc]
+      omega)
+/-- Successful syscalls mark their unconditionally overwritten stack output spans clean. -/
+theorem writtenAfterSyscall_sound (D : UInt64 → Prop) (sp spLo spHi frameLo : Int)
+    (sa : Nat) (env : SpillEnv) (w : List (Int × Int)) (dst? : Option VReg) (sym : String)
+    (args : Array VReg) (ir : IRState) (rv : UInt64) (mem' : UInt64 → UInt8) (md env' : CompileProofs.SvmMeta)
+    (hLo : spLo ≤ sp) (hHi : sp ≤ spHi) (hEnv : SpillEnvModels sp frameLo env ir)
+    (hW : SpillWrittenModels D ir.stackPtr w)
+    (hSys : CompileProofs.solanaSyscallSem.call sym (ProgramRefinement.evalCallArgs ir args) ir.mem md =
+      some (rv, mem', env')) :
+    SpillWrittenModels (ProgramRefinement.stmtNextDirty D ir (.syscall dst? sym args))
+      (match dst? with | some d => (ir.setMem mem').setVReg d rv | none => ir.setMem mem').stackPtr
+      (writtenAfterStmt spLo spHi frameLo sa env w (.syscall dst? sym args)) := by
+  have hSpRet :
+      (match dst? with | some d => (ir.setMem mem').setVReg d rv | none => ir.setMem mem').stackPtr = ir.stackPtr := by
+    cases dst?
+    all_goals rfl
+  rw [hSpRet]
+  have hSub : ∀ a, ProgramRefinement.stmtNextDirty D ir (.syscall dst? sym args) a → D a :=
+    fun _ => ProgramRefinement.stmtNextDirty_sub D ir _
+  dsimp only [writtenAfterStmt, syscallWriteSpans]
+  by_cases hMem : sym = "sol_memset_" ∨ sym = "sol_memcpy_"
+  · have hCond : (sym == "sol_memset_" || sym == "sol_memcpy_") = true := by
+      rcases hMem with rfl | rfl
+      all_goals rfl
+    simp only [hCond, ↓reduceIte]
+    cases hA2 : (args[2]?.map env.get).getD .unknown with
+    | const len =>
+      simp only [List.foldl_cons, List.foldl_nil]
+      refine writtenInsertVal_sound hLo hHi hEnv.1 hSub (evalCallArg_idx ir env sp frameLo hEnv args 0)
+        (fun _ hNW a haLo haHi hD => ?_) hW
+      have hLenEq : (ProgramRefinement.evalCallArgs ir args).2.2.1 = len := by
+        have hM2 := evalCallArg_idx ir env sp frameLo hEnv args 2
+        rw [hA2] at hM2
+        exact hM2
+      have hArg2 : (if h : 2 < args.size then ir.vregs args[2] else 0) = len := by
+        simpa only [ProgramRefinement.evalCallArgs] using hLenEq
+      have haLt := a.toNat_lt
+      rcases hMem with rfl | rfl
+      · apply hD.2
+        simp only [ProgramRefinement.syscallCleared, ProgramRefinement.evalCallArgs, hArg2]
+        refine ⟨a.toNat - (if h : 0 < args.size then ir.vregs args[0] else 0).toNat, by omega,
+          UInt64.toNat_inj.mp ?_⟩
+        rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+        omega
+      · apply hD.2
+        simp only [ProgramRefinement.syscallCleared, hLenEq]
+        have hNonOv : (ProgramRefinement.evalCallArgs ir args).1.toNat + len.toNat ≤
+            (ProgramRefinement.evalCallArgs ir args).2.1.toNat ∨
+            (ProgramRefinement.evalCallArgs ir args).2.1.toNat + len.toNat ≤
+            (ProgramRefinement.evalCallArgs ir args).1.toNat :=
+          Classical.byContradiction fun hOv => by
+            by_cases hLen0 : len = 0
+            · subst hLen0
+              apply hOv
+              simp only [UInt64.toNat_zero, Nat.add_zero]
+              exact Nat.le_total _ _
+            · have hPQ : (decide ((ProgramRefinement.evalCallArgs ir args).1.toNat + len.toNat ≤
+                  (ProgramRefinement.evalCallArgs ir args).2.1.toNat) ||
+                  decide ((ProgramRefinement.evalCallArgs ir args).2.1.toNat + len.toNat ≤
+                  (ProgramRefinement.evalCallArgs ir args).1.toNat)) = false := by
+                simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
+                exact ⟨fun h => hOv (Or.inl h), fun h => hOv (Or.inr h)⟩
+              simp only [CompileProofs.solanaSyscallSem, sysMemcpy_eq_loop, hLenEq, bne_iff_ne.mpr hLen0,
+                hPQ, Bool.not_false, Bool.and_true, ↓reduceIte] at hSys
+              cases hSys
+        simp only [ProgramRefinement.evalCallArgs] at hNonOv ⊢
+        exact ⟨hNonOv, hNW, haLo, haHi⟩
+    | _ => exact spillWrittenModels_mono hSub hW
+  · have hCond1 : (sym == "sol_memset_" || sym == "sol_memcpy_") = false := by
+      simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+      exact ⟨fun h => hMem (Or.inl h), fun h => hMem (Or.inr h)⟩
+    simp only [hCond1, Bool.false_eq_true, ↓reduceIte]
+    by_cases hCmp : sym = "sol_memcmp_"
+    · subst hCmp
+      simp only [show ("sol_memcmp_" == "sol_memcmp_") = true from rfl, ↓reduceIte,
+        List.foldl_cons, List.foldl_nil]
+      refine writtenInsertVal_sound hLo hHi hEnv.1 hSub (evalCallArg_idx ir env sp frameLo hEnv args 3)
+        (fun _ _ a haLo haHi hD => ?_) hW
+      have hMod4 : (ProgramRefinement.evalCallArgs ir args).2.2.2.1.toNat % 4 = 0 :=
+        Classical.byContradiction fun hBad => by
+          simp only [CompileProofs.solanaSyscallSem, sysMemcmp_unaligned_aborts _ _ _ _ _ hBad] at hSys
+          cases hSys
+      simp only [ProgramRefinement.evalCallArgs] at hMod4
+      exact hD.2 ⟨hMod4, haLo, haHi⟩
+    · have hCond2 : (sym == "sol_memcmp_") = false := beq_false_of_ne hCmp
+      simp only [hCond2, Bool.false_eq_true, ↓reduceIte]
+      by_cases hHash : sym = "sol_sha256" ∨ sym = "sol_keccak256" ∨ sym = "sol_blake3"
+      · have hCond3 : (sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3") = true := by
+          rcases hHash with rfl | rfl | rfl
+          all_goals rfl
+        simp only [hCond3, ↓reduceIte, List.foldl_cons, List.foldl_nil]
+        refine writtenInsertVal_sound hLo hHi hEnv.1 hSub (evalCallArg_idx ir env sp frameLo hEnv args 2)
+          (fun _ _ a haLo haHi hD => ?_) hW
+        have hSha : ((ProgramRefinement.evalCallArgs ir args).2.2.1 == 0 ||
+            ((ProgramRefinement.evalCallArgs ir args).2.1 != 0 &&
+              ((ProgramRefinement.evalCallArgs ir args).1 == 0 ||
+               (ProgramRefinement.evalCallArgs ir args).1.toNat % 8 != 0)) ||
+            (ProgramRefinement.evalCallArgs ir args).2.1 > 20000) = false := by
+          by_cases hC : ((ProgramRefinement.evalCallArgs ir args).2.2.1 == 0 ||
+              ((ProgramRefinement.evalCallArgs ir args).2.1 != 0 &&
+                ((ProgramRefinement.evalCallArgs ir args).1 == 0 ||
+                 (ProgramRefinement.evalCallArgs ir args).1.toNat % 8 != 0)) ||
+              (ProgramRefinement.evalCallArgs ir args).2.1 > 20000) = true
+          · rcases hHash with rfl | rfl | rfl
+            all_goals (simp only [CompileProofs.solanaSyscallSem, sysSha256, sysKeccak256, sysBlake3,
+                hC, ↓reduceIte] at hSys
+                       cases hSys)
+          · simp only [Bool.not_eq_true] at hC
+            exact hC
+        simp only [ProgramRefinement.evalCallArgs] at hSha
+        rcases hHash with rfl | rfl | rfl
+        all_goals exact hD.2 ⟨hSha, haLo, haHi⟩
+      · have hCond3 : (sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3") = false := by
+          simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+          exact ⟨⟨fun h => hHash (Or.inl h), fun h => hHash (Or.inr (Or.inl h))⟩,
+            fun h => hHash (Or.inr (Or.inr h))⟩
+        simp only [hCond3, Bool.false_eq_true, ↓reduceIte]
+        by_cases hClk : sym = "sol_get_clock_sysvar"
+        · subst hClk
+          simp only [show ("sol_get_clock_sysvar" == "sol_get_clock_sysvar") = true from rfl, ↓reduceIte,
+            List.foldl_cons, List.foldl_nil]
+          refine writtenInsertVal_sound hLo hHi hEnv.1 hSub (evalCallArg_idx ir env sp frameLo hEnv args 0)
+            (fun hPos _ a haLo haHi hD => ?_) hW
+          have hGood := sysvar_ptr_good hPos fun hBad => by
+            have hBad' : (ProgramRefinement.evalCallArgs ir args).1.toNat ≥ ACC_MEM_LO.toNat ∨
+                (ProgramRefinement.evalCallArgs ir args).1.toNat % 8 ≠ 0 := hBad
+            simp only [CompileProofs.solanaSyscallSem, sysGetClock_abort _ _ hBad'] at hSys
+            cases hSys
+          exact hD.2 ⟨hGood.1, hGood.2.1, hGood.2.2, haLo, haHi⟩
+        · have hCond4 : (sym == "sol_get_clock_sysvar") = false := beq_false_of_ne hClk
+          simp only [hCond4, Bool.false_eq_true, ↓reduceIte]
+          by_cases hRent : sym = "sol_get_rent_sysvar"
+          · subst hRent
+            simp only [show ("sol_get_rent_sysvar" == "sol_get_rent_sysvar") = true from rfl, ↓reduceIte,
+              List.foldl_cons, List.foldl_nil]
+            refine writtenInsertVal_sound hLo hHi hEnv.1 hSub (evalCallArg_idx ir env sp frameLo hEnv args 0)
+              (fun hPos _ a haLo haHi hD => ?_) hW
+            have hGood := sysvar_ptr_good hPos fun hBad => by
+              have hBad' : (ProgramRefinement.evalCallArgs ir args).1.toNat ≥ ACC_MEM_LO.toNat ∨
+                  (ProgramRefinement.evalCallArgs ir args).1.toNat % 8 ≠ 0 := hBad
+              simp only [CompileProofs.solanaSyscallSem, sysGetRent_abort _ _ hBad'] at hSys
+              cases hSys
+            exact hD.2 ⟨hGood.1, hGood.2.1, hGood.2.2, haLo, haHi⟩
+          · have hCond5 : (sym == "sol_get_rent_sysvar") = false := beq_false_of_ne hRent
+            simp only [hCond5, Bool.false_eq_true, ↓reduceIte, List.foldl_nil]
+            exact spillWrittenModels_mono hSub hW
 /-- Call soundness: entering a callee frame preserves `SpillEnvModels` under `checkSpillCallSummary`. -/
 theorem spillCall_sound (callerSp calleeSpInt frameLo : Int) (callerEnv postEnv : SpillEnv)
     (dst? : Option VReg) (args : Array VReg) (summary : SpillCallSummary) (callerSt : IRState)
@@ -805,7 +986,7 @@ theorem spillReturn_sound (callerSp calleeSpInt calleeFrameLo frameLo : Int)
 private def wE0 : SpillEnv := ⟨[(0, .inputPtr 0 0)]⟩
 private def wJ : SpillEnv := ⟨[(4, .inputPtr 0 16), (1, .const 16)]⟩
 private def wP : SpillEnv := ⟨[(5, .range 0 100), (4, .inputPtr 0 16), (1, .const 16)]⟩
-private def wSum : SpillCallSummary := ⟨#[10], ⟨[(10, .inputPtr 0 16)]⟩, .range 0 100, []⟩
+private def wSum : SpillCallSummary := ⟨#[10], ⟨[(10, .inputPtr 0 16)]⟩, .range 0 100, [], []⟩
 /-- Multi-block witness: pointer arithmetic + 2-way branch join + spill-disjoint store + call/return,
     with non-tautological `frameLo = STACK_MEM_HI = 0x300000000`. -/
 theorem witness_multiblock_sound (st0 st1 st2 st3 : IRState) (takeLeft : Bool)
@@ -840,7 +1021,7 @@ theorem negative_unsound_rejected :
     checkSpillStmt 0x200001000 0x300000000 64 ⟨[]⟩ ⟨[]⟩
       (.syscall none "sol_invoke_signed_c" #[]) = false ∧
     checkSpillCallSummary 0x200001000 0x200002000 ⟨[]⟩ ⟨[(5, .range 0 10)]⟩ (some 5) #[]
-      ⟨#[], ⟨[]⟩, .unknown, []⟩ = false := by decide
+      ⟨#[], ⟨[]⟩, .unknown, [], []⟩ = false := by decide
 open Lean Elab Command in
 #eval show CommandElabM Unit from
   liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.SpillTransfer.")

@@ -490,13 +490,19 @@ run_cmd do
       throwError "REGRESSION: keccak256Entry did not emit .callSyscall \"sol_keccak256\"!"
     if LeanSVM.SBPF.hashSyscallName "sol_keccak256" != 0xd7793abb then
       throwError "REGRESSION: unexpected Murmur3-32 syscall hash for sol_keccak256!"
-  -- 7. Certified end-to-end compilation of `sol_get_rent_sysvar` (`rentEntrypoint`, lean-svm#112):
-  match LeanSVM.Compiler.compileEntrypointCertified env ``rentEntrypoint with
+  -- 7. Strict certified end-to-end compilation of `sol_get_rent_sysvar` (`rentEntrypoint`, lean-svm#112):
+  match LeanSVM.Compiler.compileEntrypointCertifiedStrict env ``rentEntrypoint with
   | .error e =>
-    throwError s!"REGRESSION: rentEntrypoint failed --certify: {e}"
+    throwError s!"REGRESSION: rentEntrypoint failed strict --certify: {e}"
   | .ok certRent =>
     if !certRent.lowerValid || !certRent.optValid || !certRent.refinementValid then
       throwError "REGRESSION: rentEntrypoint did not satisfy lowerValid ∧ optValid ∧ refinementValid!"
+    match certRent.lowerEvidence? with
+    | some ev =>
+      if !ev.cursorScratch then
+        throwError "REGRESSION: rentEntrypoint expected cursorScratch = true lowering evidence!"
+    | none =>
+      throwError "REGRESSION: rentEntrypoint did not produce lowerEvidence?!"
     let hasRentCall := certRent.insns.any fun i =>
       match i with
       | .callSyscall "sol_get_rent_sysvar" => true

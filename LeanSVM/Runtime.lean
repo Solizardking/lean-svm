@@ -241,91 +241,34 @@ private theorem roundDivPow2Even_mono {a b : Nat} (h : a ≤ b) (k : Nat) :
     unfold roundDivPow2Even
     dsimp only
     have hDiv : a / 2 ^ (k' + 1) ≤ b / 2 ^ (k' + 1) := Nat.div_le_div_right h
-    rcases Nat.lt_or_ge (a / 2 ^ (k' + 1)) (b / 2 ^ (k' + 1)) with hlt | hge
-    · by_cases h1 : (a % 2 ^ (k' + 1) > 2 ^ k' ||
-          (a % 2 ^ (k' + 1) == 2 ^ k' && (a / 2 ^ (k' + 1)) % 2 == 1)) = true
-      · simp only [h1, ↓reduceIte]
-        by_cases h2 : (b % 2 ^ (k' + 1) > 2 ^ k' ||
-            (b % 2 ^ (k' + 1) == 2 ^ k' && (b / 2 ^ (k' + 1)) % 2 == 1)) = true
-        · simp only [h2, ↓reduceIte]
+    have ha := Nat.div_add_mod a (2 ^ (k' + 1))
+    have hb := Nat.div_add_mod b (2 ^ (k' + 1))
+    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq]
+    split
+    · split
+      · omega
+      · next h1 h2 =>
+        have hne : a / 2 ^ (k' + 1) ≠ b / 2 ^ (k' + 1) := by
+          intro hq
+          rw [hq] at ha h1
           omega
-        · simp only [Bool.eq_false_iff.mpr h2, Bool.false_eq_true, ↓reduceIte]
-          omega
-      · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]
-        by_cases h2 : (b % 2 ^ (k' + 1) > 2 ^ k' ||
-            (b % 2 ^ (k' + 1) == 2 ^ k' && (b / 2 ^ (k' + 1)) % 2 == 1)) = true
-        · simp only [h2, ↓reduceIte]
-          omega
-        · simp only [Bool.eq_false_iff.mpr h2, Bool.false_eq_true, ↓reduceIte]
-          omega
-    · have hq : a / 2 ^ (k' + 1) = b / 2 ^ (k' + 1) := Nat.le_antisymm hDiv hge
-      have ha := Nat.div_add_mod a (2 ^ (k' + 1))
-      have hb := Nat.div_add_mod b (2 ^ (k' + 1))
-      rw [hq] at ha ⊢
-      have hr : a % 2 ^ (k' + 1) ≤ b % 2 ^ (k' + 1) := by omega
-      by_cases h1 : (a % 2 ^ (k' + 1) > 2 ^ k' ||
-          (a % 2 ^ (k' + 1) == 2 ^ k' && (b / 2 ^ (k' + 1)) % 2 == 1)) = true
-      · simp only [h1, ↓reduceIte]
-        have h2 : (b % 2 ^ (k' + 1) > 2 ^ k' ||
-            (b % 2 ^ (k' + 1) == 2 ^ k' && (b / 2 ^ (k' + 1)) % 2 == 1)) = true := by
-          rcases Bool.or_eq_true_iff.mp h1 with hgt | htie
-          · exact Bool.or_eq_true_iff.mpr (Or.inl (by
-              simp only [decide_eq_true_eq] at hgt ⊢
-              omega))
-          · obtain ⟨heq, hodd⟩ := Bool.and_eq_true_iff.mp htie
-            simp only [beq_iff_eq] at heq
-            rcases Nat.lt_or_eq_of_le (heq ▸ hr) with hltR | heqR
-            · exact Bool.or_eq_true_iff.mpr (Or.inl (decide_eq_true hltR))
-            · exact Bool.or_eq_true_iff.mpr (Or.inr (Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr heqR.symm, hodd⟩))
-        simp only [h2, ↓reduceIte]
-        exact Nat.le_refl _
-      · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]
-        by_cases h2 : (b % 2 ^ (k' + 1) > 2 ^ k' ||
-            (b % 2 ^ (k' + 1) == 2 ^ k' && (b / 2 ^ (k' + 1)) % 2 == 1)) = true
-        · simp only [h2, ↓reduceIte]
-          omega
-        · simp only [Bool.eq_false_iff.mpr h2, Bool.false_eq_true, ↓reduceIte]
-          exact Nat.le_refl _
-
-private theorem roundDivPow2Even_le_of_le_mul_pow2 {n c k : Nat} (h : n ≤ c * 2 ^ k) :
-    roundDivPow2Even n k ≤ c := by
-  cases k with
-  | zero => simpa [roundDivPow2Even] using h
-  | succ k' =>
-    unfold roundDivPow2Even
-    dsimp only
-    have hDiv : n / 2 ^ (k' + 1) ≤ c := Nat.div_le_of_le_mul (by rwa [Nat.mul_comm])
-    rcases Nat.lt_or_ge (n / 2 ^ (k' + 1)) c with hlt | hge
-    · by_cases h1 : (n % 2 ^ (k' + 1) > 2 ^ k' ||
-          (n % 2 ^ (k' + 1) == 2 ^ k' && (n / 2 ^ (k' + 1)) % 2 == 1)) = true
-      · simp only [h1, ↓reduceIte]
         omega
-      · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]
-        omega
-    · have hq : n / 2 ^ (k' + 1) = c := Nat.le_antisymm hDiv hge
-      have hn := Nat.div_add_mod n (2 ^ (k' + 1))
-      rw [Nat.mul_comm c (2 ^ (k' + 1))] at h
-      rw [hq] at hn
-      have hmod0 : n % 2 ^ (k' + 1) = 0 := by omega
-      have hPos : 0 < 2 ^ k' := Nat.pow_pos (by decide)
-      have hgt0 : ¬(0 > 2 ^ k') := by omega
-      have hne0 : (0 : Nat) ≠ 2 ^ k' := by omega
-      simp [hmod0, hgt0, hne0, hq]
+    · split
+      · omega
+      · exact hDiv
 
-private theorem roundDivPow2Even_ge_of_mul_pow2_le {c n k : Nat} (h : c * 2 ^ k ≤ n) :
-    c ≤ roundDivPow2Even n k := by
+private theorem roundDivPow2Even_mul (c k : Nat) : roundDivPow2Even (c * 2 ^ k) k = c := by
   cases k with
-  | zero => simpa [roundDivPow2Even] using h
+  | zero => simp [roundDivPow2Even]
   | succ k' =>
-    unfold roundDivPow2Even
-    dsimp only
-    have hDiv : c ≤ n / 2 ^ (k' + 1) := (Nat.le_div_iff_mul_le (Nat.pow_pos (by decide))).mpr h
-    by_cases h1 : (n % 2 ^ (k' + 1) > 2 ^ k' ||
-        (n % 2 ^ (k' + 1) == 2 ^ k' && (n / 2 ^ (k' + 1)) % 2 == 1)) = true
-    · simp only [h1, ↓reduceIte]
-      omega
-    · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]
-      exact hDiv
+    have hPos : 0 < 2 ^ k' := Nat.pow_pos (by decide)
+    have hDiv : (c * 2 ^ (k' + 1)) / 2 ^ (k' + 1) = c := Nat.mul_div_cancel c (Nat.pow_pos (by decide))
+    have hMod : (c * 2 ^ (k' + 1)) % 2 ^ (k' + 1) = 0 := Nat.mul_mod_left c _
+    simp only [roundDivPow2Even, hDiv, hMod, Bool.or_eq_true, decide_eq_true_eq,
+      Bool.and_eq_true, beq_iff_eq]
+    split
+    · omega
+    · rfl
 
 private theorem nat_log2_mono {a b : Nat} (h : a ≤ b) : Nat.log2 a ≤ Nat.log2 b := by
   by_cases ha : a = 0
@@ -366,38 +309,43 @@ private theorem round53_mono {a b : Nat} (h : a ≤ b) : round53 a ≤ round53 b
       rw [← Nat.pow_add, show 52 + kb = Nat.log2 b by omega]
     have hLeft : roundDivPow2Even a ka * 2 ^ ka ≤ 2 ^ Nat.log2 b := by
       rw [← hPowA]
-      apply Nat.mul_le_mul_right
-      apply roundDivPow2Even_le_of_le_mul_pow2
-      rw [hPowA]
-      exact Nat.le_of_lt ha_lt_pow
+      exact Nat.mul_le_mul_right _
+        (Nat.le_trans (roundDivPow2Even_mono (hPowA.symm ▸ Nat.le_of_lt ha_lt_pow) ka)
+          (Nat.le_of_eq (roundDivPow2Even_mul _ ka)))
     have hRight : 2 ^ Nat.log2 b ≤ roundDivPow2Even b kb * 2 ^ kb := by
       rw [← hPowB]
-      apply Nat.mul_le_mul_right
-      apply roundDivPow2Even_ge_of_mul_pow2_le
-      rw [hPowB]
-      exact hpow_le_b
+      exact Nat.mul_le_mul_right _
+        (Nat.le_trans (Nat.le_of_eq (roundDivPow2Even_mul _ kb).symm)
+          (roundDivPow2Even_mono (hPowB.symm ▸ hpow_le_b) kb))
     exact Nat.le_trans hLeft hRight
 
 /-- Pure `Nat`/`UInt64` IEEE-754 `binary64` scaling of `base` by `exemptionThresholdBits`
-    (avoids `Float` axioms and stays 100% kernel-reducible for `rfl`/`decide`). -/
+    (avoids `Float` axioms and stays 100% kernel-reducible for `rfl`/`decide`).
+    Matches Rust `f64 as u64`: `+∞` (`sign = 0, exp = 0x7ff, mant = 0`) with `base > 0`
+    and finite overflow saturate to `2^64 - 1`, while `0 * +∞`, `-∞`, `NaN`, and `≤ 0` return `0`. -/
 private def scaleF64Nat (base : Nat) (bits : UInt64) : Nat :=
   let bNat := bits.toNat
   let exp  := (bNat / 4503599627370496) % 2048
   let mant := bNat % 4503599627370496
-  if bNat ≥ 9223372036854775808 || exp == 2047 || (exp == 0 && mant == 0) then 0
+  if bNat < 9223372036854775808 && exp == 2047 && mant == 0 then
+    if base == 0 then 0 else 18446744073709551615
+  else if bNat ≥ 9223372036854775808 || exp == 2047 || (exp == 0 && mant == 0) then 0
   else
     let sig := if exp == 0 then mant else 4503599627370496 + mant
     let prod := round53 (round53 base * sig)
-    if exp ≥ 1075 then prod * 2 ^ (exp - 1075)
-    else prod / 2 ^ (if exp == 0 then 1074 else 1075 - exp)
+    let raw :=
+      if exp ≥ 1075 then prod * 2 ^ (exp - 1075)
+      else prod / 2 ^ (if exp == 0 then 1074 else 1075 - exp)
+    Nat.min raw 18446744073709551615
 
 /-- Agave `Rent::minimum_balance(dataLen)` (`((128 + dataLen) * lamportsPerByteYear) * exemptionThreshold`):
     fast-paths default `exemptionThresholdBits = 0x4000000000000000` (`2.0`) to
-    `(128 + dataLen) * r.lamportsPerByteYear.toNat * 2`, and decodes arbitrary IEEE-754 `f64`
-    thresholds cleanly via `scaleF64Nat` with zero `Float` axioms. -/
+    `Nat.min (base * 2) (2^64 - 1)` (preserving exact `base * 2` when `base * 2 ≤ 2^64 - 1`),
+    and decodes arbitrary IEEE-754 `f64` thresholds cleanly via `scaleF64Nat` with zero `Float` axioms. -/
 def rentExemptMinBalance (r : RentSysvar) (dataLen : Nat) : Nat :=
   let base := (128 + dataLen) * r.lamportsPerByteYear.toNat
-  if r.exemptionThresholdBits == 0x4000000000000000 then base * 2
+  if r.exemptionThresholdBits == 0x4000000000000000 then
+    Nat.min (base * 2) 18446744073709551615
   else scaleF64Nat base r.exemptionThresholdBits
 
 /-- `rentExemptMinBalance` is monotone in `dataLen` for any `RentSysvar`. -/
@@ -405,10 +353,12 @@ theorem rentExemptMinBalance_mono (r : RentSysvar) {a b : Nat} (h : a ≤ b) :
     rentExemptMinBalance r a ≤ rentExemptMinBalance r b := by
   have hBase : (128 + a) * r.lamportsPerByteYear.toNat ≤ (128 + b) * r.lamportsPerByteYear.toNat :=
     Nat.mul_le_mul_right _ (Nat.add_le_add_left h 128)
+  have hMin : ∀ {x y c : Nat}, x ≤ y → Nat.min x c ≤ Nat.min y c := fun hxy =>
+    Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) hxy, Nat.min_le_right _ _⟩
   unfold rentExemptMinBalance
   by_cases h2 : r.exemptionThresholdBits = 0x4000000000000000
   · simp only [h2, beq_self_eq_true, ↓reduceIte]
-    exact Nat.mul_le_mul_right _ hBase
+    exact hMin (Nat.mul_le_mul_right _ hBase)
   · simp only [beq_iff_eq, h2, ↓reduceIte]
     unfold scaleF64Nat
     dsimp only
@@ -416,16 +366,34 @@ theorem rentExemptMinBalance_mono (r : RentSysvar) {a b : Nat} (h : a ≤ b) :
         round53 (round53 ((128 + b) * r.lamportsPerByteYear.toNat) * sig) := fun sig =>
       round53_mono (Nat.mul_le_mul_right sig (round53_mono hBase))
     split
-    · exact Nat.le_refl _
     · split
-      · exact Nat.mul_le_mul_right _ (hProd _)
-      · exact Nat.div_le_div_right (hProd _)
+      · exact Nat.zero_le _
+      · split
+        · simp only [beq_iff_eq] at *
+          omega
+        · exact Nat.le_refl _
+    · split
+      · exact Nat.le_refl _
+      · refine hMin ?_
+        split
+        · exact Nat.mul_le_mul_right _ (hProd _)
+        · exact Nat.div_le_div_right (hProd _)
 
 /-- Exact IEEE-754 `f64` round-to-nearest-even parity for non-dyadic threshold `1.2` (`0x3ff3333333333333`)
     on a 165-byte SPL Token account (`(128 + 165) * 3480 * 1.2 = 1_223_568`). -/
 theorem rentExemptMinBalance_threshold_1_2 :
     rentExemptMinBalance { exemptionThresholdBits := 0x3ff3333333333333 } 165 = 1223568 := by
   rfl
+
+/-- IEEE-754 `f64` overflow saturation and `+∞` parity with Rust `f64 as u64`:
+    finite overflow saturates to `2^64 - 1`, `+∞` with `base > 0` saturates to `2^64 - 1`,
+    default `2.0` overflow saturates to `2^64 - 1`, and `+∞` with `base = 0` (`0 * ∞ = NaN`) returns `0`. -/
+theorem rentExemptMinBalance_saturation_rfl :
+    rentExemptMinBalance { exemptionThresholdBits := 0x42c2d50a012d50a0 } 0 = 2 ^ 64 - 1 ∧
+    rentExemptMinBalance { exemptionThresholdBits := 0x7ff0000000000000 } 0 = 2 ^ 64 - 1 ∧
+    rentExemptMinBalance { lamportsPerByteYear := 0xffffffffffffffff } 0 = 2 ^ 64 - 1 ∧
+    rentExemptMinBalance { lamportsPerByteYear := 0, exemptionThresholdBits := 0x7ff0000000000000 } 0 = 0 :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 /-- Serialize `RentSysvar` to Agave's exact 24-byte `#[repr(C)]` layout (little-endian `u64` +
     `f64` bits + `u8` + **7 zeroed alignment padding bytes `17..23`** matching Agave `CloneZeroed`). -/

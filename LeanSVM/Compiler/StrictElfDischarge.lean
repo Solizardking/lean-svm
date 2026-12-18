@@ -26,6 +26,7 @@ open ProgramRefinement ProgramMachine ProgramEndToEnd ProgramBlockRefinement
 open CertifiedElf CertifiedEmission CertifiedAdmissibility CertificateSHA256 CertificateSHA256Chunks
 open ExecutionContract RuntimeFrameSafety SpillReachability RuntimeHostSafety LowerSyscallFraming
 open LowerProgramReplay LowerFactsReplay OptimizeReplay MachineReplay ElfReplay SourceSimulationGen
+open SourceSimulation SourceSimulationPrim
 
 /-! ## 1. Algebraic Bridges & Static Host Contract -/
 
@@ -255,18 +256,17 @@ end FullReplayCertificate
 
 /-! ## 3. Master Capstone Theorem (`fullReplay_to_checkedArtifact`) -/
 
-/-- End-to-end specification discharged by `fullReplay_to_checkedArtifact`. -/
-def StrictDischargeSpec (c : FullReplayCertificate) (progId : Pubkey) (dispatch : Entrypoint) :
-    Prop :=
+/-- End-to-end specification over domain `P` discharged by `fullReplay_to_checkedArtifact_on`. -/
+def StrictDischargeSpecOn (P : Input → SvmState → Prop) (c : FullReplayCertificate)
+    (progId : Pubkey) (dispatch : Entrypoint) : Prop :=
   ∃ (art : CheckedArtifact c.expectedSize c.expectedSha256Hex) (a : LoadedArtifact),
     art = c.toCheckedArtifact ∧ a.elfBytes = c.elfBytes ∧ a.elfBytes.size = c.expectedSize ∧
     a.sha256Hex = c.expectedSha256Hex ∧
     ArtifactBinding a c.machineReplay.whole c.optReplay.optProg.rodata ∧
-    SourceCorrespondenceOn RuntimeInputContract dispatch
-      c.lowerReplay.monoProg c.lowerReplay.rodata ∧
+    SourceCorrespondenceOn P dispatch c.lowerReplay.monoProg c.lowerReplay.rodata ∧
     TransactionRefinement progId dispatch c.lowerReplay.monoProg c.lowerReplay.rodata ∧
     ∀ (x : Input) (s post : SvmState) (rc : UInt64),
-      RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
+      P x s → x.initStackSp = sbpfInitStackSp →
       x.privateRegion = directSpillPriv c.optReplay.optProg c.frameCert c.machineReplay
         x.initStackSp →
       RodataMirror x.initMem x.rodataBase c.optReplay.optProg.rodata →
@@ -286,24 +286,30 @@ def StrictDischargeSpec (c : FullReplayCertificate) (progId : Pubkey) (dispatch 
         (∀ other, MachineHalts c.machineReplay.whole c.optReplay.optProg.rodata x other →
           other = z)
 
-/-- **MASTER CAPSTONE THEOREM (`fullReplay_to_checkedArtifact`)**:
-    Composes `FullReplayCertificate` + `SourceCorrespondenceOn RuntimeInputContract` (from
-    `svm_source_sim`) into `CheckedArtifact`, `ArtifactBinding`, `RuntimeAdmissibility`
-    (`FrameSafe` + `AccessSafe` + `HostSafe`), `TransactionRefinement`, and `MachineHalts`. -/
-theorem fullReplay_to_checkedArtifact (c : FullReplayCertificate)
-    (progId : Pubkey) (dispatch : Entrypoint)
-    (hSource : SourceCorrespondenceOn RuntimeInputContract dispatch
-      c.lowerReplay.monoProg c.lowerReplay.rodata) :
-    StrictDischargeSpec c progId dispatch := by
+/-- End-to-end specification over `RuntimeInputContract` discharged by `fullReplay_to_checkedArtifact`. -/
+abbrev StrictDischargeSpec (c : FullReplayCertificate) (progId : Pubkey) (dispatch : Entrypoint) :
+    Prop :=
+  StrictDischargeSpecOn RuntimeInputContract c progId dispatch
+
+/-- Domain-generalized capstone theorem (`fullReplay_to_checkedArtifact_on`), supporting
+    CPI-enabled programs whose `SourceCorrespondenceOn` is guarded by `P` while
+    `TransactionRefinement` holds on all `RuntimeInputContract` inputs. -/
+theorem fullReplay_to_checkedArtifact_on (P : Input → SvmState → Prop)
+    (hImpl : ∀ x s, P x s → RuntimeInputContract x s)
+    (hAbi : ∀ x s, P x s → P (abiObservationInput x) s)
+    (c : FullReplayCertificate) (progId : Pubkey) (dispatch : Entrypoint)
+    (hTxRef : TransactionRefinement progId dispatch c.lowerReplay.monoProg c.lowerReplay.rodata)
+    (hSource : SourceCorrespondenceOn P dispatch c.lowerReplay.monoProg c.lowerReplay.rodata) :
+    StrictDischargeSpecOn P c progId dispatch := by
   refine ⟨c.toCheckedArtifact, ⟨c.elfBytes, c.expectedSha256Hex, c.elfReplay.textChunk.bytes⟩,
-    rfl, rfl, c.hSize, rfl, c.toArtifactBinding, hSource,
-    transactionRefinement_of_sourceCorrespondenceOn hSource, ?_⟩
-  intro x s post rc hContract hSp hPriv hRodata hRoBound hCpiPriv hLower hr
+    rfl, rfl, c.hSize, rfl, c.toArtifactBinding, hSource, hTxRef, ?_⟩
+  intro x s post rc hP hSp hPriv hRodata hRoBound hCpiPriv hLower hr
+  have hContract := hImpl x s hP
   have ha := c.toRuntimeAdmissibility hContract hSp hPriv hRodata hRoBound hCpiPriv
   refine ⟨ha, ?_⟩
   let xa := abiObservationInput x
   have hContractAbi := runtimeInputContract_abiObservation hContract
-  obtain ⟨y, hy, hrep⟩ := hSource xa s hContractAbi.inputRep hContractAbi rc post hr
+  obtain ⟨y, hy, hrep⟩ := hSource xa s hContractAbi.inputRep (hAbi x s hP) rc post hr
   obtain ⟨priv, hl, hprivate⟩ : ∃ priv : Input → Ptr → Prop,
       LowerScratchObs.LowerRefinesOutsideAt priv c.lowerReplay.monoProg c.lowerReplay.rodata
         c.lowerReplay.target xa ∧ (∀ addr, priv xa addr → xa.privateRegion addr) := by
@@ -327,6 +333,19 @@ theorem fullReplay_to_checkedArtifact (c : FullReplayCertificate)
   exact ⟨z, hz', hout.1, hout.2.1,
     fun addr had => hout.mem_eq addr (abiObservationInput_account_visible ha addr had),
     machineHalts_fault_free hz', fun other ho => machineHalts_deterministic _ _ _ _ _ ho hz'⟩
+
+/-- **MASTER CAPSTONE THEOREM (`fullReplay_to_checkedArtifact`)**:
+    Composes `FullReplayCertificate` + `SourceCorrespondenceOn RuntimeInputContract` (from
+    `svm_source_sim`) into `CheckedArtifact`, `ArtifactBinding`, `RuntimeAdmissibility`
+    (`FrameSafe` + `AccessSafe` + `HostSafe`), `TransactionRefinement`, and `MachineHalts`. -/
+theorem fullReplay_to_checkedArtifact (c : FullReplayCertificate)
+    (progId : Pubkey) (dispatch : Entrypoint)
+    (hSource : SourceCorrespondenceOn RuntimeInputContract dispatch
+      c.lowerReplay.monoProg c.lowerReplay.rodata) :
+    StrictDischargeSpec c progId dispatch :=
+  fullReplay_to_checkedArtifact_on RuntimeInputContract (fun _ _ h => h)
+    (fun _ _ h => runtimeInputContract_abiObservation h) c progId dispatch
+    (transactionRefinement_of_sourceCorrespondenceOn hSource) hSource
 
 /-! ## 4. Concrete Non-Vacuous End-to-End Witness (Zero Uninstantiated Premises) -/
 
@@ -1034,18 +1053,19 @@ private theorem evalIRProgBlocks_ret1 {σ : Type} {prog : Program} {sys : IRSysc
   rw [hTerm]
   simp only [evalIRTerm]
 
-private theorem sysInvokeSignedC_zeroIx_ok {mem : Memory} {env : Host} {payload pid : List UInt8}
+theorem sysInvokeSignedC_zeroIx_ok {mem : Memory} {env : Host} {payload pid : List UInt8}
+    (ixPtr : Ptr) (hIx : ixPtr ≠ 0)
     (hBase : env.cpiBaselineMem = none) (hTx : env.txDataAllocated = 0)
-    (hZero : ∀ off < 40, mem (sbpfInitStackSp - 40 + UInt64.ofNat off) = 0)
+    (hZero : ∀ off < 40, mem (ixPtr + UInt64.ofNat off) = 0)
     (hNum0 : memReadU64 mem ACC_MEM_LO = 0)
     (hCpi : ∀ inv, inv.progKeyPtr = 0 → env.cpiHandler mem inv = (0, mem))
     (hRet : ∀ inv, inv.progKeyPtr = 0 → env.cpiReturnDataHandler mem inv = some (pid, payload))
     (hPay : payload ≠ []) :
-    ∃ s', sysInvokeSignedC (sbpfInitStackSp - 40) 0 0 0 0 (SvmState.ofMemMeta mem env) = .ok 0 s' ∧
+    ∃ s', sysInvokeSignedC ixPtr 0 0 0 0 (SvmState.ofMemMeta mem env) = .ok 0 s' ∧
       s'.toMeta.returnData = payload := by
   have hSlots : decodeCpiCallerSlots mem env.callerSlotOrigDataLens = [] := by
     simp [decodeCpiCallerSlots, hNum0]
-  have hR0 : memReadU64 mem (sbpfInitStackSp - 40) = 0 := by
+  have hR0 : memReadU64 mem ixPtr = 0 := by
     simpa only [UInt64.add_zero] using RuntimeHostSafety.zeroIx_readU64 hZero 0 (by decide)
   let inv0 : CpiInvocation :=
     { progKeyPtr := 0, metasPtr := 0, metasLen := 0, dataPtr := 0, dataLen := 0,
@@ -1054,7 +1074,7 @@ private theorem sysInvokeSignedC_zeroIx_ok {mem : Memory} {env : Host} {payload 
       callerSlots := [], slot := env.slot, epochStartTimestamp := env.epochStartTimestamp,
       epoch := env.epoch, leaderScheduleEpoch := env.leaderScheduleEpoch,
       unixTimestamp := env.unixTimestamp, rent := env.rent }
-  have hInv : decodeCpiInvocation mem (sbpfInitStackSp - 40) 0 0 0 0 env.callerProgramId
+  have hInv : decodeCpiInvocation mem ixPtr 0 0 0 0 env.callerProgramId
       env.txDataAllocated env.callerSlotPrivileges env.slot env.epochStartTimestamp env.epoch
       env.leaderScheduleEpoch env.unixTimestamp env.rent env.callerSlotOrigDataLens = inv0 := by
     simp only [decodeCpiInvocation, hR0, RuntimeHostSafety.zeroIx_readU64 hZero 8 (by decide),
@@ -1069,9 +1089,10 @@ private theorem sysInvokeSignedC_zeroIx_ok {mem : Memory} {env : Host} {payload 
     | cons _ _ => rfl
   unfold sysInvokeSignedC
   split
-  · exact absurd ‹_› (by decide)
+  · next hBad =>
+    simp [beq_false_of_ne hIx] at hBad
   · dsimp only [SvmState.ofMemMeta]
-    rw [show decodeCpiInvocation mem (sbpfInitStackSp - 40) 0 0 0 0 env.callerProgramId
+    rw [show decodeCpiInvocation mem ixPtr 0 0 0 0 env.callerProgramId
       env.txDataAllocated env.callerSlotPrivileges env.slot env.epochStartTimestamp env.epoch
       env.leaderScheduleEpoch env.unixTimestamp env.rent env.callerSlotOrigDataLens = inv0 from hInv]
     simp [cpiPrivilegesValid, inv0, cpiSignerSeedsValid, cpiAccountInfosValid,
@@ -1160,8 +1181,9 @@ private theorem cpiHostWitness_halts_of (st0 : IRState) (env : Host) (payload : 
         rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
         omega)
     exact hEq.trans hNum0
-  obtain ⟨s', hSysOk, hRetD⟩ := sysInvokeSignedC_zeroIx_ok (mem := m5) (env := env)
-    (pid := memReadBytes m5 0 32) hBase hTx hZ5 hNum5 (hCpi m5) (hRet m5) hPay
+  obtain ⟨s', hSysOk, hRetD⟩ := sysInvokeSignedC_zeroIx_ok (sbpfInitStackSp - 40) (by decide)
+    (mem := m5) (env := env) (pid := memReadBytes m5 0 32) hBase hTx hZ5 hNum5
+    (hCpi m5) (hRet m5) hPay
   obtain ⟨st6, st7, hStep6, hStep7, hv3, hv1, hm7⟩ := cpi_step67 (st0 := st0) (m5 := m5) hSp0
   have hArgs : evalCallArgs st7 #[3, 1, 1, 1, 1] = (sbpfInitStackSp - 40, 0, 0, 0, 0) := by
     change (st7.vregs 3, st7.vregs 1, st7.vregs 1, st7.vregs 1, st7.vregs 1) = _

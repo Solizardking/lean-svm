@@ -475,12 +475,25 @@ theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsP
               refine dl_err 33 hm fun h33 => ?_
               rcases hInf : resolved with _ | ⟨acc, _ | ⟨mint, _⟩⟩
               all_goals try exact ⟨rfl, hm⟩
-              obtain ⟨_, hW0', _, hAO, _, hAD⟩ := hI 0 acc (by simp [hInf])
+              obtain ⟨_, hW0', _, hAO, hAL, hAD⟩ := hI 0 acc (by simp [hInf])
               obtain ⟨_, _, hMK, hMO, _, hMD⟩ := hI 1 mint (by simp [hInf])
               cpi_lv h1 hAD acc.dataLen, 165
               cpi_lv h2 hMD mint.dataLen, 82
-              exact ite_err (by simp only [hW0', eq32 hm hAO hP, eq32 hm hMO hP, eqAt 108 hm hAD, eqAt 45 hm hMD])
-                hm fun _ => ⟨rfl, wrU8 _ 1 (wrZero _ 93 (wrU64 _ 0 (wrCopy (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+              have hNatEq : isNativeMintKey m₁ mint.keyPtr = isNativeMintKey m₂ mint.keyPtr := by
+                unfold isNativeMintKey
+                rw [eqU64 hm (vsh0 8 hMK), eqU64 hm (vsh 8 8 hMK), eqU64 hm (vsh 16 8 hMK),
+                  eqU64 hm (vsh 24 8 hMK)]
+              have hLamEq : memReadU64 m₁ acc.lamportsPtr = memReadU64 m₂ acc.lamportsPtr :=
+                eqU64 hm hAL
+              refine ite_err (by simp only [hW0', eq32 hm hAO hP, eq32 hm hMO hP, eqAt 108 hm hAD, eqAt 45 hm hMD])
+                hm fun _ => ?_
+              refine ite_br hNatEq (fun _ => ?_) (fun _ => ?_)
+              · refine ite_errP (by rw [hLamEq]) hm fun _ => ?_
+                rw [← hLamEq]
+                exact ⟨rfl, wrU8 _ 1 (wrU64 _ _ (wrU32 _ 1 (wrZero _ 93 (wrU64 _ _
+                  (wrCopy (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+                    (wrCopy acc.dataPtr mint.keyPtr 32 hm hMK) (vshD 1 1 32 hD))))))⟩
+              · exact ⟨rfl, wrU8 _ 1 (wrZero _ 93 (wrU64 _ 0 (wrCopy (acc.dataPtr + 32) (inv.dataPtr + 1) 32
                   (wrCopy acc.dataPtr mint.keyPtr 32 hm hMK) (vshD 1 1 32 hD))))⟩
 
 end LeanSVM.Compiler.RuntimeCpiPrivacy

@@ -1680,12 +1680,28 @@ theorem defaultCpiHandler_splInitializeAccount3_frame_ok
     memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧ memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
     acc.dataLen = 165 ∧ mint.dataLen = 82 ∧
     mem (acc.dataPtr + 108) = 0 ∧ mem (mint.dataPtr + 45) = 1 ∧ mem' (acc.dataPtr + 108) = 1 ∧
-    memReadU64 mem' (acc.dataPtr + 64) = 0 ∧ memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
-    memReadU32 mem' (acc.dataPtr + 109) = 0 ∧ memEqOutside mem' mem (inSpanNat acc.dataPtr 165) := by
+    ((isNativeMintKey mem mint.keyPtr = true →
+        memReadU64 mem' (acc.dataPtr + 64) =
+          memReadU64 mem acc.lamportsPtr - splTokenAccountNativeReserve ∧
+        memReadU32 mem' (acc.dataPtr + 109) = 1) ∧
+     (isNativeMintKey mem mint.keyPtr = false →
+        memReadU64 mem' (acc.dataPtr + 64) = 0 ∧ memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
+        memReadU32 mem' (acc.dataPtr + 109) = 0)) ∧
+    memEqOutside mem' mem (inSpanNat acc.dataPtr 165) := by
   rcases defaultCpiHandler_splInitializeAccount3_ok mem mem' inv acc mint rest hProg hLen hOp hResolved hOk with
-    ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hRest⟩
-  rcases hRest hNW with ⟨hAmt, hDel, hNat, _, _, _, hFr⟩
-  exact ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hAmt, hDel, hNat, hFr⟩
+    ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hNatCase, hNonNatCase⟩
+  by_cases hNat : isNativeMintKey mem mint.keyPtr = true
+  · rcases hNatCase hNat with ⟨_, hRest⟩
+    rcases (hRest hNW) with ⟨hAmt, _, hTag, _, _, _, _, hFr⟩
+    exact ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt',
+      ⟨fun _ => ⟨hAmt, hTag⟩, fun hF => Bool.noConfusion (hNat.symm.trans hF)⟩, hFr⟩
+  · have hNatF : isNativeMintKey mem mint.keyPtr = false := by
+      cases hb : isNativeMintKey mem mint.keyPtr with
+      | false => rfl
+      | true => exact absurd hb hNat
+    rcases (hNonNatCase hNatF hNW) with ⟨hAmt, hDel, hTag, _, _, _, hFr⟩
+    exact ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt',
+      ⟨fun hT => Bool.noConfusion (hNatF.symm.trans hT), fun _ => ⟨hAmt, hDel, hTag⟩⟩, hFr⟩
 
 /-- **Unauthorized / Unmatched-PDA Protection for SPL `Transfer` (op = 3)**. -/
 theorem defaultCpiHandler_splTransfer_fails_no_pda_auth

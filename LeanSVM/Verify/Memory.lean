@@ -36,6 +36,11 @@ def systemProgId : Pubkey := Pubkey.zero
 def splTokenProgId : Pubkey :=
   ⟨CPI.TOKEN_PROG_W0, CPI.TOKEN_PROG_W1, CPI.TOKEN_PROG_W2, CPI.TOKEN_PROG_W3⟩
 
+/-- Canonical SPL Token native mint (`So11111111111111111111111111111111111111112`, wrapped SOL),
+    built from the `LeanSVM.nativeMintW0..W3` words used by `LeanSVM.isNativeMintKey`. -/
+def nativeMintPubkey : Pubkey :=
+  ⟨nativeMintW0, nativeMintW1, nativeMintW2, nativeMintW3⟩
+
 /-- Canonical SPL Token-2022 Program ID (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`). -/
 def splToken2022ProgId : Pubkey :=
   ⟨CPI.TOKEN_2022_W0, CPI.TOKEN_2022_W1, CPI.TOKEN_2022_W2, CPI.TOKEN_2022_W3⟩
@@ -69,6 +74,24 @@ def readPubkey (s : SvmState) (ptr : Ptr) : Pubkey :=
 
 theorem memReadPubkey_eq_readPubkey (s : SvmState) (ptr : Ptr) :
     memReadPubkey s.mem ptr = readPubkey s ptr := rfl
+
+/-- `isNativeMintKey` on a raw byte map is exactly the statement that the 32-byte key
+    at `ptr` is `nativeMintPubkey`. -/
+theorem isNativeMintKey_eq_true_iff (mem : UInt64 → UInt8) (ptr : Ptr) :
+    isNativeMintKey mem ptr = true ↔ memReadPubkey mem ptr = nativeMintPubkey := by
+  unfold isNativeMintKey memReadPubkey nativeMintPubkey
+  simp only [Bool.and_eq_true, beq_iff_eq, Pubkey.mk.injEq]
+  constructor
+  · rintro ⟨⟨⟨h0, h1⟩, h2⟩, h3⟩; exact ⟨h0, h1, h2, h3⟩
+  · rintro ⟨h0, h1, h2, h3⟩; exact ⟨⟨⟨h0, h1⟩, h2⟩, h3⟩
+
+/-- If the 32-byte key at `ptr` is not `nativeMintPubkey`, `isNativeMintKey` is `false`. -/
+theorem isNativeMintKey_eq_false_of_memReadPubkey_ne (mem : UInt64 → UInt8) (ptr : Ptr)
+    (h : memReadPubkey mem ptr ≠ nativeMintPubkey) :
+    isNativeMintKey mem ptr = false := by
+  cases hb : isNativeMintKey mem ptr with
+  | false => rfl
+  | true => exact absurd ((isNativeMintKey_eq_true_iff mem ptr).mp hb) h
 
 /-- Write a 32-byte `Pubkey` `k` at `ptr` into `s`. -/
 def writePubkey (s : SvmState) (ptr : Ptr) (k : Pubkey) : SvmState :=

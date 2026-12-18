@@ -1090,7 +1090,7 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
   have hAccD := dataPtr_toNat_of_lt (a := acc) (by omega)
   rcases defaultCpiHandler_splInitializeAccount3_frame_ok sPrep.mem proposedMem inv _ mint' [] hProgSpl
       (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp18) hInvRes (by dsimp only; omega) hDefOk with
-    ⟨_, _, _, _, _, _, _, _, _, _, _, hFr⟩
+    ⟨_, _, _, _, _, _, _, _, _, hFr⟩
   exact ⟨hSl1.trans hPrepSlot, memStackOr_of_cpi_proposed hMemPre hMem1 hFr (fun _ _ h => h)⟩
 
 theorem tokenInitializeAccount3_memStackOr
@@ -1101,6 +1101,7 @@ theorem tokenInitializeAccount3_memStackOr
     (hAccLo : ACC_MEM_LO.toNat ≤ acc.toNat) (hAccNW : acc.toNat + 253 < 2 ^ 64)
     (hMintLo : ACC_MEM_LO.toNat ≤ mint.toNat) (hMintNW : mint.toNat + 170 < 2 ^ 64)
     (hOwnLo : ACC_MEM_LO.toNat ≤ ownerKeyPtr.toNat) (hOwnNW : ownerKeyPtr.toNat + 32 < 2 ^ 64)
+    (hMintNotNative : accKey s0 mint ≠ nativeMintPubkey)
     (hOk : CPI.tokenInitializeAccount3 tokProg acc mint ownerKeyPtr s0 = .ok () s1) :
     s1.stackSp = s0.stackSp - 224 ∧ s1.slot = s0.slot ∧
     s1.cpiHandler = s0.cpiHandler ∧ s1.callerProgramId = s0.callerProgramId ∧
@@ -1114,7 +1115,7 @@ theorem tokenInitializeAccount3_memStackOr
     hTokLo hTokNW hTokId hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hOk
   obtain ⟨hSp, hH, hC, hOwn, hLen, hWrt, hMint, hSpOwn, hBal, hSt, hDel, hNat, _⟩ :=
     SplTokenSpecs.tokenInitializeAccount3_ok hPol hHand hSpLo hSpHi hTokLo hTokNW hTokId
-      hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hOk
+      hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hMintNotNative hOk
   exact ⟨hSp, hSl, hH, hC, hOwn, hLen, hWrt, hMint, hSpOwn, hBal, hSt, hDel, hNat, hMem⟩
 
 theorem tokenInitializeAccount3_preserves_struct
@@ -1127,13 +1128,14 @@ theorem tokenInitializeAccount3_preserves_struct
     (hAccLo : ACC_MEM_LO.toNat ≤ acc.toNat) (hAccNW : acc.toNat + 253 < 2 ^ 64)
     (hMintLo : ACC_MEM_LO.toNat ≤ mint.toNat) (hMintNW : mint.toNat + 170 < 2 ^ 64)
     (hOwnLo : ACC_MEM_LO.toNat ≤ ownerKeyPtr.toNat) (hOwnNW : ownerKeyPtr.toNat + 32 < 2 ^ 64)
+    (hMintNotNative : accKey s0 mint ≠ nativeMintPubkey)
     (hOk : CPI.tokenInitializeAccount3 tokProg acc mint ownerKeyPtr s0 = .ok () s1) :
     AccMemUnchanged s0 s1 base sz ∧
     s1.stackSp = s0.stackSp - 224 ∧ s1.slot = s0.slot ∧
     s1.cpiHandler = s0.cpiHandler ∧ s1.callerProgramId = s0.callerProgramId := by
   obtain ⟨hSp, hSl, hH, hC, _, _, _, _, _, _, _, _, _, hMem⟩ :=
     tokenInitializeAccount3_memStackOr hPol hHand hSpLo hSpHi hTokLo hTokNW hTokId
-      hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hOk
+      hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hMintNotNative hOk
   have hUnch : AccMemUnchanged s0 s1 base sz := hMem.accMemUnchanged hv fun x hx hin => by
     have h165 : (165 : UInt64).toNat = 165 := rfl
     exact not_inSpan_of_spansDisjoint (spansDisjoint_symm hDisj) hx ⟨hin.1, by rw [h165]; exact hin.2⟩
@@ -1152,12 +1154,13 @@ theorem tokenInitializeAccount3_preserves_array
     (hAccLo : ACC_MEM_LO.toNat ≤ acc.toNat) (hAccNW : acc.toNat + 253 < 2 ^ 64)
     (hMintLo : ACC_MEM_LO.toNat ≤ mint.toNat) (hMintNW : mint.toNat + 170 < 2 ^ 64)
     (hOwnLo : ACC_MEM_LO.toNat ≤ ownerKeyPtr.toNat) (hOwnNW : ownerKeyPtr.toNat + 32 < 2 ^ 64)
+    (hMintNotNative : accKey s0 mint ≠ nativeMintPubkey)
     (hOk : CPI.tokenInitializeAccount3 tokProg acc mint ownerKeyPtr s0 = .ok () s1) :
     AccMemUnchanged s0 s1 base (count * stride) ∧
     arrayView s1 base count.toNat stride decodeElem = arrayView s0 base count.toNat stride decodeElem ∧
     arraySnapshot s1 base count.toNat stride decodeElem = arraySnapshot s0 base count.toNat stride decodeElem := by
   have ⟨hUnch, _⟩ := tokenInitializeAccount3_preserves_struct hPol hf.array_spanValid hDisj
-    hHand hSpLo hSpHi hTokLo hTokNW hTokId hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hOk
+    hHand hSpLo hSpHi hTokLo hTokNW hTokId hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hMintNotNative hOk
   exact ⟨hUnch, (arrayView_eq_of_memEqRange hf hLocal hUnch).symm, (arraySnapshot_eq_of_memEqRange hf hLocal hUnch).symm⟩
 
 namespace TxSlotBundle
@@ -1563,6 +1566,7 @@ theorem tokenInitializeAccount3_bundle_frame
     {iTok iAcc iMint : Fin k}
     (hNdTok : b.nonDup iTok = true) (hNdAcc : b.nonDup iAcc = true) (hNdMint : b.nonDup iMint = true)
     (hTokId : b.key iTok = splTokenProgId)
+    (hMintNotNative : b.key iMint ≠ nativeMintPubkey)
     {dirty : List Nat} {s s' : SvmState}
     (hPre : MemStackOr b.sPre s (b.inDirtySlots dirty))
     (hCleanTok : iTok.val ∉ dirty) (hCleanMint : iMint.val ∉ dirty)
@@ -1595,7 +1599,8 @@ theorem tokenInitializeAccount3_bundle_frame
   obtain ⟨hSp, hSl, hH, hC, hOwn, hLen, _, hMint, hSpOwn, hBal, hSt, hDel, hNat, hMem⟩ :=
     tokenInitializeAccount3_memStackOr hPol hHand hSpLo hSpHi
       hTokI.1 (by omega) (hTokHdr.1.trans hTokId)
-      hAccI.1 hAccNW hMintI.1 hMintNW hOwnLo hOwnNW hOk
+      hAccI.1 hAccNW hMintI.1 hMintNW hOwnLo hOwnNW
+      (by rw [hMintHdr.1]; exact hMintNotNative) hOk
   have hCpiSlots : MemStackOr s s' (b.inDirtySlots [iAcc.val]) := by
     refine hMem.weaken fun x hx => ⟨iAcc, List.mem_cons_self .., hNdAcc, ?_⟩
     unfold inSlotFull inSpanNat at hx ⊢
@@ -1610,6 +1615,7 @@ theorem tokenInitializeAccount3_bundle_preserves_struct
     (hNdTok : b.nonDup iTok = true) (hNdAcc : b.nonDup iAcc = true)
     (hNdMint : b.nonDup iMint = true) (hNdTgt : b.nonDup iTarget = true)
     (hNeTA : iTarget ≠ iAcc) (hTokId : b.key iTok = splTokenProgId)
+    (hMintNotNative : b.key iMint ≠ nativeMintPubkey)
     {dirty : List Nat} {s s' : SvmState}
     (hPre : MemStackOr b.sPre s (b.inDirtySlots dirty))
     (hCleanTok : iTok.val ∉ dirty) (hCleanMint : iMint.val ∉ dirty)
@@ -1622,7 +1628,7 @@ theorem tokenInitializeAccount3_bundle_preserves_struct
     AccMemUnchanged s s' (b.dataPtr iTarget.val) (UInt64.ofNat (b.acct iTarget).data.size) ∧
     AccMemUnchanged s s' (b.slotPtr iTarget.val) (UInt64.ofNat (88 + (b.acct iTarget).data.size)) ∧
     MemStackOr b.sPre s' (b.inDirtySlots (iAcc.val :: dirty)) := by
-  have hF := b.tokenInitializeAccount3_bundle_frame hPol hNdTok hNdAcc hNdMint hTokId
+  have hF := b.tokenInitializeAccount3_bundle_frame hPol hNdTok hNdAcc hNdMint hTokId hMintNotNative
     hPre hCleanTok hCleanMint hHand hSpLo hSpHi hOwnLo hOwnNW hOk
   have hNotIn : iTarget.val ∉ [iAcc.val] := by
     simp only [List.mem_cons, List.not_mem_nil, or_false]
@@ -1636,6 +1642,7 @@ theorem tokenInitializeAccount3_bundle_preserves_array
     (hNdTok : b.nonDup iTok = true) (hNdAcc : b.nonDup iAcc = true)
     (hNdMint : b.nonDup iMint = true) (hNdTgt : b.nonDup iTarget = true)
     (hNeTA : iTarget ≠ iAcc) (hTokId : b.key iTok = splTokenProgId)
+    (hMintNotNative : b.key iMint ≠ nativeMintPubkey)
     {hdrSz stride count : UInt64} (hf : ArraySlotFrame (b.dataPtr iTarget.val) hdrSz stride count)
     (hFit : hdrSz.toNat + count.toNat * stride.toNat ≤ (b.acct iTarget).data.size)
     (decodeElem : SvmState → Ptr → α)
@@ -1654,7 +1661,7 @@ theorem tokenInitializeAccount3_bundle_preserves_array
       arraySnapshot s (b.dataPtr iTarget.val + hdrSz) count.toNat stride decodeElem ∧
     MemStackOr b.sPre s' (b.inDirtySlots (iAcc.val :: dirty)) := by
   have ⟨hDataU, _, hAll⟩ := b.tokenInitializeAccount3_bundle_preserves_struct hPol
-    hNdTok hNdAcc hNdMint hNdTgt hNeTA hTokId hPre hCleanTok hCleanMint
+    hNdTok hNdAcc hNdMint hNdTgt hNeTA hTokId hMintNotNative hPre hCleanTok hCleanMint
     hHand hSpLo hSpHi hOwnLo hOwnNW hOk
   exact ⟨(b.arraySnapshot_of_unchanged hNdTgt hDataU hf hFit decodeElem hLocal).symm, hAll⟩
 
@@ -2350,6 +2357,7 @@ theorem smoke_typed_cpi_ext
     (hNdVault : b.nonDup iVault = true) (hNdMint : b.nonDup iMint = true)
     (hNdSlab : b.nonDup iSlab = true)
     (hDistinct : iSlab ≠ iVault ∧ iSys ≠ iVault ∧ iTok ≠ iVault ∧ iMint ≠ iVault ∧ iSlab ≠ iMint)
+    (hMintNotNative : b.key iMint ≠ nativeMintPubkey)
     (hSpLo : 1024 ≤ b.sPre.stackSp.toNat) (hSpHi : b.sPre.stackSp.toNat ≤ STACK_MEM_HI.toNat)
     (hSpAlign : b.sPre.stackSp.toNat % 8 = 0)
     (hHand : b.sPre.cpiHandler = hCpi)
@@ -2401,7 +2409,7 @@ theorem smoke_typed_cpi_ext
       hSeedLo hSeedNW hAssign with
     ⟨hSp5, hSl5, hH5, _, _, _, _, hPre5⟩
   have hSp5N : s5.stackSp.toNat = s4.stackSp.toNat - 224 := by rw [hSp5, u64_sub_toNat_noWrap (by omega), h224]
-  rcases b.tokenInitializeAccount3_bundle_frame hPol hNdTok hNdVault hNdMint hTokKey hPre5
+  rcases b.tokenInitializeAccount3_bundle_frame hPol hNdTok hNdVault hNdMint hTokKey hMintNotNative hPre5
       (by simp; exact fun h => hDistinct.2.2.1 (Fin.ext h))
       (by simp; exact fun h => hDistinct.2.2.2.1 (Fin.ext h))
       (hH5.trans (hH4.trans (hH3.trans hHand))) (by omega) (by omega) hOwnLo hOwnNW hInit3 with

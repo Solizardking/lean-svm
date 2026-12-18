@@ -1170,6 +1170,60 @@ private theorem memReadU64_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
   rw [h41, h42, h43, h0, hc 1 (by decide), hc 2 (by decide), hc 3 (by decide),
       hc 4 (by decide), hc 5 (by decide), hc 6 (by decide), hc 7 (by decide)]
 
+/-- Raw-memory analogue of `readU32_writeU32_same`: reading a `UInt32` back from the
+    exact address it was written to returns the written value. -/
+private theorem memReadU32_writeU32_same (mem : UInt64 → UInt8) (p : UInt64) (v : UInt32) :
+    memReadU32 (memWriteU32 mem p v) p = v := by
+  have hne : ∀ k c : UInt64, k ≠ c → p + k ≠ p + c := fun k c hkc heq => hkc (by
+    have hnat := congrArg UInt64.toNat heq
+    rw [UInt64.toNat_add, UInt64.toNat_add] at hnat
+    have hk := k.toNat_lt; have hc := c.toNat_lt
+    exact UInt64.toNat_inj.mp (by omega))
+  have ne03 : p ≠ p + 3 := by simpa using hne 0 3 (by decide)
+  have ne02 : p ≠ p + 2 := by simpa using hne 0 2 (by decide)
+  have ne01 : p ≠ p + 1 := by simpa using hne 0 1 (by decide)
+  have ne13 : p + 1 ≠ p + 3 := hne 1 3 (by decide)
+  have ne12 : p + 1 ≠ p + 2 := hne 1 2 (by decide)
+  have ne23 : p + 2 ≠ p + 3 := hne 2 3 (by decide)
+  have p21 : p + 2 + 1 = p + 3 := u64_add_assoc p 2 1
+  unfold memReadU32 memWriteU32 memWriteU8
+  simp only [p21, beq_self_eq_true, ↓reduceIte,
+    beq_false_of_ne ne03, beq_false_of_ne ne02, beq_false_of_ne ne01,
+    beq_false_of_ne ne13, beq_false_of_ne ne12, beq_false_of_ne ne23,
+    Bool.false_eq_true]
+  apply UInt32.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp only [UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32,
+    UInt32.toBitVec_shiftRight, BitVec.getLsbD_or, BitVec.getLsbD_setWidth]
+  have hlt : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) := by omega
+  rcases hlt with h | h | h | h
+  · simp [hi, h, show i < 16 by omega, show i < 24 by omega]
+  · simp [hi, show ¬ (i < 8) by omega, show i - 8 < 8 by omega, show i < 16 by omega,
+      show i < 24 by omega, show 8 + (i - 8) = i by omega]
+  · simp [hi, show ¬ (i < 8) by omega, show ¬ (i - 8 < 8) by omega, show ¬ (i < 16) by omega,
+      show i - 16 < 8 by omega, show i < 24 by omega, show 16 + (i - 16) = i by omega]
+  · simp [hi, show ¬ (i < 8) by omega, show ¬ (i - 8 < 8) by omega, show ¬ (i < 16) by omega,
+      show ¬ (i - 16 < 8) by omega, show ¬ (i < 24) by omega, show i - 24 < 8 by omega,
+      show 24 + (i - 24) = i by omega]
+
+/-- Two memory maps agreeing on `[p, p+4)` have the same `memReadU32` at `p`. -/
+private theorem memReadU32_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
+    (hp : p.toNat + 4 ≤ 2 ^ 64) (h : ∀ x, inSpan p 4 x → m1 x = m2 x) :
+    memReadU32 m1 p = memReadU32 m2 p := by
+  have hc : ∀ c : UInt64, c.toNat < 4 → m1 (p + c) = m2 (p + c) := by
+    intro c hc
+    apply h
+    unfold inSpan
+    have h4 : (4 : UInt64).toNat = 4 := rfl
+    rw [u64_add_toNat_noWrap (by omega), h4]
+    omega
+  have h0 : m1 p = m2 p := by
+    apply h
+    unfold inSpan
+    have h4 : (4 : UInt64).toNat = 4 := rfl
+    omega
+  unfold memReadU32
+  rw [h0, hc 1 (by decide), hc 2 (by decide), hc 3 (by decide)]
+
 /-- **THEOREM (`defaultCpiHandler_splInitializeAccount3_ok`, A1/C9)**:
     General safety, exact initialization, dirty-buffer zeroing, and frame theorem for
     SPL Token v1 `InitializeAccount3` (op 18) under `defaultCpiHandler`:
@@ -1179,15 +1233,25 @@ private theorem memReadU64_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
        `mint`, `acc.dataLen = 165`, `mint.dataLen = 82`, `acc.state = 0` (uninitialized),
        and `mint.is_initialized = 1`.
     2. `mem' (acc.dataPtr + 108) = 1` (`state := Initialized`).
-    3. Assuming `acc.dataPtr + 165 ≤ 2^64`:
-       - `amount` at `+64` is `0` (`memReadU64 mem' (acc.dataPtr + 64) = 0`),
-       - `delegate_option` at `+72` is `0` and `is_native` at `+109` is `0`,
-       - EVERY remaining byte in `[acc.dataPtr + 72, acc.dataPtr + 165)` except `+108` is `0`
-         (zeroing dirty buffers so no stale delegate / native / close_authority survives!),
-       - `mint` bytes `[0..32)` equal `mem[mint.keyPtr + i]` (for every `i < 32`),
-       - `owner` bytes `[32..64)` equal `mem[inv.dataPtr + 1 + i]` (whenever `acc.data[0..32)` is
-         disjoint from `inv.data[1..33)`),
-       - EVERY byte outside `[acc.dataPtr, acc.dataPtr + 165)` is IDENTICAL to `mem`! -/
+    3. Case split on whether `mint` is the native mint (wSOL, issue #111), assuming
+       `acc.dataPtr + 165 ≤ 2^64`:
+       - NON-NATIVE (`isNativeMintKey mem mint.keyPtr = false`):
+         - `amount` at `+64` is `0` (`memReadU64 mem' (acc.dataPtr + 64) = 0`),
+         - `delegate_option` at `+72` is `0` and `is_native` at `+109` is `0`,
+         - EVERY remaining byte in `[acc.dataPtr + 72, acc.dataPtr + 165)` except `+108` is `0`
+           (zeroing dirty buffers so no stale delegate / native / close_authority survives!),
+         - `mint` bytes `[0..32)` equal `mem[mint.keyPtr + i]` (for every `i < 32`),
+         - `owner` bytes `[32..64)` equal `mem[inv.dataPtr + 1 + i]` (whenever `acc.data[0..32)` is
+           disjoint from `inv.data[1..33)`),
+         - EVERY byte outside `[acc.dataPtr, acc.dataPtr + 165)` is IDENTICAL to `mem`!
+       - NATIVE (`isNativeMintKey mem mint.keyPtr = true`, real `spl-token` wSOL semantics):
+         success forces `memReadU64 mem acc.lamportsPtr ≥ splTokenAccountNativeReserve`, and
+         - `amount` at `+64` is `lamports - splTokenAccountNativeReserve`,
+         - `delegate_option` at `+72` is `0`, `is_native` tag at `+109` is `1` and its
+           value at `+113` is `splTokenAccountNativeReserve`,
+         - EVERY remaining byte in `[acc.dataPtr + 72, acc.dataPtr + 165)` except `+108`
+           and the native span `[+109, +121)` is `0`,
+         - the `mint` / `owner` byte copies and the outside-`165` frame hold as above. -/
 theorem defaultCpiHandler_splInitializeAccount3_ok
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (acc mint : CpiAccountInfo) (rest : List CpiAccountInfo)
@@ -1204,7 +1268,24 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     mem (acc.dataPtr + 108) = 0 ∧
     mem (mint.dataPtr + 45) = 1 ∧
     mem' (acc.dataPtr + 108) = 1 ∧
-    (acc.dataPtr.toNat + 165 ≤ 2 ^ 64 →
+    (isNativeMintKey mem mint.keyPtr = true →
+      splTokenAccountNativeReserve ≤ memReadU64 mem acc.lamportsPtr ∧
+      (acc.dataPtr.toNat + 165 ≤ 2 ^ 64 →
+        memReadU64 mem' (acc.dataPtr + 64) =
+          memReadU64 mem acc.lamportsPtr - splTokenAccountNativeReserve ∧
+        memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
+        memReadU32 mem' (acc.dataPtr + 109) = 1 ∧
+        memReadU64 mem' (acc.dataPtr + 113) = splTokenAccountNativeReserve ∧
+        (∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 →
+          ¬ inSpanNat (acc.dataPtr + 109) 12 x → mem' x = 0) ∧
+        (∀ i : Nat, i < 32 → mem' (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)) ∧
+        (spansDisjoint acc.dataPtr 32 (inv.dataPtr + 1) 32 →
+          (inv.dataPtr + 1).toNat + 32 ≤ 2 ^ 64 →
+          ∀ i : Nat, i < 32 →
+            mem' (acc.dataPtr + 32 + UInt64.ofNat i) = mem (inv.dataPtr + 1 + UInt64.ofNat i)) ∧
+        (∀ x, ¬ inSpanNat acc.dataPtr 165 x → mem' x = mem x))) ∧
+    (isNativeMintKey mem mint.keyPtr = false →
+      acc.dataPtr.toNat + 165 ≤ 2 ^ 64 →
       memReadU64 mem' (acc.dataPtr + 64) = 0 ∧
       memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
       memReadU32 mem' (acc.dataPtr + 109) = 0 ∧
@@ -1245,7 +1326,6 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
       mem (mint.dataPtr + 45) != 1) = true
   · simp only [hBad, ↓reduceIte] at hOk; cases hOk
   · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hOk
-    cases hOk
     simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, not_or] at hBad
     rcases hBad with ⟨⟨⟨⟨⟨⟨hW0, hAccOwn⟩, hMintOwn⟩, hAccSz⟩, hMintSz⟩, hAccSt⟩, hMintInit⟩
     have hBoolT : ∀ b : Bool, ¬ b = false → b = true := fun b hb => by
@@ -1257,9 +1337,217 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
     have hMintSzEq : mint.dataLen = 82 := beq_iff_eq.mp (hBoolT _ hMintSz)
     have hAccStEq : mem (acc.dataPtr + 108) = 0 := Classical.byContradiction hAccSt
     have hMintInitEq : mem (mint.dataPtr + 45) = 1 := Classical.byContradiction hMintInit
-    refine ⟨hW0T, hAccOwnT, hMintOwnT, hAccSzEq, hMintSzEq, hAccStEq, hMintInitEq, ?_, ?_⟩
-    · unfold memWriteU8; simp
-    · intro hNW
+    refine ⟨hW0T, hAccOwnT, hMintOwnT, hAccSzEq, hMintSzEq, hAccStEq, hMintInitEq, ?_, ?_, ?_⟩
+    · -- `state := 1` in both branches (the native-insufficient-lamports branch contradicts `hOk`)
+      by_cases hNat : isNativeMintKey mem mint.keyPtr = true
+      · by_cases hL : memReadU64 mem acc.lamportsPtr < splTokenAccountNativeReserve
+        · have hOk1 := hOk
+          simp only [hNat, hL, ↓reduceIte] at hOk1
+          cases hOk1
+        · have hOk1 := hOk
+          simp only [hNat, hL, ↓reduceIte] at hOk1
+          cases hOk1
+          unfold memWriteU8; simp
+      · have hNatF : isNativeMintKey mem mint.keyPtr = false := by
+          cases hb : isNativeMintKey mem mint.keyPtr with
+          | false => rfl
+          | true => exact absurd hb hNat
+        have hOk1 := hOk
+        simp only [hNatF, Bool.false_eq_true, ↓reduceIte] at hOk1
+        cases hOk1
+        unfold memWriteU8; simp
+    · -- NATIVE case: exact wSOL initialization values
+      intro hNat
+      by_cases hL : memReadU64 mem acc.lamportsPtr < splTokenAccountNativeReserve
+      · have hOk1 := hOk
+        simp only [hNat, hL, ↓reduceIte] at hOk1
+        cases hOk1
+      · refine ⟨UInt64.not_lt.mp hL, ?_⟩
+        intro hNW
+        have hOk1 := hOk
+        simp only [hNat, hL, ↓reduceIte] at hOk1
+        cases hOk1
+        have h32 : (32 : UInt64).toNat = 32 := rfl
+        have h64 : (64 : UInt64).toNat = 64 := rfl
+        have h72 : (72 : UInt64).toNat = 72 := rfl
+        have h108 : (108 : UInt64).toNat = 108 := rfl
+        have h109 : (109 : UInt64).toNat = 109 := rfl
+        have h113 : (113 : UInt64).toNat = 113 := rfl
+        have h32NW : (acc.dataPtr + 32).toNat = acc.dataPtr.toNat + 32 := by rw [u64_add_toNat_noWrap (by omega), h32]
+        have h64NW : (acc.dataPtr + 64).toNat = acc.dataPtr.toNat + 64 := by rw [u64_add_toNat_noWrap (by omega), h64]
+        have h72NW : (acc.dataPtr + 72).toNat = acc.dataPtr.toNat + 72 := by rw [u64_add_toNat_noWrap (by omega), h72]
+        have h108NW : (acc.dataPtr + 108).toNat = acc.dataPtr.toNat + 108 := by rw [u64_add_toNat_noWrap (by omega), h108]
+        have h109NW : (acc.dataPtr + 109).toNat = acc.dataPtr.toNat + 109 := by rw [u64_add_toNat_noWrap (by omega), h109]
+        have h113NW : (acc.dataPtr + 113).toNat = acc.dataPtr.toNat + 113 := by rw [u64_add_toNat_noWrap (by omega), h113]
+        let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
+        let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+        let m3 := memWriteU64 m2 (acc.dataPtr + 64)
+          (memReadU64 mem acc.lamportsPtr - splTokenAccountNativeReserve)
+        let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
+        let m5 := memWriteU32 m4 (acc.dataPtr + 109) 1
+        let m6 := memWriteU64 m5 (acc.dataPtr + 113) splTokenAccountNativeReserve
+        let m7 := memWriteU8 m6 (acc.dataPtr + 108) 1
+        have hm7_eq_zero : ∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 →
+            ¬ inSpanNat (acc.dataPtr + 109) 12 x → m7 x = 0 := by
+          intro x hx hne108 hNotNat
+          unfold m7 memWriteU8
+          simp only [beq_iff_eq, hne108, ↓reduceIte]
+          show memWriteU64 m5 (acc.dataPtr + 113) splTokenAccountNativeReserve x = 0
+          have hOut113 : ¬ inSpan (acc.dataPtr + 113) 8 x := by
+            intro hin
+            apply hNotNat
+            unfold inSpan at hin
+            unfold inSpanNat
+            have h8 : (8 : UInt64).toNat = 8 := rfl
+            omega
+          rw [memWriteU64_outside m5 (acc.dataPtr + 113) x _ (by omega) hOut113]
+          show memWriteU32 m4 (acc.dataPtr + 109) 1 x = 0
+          rw [memWriteU32_outside m4 (acc.dataPtr + 109) x 1 (by omega)
+                (by intro hin; apply hNotNat; unfold inSpanNat at hin ⊢; omega)]
+          exact memZeroBytes_inside m3 (acc.dataPtr + 72) x 93 hx
+        have hm7_before72 : ∀ x, x.toNat < acc.dataPtr.toNat + 72 → m7 x = m3 x := by
+          intro x hx
+          have hne108 : x ≠ acc.dataPtr + 108 := fun h => by subst h; omega
+          unfold m7 memWriteU8
+          simp only [beq_iff_eq, hne108, ↓reduceIte]
+          show memWriteU64 m5 (acc.dataPtr + 113) splTokenAccountNativeReserve x = m3 x
+          rw [memWriteU64_outside m5 (acc.dataPtr + 113) x _ (by omega)
+                (by intro hin; unfold inSpan at hin; omega)]
+          show memWriteU32 m4 (acc.dataPtr + 109) 1 x = m3 x
+          rw [memWriteU32_outside m4 (acc.dataPtr + 109) x 1 (by omega)
+                (by intro hin; unfold inSpanNat at hin; omega)]
+          exact memZeroBytes_outside m3 (acc.dataPtr + 72) x 93 (by omega)
+            (by intro hin; unfold inSpanNat at hin; omega)
+        have hOff72 : ∀ c : UInt64, c.toNat ≤ 3 → (acc.dataPtr + 72 + c).toNat = acc.dataPtr.toNat + 72 + c.toNat :=
+          fun c hc => by rw [u64_add_toNat_noWrap (by omega), h72NW]
+        have hOff109 : ∀ c : UInt64, c.toNat ≤ 3 → (acc.dataPtr + 109 + c).toNat = acc.dataPtr.toNat + 109 + c.toNat :=
+          fun c hc => by rw [u64_add_toNat_noWrap (by omega), h109NW]
+        refine ⟨?_, ?_, ?_, ?_, hm7_eq_zero, ?_, ?_, ?_⟩
+        · -- `amount = lamports - reserve` at `+64`
+          show memReadU64 m7 (acc.dataPtr + 64) =
+            memReadU64 mem acc.lamportsPtr - splTokenAccountNativeReserve
+          rw [memReadU64_eq_of_eqRange m7 m3 (acc.dataPtr + 64) (by omega) fun x hx =>
+                hm7_before72 x (by unfold inSpan at hx; have : (8 : UInt64).toNat = 8 := rfl; omega)]
+          exact memReadU64_writeU64_same m2 (acc.dataPtr + 64) _
+        · -- `delegate_option` at `+72` is `0`
+          show memReadU32 m7 (acc.dataPtr + 72) = 0
+          exact memReadU32_zero_of_bytes m7 (acc.dataPtr + 72)
+            (hm7_eq_zero _ (by unfold inSpanNat; omega) (fun h => by have := congrArg UInt64.toNat h; omega)
+              (by unfold inSpanNat; omega))
+            (hm7_eq_zero _ (by unfold inSpanNat; rw [hOff72 1 (by decide)]; have : (1 : UInt64).toNat = 1 := rfl; omega)
+              (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 1 (by decide)] at this; have : (1 : UInt64).toNat = 1 := rfl; omega)
+              (by unfold inSpanNat; rw [hOff72 1 (by decide), h109NW]; have : (1 : UInt64).toNat = 1 := rfl; omega))
+            (hm7_eq_zero _ (by unfold inSpanNat; rw [hOff72 2 (by decide)]; have : (2 : UInt64).toNat = 2 := rfl; omega)
+              (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 2 (by decide)] at this; have : (2 : UInt64).toNat = 2 := rfl; omega)
+              (by unfold inSpanNat; rw [hOff72 2 (by decide), h109NW]; have : (2 : UInt64).toNat = 2 := rfl; omega))
+            (hm7_eq_zero _ (by unfold inSpanNat; rw [hOff72 3 (by decide)]; have : (3 : UInt64).toNat = 3 := rfl; omega)
+              (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 3 (by decide)] at this; have : (3 : UInt64).toNat = 3 := rfl; omega)
+              (by unfold inSpanNat; rw [hOff72 3 (by decide), h109NW]; have : (3 : UInt64).toNat = 3 := rfl; omega))
+        · -- `is_native` tag at `+109` is `1`
+          show memReadU32 m7 (acc.dataPtr + 109) = 1
+          have hEq76 : ∀ x, inSpan (acc.dataPtr + 109) 4 x → m7 x = m6 x := by
+            intro x hx
+            have hne : x ≠ acc.dataPtr + 108 := by
+              intro h
+              subst h
+              unfold inSpan at hx
+              have h4 : (4 : UInt64).toNat = 4 := rfl
+              omega
+            unfold m7 memWriteU8
+            simp only [beq_iff_eq, hne, ↓reduceIte]
+          have hEq65 : ∀ x, inSpan (acc.dataPtr + 109) 4 x → m6 x = m5 x := by
+            intro x hx
+            apply memWriteU64_outside m5 (acc.dataPtr + 113) x _ (by omega)
+            intro hin
+            unfold inSpan at hin hx
+            have h8 : (8 : UInt64).toNat = 8 := rfl
+            have h4 : (4 : UInt64).toNat = 4 := rfl
+            omega
+          rw [memReadU32_eq_of_eqRange m7 m6 (acc.dataPtr + 109) (by omega) hEq76,
+            memReadU32_eq_of_eqRange m6 m5 (acc.dataPtr + 109) (by omega) hEq65]
+          exact memReadU32_writeU32_same m4 (acc.dataPtr + 109) 1
+        · -- `is_native` value at `+113` is `reserve`
+          show memReadU64 m7 (acc.dataPtr + 113) = splTokenAccountNativeReserve
+          have hEq76 : ∀ x, inSpan (acc.dataPtr + 113) 8 x → m7 x = m6 x := by
+            intro x hx
+            have hne : x ≠ acc.dataPtr + 108 := by
+              intro h
+              subst h
+              unfold inSpan at hx
+              have h8 : (8 : UInt64).toNat = 8 := rfl
+              omega
+            unfold m7 memWriteU8
+            simp only [beq_iff_eq, hne, ↓reduceIte]
+          rw [memReadU64_eq_of_eqRange m7 m6 (acc.dataPtr + 113) (by omega) hEq76]
+          exact memReadU64_writeU64_same m5 (acc.dataPtr + 113) _
+        · -- mint bytes `[0..32)`
+          intro i hi
+          show m7 (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)
+          have hxi : (acc.dataPtr + UInt64.ofNat i).toNat = acc.dataPtr.toNat + i :=
+            u64_add_ofNat_toNat_noWrap (by omega)
+          rw [hm7_before72 _ (by omega)]
+          dsimp only [m3]
+          rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ _ (by omega)
+                (by intro hin; unfold inSpan at hin; omega)]
+          dsimp only [m2]
+          rw [memCopyBytes_outside m1 (acc.dataPtr + 32) (inv.dataPtr + 1) _ 32 (by omega)
+                (by intro hin; unfold inSpanNat at hin; omega)]
+          exact memCopyBytes_inside_offset mem acc.dataPtr mint.keyPtr 32 i hi (by omega)
+        · -- owner bytes `[32..64)`
+          intro hDisj hInvNW i hi
+          show m7 (acc.dataPtr + 32 + UInt64.ofNat i) = mem (inv.dataPtr + 1 + UInt64.ofNat i)
+          have hxi : (acc.dataPtr + 32 + UInt64.ofNat i).toNat = acc.dataPtr.toNat + 32 + i := by
+            rw [u64_add_ofNat_toNat_noWrap (by omega), h32NW]
+          rw [hm7_before72 _ (by omega)]
+          dsimp only [m3]
+          rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ _ (by omega)
+                (by intro hin; unfold inSpan at hin; omega)]
+          dsimp only [m2]
+          rw [memCopyBytes_inside_offset m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32 i hi (by omega)]
+          dsimp only [m1]
+          have hOut : ¬ inSpanNat acc.dataPtr 32 (inv.dataPtr + 1 + UInt64.ofNat i) := by
+            intro hin
+            have hInvI : (inv.dataPtr + 1 + UInt64.ofNat i).toNat = (inv.dataPtr + 1).toNat + i :=
+              u64_add_ofNat_toNat_noWrap (by omega)
+            unfold spansDisjoint at hDisj; rw [h32] at hDisj
+            unfold inSpanNat at hin
+            omega
+          exact memCopyBytes_outside mem acc.dataPtr mint.keyPtr _ 32 (by omega) hOut
+        · -- frame outside `[acc.dataPtr, acc.dataPtr + 165)`
+          intro x hx
+          show m7 x = mem x
+          have hne108 : x ≠ acc.dataPtr + 108 := fun h => by
+            subst h; apply hx; unfold inSpanNat; omega
+          unfold m7 memWriteU8
+          simp only [beq_iff_eq, hne108, ↓reduceIte]
+          show memWriteU64 m5 (acc.dataPtr + 113) splTokenAccountNativeReserve x = mem x
+          have hOut113 : ¬ inSpan (acc.dataPtr + 113) 8 x := by
+            intro hin
+            apply hx
+            unfold inSpan at hin
+            unfold inSpanNat
+            have h8 : (8 : UInt64).toNat = 8 := rfl
+            omega
+          rw [memWriteU64_outside m5 (acc.dataPtr + 113) x _ (by omega) hOut113]
+          show memWriteU32 m4 (acc.dataPtr + 109) 1 x = mem x
+          rw [memWriteU32_outside m4 (acc.dataPtr + 109) x 1 (by omega)
+                (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)]
+          dsimp only [m4]
+          rw [memZeroBytes_outside m3 (acc.dataPtr + 72) x 93 (by omega)
+                (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)]
+          dsimp only [m3]
+          rw [memWriteU64_outside m2 (acc.dataPtr + 64) x _ (by omega)
+                (by intro hin; apply hx; unfold inSpan at hin; unfold inSpanNat; have : (8 : UInt64).toNat = 8 := rfl; omega)]
+          dsimp only [m2]
+          rw [memCopyBytes_outside m1 (acc.dataPtr + 32) (inv.dataPtr + 1) x 32 (by omega)
+                (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)]
+          exact memCopyBytes_outside mem acc.dataPtr mint.keyPtr x 32 (by omega)
+            (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)
+    · -- NON-NATIVE case: the original conclusions, unchanged
+      intro hNatF hNW
+      have hOk1 := hOk
+      simp only [hNatF, Bool.false_eq_true, ↓reduceIte] at hOk1
+      cases hOk1
       have h32 : (32 : UInt64).toNat = 32 := rfl
       have h64 : (64 : UInt64).toNat = 64 := rfl
       have h72 : (72 : UInt64).toNat = 72 := rfl
@@ -1370,7 +1658,9 @@ theorem defaultCpiHandler_splInitializeAccount3_ok
           (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)
 
 /-- **THEOREM (`defaultCpiHandler_splInitializeAccount3_succeeds`, A1/C9 — Liveness)**:
-    Converse liveness theorem for SPL Token v1 `InitializeAccount3` (op 18) under `defaultCpiHandler`. -/
+    Converse liveness theorem for SPL Token v1 `InitializeAccount3` (op 18) under
+    `defaultCpiHandler`, for a NON-NATIVE mint (`isNativeMintKey mem mint.keyPtr = false`;
+    the native case is `defaultCpiHandler_splInitializeAccount3_succeeds_native`). -/
 theorem defaultCpiHandler_splInitializeAccount3_succeeds
     (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (acc mint : CpiAccountInfo) (rest : List CpiAccountInfo)
@@ -1384,7 +1674,8 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     (hAccSz : acc.dataLen = 165)
     (hMintSz : mint.dataLen = 82)
     (hAccSt : mem (acc.dataPtr + 108) = 0)
-    (hMintInit : mem (mint.dataPtr + 45) = 1) :
+    (hMintInit : mem (mint.dataPtr + 45) = 1)
+    (hNotNative : isNativeMintKey mem mint.keyPtr = false) :
     let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
     let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
     let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
@@ -1406,7 +1697,60 @@ theorem defaultCpiHandler_splInitializeAccount3_succeeds
     intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
   unfold defaultCpiHandler
   simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, hW0, hAccOwn, hMintOwn,
-    hAccSz, hMintSz, hAccSt, hMintInit,
+    hAccSz, hMintSz, hAccSt, hMintInit, hNotNative,
+    Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte,
+    show ((18 : UInt8) == 3) = false by decide,
+    show ((18 : UInt8) == 12) = false by decide,
+    show ((18 : UInt8) == 7) = false by decide,
+    show ((18 : UInt8) == 8) = false by decide,
+    show ((18 : UInt8) == 6) = false by decide]
+
+/-- **THEOREM (`defaultCpiHandler_splInitializeAccount3_succeeds_native`, A1/C9 — Liveness)**:
+    Native-mint (wSOL) liveness for SPL Token v1 `InitializeAccount3` (op 18, issue #111):
+    when `mint` is the native mint and `acc` holds at least the rent-exempt reserve,
+    initialization succeeds with `amount = lamports - reserve`, `is_native = Some(reserve)`,
+    and `state = 1`. -/
+theorem defaultCpiHandler_splInitializeAccount3_succeeds_native
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (acc mint : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hProg : isSplTokenV1Inv mem inv)
+    (hLen : inv.dataLen ≥ 33)
+    (hOp : mem inv.dataPtr = 18)
+    (hResolved : resolveDefaultCpiInfos mem inv = some (acc :: mint :: rest))
+    (hW0 : cpiCalleeIsWritable mem inv 0 acc = true)
+    (hAccOwn : memEq32 mem acc.ownerPtr inv.progKeyPtr = true)
+    (hMintOwn : memEq32 mem mint.ownerPtr inv.progKeyPtr = true)
+    (hAccSz : acc.dataLen = 165)
+    (hMintSz : mint.dataLen = 82)
+    (hAccSt : mem (acc.dataPtr + 108) = 0)
+    (hMintInit : mem (mint.dataPtr + 45) = 1)
+    (hNative : isNativeMintKey mem mint.keyPtr = true)
+    (hLam : ¬ memReadU64 mem acc.lamportsPtr < splTokenAccountNativeReserve) :
+    let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
+    let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+    let m3 := memWriteU64 m2 (acc.dataPtr + 64)
+      (memReadU64 mem acc.lamportsPtr - splTokenAccountNativeReserve)
+    let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
+    let m5 := memWriteU32 m4 (acc.dataPtr + 109) 1
+    let m6 := memWriteU64 m5 (acc.dataPtr + 113) splTokenAccountNativeReserve
+    defaultCpiHandler mem inv = (0, memWriteU8 m6 (acc.dataPtr + 108) 1) := by
+  rcases hProg with ⟨hw0, hw1, hw2, hw3⟩
+  have hNotSys : ((memReadU64 mem inv.progKeyPtr ||| memReadU64 mem (inv.progKeyPtr + 8) |||
+      memReadU64 mem (inv.progKeyPtr + 16) ||| memReadU64 mem (inv.progKeyPtr + 24)) == 0) = false := by
+    rw [hw0, hw1, hw2, hw3]; decide
+  have hIsTok : (memReadU64 mem inv.progKeyPtr == 0x93a165d7e1f6dd06 &&
+      memReadU64 mem (inv.progKeyPtr + 8) == 0xac79ebce46e1cbd9 &&
+      memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
+      memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = true := by
+    rw [hw0, hw1, hw2, hw3]; decide
+  have hLen1 : ¬ (inv.dataLen < 1) := by
+    intro hlt; have h1 := UInt64.lt_iff_toNat_lt.mp hlt; have h2 := UInt64.le_iff_toNat_le.mp hLen
+    have : (1 : UInt64).toNat = 1 := rfl; have : (33 : UInt64).toNat = 33 := rfl; omega
+  have hLen33 : ¬ (inv.dataLen < 33) := by
+    intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
+  unfold defaultCpiHandler
+  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hResolved, hW0, hAccOwn, hMintOwn,
+    hAccSz, hMintSz, hAccSt, hMintInit, hNative, hLam,
     Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte,
     show ((18 : UInt8) == 3) = false by decide,
     show ((18 : UInt8) == 12) = false by decide,

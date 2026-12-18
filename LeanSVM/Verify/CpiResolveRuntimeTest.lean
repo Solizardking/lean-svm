@@ -335,6 +335,117 @@ theorem resolveDefaultCpiInfos_metasLen_gt_255_none
   unfold defaultCpiHandler
   rw [hRes]
 
+/-! ## Issue #111 regression fixtures: InitializeAccount3 and the native mint
+
+A two-account SPL Token v1 `InitializeAccount3` invocation (account 0 = the new
+token account, account 1 = the mint) evaluated by `decide +kernel` against the real
+`defaultCpiHandler`, in the style of `Token2022Cpi`'s fixtures. -/
+
+/-- Fixture account info: account `n` at `ACC_MEM_LO + 4096*n` (n = 0 the new token
+    account, data length 165; n = 1 the mint, data length 82). -/
+def init3Info (n : Nat) : CpiAccountInfo :=
+  let base := ACC_MEM_LO + UInt64.ofNat (4096 * n)
+  { infoPtr := 1024 + UInt64.ofNat (56 * n)
+    keyPtr := base + 8
+    lamportsPtr := base + 72
+    dataPtr := base + 88
+    ownerPtr := base + 40
+    dataLen := if n = 1 then 82 else 165
+    isSigner := false
+    isWritable := n == 0 }
+
+/-- The `InitializeAccount3` invocation (op 18, instruction-data byte 1 = 44). -/
+def init3Inv : CpiInvocation :=
+  { progKeyPtr := 256
+    metasPtr := 512
+    metasLen := 2
+    dataPtr := 768
+    dataLen := 33
+    infos := [init3Info 0, init3Info 1]
+    seedsPtr := 0
+    seedsLen := 0 }
+
+/-- Little-endian byte `k` of a 64-bit word. -/
+def init3WordByte (v : UInt64) (k : Nat) : UInt8 := (v >>> UInt64.ofNat (8 * k)).toUInt8
+
+/-- Byte `k` of the SPL Token v1 program id. -/
+def init3ProgByte (k : Nat) : UInt8 :=
+  init3WordByte (if k < 8 then splTokenProgId.w0 else if k < 16 then splTokenProgId.w1
+    else if k < 24 then splTokenProgId.w2 else splTokenProgId.w3) (k % 8)
+
+/-- Byte `k` of the mint key: the native mint (wSOL) when `native`, else a generic key. -/
+def init3MintKeyByte (native : Bool) (k : Nat) : UInt8 :=
+  if native then
+    init3WordByte (if k < 8 then nativeMintW0 else if k < 16 then nativeMintW1
+      else if k < 24 then nativeMintW2 else nativeMintW3) (k % 8)
+  else if k = 0 then 22 else 0
+
+/-- Byte map for the fixture: program key at 256, two metas at 512, instruction data
+    at 768 (op 18, owner key at +1), and the two account slots from `ACC_MEM_LO`. -/
+def init3Mem (native : Bool) (lamports : UInt64) : UInt64 → UInt8 := fun p =>
+  let x := p.toNat
+  if 256 ≤ x && x < 288 then init3ProgByte (x - 256)
+  else if 512 ≤ x && x < 544 then
+    let n := (x - 512) / 16
+    let k := (x - 512) % 16
+    if k < 8 then init3WordByte (init3Info n).keyPtr k
+    else if k = 8 then (if n = 0 then 1 else 0)
+    else 0
+  else if 768 ≤ x && x < 801 then
+    let k := x - 768
+    if k = 0 then 18 else if k = 1 then 44 else 0
+  else if ACC_MEM_LO.toNat ≤ x then
+    let n := (x - ACC_MEM_LO.toNat) / 4096
+    let k := (x - ACC_MEM_LO.toNat) % 4096
+    if k = 2 then (if n = 0 then 1 else 0)
+    else if 8 ≤ k && k < 40 then
+      if n = 1 then init3MintKeyByte native (k - 8) else (if k = 8 then 11 else 0)
+    else if 40 ≤ k && k < 72 then init3ProgByte (k - 40)
+    else if 72 ≤ k && k < 80 then init3WordByte (if n = 0 then lamports else 0) (k - 72)
+    else if 80 ≤ k && k < 88 then init3WordByte (if n = 1 then 82 else 165) (k - 80)
+    else if 88 ≤ k then
+      if n = 1 then (if k - 88 = 44 then 6 else if k - 88 = 45 then 1 else 0) else 0
+    else 0
+  else 0
+
+/-- Issue #111 regression 1: a native-mint (wSOL) account initialized with
+    `reserve + 1,000,000` lamports becomes native: amount = 1,000,000,
+    `is_native` tag/value = `Some reserve`, state = initialized. -/
+theorem init3_native_mint_succeeds :
+    let r := defaultCpiHandler (init3Mem true (splTokenAccountNativeReserve + 1000000)) init3Inv
+    r.1 = 0 ∧
+    memReadU64 r.2 ((init3Info 0).dataPtr + 64) = 1000000 ∧
+    memReadU32 r.2 ((init3Info 0).dataPtr + 109) = 1 ∧
+    memReadU64 r.2 ((init3Info 0).dataPtr + 113) = splTokenAccountNativeReserve ∧
+    r.2 ((init3Info 0).dataPtr + 108) = 1 := by decide +kernel
+
+/-- Issue #111 exact fixture, using the issue's own Agave numbers: a native-mint
+    vault funded with exactly `2_039_280` lamports comes out with
+    `amount = 1_284_805` and `is_native = Some(754_475)` — the post-SIMD-0437
+    step-3 rent-exempt reserve for a 165-byte account. -/
+theorem init3_native_mint_issue111_exact :
+    let r := defaultCpiHandler (init3Mem true 2039280) init3Inv
+    r.1 = 0 ∧
+    memReadU64 r.2 ((init3Info 0).dataPtr + 64) = 1284805 ∧
+    memReadU32 r.2 ((init3Info 0).dataPtr + 109) = 1 ∧
+    memReadU64 r.2 ((init3Info 0).dataPtr + 113) = 754475 ∧
+    r.2 ((init3Info 0).dataPtr + 108) = 1 := by decide +kernel
+
+/-- Issue #111 regression 2: a native-mint account with fewer lamports than the
+    rent-exempt reserve is rejected (rc 1) and its state byte stays uninitialized. -/
+theorem init3_native_mint_below_reserve_fails :
+    let r := defaultCpiHandler (init3Mem true (splTokenAccountNativeReserve - 1)) init3Inv
+    r.1 = 1 ∧ r.2 ((init3Info 0).dataPtr + 108) = 0 := by decide +kernel
+
+/-- Issue #111 regression 3: a non-native mint keeps the pre-#111 behavior:
+    amount = 0 and the `is_native` tag stays 0. -/
+theorem init3_nonNative_mint_unchanged :
+    let r := defaultCpiHandler (init3Mem false (splTokenAccountNativeReserve + 1000000)) init3Inv
+    r.1 = 0 ∧
+    memReadU64 r.2 ((init3Info 0).dataPtr + 64) = 0 ∧
+    memReadU32 r.2 ((init3Info 0).dataPtr + 109) = 0 ∧
+    r.2 ((init3Info 0).dataPtr + 108) = 1 := by decide +kernel
+
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM
   (Hygiene.auditNamespace "LeanSVM.Verify.CpiResolveRuntimeTest.")

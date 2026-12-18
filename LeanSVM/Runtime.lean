@@ -853,6 +853,43 @@ def resolveDefaultCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
   else resolveCpiMetaInfos mem inv.infos
     (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat) inv.callerSlots
 
+/-- The SPL Token native mint (`So11111111111111111111111111111111111111112`, wrapped SOL)
+    as four little-endian `UInt64` words. These are the same words as
+    `LeanSVM.Verify.SplTransferAuto.NATIVE_MINT_W0..W3`; they are defined locally here
+    because `Verify` imports `Runtime`, not the other way around. -/
+def nativeMintW0 : UInt64 := 0x8481abfe57889b06
+/-- Word 1 of the SPL native mint key (see `nativeMintW0`). -/
+def nativeMintW1 : UInt64 := 0x35c01846637f68fb
+/-- Word 2 of the SPL native mint key (see `nativeMintW0`). -/
+def nativeMintW2 : UInt64 := 0x553beb1adc39c4da
+/-- Word 3 of the SPL native mint key (see `nativeMintW0`). -/
+def nativeMintW3 : UInt64 := 0x0100000000f0a098
+
+/-- Rent-exempt reserve for a 165-byte SPL Token account under current mainnet rent.
+    SIMD-0437 step 3 (live 2026-12-09, epoch 1110) cut the rent rate to `2_575`
+    lamports per byte, so the 165-byte minimum balance is
+    `(128 + 165) * 2575 = 754_475` lamports — the `is_native` reserve Agave reports
+    for a native (wSOL) token account today (issue #111's repro: a vault funded with
+    `2_039_280` lamports comes out with `amount = 1_284_805`,
+    `is_native = Some(754_475)`). This supersedes the legacy pre-SIMD-0437 minimum
+    of `2_039_280` lamports (`(128 + 165) * 3480 * 2`, still the repo's default
+    `RentSysvar` convention in `LeanSVM.Verify.rentExemptMinBalance`).
+    SIMD-0437 steps 4/5 (`1_322` / `696` lamports per byte, unscheduled) will stale
+    this constant when they land; it will then need updating again.
+    `defaultCpiHandler` receives only `(mem, inv)` and has no `SvmState.rent` access,
+    so the native-mint branch of `InitializeAccount3` uses this constant — matching
+    current Agave — instead of reading the rent sysvar; threading the rent sysvar
+    through `cpiHandler` is future work. -/
+def splTokenAccountNativeReserve : UInt64 := 754475
+
+/-- `true` iff the 32-byte key at `keyPtr` in `mem` is the SPL Token native mint
+    (wrapped SOL, `So11111111111111111111111111111111111111112`). -/
+def isNativeMintKey (mem : UInt64 → UInt8) (keyPtr : UInt64) : Bool :=
+  memReadU64 mem keyPtr == nativeMintW0 &&
+  memReadU64 mem (keyPtr + 8) == nativeMintW1 &&
+  memReadU64 mem (keyPtr + 16) == nativeMintW2 &&
+  memReadU64 mem (keyPtr + 24) == nativeMintW3
+
 /-- Built-in Agave-faithful CPI handler for canonical Solana programs:
     - **System Program** (`1111...1111`):
       - `Transfer` (op 2): enforces `from` signer, both writable, `from.dataLen == 0`
@@ -890,7 +927,11 @@ def resolveDefaultCpiInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
         required, clears delegate option `@72..76` & `@121..129` and native close-auth tag
         `@129..133` while leaving key slots untouched per `pack_coption_key`),
         `CloseAccount` on 165B account (close-auth if set else owner must sign)
-      - `InitializeAccount3`: zeroes ALL remaining bytes `+72..165` before setting `state := 1`
+      - `InitializeAccount3`: zeroes ALL remaining bytes `+72..165` before setting `state := 1`;
+        for the native mint (wSOL) it instead models real `spl-token`: `is_native := Some(reserve)`
+        and `amount := lamports - reserve` with `reserve = splTokenAccountNativeReserve`
+        (`754_475`, post-SIMD-0437 step-3 rent), failing when `lamports < reserve`
+        (issue #111)
       **Explicit model abstractions**: SPL Token-2022 extensions (`TransferFee`, `TransferHook`,
       `ConfidentialTransfer`, etc.) and multisig (`355B`) authorities are not modeled;
       `cpiSignedBySeedsLoop` enforces BOTH exact SHA-256 PDA derivation AND exact Agave Ed25519
@@ -1170,6 +1211,10 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
         -- Zeroes ALL remaining bytes `+72..165` (`delegate_option`, `delegate`, `is_native`,
         -- `delegated_amount`, `close_authority`) before setting `state := 1` so dirty buffers
         -- can NEVER leak stale authority/delegate/native flags!
+        -- NATIVE MINT EXCEPTION (issue #111): when `mint` is the native mint (wSOL), real
+        -- `spl-token` sets `is_native := Some(rent_exempt_reserve)` and
+        -- `amount := lamports - reserve`, failing if `lamports < reserve`. The zeroing still
+        -- happens first; the native tag (`+109`) and value (`+113`) are written afterwards.
         if inv.dataLen < 33 then (1, mem)
         else match resolved with
           | acc :: mint :: _ =>
@@ -1180,6 +1225,17 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                !validMintSize mint.dataLen ||
                mem (acc.dataPtr + 108) != 0 ||
                mem (mint.dataPtr + 45) != 1 then (1, mem)
+            else if isNativeMintKey mem mint.keyPtr then
+              let lamports := memReadU64 mem acc.lamportsPtr
+              if lamports < splTokenAccountNativeReserve then (1, mem)
+              else
+                let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
+                let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+                let m3 := memWriteU64 m2 (acc.dataPtr + 64) (lamports - splTokenAccountNativeReserve)
+                let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
+                let m5 := memWriteU32 m4 (acc.dataPtr + 109) 1
+                let m6 := memWriteU64 m5 (acc.dataPtr + 113) splTokenAccountNativeReserve
+                (0, memWriteU8 m6 (acc.dataPtr + 108) 1)
             else
               let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
               let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32

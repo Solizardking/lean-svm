@@ -2801,6 +2801,7 @@ theorem tokenInitializeAccount3_ok
     (hAccLo : ACC_MEM_LO.toNat ≤ acc.toNat) (hAccNW : acc.toNat + 253 < 2 ^ 64)
     (hMintLo : ACC_MEM_LO.toNat ≤ mint.toNat) (hMintNW : mint.toNat + 170 < 2 ^ 64)
     (hOwnLo : ACC_MEM_LO.toNat ≤ ownerKeyPtr.toNat) (hOwnNW : ownerKeyPtr.toNat + 32 < 2 ^ 64)
+    (hMintNotNative : accKey s0 mint ≠ nativeMintPubkey)
     (hOk : CPI.tokenInitializeAccount3 tokProg acc mint ownerKeyPtr s0 = .ok () s1) :
     s1.stackSp = s0.stackSp - 224 ∧ s1.cpiHandler = s0.cpiHandler ∧ s1.callerProgramId = s0.callerProgramId ∧
     accOwner s1 acc = splTokenProgId ∧ s1.readU64 (acc + ABI.accDataLenOffset) = 165 ∧
@@ -2921,7 +2922,7 @@ theorem tokenInitializeAccount3_ok
       (by rw [hMeta1]; exact memEq32_self sPrep.mem (AccountView.keyPtr mint))
   rcases defaultCpiHandler_splInitializeAccount3_ok sPrep.mem proposedMem inv _ mint' [] hProgSpl
       (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp18) hInvRes hDefOk with
-    ⟨hW0, hAccOwn, _, hAccSz, hMintSz, _, _, hSt1, hRest⟩
+    ⟨hW0, hAccOwn, _, hAccSz, hMintSz, _, _, hSt1, _, hNonNatCase⟩
   have hMintEq : mint' =
       ({ infoPtr := b + 72 + 56, keyPtr := AccountView.keyPtr mint,
          lamportsPtr := mint + ABI.accLamportsOffset,
@@ -2937,7 +2938,16 @@ theorem tokenInitializeAccount3_ok
     · exact hEq
   subst hMintEq
   have hAccD := dataPtr_toNat_of_lt (a := acc) (by omega)
-  rcases hRest (by dsimp only; omega) with ⟨hAmt0, hDel0, hNat0, _, hMintCopy, hOwnCopy, hFr⟩
+  have hNotNative : isNativeMintKey sPrep.mem (AccountView.keyPtr mint) = false := by
+    have hKP := keyPtr_toNat_of_lt (a := mint) (by omega)
+    have hMintKey : memReadPubkey sPrep.mem (AccountView.keyPtr mint) = accKey s0 mint := by
+      rw [memReadPubkey_eq_readPubkey]
+      exact readPubkey_eq_of_memEqRange (s1 := sPrep) (s2 := s0) (by omega)
+        (fun x hx => hAbv x (by unfold inSpan at hx; omega))
+    apply isNativeMintKey_eq_false_of_memReadPubkey_ne
+    rw [hMintKey]
+    exact hMintNotNative
+  rcases hNonNatCase hNotNative (by dsimp only; omega) with ⟨hAmt0, hDel0, hNat0, _, hMintCopy, hOwnCopy, hFr⟩
   have hWrtMeta := cpiMetaAllowsWrite_of_calleeWritable sPrep.mem inv 0 _ hW0
   have hInAcc : ∀ x, inSpanNat (AccountView.dataPtr acc) 165 x → s1.mem x = proposedMem x := fun x hx => by
     rw [hMem1 x]
@@ -3028,6 +3038,7 @@ theorem commitTx_createVaultTokenAccount_ok
     (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
     (hOwnLo : ACC_MEM_LO.toNat ≤ ownerKeyPtr.toNat) (hOwnNW : ownerKeyPtr.toNat + 32 < 2 ^ 64)
     (hOwnDisj : spansDisjoint ownerKeyPtr 32 (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) 253)
+    (hMintNotNative : (metas[iMint]'hiMint).key ≠ nativeMintPubkey)
     (hAlloc : CPI.systemAllocateSigned (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iSys) (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) 165 tagU32 keySeedPtr bump sMid = .ok () s1)
     (hAssign : CPI.systemAssignSigned (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iSys) (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) (AccountView.keyPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iTok)) tagU32 keySeedPtr bump s1 = .ok () s2)
     (hInit3 : CPI.tokenInitializeAccount3 (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iTok) (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iMint) ownerKeyPtr s2 = .ok () s3) :
@@ -3075,7 +3086,18 @@ theorem commitTx_createVaultTokenAccount_ok
     hIT.1 (by have := hIT.2.1; omega)
     (by unfold accKey; rw [readPubkey_eq_of_memEqRange (s1 := s2) (s2 := sMid) (by have := hIT.2.1; omega) (fun x hx => hFr2Out x (by unfold inSpan at hx; have := hIT.1; omega) (fun hin => by unfold inSpan at hx; unfold inSpanNat at hin; rcases hDVT with h1 | h2 <;> omega))]
         exact (slot_key_eq_of_agree hB hiTok hNdTok (by decide) hAgreeTok).trans hTokKey)
-    hIV.1 (by have := hIV.2.1; omega) hIM.1 (by have := hIM.2.1; omega) hOwnLo hOwnNW hInit3 with ⟨_, _, _, hOwn3, hLen3, _, hMint3, hSplOwn3, hBal3, hSt3, hDel3, hNat3, hFr3⟩
+    hIV.1 (by have := hIV.2.1; omega) hIM.1 (by have := hIM.2.1; omega) hOwnLo hOwnNW
+    (by
+      have hMK := keyPtr_toNat_of_lt (a := accPtr ACC_MEM_LO (txAccSpecs c metas signers) iMint) (by have := hIM.2.1; omega)
+      have hKeyS2 : accKey s2 (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iMint) = (metas[iMint]'hiMint).key := by
+        unfold accKey
+        rw [readPubkey_eq_of_memEqRange (s1 := s2) (s2 := sMid) (by have := hIM.2.1; omega)
+          (fun x hx => hFr2Out x (by unfold inSpan at hx; have := hIM.1; omega)
+            (fun hin => by unfold inSpan at hx; unfold inSpanNat at hin; rcases hDVM with h1 | h2 <;> omega))]
+        exact slot_key_eq_of_agree hB hiMint hNdMint (by decide) hAgreeMint
+      rw [hKeyS2]
+      exact hMintNotNative)
+    hInit3 with ⟨_, _, _, hOwn3, hLen3, _, hMint3, hSplOwn3, hBal3, hSt3, hDel3, hNat3, hFr3⟩
   have hFrAll : ∀ x, ACC_MEM_LO.toNat ≤ x.toNat → ¬ inSpanNat (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) 253 x → s3.mem x = sMid.mem x :=
     fun x hx hOut => (hFr3 x hx (fun hin => hOut (by unfold inSpanNat at hin ⊢; omega))).trans (hFr2Out x hx hOut)
   have hWrtV : metaIsWritable metas (metas[iVault]'hiVault).key = true :=

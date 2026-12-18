@@ -40,6 +40,10 @@ def splTokenProgId : Pubkey :=
 def splToken2022ProgId : Pubkey :=
   ⟨CPI.TOKEN_2022_W0, CPI.TOKEN_2022_W1, CPI.TOKEN_2022_W2, CPI.TOKEN_2022_W3⟩
 
+/-- Canonical SPL Token native mint (`So11111111111111111111111111111111111111112`). -/
+def nativeMintPubkey : Pubkey :=
+  ⟨SPL_NATIVE_MINT_W0, SPL_NATIVE_MINT_W1, SPL_NATIVE_MINT_W2, SPL_NATIVE_MINT_W3⟩
+
 /-- Standard SPL Token v1 account layout constants (165 bytes). -/
 abbrev SPL_TOKEN_SIZE             : UInt64 := 165
 abbrev SPL_MINT_SIZE              : UInt64 := 82

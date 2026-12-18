@@ -16,6 +16,8 @@ lake exe lean-svm build Examples.DutchAuction Examples.DutchAuction.entrypoint -
 lake exe lean-svm build Examples.BondingCurve Examples.BondingCurve.entrypoint -o build/bonding_curve.so
 lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.entrypoint -o build/compiler_regression.so
 lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.keccak256Entry -o build/keccak256.so --certify
+lake exe lean-svm build Examples.CompilerRegression \
+  Examples.CompilerRegression.rentEntrypoint -o build/rent.so --certify
 lake exe lean-svm build Examples.PdaReturnData Examples.PdaReturnData.entrypoint -o build/pda_return_data.so --certify
 lake exe lean-svm build Examples.Falcon512Verify Examples.Falcon512Verify.entrypoint -o build/falcon512_verify.so --certify
 lake exe lean-svm build Examples.FnDsa512Verify Examples.FnDsa512Verify.entrypoint -o build/fndsa512_verify.so --certify
@@ -29,7 +31,8 @@ trap 'rm -rf "$REPRO_DIR"' EXIT
 for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so:" \
             "Examples.Amm:Examples.Amm.entrypoint:amm.so:" \
             "Examples.CompilerRegression:Examples.CompilerRegression.entrypoint:compiler_regression.so:" \
-            "Examples.CompilerRegression:Examples.CompilerRegression.keccak256Entry:keccak256.so:--certify"; do
+            "Examples.CompilerRegression:Examples.CompilerRegression.keccak256Entry:keccak256.so:--certify" \
+            "Examples.CompilerRegression:Examples.CompilerRegression.rentEntrypoint:rent.so:--certify"; do
   IFS=':' read -r mod entry outf extra_flag <<< "$pair"
   if [ -n "$extra_flag" ]; then
     lake exe lean-svm build "$mod" "$entry" -o "$REPRO_DIR/$outf" "$extra_flag" >/dev/null

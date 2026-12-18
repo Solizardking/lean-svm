@@ -141,11 +141,37 @@ theorem respects_clock (region : UInt64 → Prop) :
             (storeBytes_preserves_memAgreeOutside region _ _ _ .b8 _
               (storeBytes_preserves_memAgreeOutside region _ _ _ .b8 _ hm))))
 
-/-- Check a standalone `sol_get_clock_sysvar` or `sol_log_64_` syscall node under ABI frames. -/
+/-- `sol_get_rent_sysvar` only overwrites its 24-byte output buffer with host rent fields,
+    so it respects arbitrary compiler-private scratch regions. -/
+theorem respects_rent (region : UInt64 → Prop) :
+    LowerEffects.Respects region "sol_get_rent_sysvar" := by
+  intro args m₁ m₂ h rv m₁' h' hm hc
+  simp only [solanaSyscallSem, sysGetRent] at hc ⊢
+  by_cases hz : (args.1 == 0) = true
+  · simp only [hz, ite_true, Option.some.injEq, Prod.mk.injEq] at hc ⊢
+    obtain ⟨rfl, rfl, rfl⟩ := hc
+    exact ⟨m₂, ⟨rfl, rfl, rfl⟩, hm⟩
+  · simp only [hz, Bool.false_eq_true, ite_false] at hc ⊢
+    by_cases hg : (decide (args.1.toNat ≥ ACC_MEM_LO.toNat) || args.1.toNat % 8 != 0) = true
+    · simp only [hg, ite_true] at hc
+      contradiction
+    · simp only [hg, Bool.false_eq_true, ite_false, Option.some.injEq, Prod.mk.injEq] at hc ⊢
+      obtain ⟨rfl, rfl, rfl⟩ := hc
+      have hrent : (SvmState.ofMemMeta m₁ h).rent = (SvmState.ofMemMeta m₂ h).rent := rfl
+      rw [hrent]
+      refine ⟨((SvmState.ofMemMeta m₂ h).writeBytes args.1 (SvmState.ofMemMeta m₂ h).rent.toBytes).mem,
+        ?_, LowerSyscallFraming.writeBytes_agree region (SvmState.ofMemMeta m₁ h)
+          (SvmState.ofMemMeta m₂ h) args.1 _ hm⟩
+      rw [LowerSyscallFraming.writeBytes_meta, LowerSyscallFraming.writeBytes_meta,
+        SvmState.toMeta_ofMemMeta, SvmState.toMeta_ofMemMeta]
+      exact ⟨rfl, rfl, rfl⟩
+
+/-- Check a standalone `sol_get_clock_sysvar`, `sol_get_rent_sysvar`, or `sol_log_64_`
+    syscall node under ABI frames. -/
 def checkSafeSyscallABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   OrdinaryLift.Effects.checkSyscall ctx n && match n.srcCode with
   | .letBind _ (.externCall sym _) _ =>
-    sym == "sol_get_clock_sysvar" || sym == "sol_log_64_" ||
+    sym == "sol_get_clock_sysvar" || sym == "sol_get_rent_sysvar" || sym == "sol_log_64_" ||
       sym == "sol_try_find_program_address" || sym == "sol_invoke_signed_c"
   | _ => false
 

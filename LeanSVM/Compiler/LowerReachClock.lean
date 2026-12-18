@@ -53,17 +53,6 @@ def SrcBumpReady (ccert : ClockLayoutCert) (x : Input) (ms : MonoState) : Prop :
 /-- Alias for `LowerABIEndToEnd.ReachableDisplacedClockAt`. -/
 abbrev ReachableClockAt := LowerABIEndToEnd.ReachableDisplacedClockAt
 
-private theorem mul_4096_eq (d : Nat) : (4096 : UInt64) * UInt64.ofNat d = UInt64.ofNat (4096 * d) :=
-  UInt64.toNat_inj.mp (by
-    rw [UInt64.toNat_mul, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
-    change (4096 * (d % 2 ^ 64)) % 2 ^ 64 = (4096 * d) % 2 ^ 64
-    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod])
-private theorem frame_sp_toNat {x : Input} {cert : FrameLayoutCert} {d : Nat}
-    (hSpHi : x.initStackSp.toNat + 4096 * cert.maxDepth ≤ STACK_MEM_HI.toNat) (hd : d ≤ cert.maxDepth) :
-    (x.initStackSp + UInt64.ofNat (4096 * d)).toNat = x.initStackSp.toNat + 4096 * d := by
-  have : STACK_MEM_HI.toNat < 2 ^ 64 := by decide
-  rw [UInt64.toNat_add, UInt64.toNat_ofNat', show (4096 * d) % 2 ^ 64 = 4096 * d from Nat.mod_eq_of_lt (by omega)]
-  exact Nat.mod_eq_of_lt (by omega)
 /-- Every byte of the 5 Clock sysvar fields (`0, 8, 16, 24, 32`) lies in `inSpan b 40`. -/
 theorem clockField_inSpan {b : Ptr} {fieldOff k : Nat} (hNW : b.toNat + 40 ≤ 2 ^ 64)
     (hf : fieldOff = 0 ∨ fieldOff = 8 ∨ fieldOff = 16 ∨ fieldOff = 24 ∨ fieldOff = 32) (hk : k < 8) :
@@ -144,7 +133,7 @@ theorem clockBufs_disjoint {sp : Ptr} {minSpillBase : Nat} {off1 off2 : Int16}
 
 /-! ### 2. `reachable_displacedClockReady` & Universal `reachable_clock` -/
 
-private theorem checkClockLayout_parts {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+theorem checkClockLayout_parts {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     {ctx : LowerCtx} (h : checkClockLayout fcert ccert ctx = true) :
     8 ≤ fcert.maxFrameBytes ∧ fcert.maxFrameBytes ≤ 4096 ∧
     ccert.minSpillBase ≤ fcert.maxFrameBytes ∧ ccert.maxSrcBump % 8 = 0 ∧
@@ -180,7 +169,7 @@ private theorem reach_saved_bounds {fcert : FrameLayoutCert} {p : Program} {ec :
     | tail _ hT =>
       obtain ⟨d', hd', hS, hTot⟩ := ih.2 fr hT
       exact ⟨d', Nat.lt_succ_of_lt hd', hS, hTot⟩
-private theorem clockNodes_bounds {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
+theorem clockNodes_bounds {fcert : FrameLayoutCert} {ccert : ClockLayoutCert}
     {ctx : LowerCtx} (hClock : checkClockLayout fcert ccert ctx = true) :
     8 ≤ fcert.maxFrameBytes ∧ fcert.maxFrameBytes ≤ 4096 ∧
     ∀ n ∈ ctx.cert.nodes.toList, ∀ off,

@@ -155,6 +155,203 @@ inductive Reach (p : Program) (ec : FuncCert) (hs : List FuncCert) (x : Input) :
       findBlock? f.blocks.toList tgt = some tb → args.size = tb.params.size →
       Reach p ec hs x f fc d saved (.block tgt) (bindBlockParams tb.params args ir') env'
 
+/-- Post-call dirty region after a halted helper call: preserves active/saved slots (when already dirty)
+    and deeper callee spills, while clearing any non-active caller-frame bytes written by the callee. -/
+def callNextDirty (p : Program) (hs : List FuncCert) (x : Input) (fc : FuncCert) (d : Nat)
+    (saved : List (UInt64 × Nat × Nat)) (D : Ptr → Prop) (ir : IRState) (env : Host)
+    (hf : Func) (args : Array VReg) (fuel : Nat) (a : Ptr) : Prop :=
+  evalIRBlocksDirty p hs x hf fuel (d + 1) 0
+    (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096)
+      ir.rodataBase ir.rodataBytes) env (fun b => D b ∨ LaterSpills x hs d b) a ∨
+  (D a ∧ ActiveAndSaved fc ir.stackPtr saved a) ∨
+  LaterSpills x hs d a
+
+private theorem callNextDirty_sub {p hs x fc d saved D ir env hf args fuel a}
+    (h : callNextDirty p hs x fc d saved D ir env hf args fuel a) :
+    D a ∨ LaterSpills x hs d a := by
+  rcases h with hB | ⟨hD, _⟩ | hL
+  · rcases evalIRBlocksDirty_sub hB with h0 | hL'
+    · exact h0
+    · exact Or.inr (LaterSpills_mono (Nat.le_succ d) hL')
+  · exact Or.inl hD
+  · exact Or.inr hL
+
+private theorem callNextDirty_active {p hs x fc d saved D ir env hf args fuel dst rv mem'}
+    (hAct : ∀ a, ActiveAndSaved fc ir.stackPtr saved a → D a) :
+    ∀ a, ActiveAndSaved fc (retState ir dst rv mem').stackPtr saved a →
+      callNextDirty p hs x fc d saved D ir env hf args fuel a := by
+  have hSp : (retState ir dst rv mem').stackPtr = ir.stackPtr := by
+    cases dst
+    all_goals rfl
+  intro a ha
+  rw [hSp] at ha
+  exact Or.inr (Or.inl ⟨hAct a ha, ha⟩)
+
+/-- Operational block-body statement execution tracking dirty private bytes `D`. -/
+inductive StmtStepsD (p : Program) (hs : List FuncCert) (x : Input)
+    (fc : FuncCert) (d : Nat) (saved : List (UInt64 × Nat × Nat)) :
+    (Ptr → Prop) → List Stmt → IRState → Host → (Ptr → Prop) → IRState → Host → Prop where
+  | nil {D ir env} :
+      StmtStepsD p hs x fc d saved D [] ir env D ir env
+  | plain {D s ss ir ir' env D'' ir'' env''} :
+      evalIRStmt s ir = some ir' →
+      StmtStepsD p hs x fc d saved (stmtNextDirty D ir s) ss ir' env D'' ir'' env'' →
+      StmtStepsD p hs x fc d saved D (s :: ss) ir env D'' ir'' env''
+  | syscall {D dst sym args ss ir env rv mem' env' D'' ir'' env''} :
+      solanaSyscallSem.call sym (evalCallArgs ir args) ir.mem env = some (rv, mem', env') →
+      StmtStepsD p hs x fc d saved (stmtNextDirty D ir (.syscall dst sym args)) ss
+        (retState ir dst rv mem') env' D'' ir'' env'' →
+      StmtStepsD p hs x fc d saved D (.syscall dst sym args :: ss) ir env D'' ir'' env''
+  | resume {D dst name args ss ir env hf fuel rv mem' env' D'' ir'' env''} :
+      findHelper? p.helpers.toList name = some hf → args.size = hf.params.size →
+      evalIRProgBlocks p solanaSyscallSem hf fuel 0
+        (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096)
+          ir.rodataBase ir.rodataBytes) env = .halted rv mem' env' →
+      StmtStepsD p hs x fc d saved (callNextDirty p hs x fc d saved D ir env hf args fuel) ss
+        (retState ir dst rv mem') env' D'' ir'' env'' →
+      StmtStepsD p hs x fc d saved D (.call dst name args :: ss) ir env D'' ir'' env''
+
+private theorem retState_stackPtr (ir : IRState) (d : Option VReg) (rv : UInt64) (m : Mem) :
+    (retState ir d rv m).stackPtr = ir.stackPtr := by
+  cases d
+  all_goals rfl
+
+theorem StmtStepsD.toEval {p hs x fc d saved D ss ir env D' ir' env'}
+    (h : StmtStepsD p hs x fc d saved D ss ir env D' ir' env') :
+    ∃ fuel, evalIRProgBlocks.evalIRProgStmts p solanaSyscallSem fuel ss ir env = some (ir', env') := by
+  induction h with
+  | nil => exact ⟨0, evalIRProgStmts_nil p solanaSyscallSem 0 _ _⟩
+  | @plain D s ss ir ir' env _ _ _ he _ ih =>
+    obtain ⟨f, hf⟩ := ih
+    have hp : LowerIRBridge.isPlainStmt s = true := by
+      cases s with
+      | syscall _ _ _ | call _ _ _ => simp [evalIRStmt] at he
+      | _ => rfl
+    exact ⟨f, by rw [LowerIRBridge.stmts_plain_eq p f s ss ir env hp, he]
+                 exact hf⟩
+  | syscall hc _ ih =>
+    obtain ⟨f, hf⟩ := ih
+    exact ⟨f, by rw [evalIRProgStmts_cons_eq]
+                 simp only [hc]
+                 exact hf⟩
+  | @resume D dst name args ss ir env hf fuel rv mem' env' _ _ _ hFind hSz hCall _ ih =>
+    obtain ⟨fRest, hRest⟩ := ih
+    let F := max fuel fRest
+    have hCM := (CompileProofs.evalIRProgBlocks_fuel_mono p solanaSyscallSem fuel F
+      (Nat.le_max_left ..)).1 _ _ _ _ _ _ _ hCall
+    have hRM := (CompileProofs.evalIRProgBlocks_fuel_mono p solanaSyscallSem fRest F
+      (Nat.le_max_right ..)).2 _ _ _ _ _ hRest
+    refine ⟨F, ?_⟩
+    rw [evalIRProgStmts_cons_eq]
+    simp only [hFind, hSz, beq_self_eq_true, ↓reduceIte, hCM]
+    exact hRM
+
+theorem StmtStepsD.stackPtr_eq {p hs x fc d saved D ss ir env D' ir' env'}
+    (h : StmtStepsD p hs x fc d saved D ss ir env D' ir' env') : ir'.stackPtr = ir.stackPtr := by
+  induction h with
+  | nil => rfl
+  | plain he _ ih => exact ih.trans (evalIRStmt_sp _ _ _ he)
+  | syscall _ _ ih | resume _ _ _ _ ih => exact ih.trans (retState_stackPtr _ _ _ _)
+
+/-- Dirty-byte-indexed operational reachability along IR execution. -/
+inductive ReachD (p : Program) (ec : FuncCert) (hs : List FuncCert) (x : Input) :
+    Func → FuncCert → Nat → List (UInt64 × Nat × Nat) → (Ptr → Prop) →
+      Location → IRState → Host → Prop where
+  | entry :
+      ReachD p ec hs x p.entry ec 0 [] (ActiveAndSaved ec x.initStackSp []) (.block 0)
+        (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) x.hostState
+  | body {f fc d saved D bid ir env b} :
+      ReachD p ec hs x f fc d saved D (.block bid) ir env →
+      findBlock? f.blocks.toList bid = some b →
+      ReachD p ec hs x f fc d saved D (.stmts b.stmts.toList) ir env
+  | plain {f fc d saved D s ss ir env ir'} :
+      ReachD p ec hs x f fc d saved D (.stmts (s :: ss)) ir env →
+      evalIRStmt s ir = some ir' →
+      ReachD p ec hs x f fc d saved (stmtNextDirty D ir s) (.stmts ss) ir' env
+  | syscall {f fc d saved D dst sym args ss ir env rv mem' env'} :
+      ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env →
+      solanaSyscallSem.call sym (evalCallArgs ir args) ir.mem env = some (rv, mem', env') →
+      ReachD p ec hs x f fc d saved (stmtNextDirty D ir (.syscall dst sym args)) (.stmts ss)
+        (retState ir dst rv mem') env'
+  | callee {f fc d saved D dst name args ss ir env hf hc} :
+      ReachD p ec hs x f fc d saved D (.stmts (.call dst name args :: ss)) ir env →
+      findHelper? p.helpers.toList name = some hf → args.size = hf.params.size →
+      hc ∈ hs → hc.func.name = hf.name →
+      ReachD p ec hs x hf hc (d + 1) ((ir.stackPtr, fcBase fc, fcTotal fc) :: saved)
+        (fun a => D a ∨ inFrameSpill (ir.stackPtr + 4096) (fcBase hc) (fcTotal hc) a)
+        (.block 0)
+        (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096)
+          ir.rodataBase ir.rodataBytes) env
+  | resume {f fc d saved D dst name args ss ir env hf fuel rv mem' env'} :
+      ReachD p ec hs x f fc d saved D (.stmts (.call dst name args :: ss)) ir env →
+      findHelper? p.helpers.toList name = some hf → args.size = hf.params.size →
+      evalIRProgBlocks p solanaSyscallSem hf fuel 0
+        (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096)
+          ir.rodataBase ir.rodataBytes) env = .halted rv mem' env' →
+      ReachD p ec hs x f fc d saved (callNextDirty p hs x fc d saved D ir env hf args fuel)
+        (.stmts ss) (retState ir dst rv mem') env'
+  | jump {f fc d saved D0 bid ir env b D' ir' env' tgt args tb} :
+      ReachD p ec hs x f fc d saved D0 (.block bid) ir env →
+      findBlock? f.blocks.toList bid = some b →
+      StmtStepsD p hs x fc d saved D0 b.stmts.toList ir env D' ir' env' →
+      evalIRTerm b.term ir' = .jump tgt args →
+      findBlock? f.blocks.toList tgt = some tb → args.size = tb.params.size →
+      ReachD p ec hs x f fc d saved D' (.block tgt) (LowerProofs.bindBlockParams tb.params args ir') env'
+
+theorem ReachD.toReach {p ec hs x f fc d saved D loc ir env}
+    (hr : ReachD p ec hs x f fc d saved D loc ir env) :
+    Reach p ec hs x f fc d saved loc ir env := by
+  induction hr with
+  | entry => exact .entry
+  | body _ hb ih => exact .body ih hb
+  | plain _ he ih => exact .plain ih he
+  | syscall _ hc ih => exact .syscall ih hc
+  | callee _ hFind hSz hMem hName ih => exact .callee ih hFind hSz hMem hName
+  | resume _ hFind hSz hCall ih => exact .resume ih hFind hSz hCall
+  | jump _ hb hSteps ht htb hSz ih =>
+    obtain ⟨fuel, hEv⟩ := hSteps.toEval
+    exact .jump ih hb hEv ht htb hSz
+
+private theorem stmtStepsD_dirty_subset {p hs x fc d saved D ss ir env D' ir' env'}
+    (h : StmtStepsD p hs x fc d saved D ss ir env D' ir' env')
+    (hD : ∀ a, D a → x.privateRegion a) : ∀ a, D' a → x.privateRegion a := by
+  induction h with
+  | nil => exact hD
+  | @plain D s _ ir _ _ _ _ _ _ _ ih => exact ih (fun a ha => hD a (stmtNextDirty_sub D ir s ha))
+  | @syscall D dst sym args _ ir _ _ _ _ _ _ _ _ _ ih =>
+    exact ih (fun a ha => hD a (stmtNextDirty_sub D ir (.syscall dst sym args) ha))
+  | resume _ _ _ _ ih => exact ih (fun a ha => (callNextDirty_sub ha).elim (hD a) (·.1))
+
+theorem ReachD.dirty_subset_private {p ec hs x}
+    (hFSub : ∀ f fc d saved loc ir env, Reach p ec hs x f fc d saved loc ir env →
+      ∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a → x.privateRegion a) :
+    ∀ {f fc d saved D loc ir env},
+      ReachD p ec hs x f fc d saved D loc ir env → ∀ a, D a → x.privateRegion a := by
+  intro f fc d saved D loc ir env hr
+  induction hr with
+  | entry =>
+    intro a ha
+    have hSp : (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata).stackPtr =
+        x.initStackSp := by
+      simp only [initFuncIRState, bindParallelVals_stackPtr]
+    rcases ha with hAct | ⟨_, hm, _⟩
+    · rw [← hSp] at hAct
+      exact hFSub _ _ _ _ _ _ _ .entry a hAct
+    · cases hm
+  | body _ _ ih => exact ih
+  | @plain _ _ _ _ D s _ ir _ _ _ _ ih => exact fun a ha => ih a (stmtNextDirty_sub D ir s ha)
+  | @syscall _ _ _ _ D dst sym args _ ir _ _ _ _ _ _ ih =>
+    exact fun a ha => ih a (stmtNextDirty_sub D ir (.syscall dst sym args) ha)
+  | callee hrPre hFind hSz hMem hName ih =>
+    intro a ha
+    have hrCal : Reach p ec hs x _ _ _ _ (.block 0) _ _ :=
+      Reach.callee hrPre.toReach hFind hSz hMem hName
+    rcases ha with hD | hCur
+    · exact ih a hD
+    · exact hFSub _ _ _ _ _ _ _ hrCal a (by simpa only [initFuncIRState, bindParallelVals_stackPtr] using hCur)
+  | resume _ _ _ _ ih => exact fun a ha => (callNextDirty_sub ha).elim (ih a) (·.1)
+  | jump _ _ hSteps _ _ _ ih => exact stmtStepsD_dirty_subset hSteps ih
+
 /-- Auditable runtime conditions. Stack room includes the entry's complete backend frame.
 Each reached invocation separately checks depth, nonwrapping addresses and saved spills.
 Host contracts are `SpillFrame`, including exact host agreement, as required by the
@@ -177,67 +374,368 @@ structure RuntimeAdmissibility (p : Program) (ec : FuncCert) (hs : List FuncCert
     (∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a → x.privateRegion a) ∧
     (∀ fr ∈ saved, ∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a →
       ¬ inFrameSpill fr.1 fr.2.1 fr.2.2 a)
-  access : ∀ f fc d saved s ss ir env,
-    Reach p ec hs x f fc d saved (.stmts (s :: ss)) ir env →
-    stmtMemDisjointFromSpills x.privateRegion ir s
-  host : ∀ f fc d saved dst sym args ss ir env,
-    Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env →
-    ∀ mem rv mem' env', MemAgreeOutside x.privateRegion ir.mem mem →
-      SpillFrame x.privateRegion x.privateRegion
+  access : ∀ f fc d saved D s ss ir env,
+    ReachD p ec hs x f fc d saved D (.stmts (s :: ss)) ir env →
+    stmtAccessSafe (ActiveAndSaved fc ir.stackPtr saved) D ir s
+  host : ∀ f fc d saved dst sym args ss D ir env,
+    ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env →
+    (∀ a, ActiveAndSaved fc ir.stackPtr saved a → D a) →
+    (∀ a, D a → x.privateRegion a) →
+    (∀ a, ActiveAndSaved fc ir.stackPtr saved a → stmtNextDirty D ir (.syscall dst sym args) a) ∧
+    ∀ mem rv mem' env', MemAgreeOutside D ir.mem mem →
+      SpillFrame (stmtNextDirty D ir (.syscall dst sym args)) (ActiveAndSaved fc ir.stackPtr saved)
         (fun m => solanaSyscallSem.call sym (evalCallArgs ir args) m env) ir.mem mem rv mem' env'
+
+private theorem reach_saved_subset_private {p ec hs x}
+    (hFSub : ∀ f fc d saved loc ir env, Reach p ec hs x f fc d saved loc ir env →
+      ∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a → x.privateRegion a) :
+    ∀ {f fc d saved loc ir env}, Reach p ec hs x f fc d saved loc ir env →
+      ∀ fr ∈ saved, ∀ a, inFrameSpill fr.1 fr.2.1 fr.2.2 a → x.privateRegion a
+  | _, _, _, _, _, _, _, .entry => fun _ hm => nomatch hm
+  | _, _, _, _, _, _, _, .body hr _ => reach_saved_subset_private hFSub hr
+  | _, _, _, _, _, _, _, .plain hr _ => reach_saved_subset_private hFSub hr
+  | _, _, _, _, _, _, _, .syscall hr _ => reach_saved_subset_private hFSub hr
+  | _, _, _, _, _, _, _, .callee hr _ _ _ _ => fun fr hm => by
+      rcases List.mem_cons.mp hm with rfl | ht
+      · exact hFSub _ _ _ _ _ _ _ hr
+      · exact reach_saved_subset_private hFSub hr fr ht
+  | _, _, _, _, _, _, _, .resume hr _ _ _ => reach_saved_subset_private hFSub hr
+  | _, _, _, _, _, _, _, .jump hr _ _ _ _ _ => reach_saved_subset_private hFSub hr
+
+/-- Lift global `Reach`-based frame, access, and syscall-absence facts to `RuntimeAdmissibility`. -/
+theorem RuntimeAdmissibility.ofGlobal {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input}
+    (hAligned : x.initStackSp.toNat % 8 = 0)
+    (hStackLo : STACK_MEM_LO.toNat + fcTotal ec ≤ x.initStackSp.toNat)
+    (hStackHi : x.initStackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hStackMin : 4096 ≤ x.initStackSp.toNat)
+    (hAccLo : ACC_MEM_LO.toNat ≤ x.ptr.toNat)
+    (hAccVis : ∀ a, ACC_MEM_LO.toNat ≤ a.toNat → ¬ x.privateRegion a)
+    (hRo : RodataMirror x.initMem x.rodataBase p.rodata)
+    (hFrame : ∀ f fc d saved loc ir env, Reach p ec hs x f fc d saved loc ir env →
+      ir.stackPtr = x.initStackSp + 4096 * UInt64.ofNat d ∧
+      d < maxCallDepth ∧ x.initStackSp.toNat + 4096 * d < 2 ^ 64 ∧
+      STACK_MEM_LO.toNat + fcTotal fc ≤ ir.stackPtr.toNat ∧
+      ir.stackPtr.toNat ≤ STACK_MEM_HI.toNat ∧
+      (∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a → x.privateRegion a) ∧
+      (∀ fr ∈ saved, ∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a →
+        ¬ inFrameSpill fr.1 fr.2.1 fr.2.2 a))
+    (hAccess : ∀ f fc d saved s ss ir env,
+      Reach p ec hs x f fc d saved (.stmts (s :: ss)) ir env →
+      stmtMemDisjointFromSpills x.privateRegion ir s)
+    (hNoSys : ∀ f fc d saved dst sym args ss ir env,
+      Reach p ec hs x f fc d saved (.stmts (.syscall dst sym args :: ss)) ir env → False) :
+    RuntimeAdmissibility p ec hs x :=
+  have hFSub : ∀ f fc d saved loc ir env, Reach p ec hs x f fc d saved loc ir env →
+      ∀ a, inFrameSpill ir.stackPtr (fcBase fc) (fcTotal fc) a → x.privateRegion a :=
+    fun f fc d saved loc ir env hr => (hFrame f fc d saved loc ir env hr).2.2.2.2.2.1
+  { aligned := hAligned, stack_lo := hStackLo, stack_hi := hStackHi, stack_min := hStackMin,
+    account_lo := hAccLo, account_visible := hAccVis, rodata := hRo, frame := hFrame,
+    access := fun f fc d saved D s ss ir env hrD => by
+      have hr := hrD.toReach
+      have hAcc := hAccess f fc d saved s ss ir env hr
+      by_cases hSt : stmtIsStore s = true
+      · simp only [stmtAccessSafe, hSt, ↓reduceIte]
+        exact stmt_disjoint_mono _ _ ir s
+          (fun a ha => ha.elim (hFSub _ _ _ _ _ _ _ hr a)
+            (fun ⟨fr, hm, hs⟩ => reach_saved_subset_private hFSub hr fr hm a hs)) hAcc
+      · simp only [stmtAccessSafe, Bool.eq_false_iff.mpr hSt, Bool.false_eq_true, ↓reduceIte]
+        exact stmt_disjoint_mono _ _ ir s (ReachD.dirty_subset_private hFSub hrD) hAcc,
+    host := fun f fc d saved dst sym args ss D ir env hrD _ _ =>
+      ⟨fun _ _ => False.elim (hNoSys f fc d saved dst sym args ss ir env hrD.toReach),
+       fun _ _ _ _ _ => False.elim (hNoSys f fc d saved dst sym args ss ir env hrD.toReach)⟩ }
 
 /-- Derive the recursive machine premises by induction on fuel and statement suffixes. -/
 theorem machineAdmissible_of_runtime {p ec hs x} (h : RuntimeAdmissibility p ec hs x) :
     MachineAdmissible p ec hs x := by
   refine ⟨h.rodata, ?_⟩
-  have blocks : ∀ fuel f fc d saved bid ir env,
-      Reach p ec hs x f fc d saved (.block bid) ir env →
-      BlocksAdmissible p hs x fuel f fc d saved bid ir env := by
+  have hPrivAll : ∀ {f fc d saved D loc ir env},
+      ReachD p ec hs x f fc d saved D loc ir env → ∀ a, D a → x.privateRegion a :=
+    fun hr => ReachD.dirty_subset_private (fun _ _ _ _ _ _ _ hr0 =>
+      (h.frame _ _ _ _ _ _ _ hr0).2.2.2.2.2.1) hr
+  have blocks : ∀ fuel f fc d saved retD D bid ir env,
+      ReachD p ec hs x f fc d saved D (.block bid) ir env →
+      (∀ a, ActiveAndSaved fc ir.stackPtr saved a → D a) →
+      (∀ a, (ActiveAndSaved fc ir.stackPtr saved a ∨ LaterSpills x hs d a) → retD a) →
+      (∀ a, evalIRBlocksDirty p hs x f fuel d bid ir env D a → retD a) →
+      BlocksAdmissible p hs x fuel f fc d saved retD D bid ir env := by
     intro fuel
     induction fuel with
     | zero => intros
               trivial
     | succ fuel ih =>
-      intro f fc d saved bid ir env hr
-      have hf := h.frame f fc d saved (.block bid) ir env hr
-      refine ⟨⟨hf.1, hf.2.1, h.stack_min, hf.2.2.1, hf.2.2.2.2.2.1, hf.2.2.2.2.2.2⟩, ?_⟩
+      intro f fc d saved retD D0 bid ir env hr hAct0 hExtra0 hRet0
+      have hf := h.frame f fc d saved (.block bid) ir env hr.toReach
+      refine ⟨⟨hf.1, hf.2.1, h.stack_min, hf.2.2.1, hf.2.2.2.2.2.1, hf.2.2.2.2.2.2⟩,
+        hAct0, hPrivAll hr, ?_⟩
       intro b hb
-      constructor
-      · have statements : ∀ ss st md,
-            Reach p ec hs x f fc d saved (.stmts ss) st md →
-            StatementsAdmissible p hs x fuel
-              (fun g gc st' md' => BlocksAdmissible p hs x fuel g gc (d + 1)
-                ((ir.stackPtr, fcBase fc, fcTotal fc) :: saved) 0 st' md') ss st md := by
-          intro ss
-          induction ss with
-          | nil => intros
-                   trivial
-          | cons s ss rest =>
-            intro st md hsuf
-            cases s with
-            | syscall dst sym args =>
-              refine ⟨h.host f fc d saved dst sym args ss st md hsuf, ?_⟩
-              intro rv mem' md' he
-              exact rest _ _ (.syscall hsuf he)
-            | call dst name args =>
-              intro g hg hargs
-              constructor
-              · intro gc hgc hname
-                have hc := Reach.callee hsuf hg hargs hgc hname
-                have heq : st.stackPtr = ir.stackPtr := by
-                  exact (h.frame f fc d saved (.stmts (.call dst name args :: ss)) st md hsuf).1.trans
-                    hf.1.symm
-                have hi := ih _ _ _ _ _ _ _ hc
-                simpa only [heq] using hi
-              · intro rv mem' md' he
-                exact rest _ _ (.resume hsuf hg hargs he)
-            | _ =>
-              exact ⟨h.access _ _ _ _ _ _ _ _ hsuf, fun st' he => rest _ _ (.plain hsuf he)⟩
-        exact statements _ _ _ (.body hr hb)
-      · intro ir' env' he tgt args hj tb ht ha
-        exact ih _ _ _ _ _ _ _ (.jump hr hb he hj ht ha)
+      have hTermRet0 : ∀ D1 st1 md1,
+          evalIRStmtsDirtyWith (fun p hs x hf d' => evalIRBlocksDirty p hs x hf fuel d')
+            p hs x fuel d b.stmts.toList ir env D0 = some (D1, st1, md1) →
+          ∀ a, (match evalIRTerm b.term st1 with
+            | .ret _ | .trap => D1 a
+            | .jump tgt args =>
+              match findBlock? f.blocks.toList tgt with
+              | none => D1 a
+              | some tb =>
+                if args.size == tb.params.size then
+                  evalIRBlocksDirty p hs x f fuel d tgt
+                    (LowerProofs.bindBlockParams tb.params args st1) md1 D1 a
+                else D1 a) → retD a := by
+        intro D1 st1 md1 hStmts a ha
+        apply hRet0 a
+        dsimp only [evalIRBlocksDirty]
+        simp only [hb, hStmts]
+        cases hT : evalIRTerm b.term st1 with
+        | ret _ | trap =>
+          simp only [hT] at ha ⊢
+          exact ha
+        | jump tgt args =>
+          simp only [hT] at ha ⊢
+          cases hB : findBlock? f.blocks.toList tgt with
+          | none =>
+            simp only [hB] at ha ⊢
+            exact ha
+          | some tb =>
+            by_cases hSz : args.size = tb.params.size
+            · simp only [hB, hSz, beq_self_eq_true, ↓reduceIte] at ha ⊢
+              exact ha
+            · simp only [hB, hSz, beq_iff_eq, ↓reduceIte] at ha ⊢
+              exact ha
+      have statements : ∀ ss D st md,
+          ReachD p ec hs x f fc d saved D (.stmts ss) st md →
+          (∀ a, ActiveAndSaved fc st.stackPtr saved a → D a) →
+          (∀ D' ir' env', StmtStepsD p hs x fc d saved D ss st md D' ir' env' →
+            StmtStepsD p hs x fc d saved D0 b.stmts.toList ir env D' ir' env') →
+          (∀ D1 st1 md1,
+            evalIRStmtsDirtyWith (fun p hs x hf d' => evalIRBlocksDirty p hs x hf fuel d')
+              p hs x fuel d ss st md D = some (D1, st1, md1) →
+            ∀ a, (match evalIRTerm b.term st1 with
+              | .ret _ | .trap => D1 a
+              | .jump tgt args =>
+                match findBlock? f.blocks.toList tgt with
+                | none => D1 a
+                | some tb =>
+                  if args.size == tb.params.size then
+                    evalIRBlocksDirty p hs x f fuel d tgt
+                      (LowerProofs.bindBlockParams tb.params args st1) md1 D1 a
+                  else D1 a) → retD a) →
+          StatementsAdmissible p hs x fuel fc d saved
+            (fun g gc retCal Dcal st' md' => BlocksAdmissible p hs x fuel g gc (d + 1)
+              ((ir.stackPtr, fcBase fc, fcTotal fc) :: saved) retCal Dcal 0 st' md')
+            (fun D' ir' env' =>
+              (∀ rv, evalIRTerm b.term ir' = .ret rv → ∀ a, D' a → retD a) ∧
+              ∀ tgt args, evalIRTerm b.term ir' = .jump tgt args →
+                ∀ tb, findBlock? f.blocks.toList tgt = some tb → args.size = tb.params.size →
+                  BlocksAdmissible p hs x fuel f fc d saved retD D' tgt
+                    (LowerProofs.bindBlockParams tb.params args ir') env')
+            D ss st md := by
+        intro ss
+        induction ss with
+        | nil =>
+          intro D st md hsuf hAct hPref hRet
+          have hSelf := hRet D st md rfl
+          have hSpEq : st.stackPtr = ir.stackPtr :=
+            (h.frame f fc d saved (.stmts []) st md hsuf.toReach).1.trans hf.1.symm
+          refine ⟨fun rv hT a ha => ?_, fun tgt args ht tb htb har => ?_⟩
+          · exact hSelf a (by
+              simp only [hT]
+              exact ha)
+          · have hSpTgt : (LowerProofs.bindBlockParams tb.params args st).stackPtr = st.stackPtr := by
+              simp only [LowerProofs.bindBlockParams, bindParallelVals_stackPtr]
+            exact ih f fc d saved retD D tgt (LowerProofs.bindBlockParams tb.params args st) md
+              (.jump hr hb (hPref D st md .nil) ht htb har) (hSpTgt ▸ hAct)
+              (by simpa only [hSpTgt, hSpEq] using hExtra0)
+              (fun a ha => hSelf a (by
+                simp only [ht, htb, har, beq_self_eq_true, ↓reduceIte]
+                exact ha))
+        | cons s ss rest =>
+          intro D st md hsuf hAct hPref hRet
+          cases s with
+          | syscall dst sym args =>
+            have hHost := h.host f fc d saved dst sym args ss D st md hsuf hAct (hPrivAll hsuf)
+            refine ⟨stmtNextDirty D st (.syscall dst sym args),
+              ⟨fun a ha => stmtNextDirty_sub D st (.syscall dst sym args) ha, hHost.1, hHost.2⟩,
+              fun rv mem' md' he => ?_⟩
+            have hSpRet : (retState st dst rv mem').stackPtr = st.stackPtr := retState_stackPtr st dst rv mem'
+            exact rest (stmtNextDirty D st (.syscall dst sym args)) _ _ (.syscall hsuf he)
+              (hSpRet ▸ hHost.1) (fun _ _ _ hS => hPref _ _ _ (.syscall he hS))
+              (fun D1 st1 md1 hSt1 => hRet D1 st1 md1 (by
+                dsimp only [evalIRStmtsDirtyWith]
+                rw [he]
+                exact hSt1))
+          | call dst name args =>
+            let DcalRet (hf' : Func) : Ptr → Prop :=
+              callNextDirty p hs x fc d saved D st md hf' args fuel
+            let D' : Ptr → Prop := match findHelper? p.helpers.toList name with
+              | some hf' => DcalRet hf'
+              | none => fun a => D a ∨ LaterSpills x hs d a
+            have heqSt : st.stackPtr = ir.stackPtr :=
+              (h.frame f fc d saved (.stmts (.call dst name args :: ss)) st md hsuf.toReach).1.trans
+                hf.1.symm
+            have hActD' : ∀ a, ActiveAndSaved fc st.stackPtr saved a → D' a := by
+              intro a ha
+              dsimp only [D']
+              cases findHelper? p.helpers.toList name with
+              | none => exact Or.inl (hAct a ha)
+              | some hf' => exact Or.inr (Or.inl ⟨hAct a ha, ha⟩)
+            have hPrivD' : ∀ a, D' a → x.privateRegion a := by
+              intro a ha
+              dsimp only [D'] at ha
+              cases hOpt : findHelper? p.helpers.toList name with
+              | none =>
+                rw [hOpt] at ha
+                exact ha.elim (hPrivAll hsuf a) (·.1)
+              | some hf' =>
+                rw [hOpt] at ha
+                exact (callNextDirty_sub ha).elim (hPrivAll hsuf a) (·.1)
+            refine ⟨D', hActD', hPrivD', fun g hg hargs => ?_⟩
+            have hD'Eq : D' = DcalRet g := by simp only [D', hg]
+            constructor
+            · intro gc hgc hname
+              have hc := ReachD.callee hsuf hg hargs hgc hname
+              have hCalFrame := h.frame g gc (d + 1) _ (.block 0) _ md hc.toReach
+              have hActCal : ∀ a, ActiveAndSaved gc (st.stackPtr + 4096)
+                  ((st.stackPtr, fcBase fc, fcTotal fc) :: saved) a →
+                  D a ∨ inFrameSpill (st.stackPtr + 4096) (fcBase gc) (fcTotal gc) a := by
+                intro a hIn
+                rcases hIn with hCur | ⟨fr, hFr, hSp⟩
+                · exact Or.inr hCur
+                · rcases List.mem_cons.mp hFr with rfl | hTail
+                  · exact Or.inl (hAct a (Or.inl hSp))
+                  · exact Or.inl (hAct a (Or.inr ⟨fr, hTail, hSp⟩))
+              have hExtraCal : ∀ a, (ActiveAndSaved gc (st.stackPtr + 4096)
+                    ((st.stackPtr, fcBase fc, fcTotal fc) :: saved) a ∨ LaterSpills x hs (d + 1) a) →
+                  D' a := by
+                intro a hIn
+                rw [hD'Eq]
+                rcases hIn with (hCur | ⟨fr, hFr, hSp⟩) | hLat
+                · refine Or.inr (Or.inr ⟨hCalFrame.2.2.2.2.2.1 a (by
+                    simpa only [initFuncIRState, bindParallelVals_stackPtr] using hCur),
+                    d + 1, gc, Nat.lt_succ_self d, hCalFrame.2.1, hgc, ?_⟩)
+                  simpa only [initFuncIRState, bindParallelVals_stackPtr, ← hCalFrame.1] using hCur
+                · rcases List.mem_cons.mp hFr with rfl | hTail
+                  · exact Or.inr (Or.inl ⟨hAct a (Or.inl hSp), Or.inl hSp⟩)
+                  · exact Or.inr (Or.inl ⟨hAct a (Or.inr ⟨fr, hTail, hSp⟩), Or.inr ⟨fr, hTail, hSp⟩⟩)
+                · exact Or.inr (Or.inr (LaterSpills_mono (Nat.le_succ d) hLat))
+              have hRetCal : ∀ a, evalIRBlocksDirty p hs x g fuel (d + 1) 0
+                    (initFuncIRState g (args.toList.map st.vregs) st.mem (st.stackPtr + 4096)
+                      st.rodataBase st.rodataBytes) md
+                    (fun b => D b ∨ inFrameSpill (st.stackPtr + 4096) (fcBase gc) (fcTotal gc) b) a →
+                  D' a := by
+                intro a ha
+                rw [hD'Eq]
+                refine Or.inl (evalIRBlocksDirty_mono (fun b hb => ?_) ha)
+                rcases hb with hD | hCur
+                · exact Or.inl hD
+                · refine Or.inr ⟨hCalFrame.2.2.2.2.2.1 b (by
+                    simpa only [initFuncIRState, bindParallelVals_stackPtr] using hCur),
+                    d + 1, gc, Nat.lt_succ_self d, hCalFrame.2.1, hgc, ?_⟩
+                  simpa only [initFuncIRState, bindParallelVals_stackPtr, ← hCalFrame.1] using hCur
+              have hCalBlock := ih g gc (d + 1) _ D' _ 0 _ md hc
+                (by simpa only [initFuncIRState, bindParallelVals_stackPtr] using hActCal)
+                (by simpa only [initFuncIRState, bindParallelVals_stackPtr] using hExtraCal)
+                (by simpa only [initFuncIRState, bindParallelVals_stackPtr] using hRetCal)
+              rw [← heqSt]
+              exact hCalBlock
+            · intro rv mem' md' he
+              have hSpRet : (retState st dst rv mem').stackPtr = st.stackPtr := retState_stackPtr st dst rv mem'
+              rw [hD'Eq]
+              let E : Ptr → Prop := fun a => (D a ∧ ActiveAndSaved fc st.stackPtr saved a) ∨ LaterSpills x hs d a
+              have hExtraBound : ∀ a, E a → retD a := fun a ha => by
+                apply hExtra0 a
+                rw [← heqSt]
+                rcases ha with ⟨_, hActA⟩ | hLatA
+                · exact Or.inl hActA
+                · exact Or.inr hLatA
+              refine rest (DcalRet g) _ _ (.resume hsuf hg hargs he)
+                (callNextDirty_active hAct) (fun _ _ _ hS => hPref _ _ _ (.resume hg hargs he hS))
+                (fun D1 st1 md1 hSt1 a hEnd => ?_)
+              let Dbase := evalIRBlocksDirty p hs x g fuel (d + 1) 0
+                (initFuncIRState g (args.toList.map st.vregs) st.mem (st.stackPtr + 4096)
+                  st.rodataBase st.rodataBytes) md (fun b => D b ∨ LaterSpills x hs d b)
+              have hProgBase : evalIRProgBlocks.evalIRProgStmts p solanaSyscallSem fuel ss
+                  (retState st dst rv mem') md' = some (st1, md1) := by
+                rw [← evalIRStmtsDirtyWith_eq_prog (p := p) (hs := hs) (x := x)
+                  (eb := fun p hs x hf d' => evalIRBlocksDirty p hs x hf fuel d') (D := DcalRet g), hSt1]
+                rfl
+              obtain ⟨D2, hSt2⟩ := evalIRStmtsDirty_of_eval (p := p) (hs := hs) (x := x)
+                (depth := d) (D := Dbase) hProgBase
+              obtain ⟨_, _, hSubOr⟩ := evalIRStmtsDirtyWith_or (E := E)
+                (p := p) (hs := hs) (x := x) (fuel := fuel) (depth := d)
+                (fun _ _ _ _ _ _ _ hS _ hb => evalIRBlocksDirty_or (evalIRBlocksDirty_mono hS hb))
+                (fun _ hb => hb) hSt1 hSt2
+              have hStFull : evalIRStmtsDirtyWith
+                  (fun p hs x hf d' => evalIRBlocksDirty p hs x hf fuel d')
+                  p hs x fuel d (.call dst name args :: ss) st md D = some (D2, st1, md1) := by
+                dsimp only [evalIRStmtsDirtyWith]
+                simp only [hg, hargs, beq_self_eq_true, ↓reduceIte, he]
+                exact hSt2
+              cases hTerm : evalIRTerm b.term st1 with
+              | ret _ =>
+                simp only [hTerm] at hEnd
+                rcases hSubOr a hEnd with hIn | hE
+                · exact hRet D2 st1 md1 hStFull a (by
+                    simp only [hTerm]
+                    exact hIn)
+                · exact hExtraBound a hE
+              | trap =>
+                simp only [hTerm] at hEnd
+                rcases hSubOr a hEnd with hIn | hE
+                · exact hRet D2 st1 md1 hStFull a (by
+                    simp only [hTerm]
+                    exact hIn)
+                · exact hExtraBound a hE
+              | jump tgt args =>
+                simp only [hTerm] at hEnd
+                cases hTgt : findBlock? f.blocks.toList tgt with
+                | none =>
+                  simp only [hTgt] at hEnd
+                  rcases hSubOr a hEnd with hIn | hE
+                  · exact hRet D2 st1 md1 hStFull a (by
+                      simp only [hTerm, hTgt]
+                      exact hIn)
+                  · exact hExtraBound a hE
+                | some tb =>
+                  simp only [hTgt] at hEnd
+                  by_cases hSz : args.size = tb.params.size
+                  · simp only [hSz, beq_self_eq_true, ↓reduceIte] at hEnd
+                    rcases evalIRBlocksDirty_or (evalIRBlocksDirty_mono hSubOr hEnd) with hIn | hE
+                    · exact hRet D2 st1 md1 hStFull a (by
+                        simp only [hTerm, hTgt, hSz, beq_self_eq_true, ↓reduceIte]
+                        exact hIn)
+                    · exact hExtraBound a hE
+                  · simp only [hSz, beq_iff_eq, ↓reduceIte] at hEnd
+                    rcases hSubOr a hEnd with hIn | hE
+                    · exact hRet D2 st1 md1 hStFull a (by
+                        simp only [hTerm, hTgt, hSz, beq_iff_eq, ↓reduceIte]
+                        exact hIn)
+                    · exact hExtraBound a hE
+          | _ =>
+            have hSafe := h.access _ _ _ _ _ _ _ _ _ hsuf
+            refine ⟨hSafe, fun st' he => ?_⟩
+            have hSp' := evalIRStmt_sp _ st st' he
+            exact rest _ _ _ (.plain hsuf he) (hSp' ▸ active_stmtNextDirty _ D st _ rfl hSafe hAct)
+              (fun _ _ _ hS => hPref _ _ _ (.plain he hS))
+              (fun D1 st1 md1 hSt1 => hRet D1 st1 md1 (by
+                dsimp only [evalIRStmtsDirtyWith]
+                rw [he]
+                exact hSt1))
+      exact statements _ _ _ _ (.body hr hb) hAct0 (fun _ _ _ hS => hS) hTermRet0
   intro fuel
-  exact blocks fuel _ _ _ _ _ _ _ .entry
+  exact blocks fuel _ _ _ _ x.privateRegion _ _ _ _ .entry (by
+    simp only [initFuncIRState, bindParallelVals_stackPtr]
+    exact fun _ h => h) (fun a ha => by
+    rcases ha with (hCur | ⟨_, hMem, _⟩) | hLat
+    · exact (h.frame _ _ _ _ _ _ _ .entry).2.2.2.2.2.1 a (by
+        simpa only [initFuncIRState, bindParallelVals_stackPtr] using hCur)
+    · cases hMem
+    · exact hLat.1) (fun a ha => by
+    rcases evalIRBlocksDirty_sub ha with h0 | hL
+    · rcases h0 with hCur | ⟨_, hMem, _⟩
+      · exact (h.frame _ _ _ _ _ _ _ .entry).2.2.2.2.2.1 a (by
+          simpa only [initFuncIRState, bindParallelVals_stackPtr] using hCur)
+      · cases hMem
+    · exact hL.1)
 
 /-- Validated lowering, optimization and the derived runtime premises give exact
 user observations. Source privacy is instantiated with the empty set, independently
@@ -640,7 +1138,7 @@ def errorState : SvmState := SvmState.ofMemMeta errorInput.initMem errorInput.ho
 
 /-- Inhabited runtime obligations, proved over the actual reachability relation. -/
 theorem error_runtime : RuntimeAdmissibility errorProgram errorCert [] errorInput := by
-  constructor
+  apply RuntimeAdmissibility.ofGlobal
   · decide
   · decide
   · decide

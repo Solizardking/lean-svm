@@ -420,6 +420,13 @@ def keccak256Entry (input : Ptr) : SolanaM Unit := do
   let rc ← keccak256 sliceDesc 1 (AccountView.dataPtr outAcc)
   SolanaM.require (rc == 0) Err.invalidArgument
 
+/-- Minimal zero-heap Solana program reading the Rent sysvar via `sol_get_rent_sysvar`
+    (`sysGetRent`) into a 40-byte stack scratch buffer, certified end-to-end with `--certify`. -/
+def rentEntrypoint (_input : Ptr) : SolanaM Unit := do
+  let buf ← stackAlloc 40
+  let rc ← sysGetRent buf
+  SolanaM.require (rc == 0) rc
+
 section SoundnessChecks
 open Lean Elab Command in
 run_cmd do
@@ -483,6 +490,27 @@ run_cmd do
       throwError "REGRESSION: keccak256Entry did not emit .callSyscall \"sol_keccak256\"!"
     if LeanSVM.SBPF.hashSyscallName "sol_keccak256" != 0xd7793abb then
       throwError "REGRESSION: unexpected Murmur3-32 syscall hash for sol_keccak256!"
+  -- 7. Strict certified end-to-end compilation of `sol_get_rent_sysvar` (`rentEntrypoint`, lean-svm#112):
+  match LeanSVM.Compiler.compileEntrypointCertifiedStrict env ``rentEntrypoint with
+  | .error e =>
+    throwError s!"REGRESSION: rentEntrypoint failed strict --certify: {e}"
+  | .ok certRent =>
+    if !certRent.lowerValid || !certRent.optValid || !certRent.refinementValid then
+      throwError "REGRESSION: rentEntrypoint did not satisfy lowerValid ∧ optValid ∧ refinementValid!"
+    match certRent.lowerEvidence? with
+    | some ev =>
+      if !ev.cursorScratch then
+        throwError "REGRESSION: rentEntrypoint expected cursorScratch = true lowering evidence!"
+    | none =>
+      throwError "REGRESSION: rentEntrypoint did not produce lowerEvidence?!"
+    let hasRentCall := certRent.insns.any fun i =>
+      match i with
+      | .callSyscall "sol_get_rent_sysvar" => true
+      | _ => false
+    if !hasRentCall then
+      throwError "REGRESSION: rentEntrypoint did not emit .callSyscall \"sol_get_rent_sysvar\"!"
+    if LeanSVM.SBPF.hashSyscallName "sol_get_rent_sysvar" != 0xbf7188f6 then
+      throwError "REGRESSION: unexpected Murmur3-32 syscall hash for sol_get_rent_sysvar!"
 end SoundnessChecks
 
 /-- Kernel-decided regressions for `Validate` & `ISA.assemble` TCB hardening:

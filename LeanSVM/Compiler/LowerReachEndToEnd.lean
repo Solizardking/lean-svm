@@ -25,7 +25,8 @@ structure BoundaryLoadCert where
   allowedStackShaNodes : List Nat := []
   deriving DecidableEq, Repr
 def isAutoSafeSyscall (sym : String) : Bool :=
-  sym == "sol_log_64_" || sym == "sol_memset_" || sym == "sol_get_clock_sysvar"
+  sym == "sol_log_64_" || sym == "sol_memset_" || sym == "sol_get_clock_sysvar" ||
+    sym == "sol_get_rent_sysvar"
 def checkBoundaryNode (bcert : BoundaryLoadCert) (n : LowerNode) : Bool :=
   match n.srcCode with
   | .letBind _ (.app fn args) _ => match loadOps.lookup fn with
@@ -345,22 +346,6 @@ private theorem checkAllocFrontier_nodes_size {layout : FrameLayoutCert} {acert 
   unfold checkAllocFrontier at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   exact h.1.1
-private theorem checkClockLayout_bounds {fcert : FrameLayoutCert} {ccert : ClockLayoutCert} {ctx : LowerCtx}
-    (h : checkClockLayout fcert ccert ctx = true) :
-    fcert.maxFrameBytes ≤ 4096 ∧ ccert.minSpillBase ≤ fcert.maxFrameBytes ∧
-    ccert.maxSrcBump ≤ fcert.maxFrameBytes ∧
-    (∀ n ∈ ctx.cert.nodes.toList, ∀ off, displacedClockOff? ctx n = some off →
-      ∃ d, n.callDepth? = some d ∧ d ≤ fcert.maxDepth ∧ checkClockBuf ccert.minSpillBase off = true) := by
-  unfold checkClockLayout at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  refine ⟨h.1.1.1.1.2.1, h.1.1.1.1.2.2.1, by omega, fun n hn off hoff => ?_⟩
-  have hNode := h.2 n hn
-  simp only [hoff] at hNode
-  cases hD : n.callDepth? with
-  | none => simp [hD] at hNode
-  | some d =>
-    simp only [hD, Bool.and_eq_true, decide_eq_true_eq] at hNode
-    exact ⟨d, rfl, hNode.1, hNode.2⟩
 private theorem step_rawStackAlloc_sp {ctx : LowerCtx} {dst : MonoVar} {w : UInt64}
     {rest : List MonoAtom} {body : MonoCode} {env : MonoEnv} {k : List MonoFrame}
     {mc : MonoMach} {s1 : MonoState} {c1 : MonoCode} {e1 : MonoEnv} {k1 : List MonoFrame}
@@ -389,10 +374,6 @@ private theorem monoStepStar_running_pred {m ro} : ∀ {s1 s2 : MonoState} {c e 
   | _, .running c' e' k' mc', _, _, _, _, _, .step _ _ => ⟨c', e', k', mc', rfl⟩
   | _, .halted _, _, _, _, _, _, .step h _ => by cases h
   | _, .trapped, _, _, _, _, _, .step h _ => by cases h
-private theorem monoStepStar_trans {m ro} : ∀ {a b c : MonoState},
-    MonoStepStar m ro a b → MonoStepStar m ro b c → MonoStepStar m ro a c
-  | _, _, _, .refl _, hbc => hbc
-  | _, _, _, .step hab h1, hbc => .step hab (monoStepStar_trans h1 hbc)
 private theorem monoStepStar_sp_le {fcert : FrameLayoutCert} {acert : AllocFrontierCert}
     {ccert : ClockLayoutCert} {ctx : LowerCtx} {x : Input}
     (hClock : checkClockLayout fcert ccert ctx = true) (hAlloc : checkAllocFrontier fcert acert ctx = true)
@@ -430,9 +411,8 @@ private theorem monoStepStar_sp_le {fcert : FrameLayoutCert} {acert : AllocFront
           have hSpStep := step_rawStackAlloc_sp (dst := dst) (body := cm) (k := k1)
             (c1 := cm) (k1 := k1) (mc1 := mcm) hNoDecl (.letVal hRhs) rfl
           have hBmp := (hBump _ hs1 _ _ _ _ rfl).1
-          have hClockB := checkClockLayout_bounds hClock
-          have hMaxF := hClockB.1
-          have hClkP := hClockB.2.2.1
+          obtain ⟨_, hMaxF, _, _, hClk40, _⟩ := checkClockLayout_parts hClock
+          have hClkP : ccert.maxSrcBump ≤ fcert.maxFrameBytes := by omega
           have hLo4096 : 4096 ≤ STACK_MEM_LO.toNat := by decide
           have hSub : (sourceAlign8 w).toNat ≤ mc1.sp.toNat := by omega
           rw [hSpStep, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr hSub)]
@@ -479,10 +459,8 @@ theorem liveStackAlloc_outside_lowerPrivate {fcert : FrameLayoutCert} {acert : A
     · exact Bool.eq_false_iff.mpr hIs
   simp only [hNotClk', Bool.false_eq_true, ↓reduceIte] at hRest'
   have hBmp0 := hBump _ hs0 _ _ _ _ rfl
-  have hClockP := checkClockLayout_bounds hClock
-  have hMaxF : fcert.maxFrameBytes ≤ 4096 := hClockP.1
-  have hMinSB : ccert.minSpillBase ≤ fcert.maxFrameBytes := hClockP.2.1
-  have hSrcMaxF : ccert.maxSrcBump ≤ fcert.maxFrameBytes := hClockP.2.2.1
+  obtain ⟨_, hMaxF, hMinSB, _, hSrcMaxF40, _⟩ := checkClockLayout_parts hClock
+  have hSrcMaxF : ccert.maxSrcBump ≤ fcert.maxFrameBytes := by omega
   have hStackHiLt : STACK_MEM_HI.toNat < 2 ^ 64 := by decide
   have hMc0Dist : mc0.sp.toNat = x.initStackSp.toNat - nodeDeltaHiDist nf'.delta := by
     unfold nodeDeltaHiDist
@@ -544,16 +522,7 @@ theorem liveStackAlloc_outside_lowerPrivate {fcert : FrameLayoutCert} {acert : A
         exact List.mem_map.mpr ⟨off, hOffS, rfl⟩
       have hD := hRest'.2 nS hnS _ (List.mem_append_left _ hMemS)
       omega
-  · have hIrNodes : ∀ n ∈ ctx.cert.nodes.toList, ∀ off,
-        displacedClockOff? ctx n = some off →
-        ∃ d, n.callDepth? = some d ∧ d ≤ fcert.maxDepth ∧
-          -(fcert.maxFrameBytes : Int) ≤ off.toInt ∧ off.toInt + 40 ≤ -16 := by
-      intro n hn off hoff
-      obtain ⟨d, hd, hdLe, hBuf⟩ := hClockP.2.2.2 n hn off hoff
-      have hBnd := (by
-        simp only [checkClockBuf, Bool.and_eq_true, decide_eq_true_eq] at hBuf
-        exact hBuf : (-(ccert.minSpillBase : Int) ≤ off.toInt ∧ off.toInt + 40 ≤ -16) ∧ _)
-      exact ⟨d, hd, hdLe, by omega, hBnd.1.2⟩
+  · have hIrNodes := (clockNodes_bounds hClock).2.2
     rcases irClockPrivate_cases hMaxF hSpLo hSpHi hIrNodes hIrClk with hGe |
         ⟨nS, hnS, off, hCDS, hOffS, hcLo, _, hQLo, hQHi⟩
     · omega
@@ -701,18 +670,23 @@ theorem reachable_boundaryLoadsOutsidePrivate {fcert : FrameLayoutCert} {bcert :
         · subst hClk
           exact LowerCursorDisplaced.respects_clock (lowerPrivate ctx x) callArgs mc.mem mem2 mc.host
             rv mem host hAgree hCall
-        · have hAutoF : isAutoSafeSyscall sym = false := by
-            simp [isAutoSafeSyscall, beq_false_of_ne hLog, beq_false_of_ne hMem, beq_false_of_ne hClk]
-          simp only [hAutoF, Bool.false_eq_true, ↓reduceIte] at hNode
-          by_cases hS256 : sym = "sol_sha256"
-          · subst hS256
-            simp only [beq_self_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hNode
-            obtain ⟨p, cnt, out, rfl, rfl⟩ := sysArgs_len3 ((evalAtoms_length hEv).trans hNode.2) hSys
-            exact sha256_respects_of_slices hAgree (hSha dst args body env k mc p cnt out hEq hEv) hCall
-          · simp only [beq_false_of_ne hS256, Bool.false_eq_true, ↓reduceIte, List.contains_eq_mem,
-              decide_eq_true_eq] at hNode
-            exact (hExtra s hs) dst sym args body env k mc xs callArgs rv mem host mem2
-              hEq hNode hEv hSys hAgree hCall
+        · by_cases hRnt : sym = "sol_get_rent_sysvar"
+          · subst hRnt
+            exact LowerCursorDisplaced.respects_rent (lowerPrivate ctx x) callArgs mc.mem mem2 mc.host
+              rv mem host hAgree hCall
+          · have hAutoF : isAutoSafeSyscall sym = false := by
+              simp [isAutoSafeSyscall, beq_false_of_ne hLog, beq_false_of_ne hMem,
+                beq_false_of_ne hClk, beq_false_of_ne hRnt]
+            simp only [hAutoF, Bool.false_eq_true, ↓reduceIte] at hNode
+            by_cases hS256 : sym = "sol_sha256"
+            · subst hS256
+              simp only [beq_self_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hNode
+              obtain ⟨p, cnt, out, rfl, rfl⟩ := sysArgs_len3 ((evalAtoms_length hEv).trans hNode.2) hSys
+              exact sha256_respects_of_slices hAgree (hSha dst args body env k mc p cnt out hEq hEv) hCall
+            · simp only [beq_false_of_ne hS256, Bool.false_eq_true, ↓reduceIte, List.contains_eq_mem,
+                decide_eq_true_eq] at hNode
+              exact (hExtra s hs) dst sym args body env k mc xs callArgs rv mem host mem2
+                hEq hNode hEv hSys hAgree hCall
 
 /-! ### 2. Unified `CursorReplayBundle` & `cursorConditions_of_replay` -/
 /-- Unified static certificate bundle covering all M13a-d cursor-scratch obligations. -/
@@ -1009,35 +983,42 @@ def alHelperIR : Func :=
   { name := "alHelper", labelPrefix := "alHelper", isEntry := false, params := #[0], stackAllocBytes := 24,
     nextVReg := 2, blocks := #[⟨0, #[], #[.storeStackImm .b8 (-8) 0, .constImm 1 7], .ret 1⟩] }
 def alEntryIR : Func :=
-  { name := "alEntry", labelPrefix := "", isEntry := true, params := #[0], stackAllocBytes := 112, nextVReg := 6,
-    blocks := #[⟨0, #[], #[.constImm 1 0, .constImm 2 0, .load .b8 3 0 0,
-      .stackAddr 4 (-24), .storeStack .b8 (-24) 0, .call (some 5) "alHelper" #[4]], .ret 5⟩] }
+  { name := "alEntry", labelPrefix := "", isEntry := true, params := #[0], stackAllocBytes := 128, nextVReg := 6,
+    blocks := #[⟨0, #[], #[.stackAddr 1 (-16), .mov 2 1, .load .b8 3 2 0,
+      .stackAddr 4 (-40), .storeStack .b8 (-40) 0, .call (some 5) "alHelper" #[4]], .ret 5⟩] }
 def alProg : Program := { entry := alEntryIR, helpers := #[alHelperIR], rodata := ByteArray.empty }
 def alNodes : Array LowerNode := #[
-  ⟨0, alAllocCode, ⟨none, 0, 0⟩, [], [], some 0, .mem, [1], .direct none⟩,
-  ⟨1, alProjCode, ⟨none, 0, 1⟩, [], [], some 0, .val, [2], .direct none⟩,
-  ⟨2, alLoadCode, ⟨none, 0, 2⟩, [], [], some 0, .mem, [3], .direct none⟩,
-  ⟨3, alCallCode, ⟨none, 0, 3⟩, [], [], some 0, .argPack, [4, 6], .direct none⟩,
-  ⟨4, alHelperBody, ⟨some "alHelper", 0, 0⟩, [], [], some 1, .val, [5], .direct none⟩,
-  ⟨5, .ret 10, ⟨some "alHelper", 0, 1⟩, [], [], some 1, .helperRet, [], .direct none⟩,
-  ⟨6, .ret 4, ⟨none, 0, 6⟩, [], [], some 0, .ret, [], .direct none⟩ ]
+  ⟨0, alAllocCode, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0, .mem, [1], .direct none⟩,
+  ⟨1, alProjCode, ⟨none, 0, 1⟩, [(0, .reg 0), (1, .ctorTag 0 [.reg 1, .erased])], [], some 0, .val, [2],
+    .direct none⟩,
+  ⟨2, alLoadCode, ⟨none, 0, 2⟩, [(0, .reg 0), (1, .ctorTag 0 [.reg 1, .erased]), (2, .reg 2)], [], some 0,
+    .mem, [3], .direct none⟩,
+  ⟨3, alCallCode, ⟨none, 0, 3⟩,
+    [(0, .reg 0), (1, .ctorTag 0 [.reg 1, .erased]), (2, .reg 2), (3, .ctorTag 0 [.reg 3, .erased])], [],
+    some 0, .argPack, [4, 6], .direct none⟩,
+  ⟨4, alHelperBody, ⟨some "alHelper", 0, 0⟩, [(0, .reg 0)], [], some 1, .val, [5], .direct none⟩,
+  ⟨5, .ret 10, ⟨some "alHelper", 0, 1⟩, [(0, .reg 0), (10, .reg 1)], [], some 1, .helperRet, [],
+    .direct none⟩,
+  ⟨6, .ret 4, ⟨none, 0, 6⟩, [(0, .reg 0), (4, .reg 5)], [], some 0, .ret, [], .direct none⟩ ]
 def alCtx : LowerCtx := ⟨alSource, [], alProg, ⟨alNodes, 0, #[]⟩⟩
 def alBundle : CursorReplayBundle :=
   ⟨⟨1, 128, 1, [("alHelper", 0)]⟩,
    ⟨#[⟨0, none⟩, ⟨-16, none⟩, ⟨-16, none⟩, ⟨-16, none⟩, ⟨-16, some (-16)⟩, ⟨-16, some (-16)⟩, ⟨-16, none⟩]⟩,
-   ⟨-56, -96, 40, 112⟩,
+   ⟨-80, -120, 40, 128⟩,
    { allowedLoadNodes := [], allowedShaNodes := [], allowedStackLoadNodes := [2] }⟩
 
-/-- Fix #5 non-vacuity witness: a live `rawStackAlloc` 16-byte buffer followed by `rawLoadU64` is accepted
-    via `allowedStackLoadNodes := [2]`, stays outside compiler scratch `lowerPrivate alCtx x`, passes
-    `checkCursorReplayBundle`, and discharges `CursorObligations`, while overlapping scratch is rejected. -/
+/-- Fix #5 non-vacuity witness: a live `rawStackAlloc` 16-byte buffer (lowered to `.stackAddr 1 (-16)`,
+    `.mov 2 1`, `.load .b8 3 2 0` and certified by `checkStackAllocNodeCert`) followed by `rawLoadU64` is
+    accepted via `allowedStackLoadNodes := [2]`, stays outside compiler scratch `lowerPrivate alCtx x`,
+    passes `checkCursorReplayBundle`, and discharges `CursorObligations`, while overlapping scratch fails. -/
 theorem witness_fix5_liveStackAlloc_load (mem : UInt64 → UInt8) (host : Host) :
     let x := LowerReachSafety.witnessInput mem host
     let sp1 : UInt64 := (STACK_MEM_LO + 4096) - sourceAlign8 16
     checkCursorReplayBundle alBundle alCtx = true ∧
+    checkStackAllocNodeCert (LowerRegFacts.computeRegFacts alProg) alCtx alNodes[0] = true ∧
     checkBoundaryLoads alBundle.frame { allowedLoadNodes := [], allowedShaNodes := [] } alCtx = false ∧
     checkStackAllocScratchDisjoint e2eBundle.alloc e2eBundle.clock e2eCtx = false ∧
-    lowerPrivate alCtx x ((STACK_MEM_LO + 4096) + signExt16 (-24)) ∧
+    lowerPrivate alCtx x ((STACK_MEM_LO + 4096) + signExt16 (-40)) ∧
     (∀ i < 16, ¬ lowerPrivate alCtx x (sp1 + UInt64.ofNat i)) ∧
     CursorObligations (lowerPrivate alCtx) alCtx x := by
   let x := LowerReachSafety.witnessInput mem host
@@ -1146,15 +1127,15 @@ theorem witness_fix5_liveStackAlloc_load (mem : UInt64 → UInt8) (host : Host) 
   have hAlc : checkAllocFrontier alBundle.frame alBundle.alloc alCtx = true := by decide +kernel
   have hClk : checkClockLayout alBundle.frame alBundle.clock alCtx = true := by decide +kernel
   have hDisj : checkStackAllocScratchDisjoint alBundle.alloc alBundle.clock alCtx = true := by decide +kernel
-  let call3 : CallSyntax := ⟨some 5, "alHelper", #[4], some ⟨4, -24, [(-24, 0)]⟩, [4088]⟩
-  have hAbi24 : lowerPrivate alCtx x ((STACK_MEM_LO + 4096) + signExt16 (-24)) :=
+  let call3 : CallSyntax := ⟨some 5, "alHelper", #[4], some ⟨4, -40, [(-40, 0)]⟩, [4088]⟩
+  have hAbi24 : lowerPrivate alCtx x ((STACK_MEM_LO + 4096) + signExt16 (-40)) :=
     Or.inl ⟨alNodes[3],
       List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)),
-      0, call3, none, -24, rfl, rfl, rfl, rfl, List.mem_cons_self, 0, by decide,
+      0, call3, none, -40, rfl, rfl, rfl, rfl, List.mem_cons_self, 0, by decide,
       by simp [x, LowerReachSafety.witnessInput]⟩
   have hOutside16 := (liveStackAlloc_outside_lowerPrivate (x := x) hLay hDep hAlc hClk hDisj hLo hHi
     hTrack hBump hLive16).2
-  exact ⟨hBundle, by decide +kernel, by decide +kernel, hAbi24, hOutside16,
+  exact ⟨hBundle, by decide +kernel, by decide +kernel, by decide +kernel, hAbi24, hOutside16,
     cursorConditions_of_replay hBundle hLo hHi hAl hTrack hBump hAcc (fun _ _ => extraSyscallSafe_nil rfl _ _)⟩
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerReachEndToEnd."
 end LeanSVM.Compiler.LowerReachEndToEnd

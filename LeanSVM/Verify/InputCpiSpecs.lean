@@ -688,6 +688,11 @@ theorem isProgInv_iff_readPubkey (progId : Pubkey) (s : SvmState) (inv : CpiInvo
   unfold isProgInv readPubkey
   simp only [memReadU64_eq_readU64, Pubkey.mk.injEq]
 
+theorem isNativeMintKey_iff_readPubkey (s : SvmState) (p : Ptr) :
+    isNativeMintKey s.mem p = true ↔ readPubkey s p = nativeMintPubkey := by
+  unfold isNativeMintKey readPubkey nativeMintPubkey
+  simp only [memReadU64_eq_readU64, Bool.and_eq_true, beq_iff_eq, Pubkey.mk.injEq, and_assoc]
+
 theorem u32_byte0 (b0 b1 b2 b3 : UInt8) :
     (b0.toUInt32 ||| b1.toUInt32 <<< 8 ||| b2.toUInt32 <<< 16 ||| b3.toUInt32 <<< 24).toUInt8 = b0 := by
   apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro k hk; simp [hk]
@@ -795,6 +800,13 @@ theorem sysInvokeSignedC_ok0_elim
                   rw [filterMap_any_contains_eq_cpiAddrWritable s.mem proposedMem inv
                     (cpiActiveInfos s.mem inv) a (cpiModeOf s inv)]
                   rfl
+
+/-- `sysInvokeSignedC ... s = .ok 0 s'` always preserves `s.rent`. -/
+theorem sysInvokeSignedC_rent
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    s'.rent = s.rent :=
+  (sysInvokeSignedC_preserves_caller_meta ixPtr infosPtr infosLen seedsPtr seedsLen s s' 0 h).2.2.2.2.2.2.1
 
 /-- Universal frame lift through `sysInvokeSignedC`: if `proposedMem x = s.mem x`, then `s'.mem x = s.mem x`. -/
 theorem sysInvokeSignedC_mem_eq_of_proposed_eq
@@ -1677,15 +1689,33 @@ theorem defaultCpiHandler_splInitializeAccount3_frame_ok
     (hNW : acc.dataPtr.toNat + 165 ≤ 2 ^ 64)
     (hOk : defaultCpiHandler mem inv = (0, mem')) :
     cpiCalleeIsWritable mem inv 0 acc = true ∧
-    memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧ memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
-    acc.dataLen = 165 ∧ mint.dataLen = 82 ∧
-    mem (acc.dataPtr + 108) = 0 ∧ mem (mint.dataPtr + 45) = 1 ∧ mem' (acc.dataPtr + 108) = 1 ∧
-    memReadU64 mem' (acc.dataPtr + 64) = 0 ∧ memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
-    memReadU32 mem' (acc.dataPtr + 109) = 0 ∧ memEqOutside mem' mem (inSpanNat acc.dataPtr 165) := by
+    memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧
+    acc.dataLen = 165 ∧
+    mem (acc.dataPtr + 108) = 0 ∧
+    (isNativeMintKey mem mint.keyPtr = false →
+      memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
+      mint.dataLen = 82 ∧
+      mem (mint.dataPtr + 45) = 1) ∧
+    mem' (acc.dataPtr + 108) = 1 ∧
+    memReadU64 mem' (acc.dataPtr + 64) =
+      (if isNativeMintKey mem mint.keyPtr then
+        memReadU64 mem acc.lamportsPtr - UInt64.ofNat (rentExemptMinBalance inv.rent 165)
+      else 0) ∧
+    memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
+    ((isNativeMintKey mem mint.keyPtr = false → memReadU32 mem' (acc.dataPtr + 109) = 0) ∧
+     (isNativeMintKey mem mint.keyPtr = true →
+       rentExemptMinBalance inv.rent 165 ≤ (memReadU64 mem acc.lamportsPtr).toNat ∧
+       memReadU32 mem' (acc.dataPtr + 109) = 1 ∧
+       memReadU64 mem' (acc.dataPtr + 113) = UInt64.ofNat (rentExemptMinBalance inv.rent 165))) ∧
+    memEqOutside mem' mem (inSpanNat acc.dataPtr 165) := by
   rcases defaultCpiHandler_splInitializeAccount3_ok mem mem' inv acc mint rest hProg hLen hOp hResolved hOk with
-    ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hRest⟩
-  rcases hRest hNW with ⟨hAmt, hDel, hNat, _, _, _, hFr⟩
-  exact ⟨hW, hAO, hMO, hAS, hMS, hASt, hMIn, hASt', hAmt, hDel, hNat, hFr⟩
+    ⟨hW, hAO, hAS, hASt, hNonNatMint, hASt', _, hRest⟩
+  rcases hRest hNW with ⟨hAmt, hDel, hNonNat, hNat, _, _, hFr⟩
+  exact ⟨hW, hAO, hAS, hASt, hNonNatMint, hASt', hAmt, hDel,
+    ⟨fun hF => (hNonNat hF).1, fun hT =>
+      let ⟨hR, hTag, hRes, _⟩ := hNat hT
+      ⟨hR, hTag, hRes⟩⟩,
+    hFr⟩
 
 /-- **Unauthorized / Unmatched-PDA Protection for SPL `Transfer` (op = 3)**. -/
 theorem defaultCpiHandler_splTransfer_fails_no_pda_auth

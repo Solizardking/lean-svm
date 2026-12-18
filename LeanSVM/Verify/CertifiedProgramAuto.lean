@@ -397,7 +397,7 @@ theorem inputRep_and_runtimeAdmissibility_nonvacuous
     InputRep x s ∧ RuntimeAdmissibility errorProgram errorCert [] x := by
   dsimp only
   refine ⟨⟨rfl, rfl, rfl⟩, ?_⟩
-  constructor
+  apply RuntimeAdmissibility.ofGlobal
   · change (STACK_MEM_LO + 4096).toNat % 8 = 0
     decide
   · change STACK_MEM_LO.toNat + ProgramBlockRefinement.fcTotal errorCert ≤ (STACK_MEM_LO + 4096).toNat

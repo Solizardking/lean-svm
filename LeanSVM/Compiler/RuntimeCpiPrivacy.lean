@@ -25,9 +25,15 @@ def CpiInputsVisible (priv : Ptr → Prop) (m₁ m₂ : Memory) (inv : CpiInvoca
       cpiCalleeIsWritable m₁ inv idx cs.info = cpiCalleeIsWritable m₂ inv idx cs.info ∧
       SpanVis priv cs.info.ownerPtr 32 ∧ SpanVis priv cs.info.lamportsPtr 8 ∧
       SpanVis priv cs.info.dataPtr cs.info.dataLen.toNat))
-def HostRespectsPrivate (priv : Ptr → Prop) (h : CpiHandler) : Prop :=
+def CpiHandlerRespectsPrivate (priv : Ptr → Prop) (h : CpiHandler) : Prop :=
   ∀ m₁ m₂ inv, MemAgreeOutside priv m₁ m₂ → CpiInputsVisible priv m₁ m₂ inv →
     (h m₁ inv).1 = (h m₂ inv).1 ∧ MemAgreeOutside priv (h m₁ inv).2 (h m₂ inv).2
+def ReturnDataRespectsPrivate (priv : Ptr → Prop) (r : CpiReturnDataHandler) : Prop :=
+  ∀ m₁ m₂ inv, MemAgreeOutside priv m₁ m₂ → CpiInputsVisible priv m₁ m₂ inv →
+    r m₁ inv = r m₂ inv
+structure HostRespectsPrivate (priv : Ptr → Prop) (h : CpiHandler) (r : CpiReturnDataHandler) : Prop where
+  cpi : CpiHandlerRespectsPrivate priv h
+  retData : ReturnDataRespectsPrivate priv r
 
 theorem vsh {priv : Ptr → Prop} {p : UInt64} {n : Nat} (k : UInt64) (len : Nat) (h : SpanVis priv p n)
     (hb : k.toNat + len ≤ n := by decide) : SpanVis priv (p + k) len := fun off ho =>
@@ -290,7 +296,9 @@ private theorem splXfer {priv : Ptr → Prop} {m₁ m₂ : Memory} {inv : CpiInv
   rw [← hSL', ← hDL']
   exact ⟨rfl, wrU64 _ _ (wrU64 _ _ hm2)⟩
 
-theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsPrivate priv defaultCpiHandler := by
+theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) :
+    HostRespectsPrivate priv defaultCpiHandler (fun _ _ => none) := by
+  refine ⟨?_, fun _ _ _ _ _ => rfl⟩
   intro m₁ m₂ inv hm ⟨hP, hD, hMP, hMK, hI, hS⟩
   unfold defaultCpiHandler
   rw [← eqResolveDefaultCpiInfos hm hMP hMK (fun info hi => (hI 0 info hi).2.2.1)
@@ -475,13 +483,54 @@ theorem defaultCpiHandler_respects_private (priv : Ptr → Prop) : HostRespectsP
               refine dl_err 33 hm fun h33 => ?_
               rcases hInf : resolved with _ | ⟨acc, _ | ⟨mint, _⟩⟩
               all_goals try exact ⟨rfl, hm⟩
-              obtain ⟨_, hW0', _, hAO, _, hAD⟩ := hI 0 acc (by simp [hInf])
+              obtain ⟨_, hW0', _, hAO, hAL, hAD⟩ := hI 0 acc (by simp [hInf])
               obtain ⟨_, _, hMK, hMO, _, hMD⟩ := hI 1 mint (by simp [hInf])
               cpi_lv h1 hAD acc.dataLen, 165
-              cpi_lv h2 hMD mint.dataLen, 82
-              exact ite_err (by simp only [hW0', eq32 hm hAO hP, eq32 hm hMO hP, eqAt 108 hm hAD, eqAt 45 hm hMD])
-                hm fun _ => ⟨rfl, wrU8 _ 1 (wrZero _ 93 (wrU64 _ 0 (wrCopy (acc.dataPtr + 32) (inv.dataPtr + 1) 32
-                  (wrCopy acc.dataPtr mint.keyPtr 32 hm hMK) (vshD 1 1 32 hD))))⟩
+              have hNM : isNativeMintKey m₁ mint.keyPtr = isNativeMintKey m₂ mint.keyPtr := by
+                unfold isNativeMintKey
+                simp only [eqU64 hm (vsh0 8 hMK), eqU64 hm (vsh 8 8 hMK),
+                  eqU64 hm (vsh 16 8 hMK), eqU64 hm (vsh 24 8 hMK)]
+              have hAL' := eqU64 hm hAL
+              let mkMem (isN : Bool) (m : Ptr → UInt8) : Ptr → UInt8 :=
+                let ma := memWriteU64 (memCopyBytes (memCopyBytes m acc.dataPtr mint.keyPtr 32)
+                  (acc.dataPtr + 32) (inv.dataPtr + 1) 32) (acc.dataPtr + 64)
+                  (if isN then
+                    memReadU64 m acc.lamportsPtr - UInt64.ofNat (rentExemptMinBalance inv.rent 165)
+                  else 0)
+                let mb := memZeroBytes ma (acc.dataPtr + 72) 93
+                let mc := if isN then memWriteU64 (memWriteU32 mb (acc.dataPtr + 109) 1)
+                  (acc.dataPtr + 113) (UInt64.ofNat (rentExemptMinBalance inv.rent 165)) else mb
+                memWriteU8 mc (acc.dataPtr + 108) 1
+              have hWrite : ∀ (isN : Bool), MemAgreeOutside priv (mkMem isN m₁) (mkMem isN m₂) := by
+                intro isN
+                have hm2 := wrCopy (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+                  (wrCopy acc.dataPtr mint.keyPtr 32 hm hMK) (vshD 1 1 32 hD)
+                dsimp only [mkMem]
+                rw [← hAL']
+                refine wrU8 _ 1 ?_
+                cases isN
+                · exact wrZero _ 93 (wrU64 _ _ hm2)
+                · exact wrU64 _ _ (wrU32 _ _ (wrZero _ 93 (wrU64 _ _ hm2)))
+              by_cases hNat : isNativeMintKey m₁ mint.keyPtr = true
+              · have hNat2 : isNativeMintKey m₂ mint.keyPtr = true := hNM.symm.trans hNat
+                refine ite_err (by simp only [hW0', eq32 hm hAO hP, eqAt 108 hm hAD,
+                  hNat, hNat2, hAL', Bool.not_true, Bool.false_and, Bool.true_and, Bool.or_false]) hm fun _ => ?_
+                rw [hNat, hNat2]
+                exact ⟨rfl, hWrite true⟩
+              · have hNat1 : isNativeMintKey m₁ mint.keyPtr = false := Bool.eq_false_iff.mpr hNat
+                have hNat2 : isNativeMintKey m₂ mint.keyPtr = false := hNM.symm.trans hNat1
+                simp only [hNat1, hNat2, Bool.not_false, Bool.true_and, Bool.false_and, Bool.or_false]
+                cpi_lv h2 hMD mint.dataLen, 82
+                refine ite_err (by simp only [hW0', eq32 hm hAO hP, eq32 hm hMO hP,
+                  eqAt 108 hm hAD, eqAt 45 hm hMD]) hm fun _ => ?_
+                exact ⟨rfl, hWrite false⟩
+
+/-- Any real return-data handler reading `inv.progKeyPtr` respects `priv` via `CpiInputsVisible`. -/
+theorem progKeyReturnData_respects_private (priv : Ptr → Prop) (payload : List UInt8) :
+    ReturnDataRespectsPrivate priv (fun mem inv => some (memReadBytes mem inv.progKeyPtr 32, payload)) :=
+  fun _ _ _ hm hVis => by
+    dsimp only
+    rw [eqReadBytes hm hVis.1]
 
 end LeanSVM.Compiler.RuntimeCpiPrivacy
 

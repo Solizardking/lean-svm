@@ -246,10 +246,10 @@ theorem token2022_mint_tlv_guard_spec {acc : AccountView} {s s' : SvmState}
 /-! ### 3. Native wSOL guards -/
 
 /-- Classic native mint `So11111111111111111111111111111111111111112` as four LE words. -/
-abbrev NATIVE_MINT_W0 : UInt64 := 0x8481abfe57889b06
-abbrev NATIVE_MINT_W1 : UInt64 := 0x35c01846637f68fb
-abbrev NATIVE_MINT_W2 : UInt64 := 0x553beb1adc39c4da
-abbrev NATIVE_MINT_W3 : UInt64 := 0x0100000000f0a098
+abbrev NATIVE_MINT_W0 : UInt64 := SPL_NATIVE_MINT_W0
+abbrev NATIVE_MINT_W1 : UInt64 := SPL_NATIVE_MINT_W1
+abbrev NATIVE_MINT_W2 : UInt64 := SPL_NATIVE_MINT_W2
+abbrev NATIVE_MINT_W3 : UInt64 := SPL_NATIVE_MINT_W3
 
 /-- Token-2022 native mint `9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP` as four LE words. -/
 abbrev NATIVE_MINT_2022_W0 : UInt64 := 0xb8e65fde9ffc0d83

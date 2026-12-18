@@ -655,7 +655,7 @@ theorem systemAllocateSigned_memStackOr
       inSpan (pdaAcc + ABI.accDataLenOffset) 8 x ∨ inSpanNat (AccountView.dataPtr pdaAcc) space.toNat x) := by
   obtain ⟨_, hSl, _, _, hSpaceLe, hMemFn⟩ := systemAllocateSigned_prep_and_frame hPol
     hHand hSpLo hSpHi hSysLo hSysNW hSysId hAccLo (by omega) hOk
-  obtain ⟨hSp, hH, hC, hDL0, hOwn0, hWrt0, hDL1, hZero, hPda, _⟩ :=
+  obtain ⟨hSp, hH, hC, hDL0, hOwn0, hWrt0, hDL1, hZero, hPda, _, _⟩ :=
     SplTokenSpecs.systemAllocateSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId
       hAccLo hAccNW hSeedLo hSeedNW hOk
   exact ⟨hSp, hSl, hH, hC, hSpaceLe, hDL0, hOwn0, hWrt0, hDL1, hZero, hPda, hMemFn hAccNW⟩
@@ -885,7 +885,7 @@ theorem systemAssignSigned_memStackOr
     MemStackOr s0 s1 (fun x => inSpanNat (AccountView.ownerPtr pdaAcc) 32 x) := by
   have ⟨hSl, hMem⟩ := systemAssignSigned_slot_and_memStackOr hPol hHand hSpLo hSpHi
     hSysLo hSysNW hSysId hAccLo hAccNW hNewLo hNewNW hOk
-  obtain ⟨hSp, hH, hC, hOwn, hNe, _⟩ :=
+  obtain ⟨hSp, hH, hC, hOwn, hNe, _, _⟩ :=
     SplTokenSpecs.systemAssignSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId
       hAccLo hAccNW hNewLo hNewNW hSeedLo hSeedNW hOk
   exact ⟨hSp, hSl, hH, hC, hOwn, hNe, hMem⟩
@@ -1090,7 +1090,7 @@ private theorem tokenInitializeAccount3_slot_and_memStackOr
   have hAccD := dataPtr_toNat_of_lt (a := acc) (by omega)
   rcases defaultCpiHandler_splInitializeAccount3_frame_ok sPrep.mem proposedMem inv _ mint' [] hProgSpl
       (by rw [hInvDL]; decide) (by rw [hInvDP]; exact hOp18) hInvRes (by dsimp only; omega) hDefOk with
-    ⟨_, _, _, _, _, _, _, _, _, _, _, hFr⟩
+    ⟨_, _, _, _, _, _, _, _, _, hFr⟩
   exact ⟨hSl1.trans hPrepSlot, memStackOr_of_cpi_proposed hMemPre hMem1 hFr (fun _ _ h => h)⟩
 
 theorem tokenInitializeAccount3_memStackOr
@@ -1107,8 +1107,18 @@ theorem tokenInitializeAccount3_memStackOr
     accOwner s1 acc = splTokenProgId ∧ s1.readU64 (acc + ABI.accDataLenOffset) = 165 ∧
     SplTokenSpecs.accCallerWritable s0 acc = true ∧
     splMint s1 acc = accKey s0 mint ∧ splOwner s1 acc = readPubkey s0 ownerKeyPtr ∧
-    splBalance s1 acc = 0 ∧ splState s1 acc = 1 ∧
-    s1.readU32 (AccountView.dataPtr acc + 72) = 0 ∧ s1.readU32 (AccountView.dataPtr acc + 109) = 0 ∧
+    splBalance s1 acc =
+      (if isNativeMintKey s0.mem (AccountView.keyPtr mint) then
+        s0.readU64 (acc + ABI.accLamportsOffset) - UInt64.ofNat (rentExemptMinBalance s0.rent 165)
+      else 0) ∧
+    splState s1 acc = 1 ∧
+    s1.readU32 (AccountView.dataPtr acc + 72) = 0 ∧
+    ((isNativeMintKey s0.mem (AccountView.keyPtr mint) = false →
+        s1.readU32 (AccountView.dataPtr acc + 109) = 0) ∧
+     (isNativeMintKey s0.mem (AccountView.keyPtr mint) = true →
+        rentExemptMinBalance s0.rent 165 ≤ (s0.readU64 (acc + ABI.accLamportsOffset)).toNat ∧
+        s1.readU32 (AccountView.dataPtr acc + 109) = 1 ∧
+        s1.readU64 (AccountView.dataPtr acc + 113) = UInt64.ofNat (rentExemptMinBalance s0.rent 165))) ∧
     MemStackOr s0 s1 (fun x => inSpanNat (AccountView.dataPtr acc) 165 x) := by
   have ⟨hSl, hMem⟩ := tokenInitializeAccount3_slot_and_memStackOr hPol hHand hSpLo hSpHi
     hTokLo hTokNW hTokId hAccLo hAccNW hMintLo hMintNW hOwnLo hOwnNW hOk
@@ -1578,8 +1588,17 @@ theorem tokenInitializeAccount3_bundle_frame
     s'.readU64 (b.slotPtr iAcc.val + ABI.accDataLenOffset) = 165 ∧
     splMint s' (b.slotPtr iAcc.val) = b.key iMint ∧
     splOwner s' (b.slotPtr iAcc.val) = readPubkey s ownerKeyPtr ∧
-    splBalance s' (b.slotPtr iAcc.val) = 0 ∧ splState s' (b.slotPtr iAcc.val) = 1 ∧
-    s'.readU32 (b.dataPtr iAcc.val + 72) = 0 ∧ s'.readU32 (b.dataPtr iAcc.val + 109) = 0 ∧
+    splBalance s' (b.slotPtr iAcc.val) =
+      (if b.key iMint == nativeMintPubkey then
+        s.readU64 (b.slotPtr iAcc.val + ABI.accLamportsOffset) - UInt64.ofNat (rentExemptMinBalance s.rent 165)
+      else 0) ∧
+    splState s' (b.slotPtr iAcc.val) = 1 ∧
+    s'.readU32 (b.dataPtr iAcc.val + 72) = 0 ∧
+    ((b.key iMint ≠ nativeMintPubkey → s'.readU32 (b.dataPtr iAcc.val + 109) = 0) ∧
+     (b.key iMint = nativeMintPubkey →
+        rentExemptMinBalance s.rent 165 ≤ (s.readU64 (b.slotPtr iAcc.val + ABI.accLamportsOffset)).toNat ∧
+        s'.readU32 (b.dataPtr iAcc.val + 109) = 1 ∧
+        s'.readU64 (b.dataPtr iAcc.val + 113) = UInt64.ofNat (rentExemptMinBalance s.rent 165))) ∧
     MemStackOr s s' (b.inDirtySlots [iAcc.val]) ∧
     MemStackOr b.sPre s' (b.inDirtySlots (iAcc.val :: dirty)) := by
   have hTokI := b.slot_info hNdTok
@@ -1596,13 +1615,26 @@ theorem tokenInitializeAccount3_bundle_frame
     tokenInitializeAccount3_memStackOr hPol hHand hSpLo hSpHi
       hTokI.1 (by omega) (hTokHdr.1.trans hTokId)
       hAccI.1 hAccNW hMintI.1 hMintNW hOwnLo hOwnNW hOk
+  have hNativeEq : isNativeMintKey s.mem (AccountView.keyPtr (b.slotPtr iMint.val)) =
+      (b.key iMint == nativeMintPubkey) := by
+    apply Bool.eq_iff_iff.mpr
+    rw [isNativeMintKey_iff_readPubkey s (AccountView.keyPtr (b.slotPtr iMint.val)), beq_iff_eq]
+    change accKey s (b.slotPtr iMint.val) = nativeMintPubkey ↔ b.key iMint = nativeMintPubkey
+    rw [hMintHdr.1]
   have hCpiSlots : MemStackOr s s' (b.inDirtySlots [iAcc.val]) := by
     refine hMem.weaken fun x hx => ⟨iAcc, List.mem_cons_self .., hNdAcc, ?_⟩
     unfold inSlotFull inSpanNat at hx ⊢
     have hDP := dataPtr_toNat_of_lt (a := b.slotPtr iAcc.val) (by omega)
     omega
-  refine ⟨hSp, hSl, hH, hC, hOwn, hLen, hMint.trans hMintHdr.1, hSpOwn, hBal, hSt, hDel, hNat,
+  refine ⟨hSp, hSl, hH, hC, hOwn, hLen, hMint.trans hMintHdr.1, hSpOwn, ?_, hSt, hDel, ?_,
     hCpiSlots, b.memStackOr_singleton_trans hPre hCpiSlots⟩
+  · simpa only [hNativeEq] using hBal
+  · refine ⟨fun hNe => hNat.1 (by
+        rw [hNativeEq]
+        exact Bool.eq_false_iff.mpr fun h => hNe (beq_iff_eq.mp h)),
+      fun hEq => hNat.2 (by
+        rw [hNativeEq, beq_iff_eq]
+        exact hEq)⟩
 
 theorem tokenInitializeAccount3_bundle_preserves_struct
     {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
